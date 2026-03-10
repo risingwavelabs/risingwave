@@ -68,7 +68,7 @@ pub use utf8_array::*;
 pub use variant_array::{VariantArray, VariantArrayBuilder};
 pub use vector_array::{
     Finite32, VECTOR_AS_LIST_TYPE, VECTOR_DISTANCE_TYPE, VECTOR_ITEM_TYPE, VectorArray,
-    VectorArrayBuilder, VectorDistanceType, VectorItemType, VectorRef, VectorVal,
+    VectorArrayBuilder, VectorDistanceType, VectorItemType, VectorRef, VectorVal,VectorWrite, VectorWriter,
 };
 
 pub use self::error::ArrayError;
