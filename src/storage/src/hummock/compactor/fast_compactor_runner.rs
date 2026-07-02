@@ -28,7 +28,7 @@ use risingwave_hummock_sdk::key::FullKey;
 use risingwave_hummock_sdk::key_range::KeyRange;
 use risingwave_hummock_sdk::sstable_info::SstableInfo;
 use risingwave_hummock_sdk::table_stats::TableStats;
-use risingwave_hummock_sdk::{EpochWithGap, LocalSstableInfo, can_concat, compact_task_to_string};
+use risingwave_hummock_sdk::{LocalSstableInfo, can_concat, compact_task_to_string};
 use risingwave_pb::hummock::PbSstableFilterLayout;
 
 use crate::compaction_catalog_manager::CompactionCatalogAgentRef;
@@ -55,6 +55,9 @@ use crate::hummock::{
 };
 use crate::monitor::{CompactorMetrics, StoreLocalStatistic};
 
+mod raw_copy;
+use raw_copy::RawCopyPlanner;
+
 /// Streams physical SST blocks for raw copy or decoded compaction.
 pub(crate) struct BlockStreamIterator {
     block_stream: SstableBlockStream,
@@ -76,7 +79,7 @@ impl BlockStreamIterator {
     ) -> Self {
         // Fast compaction streams the physical SST. The executor decides whether each block
         // can be copied or needs decoding, including table-id pruning.
-        let block_count = sstable.meta.block_metas.len();
+        let block_count = RawCopyPlanner::for_current_v2(&sstable).block_count();
         task_progress.inc_num_pending_read_io();
         Self {
             block_stream: SstableBlockStream::new(
@@ -109,10 +112,10 @@ impl BlockStreamIterator {
     /// Decoded compaction uses the uncompressed size returned by `download_next_block` instead.
     fn current_block_raw_metadata(&self) -> (Vec<u8>, BlockMeta) {
         let block_index = self.block_stream.next_block_index() - 1;
-        let sstable = &self.block_stream.sstable;
+        let planner = RawCopyPlanner::for_current_v2(&self.block_stream.sstable);
         (
-            sstable.filter_reader.get_block_raw_filter(block_index),
-            sstable.meta.block_metas[block_index].clone(),
+            planner.raw_block_filter(block_index),
+            planner.raw_block_meta(block_index),
         )
     }
 
@@ -141,42 +144,22 @@ impl BlockStreamIterator {
     }
 
     fn next_block_smallest(&self) -> &[u8] {
-        self.block_stream.sstable.meta.block_metas[self.block_stream.next_block_index()]
-            .smallest_key
-            .as_ref()
+        RawCopyPlanner::for_current_v2(&self.block_stream.sstable)
+            .block_smallest_key(self.block_stream.next_block_index())
     }
 
     /// Upper bound used to decide whether the unread block precedes the other input.
     /// The next block's lower bound is exclusive; the SST's largest key is inclusive.
     /// Callers must compare user keys strictly to avoid copying across versions of one key.
     fn next_block_upper_bound(&self) -> &[u8] {
-        let sstable = &self.block_stream.sstable;
-        let next_block_index = self.block_stream.next_block_index();
-        if next_block_index + 1 < sstable.meta.block_metas.len() {
-            sstable.meta.block_metas[next_block_index + 1]
-                .smallest_key
-                .as_ref()
-        } else {
-            sstable.meta.largest_key.as_ref()
-        }
+        RawCopyPlanner::for_current_v2(&self.block_stream.sstable)
+            .block_largest_key(self.block_stream.next_block_index())
     }
 
     /// Builder boundary for the just-downloaded block, not necessarily its last stored key.
     fn current_block_largest(&self) -> Vec<u8> {
-        let sstable = &self.block_stream.sstable;
-        let next_block_index = self.block_stream.next_block_index();
-        if self.block_stream.has_next_block() {
-            let mut largest_key = FullKey::decode(
-                sstable.meta.block_metas[next_block_index]
-                    .smallest_key
-                    .as_ref(),
-            );
-            // do not include this key because it is the smallest key of next block.
-            largest_key.epoch_with_gap = EpochWithGap::new_max_epoch();
-            largest_key.encode()
-        } else {
-            sstable.meta.largest_key.clone()
-        }
+        RawCopyPlanner::for_current_v2(&self.block_stream.sstable)
+            .raw_block_exclusive_largest_key(self.block_stream.next_block_index())
     }
 
     /// Current decoded key, or a possibly shortened lower bound of the unread block.
@@ -677,7 +660,10 @@ impl<F: TableBuilderFactory, C: CompactionFilter> CompactTaskExecutor<F, C> {
         sstable_iter.ensure_block_iter().await?;
         let consume_whole_block = target_key.is_none();
         let target_key = target_key.unwrap_or_else(|| {
-            FullKey::decode(&sstable_iter.block_stream.sstable.meta.largest_key)
+            FullKey::decode(
+                RawCopyPlanner::for_current_v2(&sstable_iter.block_stream.sstable)
+                    .sstable_largest_key(),
+            )
         });
         let iter = sstable_iter.iter.as_mut().unwrap();
         self.reset_watermark();

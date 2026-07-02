@@ -21,7 +21,7 @@ use risingwave_hummock_sdk::sstable_info::SstableInfo;
 
 use crate::hummock::block_stream::BlockDataStream;
 use crate::hummock::sstable_store::SstableStoreRef;
-use crate::hummock::{HummockResult, TableHolder};
+use crate::hummock::{HummockResult, SstableMetaHandle, TableHolder};
 
 /// Streams a caller-selected range of physical SST blocks, resuming at block boundaries on I/O
 /// errors. Decoding and deciding which blocks may be copied belong to the consuming iterator.
@@ -72,7 +72,8 @@ impl SstableBlockStream {
                     self.sstable_store
                         .get_stream_for_blocks(
                             self.sstable_info.object_id,
-                            &self.sstable.meta.block_metas[self.remaining_blocks.clone()],
+                            SstableMetaHandle::v2(&self.sstable)
+                                .block_metas(self.remaining_blocks.clone()),
                         )
                         .instrument_await("stream_iter_get_stream".verbose())
                         .await?,
