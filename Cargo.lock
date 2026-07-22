@@ -12804,6 +12804,7 @@ dependencies = [
  "thiserror-ext",
  "tracing",
  "url",
+ "uuid",
  "workspace-hack",
  "zstd",
 ]
