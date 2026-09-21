@@ -16,6 +16,7 @@ use risingwave_common::id::{ConnectionId, SourceId};
 use risingwave_pb::catalog::connection::Info::ConnectionParams;
 
 use super::RwPgResponse;
+use super::create_source::validate_heartbeat_interval;
 use crate::catalog::catalog_service::CatalogReadGuard;
 use crate::catalog::root_catalog::SchemaPath;
 use crate::error::{ErrorCode, Result};
@@ -114,6 +115,8 @@ async fn handle_alter_source_props_inner(
         }
         .into());
     }
+
+    validate_heartbeat_interval(&changed_props)?;
 
     meta_client
         .alter_source_connector_props(
