@@ -42,6 +42,7 @@ use risingwave_pb::Message;
 use risingwave_pb::data::DataChunk as PbDataChunk;
 use thiserror_ext::AsReport;
 
+use super::Reservation;
 use super::spill_op::{SpillBackend, SpillOp};
 use crate::error::{BatchError, Result};
 use crate::executor::BoxedDataChunkStream;
@@ -105,7 +106,7 @@ impl SpillDir {
             chunks: 0,
             rows: 0,
             max_chunk_heap_size: 0,
-            charge: Charge::new(mem_ctx.clone()),
+            charge: Reservation::new(mem_ctx.clone()),
             finished: false,
         })
     }
@@ -154,7 +155,7 @@ pub struct SpillFileWriter {
     chunks: u64,
     rows: u64,
     max_chunk_heap_size: u64,
-    charge: Charge,
+    charge: Reservation,
     finished: bool,
 }
 
@@ -233,6 +234,15 @@ impl SpillFileWriter {
             self.pending = Vec::new();
             self.charge.set(0);
         }
+        Ok(())
+    }
+
+    /// Writes the buffered chunks to the file and frees the buffer, so that a file written to only
+    /// now and then holds no buffer in between.
+    pub async fn release_buffer(&mut self) -> Result<()> {
+        self.flush().await?;
+        self.pending = Vec::new();
+        self.charge.set(0);
         Ok(())
     }
 
@@ -372,7 +382,7 @@ impl Source {
 
 #[try_stream(boxed, ok = DataChunk, error = BatchError)]
 async fn read_file(file: Arc<FileInner>, mem_ctx: MemoryContext) {
-    let mut charge = Charge::new(mem_ctx);
+    let mut charge = Reservation::new(mem_ctx);
     let mut source = match &file.dir.0.store {
         Store::Disk(dir) => {
             let path = dir.join(file.id.to_string());
@@ -420,29 +430,6 @@ async fn blocking<T: Send + 'static>(
 
 fn io<T>(result: std::io::Result<T>) -> Result<T> {
     Ok(result.context("spill I/O failed")?)
-}
-
-/// Memory charged to a context, released on drop.
-struct Charge {
-    ctx: MemoryContext,
-    bytes: usize,
-}
-
-impl Charge {
-    fn new(ctx: MemoryContext) -> Self {
-        Self { ctx, bytes: 0 }
-    }
-
-    fn set(&mut self, bytes: usize) {
-        self.ctx.add_unchecked(bytes as i64 - self.bytes as i64);
-        self.bytes = bytes;
-    }
-}
-
-impl Drop for Charge {
-    fn drop(&mut self) {
-        self.set(0);
-    }
 }
 
 /// Builds data chunks row by row. A chunk ends at `max_rows` rows or once its arrays hold

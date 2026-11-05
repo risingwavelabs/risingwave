@@ -140,8 +140,15 @@ pub enum BatchError {
     #[error("Streaming vnode mapping not found for fragment {0}")]
     StreamingVnodeMappingNotFound(FragmentId),
 
-    #[error("Not enough memory to run this query, batch memory limit is {0} bytes")]
-    OutOfMemory(u64),
+    #[error(
+        "Not enough memory to run this query, batch memory limit is {limit} bytes{}",
+        .reason.map_or(String::new(), |reason| format!(": {reason}"))
+    )]
+    OutOfMemory {
+        limit: u64,
+        /// Why spilling could not help, if it was tried.
+        reason: Option<&'static str>,
+    },
 
     #[error("Failed to spill out to disk")]
     Spill(
