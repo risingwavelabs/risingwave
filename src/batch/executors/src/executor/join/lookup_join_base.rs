@@ -201,6 +201,7 @@ impl<K: HashKey, B: LookupExecutorBuilder> LookupJoinBase<K, B> {
                 self.condition.as_ref(),
                 &self.output_indices,
                 self.schema.data_types(),
+                None,
             ) {
                 yield chunk?
             }
