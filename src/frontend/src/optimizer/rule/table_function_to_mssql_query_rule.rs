@@ -29,14 +29,6 @@ use crate::optimizer::plan_node::{LogicalMssqlQuery, LogicalTableFunction, Mssql
 /// source-reference form is handled earlier by the binder, not here.
 pub struct TableFunctionToMssqlQueryRule {}
 
-fn fold_const_varchar(expr: &ExprImpl) -> Option<String> {
-    let value = expr.try_fold_const()?.ok()??;
-    match value {
-        ScalarImpl::Utf8(value) => Some(value.to_string()),
-        _ => None,
-    }
-}
-
 fn fold_const_bool(expr: &ExprImpl) -> Option<bool> {
     let value = expr.try_fold_const()?.ok()??;
     match value {
@@ -78,12 +70,12 @@ impl Rule<Logical> for TableFunctionToMssqlQueryRule {
             // constants and normalizes the two TLS flags to boolean literals.
             // Re-check the invariant here instead of panicking if an internal
             // caller constructs a malformed table function.
-            let hostname = fold_const_varchar(&args[0])?;
-            let port = fold_const_varchar(&args[1])?;
-            let username = fold_const_varchar(&args[2])?;
-            let password = fold_const_varchar(&args[3])?;
-            let database = fold_const_varchar(&args[4])?;
-            let query = fold_const_varchar(&args[5])?;
+            let hostname = args[0].try_fold_const_varchar()?;
+            let port = args[1].try_fold_const_varchar()?;
+            let username = args[2].try_fold_const_varchar()?;
+            let password = args[3].try_fold_const_varchar()?;
+            let database = args[4].try_fold_const_varchar()?;
+            let query = args[5].try_fold_const_varchar()?;
             let encrypt = fold_const_bool(&args[6])?;
             let trust_cert = fold_const_bool(&args[7])?;
 

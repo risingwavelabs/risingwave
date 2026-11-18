@@ -64,6 +64,23 @@ impl KeywordMatchQuery {
 /// Returns true if the document contains every token of the query. Both are tokenized with the
 /// same analyzer (`simple` by default). Matching is by token, not by substring, and token order
 /// does not matter. A query that produces no tokens matches nothing.
+///
+/// ```slt
+/// query T
+/// select keyword_match('Database connection timeout', 'TIMEOUT database');
+/// ----
+/// t
+///
+/// query T
+/// select keyword_match('runtime error', 'time');
+/// ----
+/// f
+///
+/// query T
+/// select keyword_match('{"msg": "Database timeout", "code": 504}'::jsonb, 'database timeout', 'simple');
+/// ----
+/// t
+/// ```
 #[function(
     "keyword_match(varchar, varchar) -> boolean",
     prebuild = "KeywordMatchQuery::with_default_analyzer($1)"

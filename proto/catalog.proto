@@ -410,8 +410,6 @@ message FullTextIndexInfo {
   uint32 analyzer_version = 2;
   // Whether the indexed expression is JSONB. Otherwise it is TEXT.
   bool is_jsonb = 3;
-  // Version of the on-disk segment format.
-  uint32 format_version = 4;
 }
 
 // Includes full information about a table.

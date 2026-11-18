@@ -20,6 +20,7 @@ use itertools::Itertools;
 use risingwave_common::catalog::{
     ColumnCatalog, ColumnDesc, ConflictBehavior, CreateType, Engine, Field, ICEBERG_SINK_PREFIX,
     ICEBERG_SOURCE_PREFIX, Schema, StreamJobStatus, TableDesc, TableId, TableVersionId,
+    has_table_ttl,
 };
 use risingwave_common::hash::{VnodeCount, VnodeCountCompat};
 use risingwave_common::id::{JobId, SourceId};
@@ -399,7 +400,10 @@ impl TableCatalog {
     }
 
     pub fn is_index(&self) -> bool {
-        self.table_type == TableType::Index
+        matches!(
+            self.table_type,
+            TableType::Index | TableType::VectorIndex | TableType::FullTextIndex
+        )
     }
 
     /// Returns an error if `DROP` statements are used on the wrong type of table.
@@ -473,6 +477,14 @@ impl TableCatalog {
         } else {
             self.stream_key.clone()
         }
+    }
+
+    pub(crate) fn has_ttl(&self) -> bool {
+        has_table_ttl(
+            self.retention_seconds,
+            &self.clean_watermark_indices,
+            self.clean_watermark_index_in_pk,
+        )
     }
 
     /// Get a [`TableDesc`] of the table.

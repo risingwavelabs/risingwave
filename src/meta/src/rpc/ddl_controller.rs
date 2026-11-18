@@ -24,7 +24,7 @@ use await_tree::InstrumentAwait;
 use either::Either;
 use itertools::Itertools;
 use risingwave_common::catalog::{
-    AlterDatabaseParam, ColumnCatalog, ColumnId, Field, FragmentTypeFlag,
+    AlterDatabaseParam, ColumnCatalog, ColumnId, Field, FragmentTypeFlag, has_table_ttl,
 };
 use risingwave_common::hash::VnodeCountCompat;
 use risingwave_common::id::{JobId, TableId};
@@ -1127,10 +1127,11 @@ impl DdlController {
         if !state_store.starts_with("hummock+") {
             bail_invalid_parameter!("full-text indexes require the Hummock state store");
         }
-        if primary_table.retention_seconds.is_some()
-            || !primary_table.clean_watermark_indices.is_empty()
-            || primary_table.clean_watermark_index_in_pk.is_some()
-        {
+        if has_table_ttl(
+            primary_table.retention_seconds,
+            &primary_table.clean_watermark_indices,
+            primary_table.clean_watermark_index_in_pk,
+        ) {
             bail_invalid_parameter!("full-text indexes are not supported on relations with TTL");
         }
         Ok(())

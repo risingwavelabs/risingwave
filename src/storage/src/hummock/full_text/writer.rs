@@ -39,9 +39,7 @@ use bytes::Bytes;
 use futures::FutureExt;
 use risingwave_common::catalog::TableId;
 use risingwave_common::util::epoch::MAX_SPILL_TIMES;
-use risingwave_full_text::{
-    FULL_TEXT_FORMAT_VERSION, OpenedSegment, SegmentBuilder, merge_segments,
-};
+use risingwave_full_text::{OpenedSegment, SegmentBuilder, merge_segments};
 use risingwave_hummock_sdk::full_text_index::{
     FullTextDeleteFileInfo, FullTextDeletionVectorInfo, FullTextIndex, FullTextIndexAdd,
     FullTextSegmentInfo,
@@ -409,11 +407,6 @@ impl ObjectIndexWriterImpl for FullTextIndexWriter {
             .ok_or_else(|| {
                 HummockError::other(format!("full-text index not found: {}", ctx.table_id))
             })?;
-        if index.info.format_version != FULL_TEXT_FORMAT_VERSION {
-            return Err(HummockError::invalid_format_version(
-                index.info.format_version,
-            ));
-        }
         Ok(Self::new(
             ctx.table_id,
             index,
@@ -576,10 +569,7 @@ mod tests {
     use crate::hummock::iterator::test_utils::mock_sstable_store;
 
     fn new_index() -> FullTextIndex {
-        FullTextIndex::new(&PbFullTextIndexInfo {
-            format_version: FULL_TEXT_FORMAT_VERSION,
-            ..Default::default()
-        })
+        FullTextIndex::new(&PbFullTextIndexInfo::default())
     }
 
     async fn search_keys(

@@ -455,6 +455,8 @@ impl CatalogWriter for MockCatalogWriter {
         index.id = index_table.id.as_raw_id().into();
         index.index_table_id = index_table.id;
         self.catalog.write().create_index(&index);
+        self.hummock_snapshot_manager
+            .add_table_for_test(index_table.id);
         Ok(())
     }
 

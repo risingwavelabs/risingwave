@@ -457,6 +457,14 @@ impl ExprImpl {
     pub fn fold_const(&self) -> RwResult<Datum> {
         self.try_fold_const().expect("expression is not constant")
     }
+
+    /// Returns the string if the expression is a constant that evaluates to a non-null varchar.
+    pub fn try_fold_const_varchar(&self) -> Option<String> {
+        match self.try_fold_const()?.ok()?? {
+            ScalarImpl::Utf8(value) => Some(value.into()),
+            _ => None,
+        }
+    }
 }
 
 /// Implement helper functions which recursively checks whether an variant is included in the

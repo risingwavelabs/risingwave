@@ -186,6 +186,18 @@ impl TableOption {
     }
 }
 
+/// Whether a table has explicit TTL configured via retention or watermark-based state cleaning.
+/// The index types differ between the frontend catalog and its protobuf representation.
+pub fn has_table_ttl<C, P>(
+    retention_seconds: Option<u32>,
+    clean_watermark_indices: &[C],
+    clean_watermark_index_in_pk: Option<P>,
+) -> bool {
+    retention_seconds.is_some()
+        || !clean_watermark_indices.is_empty()
+        || clean_watermark_index_in_pk.is_some()
+}
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConflictBehavior {
     #[default]
