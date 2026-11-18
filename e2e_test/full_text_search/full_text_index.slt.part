@@ -1,0 +1,448 @@
+statement ok
+set streaming_parallelism = 4;
+
+statement ok
+create table ft_docs (id int primary key, body varchar, meta jsonb);
+
+statement ok
+insert into ft_docs values
+  (1, 'Connection timeout while reading the response', '{"title": "Network error", "tags": ["net", "timeout"], "level": 3}'),
+  (2, 'Runtime panic in the query planner', '{"title": "Planner panic", "tags": ["planner"], "level": 5}'),
+  (3, 'Disk full: compaction stalled', '{"title": "Storage stall", "tags": ["disk", "compaction"], "level": 4}');
+
+statement ok
+create index ft_body on ft_docs using fulltext (body);
+
+statement ok
+create index ft_title on ft_docs using fulltext ((meta->>'title')) with (analyzer = 'simple');
+
+statement ok
+create index ft_meta on ft_docs using fulltext (meta);
+
+# Internal stream keys are not user-defined INCLUDE attributes.
+query I
+select count(*) from rw_catalog.rw_indexes
+where name in ('ft_body', 'ft_title', 'ft_meta')
+and include_columns = array[]::smallint[];
+----
+3
+
+query I
+select count(*) from pg_catalog.pg_index p
+join rw_catalog.rw_indexes i on p.indexrelid = i.id
+where i.name in ('ft_body', 'ft_title', 'ft_meta')
+and p.indnatts = 1 and p.indnkeyatts = 1;
+----
+3
+
+# Verify actual stream writer parallelism, not just distributed batch execution.
+query I
+select min(f.parallelism) from rw_catalog.rw_fragments f
+join rw_catalog.rw_indexes i on f.table_id = i.id
+where i.name in ('ft_body', 'ft_title', 'ft_meta')
+and 'FULL_TEXT_INDEX_WRITE' = any(f.flags);
+----
+4
+
+statement ok
+insert into ft_docs values
+  (4, 'Read timeout on sink connection', '{"title": "Sink timeout", "tags": ["sink"], "level": 2}');
+
+statement ok
+flush;
+
+query I rowsort
+select id from ft_docs where keyword_match(body, 'timeout');
+----
+1
+4
+
+# A query with no tokens matches nothing, even when the document is indexed.
+query I
+select count(*) from ft_docs where keyword_match(body, '');
+----
+0
+
+# Token match, not substring match.
+query I rowsort
+select id from ft_docs where keyword_match(body, 'time');
+----
+
+# All query tokens must match, regardless of case.
+query I rowsort
+select id from ft_docs where keyword_match(body, 'TIMEOUT response');
+----
+1
+
+# Other predicates are applied after the search.
+query I rowsort
+select id from ft_docs where keyword_match(body, 'timeout') and (meta->>'level')::int > 2;
+----
+1
+
+query I
+select id from ft_docs where keyword_match(body, 'timeout') order by id limit 1;
+----
+1
+
+# Expression index on a JSONB field.
+query I rowsort
+select id from ft_docs where keyword_match(meta->>'title', 'panic');
+----
+2
+
+# Whole-column JSONB index: keys and non-string values are ignored.
+query I rowsort
+select id from ft_docs where keyword_match(meta, 'compaction');
+----
+3
+
+query I rowsort
+select id from ft_docs where keyword_match(meta, 'title');
+----
+
+query I rowsort
+select id from ft_docs where keyword_match(meta, '5');
+----
+
+# Updates and deletes.
+statement ok
+update ft_docs set body = 'Connection refused by the server' where id = 1;
+
+statement ok
+delete from ft_docs where id = 4;
+
+statement ok
+flush;
+
+query I rowsort
+select id from ft_docs where keyword_match(body, 'timeout');
+----
+
+query I rowsort
+select id from ft_docs where keyword_match(body, 'connection');
+----
+1
+
+# Delete and re-insert the same key.
+statement ok
+delete from ft_docs where id = 2;
+
+statement ok
+insert into ft_docs values (2, 'Planner rewrite produces wrong plan', '{"title": "Planner bug"}');
+
+statement ok
+flush;
+
+query I rowsort
+select id from ft_docs where keyword_match(body, 'planner');
+----
+2
+
+query I rowsort
+select id from ft_docs where keyword_match(body, 'panic');
+----
+
+# NULL transitions must remove the old document and index the replacement.
+statement ok
+insert into ft_docs values (5, 'nullable timeout', '{"title":"Nullable title"}');
+
+statement ok
+flush;
+
+statement ok
+update ft_docs set body = null, "meta" = null where id = 5;
+
+statement ok
+flush;
+
+query I
+select count(*) from ft_docs where keyword_match(body, 'nullable') or keyword_match(meta, 'nullable');
+----
+0
+
+statement ok
+update ft_docs set body = 'nullable restored', "meta" = '{"title":"Restored title"}' where id = 5;
+
+statement ok
+flush;
+
+query I
+select id from ft_docs where keyword_match(body, 'restored') and keyword_match(meta->>'title', 'restored') limit 1;
+----
+5
+
+statement ok
+delete from ft_docs where id = 5;
+
+# Many small epochs to exercise segment merging and delete resolution.
+statement ok
+insert into ft_docs select g, 'bulk row number ' || g::varchar || case when g % 10 = 0 then ' tenth' else '' end, null::jsonb from generate_series(100, 199) g;
+
+statement ok
+flush;
+
+statement ok
+insert into ft_docs select g, 'bulk row number ' || g::varchar || case when g % 10 = 0 then ' tenth' else '' end, null::jsonb from generate_series(200, 299) g;
+
+statement ok
+flush;
+
+statement ok
+delete from ft_docs where id between 150 and 249;
+
+statement ok
+flush;
+
+statement ok
+insert into ft_docs select g, 'bulk row number ' || g::varchar || case when g % 10 = 0 then ' tenth' else '' end, null::jsonb from generate_series(300, 399) g;
+
+statement ok
+flush;
+
+statement ok
+update ft_docs set body = body || ' tenth' where id between 301 and 305;
+
+statement ok
+flush;
+
+statement ok
+insert into ft_docs values (400, 'bulk', null);
+
+statement ok
+flush;
+
+statement ok
+insert into ft_docs values (401, 'bulk', null);
+
+statement ok
+flush;
+
+statement ok
+insert into ft_docs values (402, 'bulk', null);
+
+statement ok
+flush;
+
+statement ok
+insert into ft_docs values (403, 'bulk', null);
+
+statement ok
+flush;
+
+statement ok
+insert into ft_docs values (404, 'bulk tenth', null);
+
+statement ok
+flush;
+
+query I
+select count(*) from ft_docs where keyword_match(body, 'bulk');
+----
+205
+
+query I
+select count(*) from ft_docs where keyword_match(body, 'bulk tenth');
+----
+26
+
+query I
+select count(*) from ft_docs where keyword_match(body, 'bulk') and id between 150 and 249;
+----
+0
+
+# LIMIT is pushed down to the index search.
+query I
+select count(*) from (select id from ft_docs where keyword_match(body, 'bulk') limit 7);
+----
+7
+
+# A selective residual predicate must not lose rows to early LIMIT.
+query I
+select count(*) from (select id from ft_docs where keyword_match(body, 'bulk') and id >= 390 limit 7);
+----
+7
+
+query I
+select count(*) from (select id from ft_docs where keyword_match(body, 'bulk tenth') limit 100);
+----
+26
+
+# The result must agree with a scan that does not use the index.
+query I
+select count(*) from ft_docs where keyword_match(body || '', 'bulk tenth');
+----
+26
+
+# Rescale actual stream writers, then update keys that may have changed owners.
+statement ok
+alter index ft_body set parallelism = 2;
+
+query I
+select f.parallelism from rw_catalog.rw_fragments f
+join rw_catalog.rw_indexes i on f.table_id = i.id
+where i.name = 'ft_body' and 'FULL_TEXT_INDEX_WRITE' = any(f.flags);
+----
+2
+
+statement ok
+update ft_docs set body = body || ' rescaled' where id between 390 and 399;
+
+statement ok
+delete from ft_docs where id = 404;
+
+statement ok
+flush;
+
+query I
+select count(*) from ft_docs where keyword_match(body, 'bulk rescaled');
+----
+10
+
+statement ok
+alter index ft_body set parallelism = 4;
+
+statement ok
+update ft_docs set body = 'bulk restored' where id = 390;
+
+statement ok
+insert into ft_docs values (404, 'bulk tenth restored', null);
+
+statement ok
+flush;
+
+query I
+select count(*) from ft_docs where keyword_match(body, 'restored');
+----
+2
+
+query I
+select count(*) from ft_docs where keyword_match(body, 'rescaled');
+----
+9
+
+# Long stream keys must survive index lookup, row fetching, updates and deletes.
+statement ok
+create table ft_long_keys (id varchar primary key, body varchar);
+
+statement ok
+insert into ft_long_keys values
+  (repeat('x', 70000) || 'a', 'common first'),
+  (repeat('x', 70000) || 'b', 'common second');
+
+statement ok
+create index ft_long_body on ft_long_keys using fulltext (body);
+
+query IT rowsort
+select length(id), right(id, 1) from ft_long_keys where keyword_match(body, 'common');
+----
+70001 a
+70001 b
+
+statement ok
+update ft_long_keys set body = 'common updated' where id = repeat('x', 70000) || 'a';
+
+statement ok
+delete from ft_long_keys where id = repeat('x', 70000) || 'b';
+
+statement ok
+flush;
+
+query ITT
+select length(id), right(id, 1), body from ft_long_keys where keyword_match(body, 'common');
+----
+70001 a common updated
+
+query I
+select count(*) from ft_long_keys where keyword_match(body, 'second');
+----
+0
+
+statement ok
+drop table ft_long_keys;
+
+# Check the same text queries with index selection enabled and disabled.
+statement ok
+create table ft_analyzer_docs (id int primary key, body varchar, revision int);
+
+statement ok
+insert into ft_analyzer_docs values
+  (1, 'cafe' || chr(769), 0),
+  (2, 'café', 0),
+  (3, 'ＥＲＲＯＲ５０３', 0),
+  (4, repeat('0123456789abcdef', 4), 0),
+  (5, repeat('中', 700), 0),
+  (6, 'marker ' || repeat('a', 2047) || 'x', 0),
+  (7, 'marker', 0),
+  (8, 'क्ष', 0);
+
+statement ok
+create index ft_analyzer_body on ft_analyzer_docs using fulltext (body);
+
+statement ok
+flush;
+
+include analyzer_queries.slt.part
+
+statement ok
+set enable_index_selection = false;
+
+include analyzer_queries.slt.part
+
+statement ok
+set enable_index_selection = default;
+
+# Repeated updates to a non-indexed column preserve index results.
+statement ok
+update ft_analyzer_docs set revision = 1;
+
+statement ok
+flush;
+
+statement ok
+update ft_analyzer_docs set revision = 2;
+
+statement ok
+flush;
+
+query II rowsort
+select id, revision from ft_analyzer_docs where keyword_match(body, 'café');
+----
+1 2
+2 2
+
+statement ok
+drop table ft_analyzer_docs;
+
+# Index on a materialized view.
+statement ok
+create materialized view ft_mv as select id, upper(body) as body from ft_docs where id < 100;
+
+statement ok
+create index ft_mv_body on ft_mv using fulltext (body);
+
+statement ok
+flush;
+
+query I rowsort
+select id from ft_mv where keyword_match(body, 'refused');
+----
+1
+
+statement ok
+drop materialized view ft_mv;
+
+statement ok
+drop index ft_body;
+
+statement ok
+drop index ft_title;
+
+statement ok
+drop index ft_meta;
+
+statement ok
+drop table ft_docs;
+
+statement ok
+set streaming_parallelism = default;
