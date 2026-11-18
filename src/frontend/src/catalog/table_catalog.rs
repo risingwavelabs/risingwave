@@ -399,7 +399,10 @@ impl TableCatalog {
     }
 
     pub fn is_index(&self) -> bool {
-        self.table_type == TableType::Index
+        matches!(
+            self.table_type,
+            TableType::Index | TableType::VectorIndex | TableType::FullTextIndex
+        )
     }
 
     /// Returns an error if `DROP` statements are used on the wrong type of table.
@@ -473,6 +476,12 @@ impl TableCatalog {
         } else {
             self.stream_key.clone()
         }
+    }
+
+    pub(crate) fn has_ttl(&self) -> bool {
+        self.retention_seconds.is_some()
+            || !self.clean_watermark_indices.is_empty()
+            || self.clean_watermark_index_in_pk.is_some()
     }
 
     /// Get a [`TableDesc`] of the table.
