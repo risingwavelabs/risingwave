@@ -14,6 +14,7 @@
 
 use risingwave_connector::error::ConnectorError;
 use risingwave_connector::source::{ADBC_SNOWFLAKE_CONNECTOR, BATCH_POSIX_FS_CONNECTOR};
+use risingwave_pb::secret::PbSecretRef;
 
 use super::*;
 
@@ -102,6 +103,7 @@ static CONNECTORS_COMPATIBLE_FORMATS: LazyLock<HashMap<String, HashMap<Format, V
 pub fn validate_compatibility(
     format_encode: &FormatEncodeOptions,
     props: &mut BTreeMap<String, String>,
+    secret_refs: &BTreeMap<String, PbSecretRef>,
 ) -> Result<()> {
     let mut connector = props
         .get_connector()
@@ -118,7 +120,7 @@ pub fn validate_compatibility(
                 row_encode_to_prost(&format_encode.row_encode),
             )
             .map_err(protocol_error)?;
-            T::check_and_fill_create_with_options(props).map_err(protocol_error)?;
+            T::check_and_fill_create_with_options(props, secret_refs).map_err(protocol_error)?;
             return Ok(());
         },
         {}

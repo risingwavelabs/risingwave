@@ -21,7 +21,6 @@ import com.mongodb.MongoClientSettings;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.bson.BsonDocument;
 import org.bson.Document;
@@ -29,7 +28,7 @@ import org.bson.conversions.Bson;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-public class MongoDbValidator extends DatabaseValidator implements AutoCloseable {
+public class MongoDbValidator extends CdcSourceValidator implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(MongoDbValidator.class);
 
     String mongodbUrl;
@@ -50,8 +49,8 @@ public class MongoDbValidator extends DatabaseValidator implements AutoCloseable
     static final String INHERITED_ROLES = "inheritedRoles";
     static final String INHERITED_PRIVILEGES = "inheritedPrivileges";
 
-    public MongoDbValidator(Map<String, String> userProps) {
-        this.mongodbUrl = userProps.get("mongodb.url");
+    public MongoDbValidator(MongodbDbzConnectorConfig config) {
+        this.mongodbUrl = config.getMongoUrl();
         this.connStr = new ConnectionString(mongodbUrl);
         this.isShardedCluster = false;
         this.client = MongoClients.create(connStr.toString());
