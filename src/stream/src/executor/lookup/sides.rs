@@ -294,6 +294,7 @@ impl EpochInput {
     pub fn has_received(&self, receive_first: ReceiveFirst) -> bool {
         match receive_first {
             ReceiveFirst::None => true,
+            ReceiveFirst::Arrangement => self.arrangement_barrier.is_some(),
             ReceiveFirst::Both | ReceiveFirst::Unspecified => self.is_finished(),
         }
     }

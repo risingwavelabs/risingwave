@@ -289,6 +289,11 @@ impl StreamHashJoin {
         StreamDeltaJoin::new(core, self.distribution().clone()).unwrap()
     }
 
+    /// The output columns, as column indices of the concatenation of the left and right inputs.
+    pub fn output_indices(&self) -> &[usize] {
+        &self.core.output_indices
+    }
+
     pub fn derive_dist_key_in_join_key(&self) -> Vec<usize> {
         let left_dk_indices = self.left().distribution().dist_column_indices().to_vec();
         let right_dk_indices = self.right().distribution().dist_column_indices().to_vec();

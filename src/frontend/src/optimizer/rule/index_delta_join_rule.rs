@@ -81,7 +81,10 @@ impl Rule<Stream> for IndexDeltaJoinRule {
 
 /// Returns a scan of the same rows from a table that can be looked up by the join key, which is the
 /// table of the scan itself or one of its indexes.
-fn to_arrangement(scan: &StreamTableScan, join_key: &[usize]) -> Option<StreamTableScan> {
+pub(super) fn to_arrangement(
+    scan: &StreamTableScan,
+    join_key: &[usize],
+) -> Option<StreamTableScan> {
     let core = scan.core();
     if core.cross_database() {
         // A cross-database scan is always a cross-database snapshot backfill, which follows the

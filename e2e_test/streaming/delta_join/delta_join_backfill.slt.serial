@@ -1,8 +1,9 @@
-# Both inputs of a delta join change while the view is created, before and after a recovery. A change
-# must join with the other input as of this change, although the other input has moved on.
+# All inputs of a delta join change while the view is created, before and after a recovery. A change
+# must join with the other inputs as of this change, although they have moved on. `v3` is a multi-way
+# delta join, which reads `r` from the index and from the table.
 #
-# The snapshot of `l`, the first input, takes more than 15 seconds, so the job is more than 100
-# checkpoints behind when it has consumed it.
+# The snapshot of `l`, the first input, takes more than 15 seconds, so the jobs are more than 100
+# checkpoints behind when they have consumed it.
 
 statement ok
 set rw_implicit_flush = true;
@@ -29,6 +30,12 @@ statement ok
 create index i_r on r(k);
 
 statement ok
+create table s (id int primary key, v int);
+
+statement ok
+insert into s select g, g from generate_series(0, 1499) g;
+
+statement ok
 insert into l select g % 1000, g, g from generate_series(1, 6000) g;
 
 statement ok
@@ -48,6 +55,10 @@ create materialized view v as
 select l.id as l_id, r.id as r_id, l.v as l_v, r.v as r_v from l join r on l.k = r.k;
 
 statement ok
+create materialized view v3 as
+select l.id as l_id, r.id as r_id, l.v as l_v, r.v as r_v, s.v as s_v from l join r on l.k = r.k join s on r.id = s.id;
+
+statement ok
 set background_ddl = false;
 
 sleep 3s
@@ -62,10 +73,13 @@ delete from l where id % 7 = 0;
 statement ok
 update l set k = (k + 1) % 1000 where id % 5 = 0;
 
+statement ok
+delete from s where id % 4 = 0;
+
 query I
 select count(*) from rw_ddl_progress;
 ----
-1
+2
 
 statement ok
 recover;
@@ -75,6 +89,9 @@ update r set v = v - 1, k = (k + 3) % 1000 where id % 2 = 0;
 
 statement ok
 update l set v = v + 10000 where id % 3 = 0;
+
+statement ok
+insert into s select g, -g from generate_series(0, 999) g where g % 4 = 0;
 
 sleep 4s
 
@@ -90,14 +107,20 @@ statement ok
 update r set v = v - 1;
 
 statement ok
+update s set v = v + 1 where id % 3 = 0;
+
+statement ok
 update l set k = (k + 500) % 1000 where id % 13 = 0;
 
 statement ok
 wait;
 
-# The view follows both inputs afterwards.
+# The views follow all inputs afterwards.
 statement ok
 update r set k = (k + 1) % 1000;
+
+statement ok
+delete from s where id % 10 = 9;
 
 statement ok
 delete from l where id % 17 = 0;
@@ -115,11 +138,27 @@ query IIII
 select l.id, r.id, l.v, r.v from l join r on l.k = r.k except select * from v;
 ----
 
+query I
+select count(*) from v3;
+----
+5173
+
+query IIIII
+select * from v3 except select l.id, r.id, l.v, r.v, s.v from l join r on l.k = r.k join s on r.id = s.id;
+----
+
+query IIIII
+select l.id, r.id, l.v, r.v, s.v from l join r on l.k = r.k join s on r.id = s.id except select * from v3;
+----
+
 statement ok
 drop table l cascade;
 
 statement ok
 drop table r cascade;
+
+statement ok
+drop table s;
 
 connection other
 statement ok

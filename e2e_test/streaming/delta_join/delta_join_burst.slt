@@ -1,5 +1,5 @@
-# One row of `bursts` makes the aggregation `l` emit 100000 rows when the barrier arrives, while `r`
-# has already finished the epoch. Their join result does not fit in the buffers between the lookups
+# One row of `bursts` makes the aggregation `l` emit many rows when the barrier arrives, while the other
+# tables have already finished the epoch. The join results do not fit in the buffers between the lookups
 # and the union.
 
 statement ok
@@ -9,26 +9,34 @@ statement ok
 create table bursts (x int);
 
 statement ok
+create index i_bursts on bursts(x);
+
+statement ok
 create table ids (x int, id int primary key);
 
 statement ok
-insert into ids select 1, g from generate_series(1, 100000) g;
+insert into ids select 1, g from generate_series(1, 40000) g union all select 2, g from generate_series(40001, 50000) g;
 
+# The rows for `k = 2` take longer to compute.
 statement ok
 create materialized view l as
-select 1 as k, ids.id as id, count(*) as c from bursts join ids on bursts.x = ids.x group by ids.id;
+select ids.x as k, ids.id as id, count(*) as c, case when ids.x = 2 then md5(repeat('x', ids.id / 5)) end as slow
+from bursts join ids on bursts.x = ids.x group by ids.x, ids.id;
 
 statement ok
 create index i_l_k on l(k);
 
 statement ok
-create table r (k int, id int primary key);
+create table r (k int, x int, id int primary key);
 
 statement ok
 create index i_r_k on r(k);
 
 statement ok
-insert into r select 1, g from generate_series(1, 5) g;
+create index i_r_x on r(x);
+
+statement ok
+insert into r select 1, 2, g from generate_series(1, 10) g;
 
 statement ok
 set rw_streaming_enable_delta_join = true;
@@ -37,18 +45,48 @@ set rw_streaming_enable_delta_join = true;
 statement ok
 set streaming_parallelism = 1;
 
-# The delta join takes the changes of `r` first.
+# The delta joins take the changes of the tables in the order of the joins. So they take the ones of `l`
+# last. In `v3`, the changes of `bursts` look up `r` and then `l`.
 statement ok
 create materialized view v as
 select count(*) as n, sum(l.id) as l_ids, sum(r.id) as r_ids from r join l on l.k = r.k;
 
+statement ok
+set rw_enable_join_ordering = false;
+
+statement ok
+create materialized view v3 as
+select count(*) as n, sum(l.id) as l_ids, sum(l.c) as l_cs, sum(r.id) as r_ids
+from r join bursts on bursts.x = r.x join l on l.k = r.k;
+
+statement ok
+insert into bursts values (2);
+
+# The new rows of `l` join with all rows of `r`.
 statement ok
 insert into bursts values (1);
 
 query III
 select * from v;
 ----
-500000 25000250000 1500000
+400000 8000200000 2200000
+
+query IIII
+select * from v3;
+----
+400000 8000200000 400000 2200000
+
+# The new row of `bursts` joins with the old rows of `l`, while `l` emits changes of its other rows.
+statement ok
+insert into bursts values (2);
+
+query IIII
+select * from v3;
+----
+800000 16000400000 800000 4400000
+
+statement ok
+drop materialized view v3;
 
 statement ok
 drop materialized view v;
