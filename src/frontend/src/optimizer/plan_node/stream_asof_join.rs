@@ -16,9 +16,9 @@ use itertools::Itertools;
 use pretty_xmlish::{Pretty, XmlNode};
 use risingwave_common::util::functional::SameOrElseExt;
 use risingwave_common::util::sort_util::OrderType;
-use risingwave_pb::plan_common::{AsOfJoinDesc, AsOfJoinType, JoinType};
+use risingwave_pb::plan_common::{AsOfJoinDesc, AsOfJoinInequalityType, AsOfJoinType, JoinType};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
-use risingwave_pb::stream_plan::{AsOfJoinNode, PbJoinEncodingType};
+use risingwave_pb::stream_plan::{AsOfJoinNode, OutputWatermarkColumns, PbJoinEncodingType};
 
 use super::stream::prelude::*;
 use super::utils::{
@@ -71,16 +71,10 @@ impl StreamAsOfJoin {
         let watermark_columns = {
             let l2i = core.l2i_col_mapping();
             let r2i = core.r2i_col_mapping();
+            // A left outer join pads the right side with NULL, which no watermark closes.
+            let right_padded = core.join_type == JoinType::AsofLeftOuter;
             let mut watermark_columns = WatermarkColumns::new();
-            for (left_idx, right_idx) in
-                eq_join_predicate
-                    .eq_indexes()
-                    .into_iter()
-                    .chain(std::iter::once((
-                        inequality_desc.left_idx as usize,
-                        inequality_desc.right_idx as usize,
-                    )))
-            {
+            for (left_idx, right_idx) in eq_join_predicate.eq_indexes() {
                 if let Some(l_wtmk_group) = core.left.watermark_columns().get_group(left_idx)
                     && let Some(r_wtmk_group) = core.right.watermark_columns().get_group(right_idx)
                 {
@@ -92,7 +86,7 @@ impl StreamAsOfJoin {
                             }),
                         );
                     }
-                    if let Some(internal) = r2i.try_map(right_idx) {
+                    if !right_padded && let Some(internal) = r2i.try_map(right_idx) {
                         watermark_columns.insert(
                             internal,
                             l_wtmk_group.same_or_else(r_wtmk_group, || {
@@ -100,6 +94,31 @@ impl StreamAsOfJoin {
                             }),
                         );
                     }
+                }
+            }
+            // As in the hash join, only the larger side of the inequality gets a watermark: a new
+            // row of the larger side may match an old row of the smaller side. An equal key already
+            // has its own watermark.
+            let left_idx = inequality_desc.left_idx as usize;
+            let right_idx = inequality_desc.right_idx as usize;
+            if core.left.watermark_columns().contains(left_idx)
+                && core.right.watermark_columns().contains(right_idx)
+            {
+                let left_is_larger = matches!(
+                    inequality_desc.inequality_type(),
+                    AsOfJoinInequalityType::AsOfInequalityTypeGt
+                        | AsOfJoinInequalityType::AsOfInequalityTypeGe
+                );
+                let larger = if left_is_larger {
+                    (l2i.try_map(left_idx))
+                        .filter(|_| !eq_join_predicate.left_eq_indexes().contains(&left_idx))
+                } else {
+                    (r2i.try_map(right_idx)).filter(|_| {
+                        !right_padded && !eq_join_predicate.right_eq_indexes().contains(&right_idx)
+                    })
+                };
+                if let Some(internal) = larger {
+                    watermark_columns.insert(internal, core.ctx().next_watermark_group_id());
                 }
             }
             watermark_columns.map_clone(&core.i2o_col_mapping())
@@ -322,6 +341,11 @@ impl StreamNode for StreamAsOfJoin {
             #[expect(deprecated)]
             join_encoding_type: PbJoinEncodingType::Unspecified as _,
             use_cache: Some(use_cache),
+            output_watermark_columns: Some(OutputWatermarkColumns {
+                indices: (self.base.watermark_columns().indices())
+                    .map(|idx| idx as u32)
+                    .collect(),
+            }),
         }))
     }
 }

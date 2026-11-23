@@ -75,6 +75,12 @@ pub enum AsOfInequalityType {
     Gt,
 }
 
+impl AsOfInequalityType {
+    pub fn left_side_is_larger(&self) -> bool {
+        matches!(self, Self::Ge | Self::Gt)
+    }
+}
+
 pub struct AsOfDesc {
     pub left_idx: usize,
     pub right_idx: usize,
