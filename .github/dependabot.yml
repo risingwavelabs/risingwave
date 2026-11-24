@@ -24,6 +24,8 @@ updates:
     # which are released together with arrow and must stay on the same version as parquet.
     - dependency-name: "parquet*"
       update-types: ["version-update:semver-minor", "version-update:semver-major"]
+    - dependency-name: "lance*"
+      update-types: ["version-update:semver-minor", "version-update:semver-major"]
     # bump sqllogictest manually together with sqllogictest-bin in CI docker image
     - dependency-name: "sqllogictest"
       update-types: ["version-update:semver-minor", "version-update:semver-major"]
