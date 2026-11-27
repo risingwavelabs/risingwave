@@ -141,6 +141,8 @@
   formatted_sql: CREATE TABLE T ("FULL" INT) ON CONFLICT DO UPDATE IF NOT NULL
 - input: CREATE TABLE t (a int, b int, ts timestamptz as proctime(), primary key (a)) ON CONFLICT DO UPDATE IF NOT NULL INCLUDE timestamp AS ts_col WITH (connector = 'kafka', properties.bootstrap.server = '127.0.0.1:9092', topic = 'test_topic') FORMAT PLAIN ENCODE JSON
   formatted_sql: CREATE TABLE t (a INT, b INT, ts timestamptz AS proctime(), PRIMARY KEY (a)) ON CONFLICT DO UPDATE IF NOT NULL INCLUDE timestamp AS ts_col WITH (connector = 'kafka', properties.bootstrap.server = '127.0.0.1:9092', topic = 'test_topic') FORMAT PLAIN ENCODE JSON
+- input: CREATE TABLE t (a int, primary key (a)) INCLUDE timestamp AS ts_col INCLUDE timestamp AS event_ts EVENT INCLUDE offset EVENT WITH (connector = 'kafka', topic = 'test_topic') FORMAT PLAIN ENCODE JSON
+  formatted_sql: CREATE TABLE t (a INT, PRIMARY KEY (a)) INCLUDE timestamp AS ts_col INCLUDE timestamp AS event_ts EVENT INCLUDE offset EVENT WITH (connector = 'kafka', topic = 'test_topic') FORMAT PLAIN ENCODE JSON
 - input: create table t_error5 (id int, v1 int, primary key(id)) on conflict do update if not null with version column();
   error_msg: |-
     sql parser error: expected identifier, found: )

@@ -751,6 +751,7 @@ impl std::fmt::Debug for plan_common::ColumnDesc {
             generated_or_default_column,
             version,
             nullable,
+            event_metadata,
         } = self;
 
         let mut s = f.debug_struct("ColumnDesc");
@@ -778,6 +779,9 @@ impl std::fmt::Debug for plan_common::ColumnDesc {
             s.field("generated_or_default_column", &generated_or_default_column);
         }
         s.field("nullable", nullable);
+        if *event_metadata == Some(true) {
+            s.field("event_metadata", &true);
+        }
         s.finish()
     }
 }

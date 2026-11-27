@@ -533,6 +533,7 @@ mod tests {
                     version: Pr13707,
                     system_column: None,
                     nullable: true,
+                    event_metadata: false,
                 },
                 is_hidden: false,
             }
@@ -616,6 +617,7 @@ mod tests {
                     version: Pr13707,
                     system_column: None,
                     nullable: true,
+                    event_metadata: false,
                 },
                 is_hidden: false,
             }
