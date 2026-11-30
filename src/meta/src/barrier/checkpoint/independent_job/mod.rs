@@ -586,6 +586,7 @@ impl IndependentCheckpointJobControl {
     pub(crate) fn ack_completed(
         &mut self,
         partial_graph_manager: &mut PartialGraphManager,
+        partial_graph_id: PartialGraphId,
         epoch: u64,
     ) -> MetaResult<()> {
         match self {
@@ -615,8 +616,8 @@ impl IndependentCheckpointJobControl {
                 panic!("an initial job should transition to ready before completing a barrier")
             }
             Self::Resetting { .. } => {
-                // The job was dropped while the completing task was running in the background.
-                // The partial graph has already been reset, so skip the ack.
+                // DROP deferred the compute reset until this checkpoint finished.
+                partial_graph_manager.ack_completed(partial_graph_id, epoch);
             }
         }
         Ok(())
