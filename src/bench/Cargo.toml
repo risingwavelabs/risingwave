@@ -33,7 +33,7 @@ tokio = { workspace = true, features = ["fs"] }
 workspace-hack = { path = "../workspace-hack" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.31", features = ["fs", "mman"] }
+nix = { version = "0.32", features = ["fs", "mman"] }
 
 [[bin]]
 name = "sink-bench"
