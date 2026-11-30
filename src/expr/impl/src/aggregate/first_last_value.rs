@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use risingwave_common::types::{Datum, ScalarRefImpl, StructValue};
+use risingwave_common::types::{Datum, ListRef, ScalarRefImpl, StructValue};
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common_estimate_size::EstimateSize;
 use risingwave_expr::aggregate::AggStateDyn;
@@ -93,19 +93,18 @@ fn internal_last_seen_value<T>(state: T, input: T, retract: bool) -> T {
     if retract { state } else { input }
 }
 
-/// Takes a struct as input and returns a struct of the same type, where each field is the first
-/// non-null value of that field, in input order. A field that is null in every input row is null
-/// in the output, and the result is null when there is no input row.
+/// Selects each struct field from its first eligible row in input order. A selected NULL is
+/// a result, not an indication that later rows should be searched. The boolean array contains
+/// one eligibility flag per field; false and NULL flags both exclude a row for that field.
 ///
-/// This is an internal function. The optimizer creates it to merge multiple
-/// `first_value(x ORDER BY ..) FILTER (WHERE x IS NOT NULL AND ..)` calls into one aggregation
-/// state. See `UnifyFirstLastValueRule`.
-#[aggregate("internal_first_non_null_fields(any) -> any", internal)]
-fn internal_first_non_null_fields(
-    state: &mut FirstNonNullFieldsState,
+/// Created by `UnifyFirstLastValueRule` for streaming first/last calls with different FILTERs.
+#[aggregate("internal_first_value_fields(any, boolean[]) -> any", internal)]
+fn internal_first_value_fields(
+    state: &mut FirstValueFieldsState,
     input: Option<ScalarRefImpl<'_>>,
+    eligibility: Option<ListRef<'_>>,
 ) -> Result<(), ExprError> {
-    let Some(input) = input else {
+    let (Some(input), Some(eligibility)) = (input, eligibility) else {
         return Ok(());
     };
     let ScalarRefImpl::Struct(input) = input else {
@@ -114,42 +113,49 @@ fn internal_first_non_null_fields(
             reason: format!("expect struct input, got {:?}", input).into(),
         });
     };
-    let fields = state
-        .0
-        .get_or_insert_with(|| vec![None; input.iter_fields_ref().len()]);
-    for (field, value) in fields.iter_mut().zip_eq_fast(input.iter_fields_ref()) {
-        if field.is_none()
-            && let Some(value) = value
-        {
-            *field = Some(value.into_scalar_impl());
+    let values = input.iter_fields_ref();
+    if values.len() != eligibility.len() {
+        return Err(ExprError::InvalidParam {
+            name: "eligibility",
+            reason: "expected one eligibility flag per struct field".into(),
+        });
+    }
+    let fields = state.0.get_or_insert_with(|| vec![None; values.len()]);
+    for ((field, value), eligible) in fields
+        .iter_mut()
+        .zip_eq_fast(values)
+        .zip_eq_fast(eligibility.iter())
+    {
+        if field.is_none() && eligible == Some(ScalarRefImpl::Bool(true)) {
+            *field = Some(value.map(|v| v.into_scalar_impl()));
         }
     }
     Ok(())
 }
 
+/// For each field, None means no row has been selected; Some(None) means a NULL was selected.
 #[derive(Debug, Clone, Default)]
-struct FirstNonNullFieldsState(Option<Vec<Datum>>);
+struct FirstValueFieldsState(Option<Vec<Option<Datum>>>);
 
-impl EstimateSize for FirstNonNullFieldsState {
+impl EstimateSize for FirstValueFieldsState {
     fn estimated_heap_size(&self) -> usize {
         self.0.as_ref().map_or(0, |fields| {
-            fields.capacity() * std::mem::size_of::<Datum>()
+            fields.capacity() * std::mem::size_of::<Option<Datum>>()
                 + fields
                     .iter()
-                    .map(|f| f.estimated_heap_size())
+                    .map(EstimateSize::estimated_heap_size)
                     .sum::<usize>()
         })
     }
 }
 
-impl AggStateDyn for FirstNonNullFieldsState {}
+impl AggStateDyn for FirstValueFieldsState {}
 
-impl From<&FirstNonNullFieldsState> for Datum {
-    fn from(state: &FirstNonNullFieldsState) -> Self {
-        state
-            .0
-            .as_ref()
-            .map(|fields| StructValue::new(fields.clone()).into())
+impl From<&FirstValueFieldsState> for Datum {
+    fn from(state: &FirstValueFieldsState) -> Self {
+        state.0.as_ref().map(|fields| {
+            StructValue::new(fields.iter().cloned().map(Option::flatten).collect()).into()
+        })
     }
 }
 
@@ -163,17 +169,24 @@ fn _arg_max() {}
 mod tests {
     use std::sync::Arc;
 
-    use risingwave_common::array::{ArrayImpl, DataChunk, Op, StreamChunk, StructArray};
+    use risingwave_common::array::{
+        ArrayImpl, BoolArray, DataChunk, ListArray, Op, StreamChunk, StructArray,
+    };
     use risingwave_common::test_prelude::DataChunkTestExt;
-    use risingwave_common::types::{DataType, StructType, StructValue};
+    use risingwave_common::types::{DataType, ListValue, StructType, StructValue};
     use risingwave_expr::Result;
     use risingwave_expr::aggregate::{AggCall, AggType, PbAggKind, build_append_only};
 
-    fn first_non_null_fields_call() -> AggCall {
+    fn first_value_fields_call() -> AggCall {
         let struct_type = DataType::Struct(StructType::unnamed([DataType::Int32, DataType::Int32]));
         AggCall {
-            agg_type: AggType::Builtin(PbAggKind::InternalFirstNonNullFields),
-            args: [(struct_type.clone(), 0)].into_iter().collect(),
+            agg_type: AggType::Builtin(PbAggKind::InternalFirstValueFields),
+            args: [
+                (struct_type.clone(), 0),
+                (DataType::list(DataType::Boolean), 1),
+            ]
+            .into_iter()
+            .collect(),
             return_type: struct_type,
             column_orders: vec![],
             filter: None,
@@ -182,54 +195,76 @@ mod tests {
         }
     }
 
-    fn struct_chunk(fields: &str) -> StreamChunk {
+    fn struct_chunk(fields: &str, flags: &[[Option<bool>; 2]]) -> StreamChunk {
         let fields = DataChunk::from_pretty(fields);
         let len = fields.capacity();
+        assert_eq!(len, flags.len());
         let structs: ArrayImpl = StructArray::from(fields).into();
-        StreamChunk::new(vec![Op::Insert; len], vec![Arc::new(structs)])
+        let flags: ListArray = flags
+            .iter()
+            .map(|row| ListValue::new(BoolArray::from_iter(row.iter().copied()).into()))
+            .collect();
+        StreamChunk::new(
+            vec![Op::Insert; len],
+            vec![Arc::new(structs), Arc::new(flags.into())],
+        )
     }
 
     #[tokio::test]
-    async fn test_first_non_null_fields() -> Result<()> {
-        let agg = build_append_only(&first_non_null_fields_call())?;
+    async fn test_first_value_fields_qualifying_null() -> Result<()> {
+        let agg = build_append_only(&first_value_fields_call())?;
         let mut state = agg.create_state()?;
         assert_eq!(agg.get_result(&state).await?, None);
-
-        // Each field takes its first non-null value, which may come from different rows.
+        // The first field accepts a NULL. The second skips a non-null value on an
+        // ineligible row, and selects a value from a later chunk.
         agg.update(
             &mut state,
             &struct_chunk(
-                "i i
-                 . .
-                 1 .
-                 2 3
-                 . 4",
+                "i i\n . 9\n 2 8",
+                &[[Some(true), Some(false)], [Some(true), None]],
+            ),
+        )
+        .await?;
+        agg.update(
+            &mut state,
+            &struct_chunk(
+                "i i\n 3 7\n 4 6",
+                &[[Some(true), Some(true)], [Some(true), Some(true)]],
             ),
         )
         .await?;
         assert_eq!(
             agg.get_result(&state).await?,
-            Some(StructValue::new(vec![Some(1.into()), Some(3.into())]).into())
+            Some(StructValue::new(vec![None, Some(7.into())]).into())
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_first_non_null_fields_all_null() -> Result<()> {
-        let agg = build_append_only(&first_non_null_fields_call())?;
+    async fn test_first_value_fields_no_eligible_rows() -> Result<()> {
+        let agg = build_append_only(&first_value_fields_call())?;
         let mut state = agg.create_state()?;
         agg.update(
             &mut state,
             &struct_chunk(
-                "i i
-                 . 5
-                 . .",
+                "i i\n 1 5\n 2 6",
+                &[[Some(false), None], [None, Some(false)]],
             ),
         )
         .await?;
         assert_eq!(
             agg.get_result(&state).await?,
-            Some(StructValue::new(vec![None, Some(5.into())]).into())
+            Some(StructValue::new(vec![None, None]).into())
+        );
+        // Ineligible rows must not mark either field as found.
+        agg.update(
+            &mut state,
+            &struct_chunk("i i\n 3 7", &[[Some(true), Some(true)]]),
+        )
+        .await?;
+        assert_eq!(
+            agg.get_result(&state).await?,
+            Some(StructValue::new(vec![Some(3.into()), Some(7.into())]).into())
         );
         Ok(())
     }

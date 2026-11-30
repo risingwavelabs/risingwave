@@ -1,0 +1,67 @@
+# Eligibility is persisted with shared input, and must survive cache reconstruction on recovery.
+statement ok
+set rw_implicit_flush = true;
+
+statement ok
+set streaming_merge_filtered_first_last_value = true;
+
+statement ok
+create table filter_recovery_input (id int primary key, g int, a int, b int, p boolean, q boolean);
+
+statement ok
+create materialized view filter_recovery_result as select g, first_value(a order by id) filter (where p) as a, first_value(b order by id) filter (where q) as b from filter_recovery_input group by g;
+
+statement ok
+insert into filter_recovery_input values (1, 1, null, 10, true, false), (2, 1, 20, 21, false, true), (3, 1, 30, 31, true, true), (4, 2, 40, 41, false, null);
+
+query III rowsort
+select * from filter_recovery_result;
+----
+1 NULL 21
+2 NULL NULL
+
+statement ok
+recover;
+
+statement ok
+wait;
+
+statement ok
+set rw_implicit_flush = true;
+
+# Touch the groups to force get_output to refill the aggregate cache after recovery.
+statement ok
+insert into filter_recovery_input values (5, 1, 50, 51, true, true), (6, 2, 60, 61, false, false);
+
+query III rowsort
+select * from filter_recovery_result;
+----
+1 NULL 21
+2 NULL NULL
+
+statement ok
+delete from filter_recovery_input where id in (1, 2);
+
+query III rowsort
+select * from filter_recovery_result;
+----
+1 30 31
+2 NULL NULL
+
+statement ok
+update filter_recovery_input set p = true, q = true, a = null where id = 4;
+
+query III rowsort
+select * from filter_recovery_result;
+----
+1 30 31
+2 NULL 41
+
+statement ok
+drop materialized view filter_recovery_result;
+
+statement ok
+drop table filter_recovery_input;
+
+statement ok
+set streaming_merge_filtered_first_last_value = false;

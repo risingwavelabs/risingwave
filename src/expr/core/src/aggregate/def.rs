@@ -414,7 +414,7 @@ pub mod agg_types {
                     | PbAggKind::JsonbObjectAgg
                     | PbAggKind::FirstValue
                     | PbAggKind::LastValue
-                    | PbAggKind::InternalFirstNonNullFields
+                    | PbAggKind::InternalFirstValueFields
                     | PbAggKind::PercentileCont
                     | PbAggKind::PercentileDisc
                     | PbAggKind::Mode
@@ -472,7 +472,7 @@ pub mod agg_types {
                     | PbAggKind::Max
                     | PbAggKind::FirstValue
                     | PbAggKind::LastValue
-                    | PbAggKind::InternalFirstNonNullFields
+                    | PbAggKind::InternalFirstValueFields
                     | PbAggKind::StringAgg
                     | PbAggKind::ArrayAgg
                     | PbAggKind::JsonbAgg

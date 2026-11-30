@@ -29,7 +29,7 @@
     - stream_plan
 - name: unify first_value calls that skip nulls with a shared filter (stream only, opt-in)
   sql: |
-    set streaming_merge_first_last_value_ignore_nulls = true;
+    set streaming_merge_filtered_first_last_value = true;
     create table t(person_id int, given_name varchar, family_name varchar, email varchar, source varchar, source_priority int, updated_at timestamp, layer_id int);
     select
       person_id,
@@ -42,7 +42,7 @@
     - stream_plan
 - name: unify last_value calls that skip nulls, separately from first_value calls that don't skip nulls
   sql: |
-    set streaming_merge_first_last_value_ignore_nulls = true;
+    set streaming_merge_filtered_first_last_value = true;
     create table t(a int, b int, c int, d int, g int);
     select
       last_value(a order by d) filter (where a is not null) as last_a,
@@ -52,9 +52,9 @@
     from t group by g;
   expected_outputs:
     - stream_plan
-- name: do not treat IS NOT NULL on another column or on a struct as skipping nulls
+- name: merge independent filters including predicates on other columns and structs
   sql: |
-    set streaming_merge_first_last_value_ignore_nulls = true;
+    set streaming_merge_filtered_first_last_value = true;
     create table t(a int, b int, s struct<x int, y int>, d int, g int);
     select
       first_value(a order by d) filter (where b is not null) as fa,
@@ -63,9 +63,9 @@
     from t group by g;
   expected_outputs:
     - stream_plan
-- name: do not merge a single first_value call that skips nulls
+- name: merge filtered and unfiltered first_value calls
   sql: |
-    set streaming_merge_first_last_value_ignore_nulls = true;
+    set streaming_merge_filtered_first_last_value = true;
     create table t(a int, b int, d int, g int);
     select
       first_value(a order by d) filter (where a is not null) as fa,
@@ -101,5 +101,50 @@
   sql: |
     create table t(a int, b int, d int);
     select array_agg(a order by d) as arr_a, array_agg(b order by d) as arr_b from t;
+  expected_outputs:
+    - stream_plan
+
+- name: merge arbitrary filters with independent eligibility and nullable values
+  sql: |
+    set streaming_merge_filtered_first_last_value = true;
+    create table t(id int primary key, g int, a int, b int, p boolean, score int);
+    select g,
+      first_value(a order by id) filter (where p) as a,
+      first_value(b order by id) filter (where score >= 80) as b,
+      last_value(a order by id desc) filter (where score < 80) as c
+    from t group by g;
+  expected_outputs:
+    - batch_plan
+    - stream_plan
+- name: identical filters keep ordinary first_value rather than a full-group cache
+  sql: |
+    set streaming_merge_filtered_first_last_value = true;
+    create table t(id int primary key, g int, a int, b int, p boolean);
+    select g,
+      first_value(a order by id) filter (where p) as a,
+      first_value(b order by id) filter (where p) as b
+    from t group by g;
+  expected_outputs:
+    - stream_plan
+- name: filtered merging excludes DISTINCT and different ordering
+  sql: |
+    set streaming_merge_filtered_first_last_value = true;
+    create table t(id int primary key, g int, a int, b int, p boolean);
+    select g,
+      first_value(distinct a order by a) filter (where p) as a,
+      first_value(distinct b order by b) filter (where p) as b,
+      first_value(a order by id) filter (where p) as c,
+      first_value(b order by id desc) filter (where not p) as d
+    from t group by g;
+  expected_outputs:
+    - stream_plan
+- name: volatile filters are not folded into shared eligibility
+  sql: |
+    set streaming_merge_filtered_first_last_value = true;
+    create table t(id int primary key, g int, a int, b int);
+    select g,
+      first_value(a order by id) filter (where random() > 0.5) as a,
+      first_value(b order by id) filter (where random() > 0.2) as b
+    from t group by g;
   expected_outputs:
     - stream_plan

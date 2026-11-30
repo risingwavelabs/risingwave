@@ -532,9 +532,9 @@ message AggCall {
     APPROX_PERCENTILE = 28;
     ARG_MIN = 29;
     ARG_MAX = 30;
-    // Internal. Returns a struct whose fields are the first non-null value of each field of the
-    // struct input, in the order of `order_by`. Created by the optimizer only.
-    INTERNAL_FIRST_NON_NULL_FIELDS = 31;
+    // Internal. Takes a struct of values and a boolean array of row eligibility flags.
+    // Returns each field from its first eligible row, including NULL. Optimizer-generated.
+    INTERNAL_FIRST_VALUE_FIELDS = 31;
     // user defined aggregate function
     USER_DEFINED = 100;
     // wraps a scalar function that takes a list as input as an aggregate function.

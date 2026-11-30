@@ -1,6 +1,6 @@
 # Tests the streaming-only merging of agg calls in `UnifyFirstLastValueRule`:
-# - `first_value`/`last_value` calls that skip nulls with `FILTER (WHERE x IS NOT NULL AND ..)`,
-#   enabled by `streaming_merge_first_last_value_ignore_nulls`
+# - `first_value`/`last_value` calls with independent FILTERs, including NULL checks,
+#   enabled by `streaming_merge_filtered_first_last_value`
 # - `array_agg`/`jsonb_agg` calls with the same `ORDER BY` and `FILTER`
 # Batch queries don't apply these rewrites, so the view `v` serves as the reference result.
 
@@ -8,7 +8,7 @@ statement ok
 SET RW_IMPLICIT_FLUSH TO true;
 
 statement ok
-SET streaming_merge_first_last_value_ignore_nulls TO true;
+SET streaming_merge_filtered_first_last_value TO true;
 
 statement ok
 create table t (
@@ -43,11 +43,12 @@ group by pid;
 statement ok
 create materialized view mv as select * from v;
 
-# The 11 agg calls share 5 state tables, one per (agg kind, order by, filter) group.
+# The first-value calls share one table even with different FILTERs (including no FILTER).
+# Last-value calls share another table; the ordered lists retain their two FILTER groups.
 query I
 select count(*) from rw_internal_tables where name like '%mv%hashaggcall%';
 ----
-5
+4
 
 statement ok
 insert into t values
@@ -120,7 +121,7 @@ select pid, first_gn, first_fn, first_em, last_gn, last_fn from mv;
 # Without the session variable, `first_value`/`last_value` calls that skip nulls keep their own
 # state tables: 5 of them, plus the plain `first_value` and the 2 merged `array_agg` groups.
 statement ok
-SET streaming_merge_first_last_value_ignore_nulls TO false;
+SET streaming_merge_filtered_first_last_value TO false;
 
 statement ok
 create materialized view mv_default as select * from v;
@@ -139,7 +140,7 @@ statement ok
 drop materialized view mv_default;
 
 statement ok
-SET streaming_merge_first_last_value_ignore_nulls TO true;
+SET streaming_merge_filtered_first_last_value TO true;
 
 statement ok
 drop materialized view mv;
@@ -235,3 +236,135 @@ drop materialized view mv4;
 
 statement ok
 drop table t4;
+
+# Arbitrary filters must preserve qualifying NULL values, SQL UNKNOWN and per-field selection.
+statement ok
+create table filtered_input (id int primary key, g int, a int, b int, p boolean, q boolean, s struct<x int, y int>);
+
+statement ok
+create view filtered_reference as
+select g,
+    first_value(a order by id) filter (where p) as fa,
+    first_value(b order by id) filter (where q) as fb,
+    first_value(s order by id) filter (where p) as fs,
+    last_value(a order by id) filter (where q) as la,
+    last_value(b order by id) filter (where p) as lb
+from filtered_input group by g;
+
+statement ok
+create materialized view filtered_result as select * from filtered_reference;
+
+query I
+select count(*) from rw_internal_tables where name like '%filtered_result%hashaggcall%';
+----
+2
+
+statement ok
+insert into filtered_input values
+    (1, 1, null, 10, true, false, row(null, 1)),
+    (2, 1, 20, 21, null, true, row(2, null)),
+    (3, 1, 30, null, true, true, null),
+    (4, 2, 40, 41, false, null, row(4, 4));
+
+query IITII rowsort
+select g, fa, fs, la, lb from filtered_result;
+----
+1 NULL (,1) 30 NULL
+2 NULL NULL NULL NULL
+
+query II rowsort
+select g, fb from filtered_result;
+----
+1 21
+2 NULL
+
+query I
+select count(*) from ((select * from filtered_result except select * from filtered_reference) union all (select * from filtered_reference except select * from filtered_result));
+----
+0
+
+# Delete the selected NULL row; a different row now supplies each field.
+statement ok
+delete from filtered_input where id = 1;
+
+query IIITI rowsort
+select g, fa, fb, fs, lb from filtered_result;
+----
+1 30 21 NULL NULL
+2 NULL NULL NULL NULL
+
+# Move eligibility between rows without changing their order; accept a new NULL candidate.
+statement ok
+update filtered_input set p = true, q = false, a = null where id = 2;
+
+statement ok
+update filtered_input set p = false, q = null where id = 3;
+
+query IIITII rowsort
+select * from filtered_result;
+----
+1 NULL NULL (2,) NULL 21
+2 NULL NULL NULL NULL NULL
+
+query I
+select count(*) from ((select * from filtered_result except select * from filtered_reference) union all (select * from filtered_reference except select * from filtered_result));
+----
+0
+
+# Rebuilding the MV reloads persisted source data, including an all-ineligible group.
+statement ok
+drop materialized view filtered_result;
+
+statement ok
+create materialized view filtered_result as select * from filtered_reference;
+
+query I
+select count(*) from ((select * from filtered_result except select * from filtered_reference) union all (select * from filtered_reference except select * from filtered_result));
+----
+0
+
+statement ok
+delete from filtered_input;
+
+query I
+select count(*) from filtered_result;
+----
+0
+
+statement ok
+drop materialized view filtered_result;
+
+statement ok
+drop view filtered_reference;
+
+statement ok
+drop table filtered_input;
+
+# An empty simple aggregate, and a nonempty input with no eligible rows, both return NULLs.
+statement ok
+create table filtered_empty (id int primary key, a int, p boolean, q boolean);
+
+statement ok
+create materialized view filtered_empty_result as select first_value(a order by id) filter (where p) as a, first_value(a order by id) filter (where q) as b from filtered_empty;
+
+query II
+select * from filtered_empty_result;
+----
+NULL NULL
+
+statement ok
+insert into filtered_empty values (1, 42, false, null);
+
+query II
+select * from filtered_empty_result;
+----
+NULL NULL
+
+statement ok
+drop materialized view filtered_empty_result;
+
+statement ok
+drop table filtered_empty;
+
+statement ok
+SET streaming_merge_filtered_first_last_value = false;
