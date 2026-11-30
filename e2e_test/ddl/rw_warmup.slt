@@ -17,7 +17,7 @@ CREATE MATERIALIZED VIEW warmup_agg AS SELECT v, count(*) AS cnt FROM warmup_tes
 statement ok
 FLUSH;
 
-# A catalog-derived table ID is evaluated at runtime, even with distributed mode requested.
+# Catalog-derived IDs use the existing frontend-local system-catalog path.
 statement ok
 SET query_mode = distributed;
 
@@ -47,6 +47,11 @@ SELECT rw_warmup(0);
 
 query error table id not found
 SELECT rw_warmup(2147483647);
+
+# Planning a lambda must not execute its volatile body, even with constant array input.
+# Use a literal argument to keep the separate lambda-reference display bug out of this regression.
+statement ok
+EXPLAIN SELECT array_transform(ARRAY[-1], |id| rw_warmup(-1));
 
 statement error rw_warmup is only supported in batch queries
 CREATE MATERIALIZED VIEW warmup_invalid AS SELECT rw_warmup(v) FROM warmup_test;

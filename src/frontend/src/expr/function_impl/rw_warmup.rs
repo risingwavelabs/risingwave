@@ -55,10 +55,10 @@ async fn rw_warmup_impl(
 #[cfg(test)]
 mod tests {
     use risingwave_common::row::OwnedRow;
-    use risingwave_common::types::ScalarImpl;
+    use risingwave_common::types::{DataType, ScalarImpl};
     use thiserror_ext::AsReport;
 
-    use crate::expr::{ExprImpl, ExprType, FunctionCall};
+    use crate::expr::{ExprImpl, ExprType, FunctionCall, FunctionCallWithLambda};
     use crate::test_utils::LocalFrontend;
 
     #[tokio::test]
@@ -71,6 +71,23 @@ mod tests {
         assert!(!warmup.is_pure());
         assert!(warmup.try_fold_const().is_none());
         assert!(warmup.eval_row(&OwnedRow::empty()).await.is_err());
+
+        let lambda: ExprImpl = FunctionCallWithLambda::new_unchecked(
+            ExprType::ArrayTransform,
+            vec![
+                FunctionCall::new_unchecked(
+                    ExprType::Array,
+                    vec![ExprImpl::literal_int(-1)],
+                    DataType::Int32.list(),
+                )
+                .into(),
+            ],
+            warmup.clone(),
+            DataType::Int64.list(),
+        )
+        .into();
+        assert!(!lambda.is_pure());
+        assert!(lambda.try_fold_const().is_none());
 
         // Neither the invalid ID nor the missing frontend contexts may be evaluated here.
         let case: ExprImpl = FunctionCall::new(
