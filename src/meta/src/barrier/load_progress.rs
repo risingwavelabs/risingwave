@@ -25,6 +25,7 @@ use risingwave_pb::stream_service::barrier_complete_response::load_progress::Pro
 pub(super) enum LoadProgress {
     ListFinished,
     ReaderDone,
+    MergeDone,
     Failed,
 }
 
@@ -56,6 +57,7 @@ impl LoadReport {
         let progress = match report.progress.expect("load progress must have a progress") {
             Progress::ListFinished(_) => LoadProgress::ListFinished,
             Progress::ReaderDone(_) => LoadProgress::ReaderDone,
+            Progress::MergeDone(_) => LoadProgress::MergeDone,
             Progress::Failed(_) => LoadProgress::Failed,
         };
 

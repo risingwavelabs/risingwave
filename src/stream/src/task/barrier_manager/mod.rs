@@ -18,7 +18,7 @@ pub mod progress;
 use std::sync::Arc;
 
 pub use progress::CreateMviewProgressReporter;
-use risingwave_common::id::{SourceId, TableId};
+use risingwave_common::id::SourceId;
 use risingwave_common::util::epoch::EpochPair;
 use risingwave_pb::connector_service::SinkMetadata;
 use risingwave_pb::id::{FragmentId, PartialGraphId, SinkId};
@@ -38,6 +38,7 @@ use crate::task::{ActorId, StreamEnvironment};
 pub enum LoadProgress {
     ListFinished,
     ReaderDone,
+    MergeDone,
     Failed,
 }
 
@@ -64,11 +65,6 @@ pub(super) enum LocalBarrierEvent {
         actor_id: ActorId,
         source_id: SourceId,
         progress: LoadProgress,
-    },
-    RefreshFinished {
-        epoch: EpochPair,
-        actor_id: ActorId,
-        table_id: TableId,
     },
     RegisterBarrierSender {
         actor_id: ActorId,
@@ -211,14 +207,6 @@ impl LocalBarrierManager {
             actor_id,
             source_id,
             progress,
-        });
-    }
-
-    pub fn report_refresh_finished(&self, epoch: EpochPair, actor_id: ActorId, table_id: TableId) {
-        self.send_event(LocalBarrierEvent::RefreshFinished {
-            epoch,
-            actor_id,
-            table_id,
         });
     }
 

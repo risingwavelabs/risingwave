@@ -1238,15 +1238,6 @@ impl DatabaseCheckpointControl {
             let task = task.get_or_insert_default();
             task.refresh_load_progress.extend(refresh_load_progress);
         }
-
-        let refresh_finished_actors = resps
-            .values()
-            .flat_map(|resp| resp.refresh_finished_actors.clone())
-            .collect::<Vec<_>>();
-        if !refresh_finished_actors.is_empty() {
-            let task = task.get_or_insert_default();
-            task.refresh_finished_actors.extend(refresh_finished_actors);
-        }
     }
 }
 
