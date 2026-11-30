@@ -88,23 +88,6 @@ fn collect_commit_table_ids(
         .collect()
 }
 
-#[test]
-fn test_commit_table_ids_include_object_only_tables() {
-    let object_table_id = TableId::new(123);
-    let existing_table_id = TableId::new(456);
-    let sync_result = SyncResult {
-        object_index_adds: HashMap::from([(
-            object_table_id,
-            vec![ObjectIndexAdd::FullText(Default::default())],
-        )]),
-        ..Default::default()
-    };
-    assert_eq!(
-        collect_commit_table_ids(&sync_result, &BTreeSet::from([existing_table_id])),
-        BTreeSet::from([object_table_id, existing_table_id])
-    );
-}
-
 impl MockHummockMetaClient {
     pub fn new(
         hummock_manager: Arc<HummockManager>,

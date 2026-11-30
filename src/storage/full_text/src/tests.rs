@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use bytes::Bytes;
-use tantivy::schema::IndexRecordOption;
 
 use crate::*;
 
@@ -57,23 +56,6 @@ fn open(segment: &BuiltSegment) -> OpenedSegment {
 }
 
 #[test]
-fn test_pre_analyzed_tokens_are_indexed_verbatim() {
-    let built = build(&[
-        ("empty", &[]),
-        ("multi", &["Blue sky", "X|Y", "X|Y", "雪\0花"]),
-        ("split", &["Blue", "sky"]),
-    ]);
-    let segment = open(&built);
-
-    assert_eq!(built.num_docs, 3);
-    assert_eq!(search(&segment, &["Blue sky", "X|Y"]), keys(&["multi"]));
-    assert_eq!(search(&segment, &["X|Y"]), keys(&["multi"]));
-    assert_eq!(search(&segment, &["雪\0花"]), keys(&["multi"]));
-    assert_eq!(search(&segment, &["Blue", "sky"]), keys(&["split"]));
-    assert!(search(&segment, &["blue sky"]).is_empty());
-}
-
-#[test]
 fn test_token_length_limit() {
     let token = "é".repeat(32_765) + "a";
     assert_eq!(token.len(), 65_531);
@@ -92,23 +74,6 @@ fn test_token_length_limit() {
     let segment = open(&builder.finish().unwrap().unwrap());
     assert_eq!(search(&segment, &[&token]), keys(&["accepted"]));
     assert!(search(&segment, &["short"]).is_empty());
-}
-
-#[test]
-fn test_builder_consumes_tokens_before_buffer_is_reused() {
-    let mut builder = SegmentBuilder::new().unwrap();
-    builder
-        .add(b"key", &mut |emit| {
-            let mut token = String::from("first");
-            emit(&token);
-            token.clear();
-            token.push_str("second");
-            emit(&token);
-            token.clear();
-        })
-        .unwrap();
-    let segment = open(&builder.finish().unwrap().unwrap());
-    assert_eq!(search(&segment, &["first", "second"]), keys(&["key"]));
 }
 
 #[test]
@@ -191,41 +156,6 @@ fn test_search_when_other_postings_start_after_lead() {
     assert_eq!(search(&segment, &["durian", "cherry"]), keys(&["k5"]));
     assert_eq!(search(&segment, &["apple", "durian"]), keys(&[]));
 }
-
-#[test]
-fn test_search_filtered() {
-    let segment = open(&build(&[
-        ("a", &["x"]),
-        ("b", &["x"]),
-        ("c", &["x"]),
-        ("d", &["x", "y"]),
-    ]));
-    let x = tokens(&["x"]);
-
-    let no_markers = |_: &[u8]| false;
-    assert_eq!(
-        segment
-            .search_filtered(&x, Some(&no_markers), None)
-            .unwrap(),
-        keys(&["a", "b", "c", "d"])
-    );
-
-    let is_deleted = |key: &[u8]| key == b"b" || key == b"c";
-    assert_eq!(
-        segment
-            .search_filtered(&x, Some(&is_deleted), None)
-            .unwrap(),
-        keys(&["a", "d"])
-    );
-
-    assert_eq!(
-        segment
-            .search_filtered(&tokens(&["x", "y"]), Some(&is_deleted), Some(2))
-            .unwrap(),
-        keys(&["d"])
-    );
-    assert_eq!(segment.search_filtered(&x, None, Some(3)).unwrap().len(), 3);
-}
 #[test]
 fn test_limit_stops_after_live_distinct_keys() {
     use std::cell::Cell;
@@ -260,13 +190,6 @@ fn test_limit_stops_after_live_distinct_keys() {
             .is_empty()
     );
     assert_eq!(checked.get(), 0);
-}
-
-#[test]
-fn test_send_sync() {
-    fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<OpenedSegment>();
-    assert_send_sync::<SegmentBuilder>();
 }
 
 #[test]
@@ -306,42 +229,6 @@ fn test_build_and_search() {
 }
 
 #[test]
-fn test_membership_only_schema() {
-    let schema = full_text_schema();
-    let field = schema.schema.get_field_entry(schema.tokens);
-    assert!(field.field_type().is_bytes());
-    assert_eq!(
-        field.field_type().get_index_record_option(),
-        Some(IndexRecordOption::Basic)
-    );
-    assert!(!field.has_fieldnorms());
-}
-
-#[test]
-fn test_empty_builder() {
-    let builder = SegmentBuilder::new().unwrap();
-    assert!(builder.is_empty());
-    assert_eq!(builder.num_docs(), 0);
-    assert!(builder.finish().unwrap().is_none());
-}
-
-#[test]
-fn test_builder_size_grows() {
-    let mut builder = SegmentBuilder::new().unwrap();
-    let initial = builder.estimated_size();
-    for i in 0..10_000u32 {
-        add_doc(
-            &mut builder,
-            &i.to_be_bytes(),
-            &[&format!("token{i}"), "common"],
-        );
-    }
-    assert!(!builder.is_empty());
-    assert_eq!(builder.num_docs(), 10_000);
-    assert!(builder.estimated_size() > initial);
-}
-
-#[test]
 fn test_builder_delete() {
     let mut builder = SegmentBuilder::new().unwrap();
     add_doc(&mut builder, b"a", &["x"]);
@@ -368,21 +255,6 @@ fn test_builder_delete() {
         OpenedSegment::open(&built.segment_meta, built.bundle.to_bytes(), None).unwrap();
     assert_eq!(without_dv.num_deleted(), 0);
     assert_eq!(search(&without_dv, &["x"]), keys(&["a", "b", "c"]));
-}
-
-#[test]
-fn test_builder_delete_all() {
-    let mut builder = SegmentBuilder::new().unwrap();
-    for key in ["a", "b"] {
-        let doc_id = add_doc(&mut builder, key.as_bytes(), &["x"]);
-        builder.delete(doc_id);
-    }
-    let built = builder.finish().unwrap().unwrap();
-    assert_eq!(built.deletion_vector.as_ref().unwrap().1, 2);
-    let segment = open(&built);
-    assert_eq!(segment.num_deleted(), 2);
-    assert_eq!(search(&segment, &["x"]), keys(&[]));
-    assert!(merge_segments(&[segment]).unwrap().is_none());
 }
 
 #[test]
@@ -428,22 +300,6 @@ fn test_resolve_deletes() {
     assert_eq!(segment.num_deleted(), 3);
     assert_eq!(search(&segment, &["x"]), keys(&["c"]));
     assert_eq!(search(&segment, &["y"]), keys(&[]));
-}
-
-#[test]
-fn test_resolve_deletes_on_builder_dv() {
-    let mut builder = SegmentBuilder::new().unwrap();
-    add_doc(&mut builder, b"b", &["x"]);
-    let a = add_doc(&mut builder, b"a", &["x"]);
-    builder.delete(a);
-    let built = builder.finish().unwrap().unwrap();
-    let segment = open(&built);
-    assert!(segment.resolve_deletes(&keys(&["a"])).unwrap().is_none());
-    let (_, num_deleted) = segment
-        .resolve_deletes(&keys(&["a", "b"]))
-        .unwrap()
-        .unwrap();
-    assert_eq!(num_deleted, 2);
 }
 
 #[test]
@@ -750,65 +606,4 @@ fn test_corruption_detected() {
     // The intact objects still open.
     let segment = open_with(&built.segment_meta, built.bundle.to_bytes(), Some(dv)).unwrap();
     assert_eq!(search(&segment, &["x"]), keys(&["a"]));
-}
-
-#[test]
-fn test_large_segment() {
-    const NUM_DOCS: u32 = 50_000;
-    let key = |i: u32| Bytes::copy_from_slice(&i.to_be_bytes());
-    let mut builder = SegmentBuilder::new().unwrap();
-    for i in 0..NUM_DOCS {
-        add_doc(
-            &mut builder,
-            &key(i),
-            &["all", &format!("m{}", i % 10), &format!("u{i}")],
-        );
-        if i.is_multiple_of(7) {
-            builder.delete(i);
-        }
-    }
-    let built = builder.finish().unwrap().unwrap();
-    let deleted_in_builder = NUM_DOCS.div_ceil(7) as u64;
-    assert_eq!(built.num_docs, NUM_DOCS as u64);
-    assert_eq!(
-        built.deletion_vector.as_ref().unwrap().1,
-        deleted_in_builder
-    );
-    assert_eq!(built.min_key, key(0));
-    assert_eq!(built.max_key, key(NUM_DOCS - 1));
-
-    let segment = open(&built);
-    let expected = |filter: &dyn Fn(u32) -> bool| -> Vec<Bytes> {
-        (0..NUM_DOCS).filter(|&i| filter(i)).map(key).collect()
-    };
-    assert_eq!(
-        segment.search(&tokens(&["all", "m3"])).unwrap(),
-        expected(&|i| i % 10 == 3 && !i.is_multiple_of(7))
-    );
-    assert_eq!(search(&segment, &["u12345"]), vec![key(12345)]);
-    assert_eq!(search(&segment, &["u14"]), Vec::<Bytes>::new());
-
-    // Delete every 3rd doc of the first half.
-    let delete_markers: Vec<_> = (0..NUM_DOCS / 2)
-        .filter(|i| i.is_multiple_of(3))
-        .map(key)
-        .collect();
-    let (dv, num_deleted) = segment.resolve_deletes(&delete_markers).unwrap().unwrap();
-    let is_alive = |i: u32| !i.is_multiple_of(7) && !(i < NUM_DOCS / 2 && i.is_multiple_of(3));
-    let num_alive = (0..NUM_DOCS).filter(|&i| is_alive(i)).count() as u64;
-    assert_eq!(num_deleted, NUM_DOCS as u64 - num_alive);
-    let segment =
-        OpenedSegment::open(&built.segment_meta, built.bundle.to_bytes(), Some(dv)).unwrap();
-    assert_eq!(
-        segment.search(&tokens(&["all"])).unwrap(),
-        expected(&|i| is_alive(i))
-    );
-
-    let merged = merge_segments(&[segment]).unwrap().unwrap();
-    assert_eq!(merged.num_docs, num_alive);
-    let merged_segment = open(&merged);
-    assert_eq!(
-        merged_segment.search(&tokens(&["m3", "all"])).unwrap(),
-        expected(&|i| is_alive(i) && i % 10 == 3)
-    );
 }

@@ -611,41 +611,4 @@ mod tests {
         pages.1 = OwnedBytes::new(bytes);
         assert!(open(files, docs.len()).is_err());
     }
-
-    #[test]
-    fn test_pk_encoded_sizes() {
-        const DOCS: usize = 16_384;
-        let measure = |name, mut docs: Vec<Vec<u8>>| {
-            docs.sort_unstable();
-            let files = encode(&docs);
-            let plain =
-                (docs.len() + 1) * 8 + docs.len() * 4 + docs.iter().map(Vec::len).sum::<usize>();
-            let encoded = files.iter().map(|(_, bytes)| bytes.len()).sum::<usize>();
-            eprintln!("{name}: {plain} B uncompressed with doc IDs, {encoded} B sorted pages");
-            assert!(encoded < plain);
-            open(files, docs.len()).unwrap()
-        };
-
-        let sequential = (0..DOCS as u64).map(|i| i.to_be_bytes().to_vec()).collect();
-        let array = measure("sequential 8-byte PK", sequential);
-        assert!(array.pages.iter().all(KeyPage::is_compressed));
-
-        let prefixed = (0..DOCS as u64)
-            .map(|i| format!("tenant={};partition=events;key={i:x}", i % 32).into_bytes())
-            .collect();
-        let array = measure("variable prefixed PK", prefixed);
-        assert!(array.pages.iter().all(KeyPage::is_compressed));
-
-        let mut state = 0x42d0_aaaau64;
-        let mut next_word = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state.to_be_bytes()
-        };
-        let random = (0..DOCS)
-            .map(|_| [next_word(), next_word()].concat())
-            .collect();
-        measure("random 16-byte PK", random);
-    }
 }

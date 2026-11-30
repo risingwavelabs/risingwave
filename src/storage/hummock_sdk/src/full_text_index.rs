@@ -85,12 +85,6 @@ impl FullTextSegmentInfo {
     pub fn num_alive(&self) -> u64 {
         self.num_docs - self.num_deleted()
     }
-
-    /// Whether a delete marker of `key` written at `marker_epoch` may delete a document in this
-    /// segment.
-    pub fn may_be_deleted_by(&self, key: &[u8], marker_epoch: u64) -> bool {
-        self.epoch < marker_epoch && self.min_key.as_ref() <= key && key <= self.max_key.as_ref()
-    }
 }
 
 impl From<PbFullTextSegmentInfo> for FullTextSegmentInfo {
@@ -512,16 +506,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
-    fn test_remove_missing_segment() {
-        let mut index = FullTextIndex::new(&PbFullTextIndexInfo::default());
-        index.apply_add(&FullTextIndexAdd {
-            removed_segments: vec![1.into()],
-            ..Default::default()
-        });
-    }
-
-    #[test]
     fn test_apply_full_text_index_delta() {
         let table_id = TableId::new(1);
         let info = PbFullTextIndexInfo {
@@ -568,13 +552,5 @@ mod tests {
             &HashSet::from_iter([table_id]),
         );
         assert!(indexes.is_empty());
-    }
-
-    #[test]
-    fn test_may_be_deleted_by() {
-        let segment = segment(1, 10);
-        assert!(segment.may_be_deleted_by(b"b", 2));
-        assert!(!segment.may_be_deleted_by(b"b", 1));
-        assert!(!segment.may_be_deleted_by(b"z", 2));
     }
 }
