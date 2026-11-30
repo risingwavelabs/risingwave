@@ -18,10 +18,13 @@ use anyhow::anyhow;
 use chrono::NaiveDateTime;
 use risingwave_common::catalog::{DatabaseId, TableId};
 use risingwave_common::id::{ActorId, JobId, SourceId};
+use risingwave_common::util::stream_graph_visitor::visit_stream_node_body;
+use risingwave_pb::stream_plan::stream_node::NodeBody;
 use thiserror_ext::AsReport;
 
 use crate::MetaResult;
 use crate::barrier::load_progress::{LoadProgress, LoadReport};
+use crate::controller::fragment::InflightFragmentInfo;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RefreshCycle {
@@ -42,6 +45,26 @@ pub(crate) struct LoadSpec {
     pub owner: LoadOwner,
 }
 
+impl LoadSpec {
+    pub fn refresh(
+        database_id: DatabaseId,
+        table_id: TableId,
+        source_id: SourceId,
+        staging_table_id: TableId,
+        trigger_time: NaiveDateTime,
+    ) -> Self {
+        Self {
+            database_id,
+            job_id: table_id.as_job_id(),
+            source_id,
+            owner: LoadOwner::Refresh(RefreshCycle {
+                staging_table_id,
+                trigger_time,
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
     Lister,
@@ -51,32 +74,73 @@ enum Role {
 
 #[derive(Debug)]
 struct RoleProgress {
-    members: HashSet<ActorId>,
-    reported: HashSet<ActorId>,
+    expected: HashSet<ActorId>,
+    finished: HashSet<ActorId>,
 }
 
 impl RoleProgress {
-    fn new(members: HashSet<ActorId>) -> Self {
+    fn new(expected: HashSet<ActorId>) -> Self {
         Self {
-            members,
-            reported: HashSet::new(),
+            expected,
+            finished: HashSet::new(),
         }
     }
 
     fn is_done(&self) -> bool {
-        self.reported == self.members
+        self.finished == self.expected
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct LoadRoles {
+pub(crate) struct LoadActors {
     listers: RoleProgress,
     readers: RoleProgress,
     mergers: Option<RoleProgress>,
 }
 
-impl LoadRoles {
-    pub fn new(
+impl LoadActors {
+    pub fn from_fragments<'a>(
+        spec: &LoadSpec,
+        fragments: impl IntoIterator<Item = &'a InflightFragmentInfo>,
+    ) -> MetaResult<Self> {
+        let source_id = spec.source_id;
+        let table_id = spec.job_id.as_mv_table_id();
+
+        let mut listers = HashSet::new();
+        let mut readers = HashSet::new();
+        let mut mergers = HashSet::new();
+
+        for fragment in fragments {
+            let actors = fragment.actors.keys().copied();
+
+            visit_stream_node_body(&fragment.nodes, |body| match body {
+                NodeBody::Source(node)
+                    if node
+                        .source_inner
+                        .as_ref()
+                        .is_some_and(|source| source.source_id == source_id) =>
+                {
+                    listers.extend(actors.clone())
+                }
+                NodeBody::StreamFsFetch(node)
+                    if node
+                        .node_inner
+                        .as_ref()
+                        .is_some_and(|fetch| fetch.source_id == source_id) =>
+                {
+                    readers.extend(actors.clone())
+                }
+                NodeBody::Materialize(node) if node.table_id == table_id => {
+                    mergers.extend(actors.clone())
+                }
+                _ => {}
+            });
+        }
+
+        Self::new(spec, listers, readers, mergers)
+    }
+
+    fn new(
         spec: &LoadSpec,
         listers: HashSet<ActorId>,
         readers: HashSet<ActorId>,
@@ -158,16 +222,16 @@ pub(crate) struct LoadAction {
 #[derive(Debug)]
 pub(crate) struct LoadTracker {
     spec: LoadSpec,
-    roles: LoadRoles,
+    actors: LoadActors,
     phase: Phase,
     step: Option<LoadStep>,
 }
 
 impl LoadTracker {
-    pub fn new(spec: LoadSpec, roles: LoadRoles) -> Self {
+    pub fn new(spec: LoadSpec, actors: LoadActors) -> Self {
         Self {
             spec,
-            roles,
+            actors,
             phase: Phase::Listing,
             step: None,
         }
@@ -205,18 +269,18 @@ impl LoadTracker {
         }
 
         for (role, actor_id) in counted {
-            if let Some(progress) = self.roles.get_mut(role) {
-                progress.reported.insert(actor_id);
+            if let Some(progress) = self.actors.get_mut(role) {
+                progress.finished.insert(actor_id);
             }
         }
 
         match self.phase {
-            Phase::Listing if self.roles.listers.is_done() => {
+            Phase::Listing if self.actors.listers.is_done() => {
                 self.phase = Phase::Reading;
                 self.set_step(LoadStep::ListFinish);
             }
-            Phase::Reading if self.roles.readers.is_done() => {
-                if self.roles.mergers.is_some() {
+            Phase::Reading if self.actors.readers.is_done() => {
+                if self.actors.mergers.is_some() {
                     self.phase = Phase::Merging;
                     self.set_step(LoadStep::ReadFinish);
                 } else {
@@ -226,7 +290,7 @@ impl LoadTracker {
             }
             Phase::Merging
                 if self
-                    .roles
+                    .actors
                     .get(Role::Merger)
                     .is_some_and(|mergers| mergers.is_done()) =>
             {
@@ -248,9 +312,9 @@ impl LoadTracker {
         };
 
         let Some(progress) = self
-            .roles
+            .actors
             .get(expected_role)
-            .filter(|progress| progress.members.contains(&actor_id))
+            .filter(|progress| progress.expected.contains(&actor_id))
         else {
             return Err(anyhow!(
                 "actor {actor_id} reported {:?} but is not a {expected_role:?}",
@@ -258,7 +322,7 @@ impl LoadTracker {
             ));
         };
 
-        if progress.reported.contains(&actor_id) {
+        if progress.finished.contains(&actor_id) {
             return Ok(None);
         }
 

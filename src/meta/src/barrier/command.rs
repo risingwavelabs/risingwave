@@ -57,6 +57,7 @@ use super::info::InflightDatabaseInfo;
 use crate::barrier::backfill_order_control::get_nodes_with_backfill_dependencies;
 use crate::barrier::complete_task::CompleteBarrierTask;
 use crate::barrier::edge_builder::FragmentEdgeBuildResult;
+use crate::barrier::load_tracker::LoadActors;
 use crate::barrier::partial_graph::PartialGraphBarrierInfo;
 use crate::barrier::rpc::{ControlStreamManager, to_partial_graph_id};
 use crate::barrier::utils::{collect_new_vector_index_info, collect_resp_info};
@@ -72,8 +73,8 @@ use crate::model::{
 };
 use crate::stream::{
     AutoRefreshSchemaSinkContext, ConnectorPropsChange, ExtendedFragmentBackfillOrder,
-    RefreshCycleActors, ReplaceJobSplitPlan, SourceSplitAssignment, SplitAssignment, SplitState,
-    UpstreamSinkInfo, build_actor_connector_splits,
+    ReplaceJobSplitPlan, SourceSplitAssignment, SplitAssignment, SplitState, UpstreamSinkInfo,
+    build_actor_connector_splits,
 };
 use crate::{MetaError, MetaResult};
 
@@ -765,7 +766,7 @@ pub enum PostCollectCommand {
         associated_source_id: SourceId,
         staging_table_id: TableId,
         trigger_time: NaiveDateTime,
-        actors: RefreshCycleActors,
+        actors: Option<LoadActors>,
     },
     FinishRefresh {
         table_id: TableId,

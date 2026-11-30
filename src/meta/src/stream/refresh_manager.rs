@@ -20,10 +20,9 @@ use anyhow::anyhow;
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDateTime, Utc};
 use itertools::Itertools;
 use parking_lot::Mutex;
-use risingwave_common::catalog::{DatabaseId, FragmentTypeFlag, TableId};
+use risingwave_common::catalog::{DatabaseId, TableId};
 use risingwave_common::metrics::{LabelGuardedIntCounter, LabelGuardedUintGauge};
 use risingwave_common::util::epoch::Epoch;
-use risingwave_meta_model::ActorId;
 use risingwave_meta_model::refresh_job::{self, RefreshState};
 use risingwave_pb::catalog::table::OptionalAssociatedSourceId;
 use risingwave_pb::id::SourceId;
@@ -35,10 +34,9 @@ use tokio::task::JoinHandle;
 use super::ScaleControllerRef;
 use crate::barrier::load_progress::LoadReport;
 use crate::barrier::load_tracker::{
-    LoadAction, LoadOwner, LoadRoles, LoadSpec, LoadStep, LoadTracker, RefreshCycle,
+    LoadAction, LoadActors, LoadOwner, LoadSpec, LoadStep, LoadTracker, RefreshCycle,
 };
 use crate::barrier::{BarrierScheduler, Command};
-use crate::controller::fragment::InflightFragmentInfo;
 use crate::manager::MetadataManager;
 use crate::rpc::metrics::GLOBAL_META_METRICS;
 use crate::{MetaError, MetaResult};
@@ -50,36 +48,6 @@ enum TriggerReason {
     Manual,
     Cron,
     RetryAfterAbort,
-}
-
-/// The actors of a refreshable table's job, grouped by the stage they report.
-#[derive(Debug, Default)]
-pub struct RefreshCycleActors {
-    pub list: HashSet<ActorId>,
-    pub fetch: HashSet<ActorId>,
-    pub mview: HashSet<ActorId>,
-}
-
-impl RefreshCycleActors {
-    pub fn from_fragments<'a>(fragments: impl Iterator<Item = &'a InflightFragmentInfo>) -> Self {
-        let mut actors = Self::default();
-        for fragment in fragments {
-            let mask = fragment.fragment_type_mask;
-            let stage = if mask.contains(FragmentTypeFlag::Mview) {
-                &mut actors.mview
-            } else if mask.contains(FragmentTypeFlag::Source)
-                && !mask.contains(FragmentTypeFlag::Dml)
-            {
-                &mut actors.list
-            } else if mask.contains(FragmentTypeFlag::FsFetch) {
-                &mut actors.fetch
-            } else {
-                continue;
-            };
-            stage.extend(fragment.actors.keys().map(|actor_id| *actor_id as ActorId));
-        }
-        actors
-    }
 }
 
 /// Owns the refresh cycles. The `refresh_job` row is the source of truth: a cycle is its
@@ -265,37 +233,34 @@ impl GlobalRefreshManager {
     }
 
     /// Post-collect of the `RefreshStart` barrier.
-    pub async fn cycle_started(
+    pub(crate) async fn cycle_started(
         &self,
         table_id: TableId,
         database_id: DatabaseId,
         associated_source_id: SourceId,
         staging_table_id: TableId,
         trigger_time: NaiveDateTime,
-        actors: RefreshCycleActors,
+        actors: Option<LoadActors>,
     ) -> MetaResult<()> {
-        let spec = LoadSpec {
+        let spec = LoadSpec::refresh(
             database_id,
-            job_id: table_id.as_job_id(),
-            source_id: associated_source_id,
-            owner: LoadOwner::Refresh(RefreshCycle {
-                staging_table_id,
-                trigger_time,
-            }),
-        };
+            table_id,
+            associated_source_id,
+            staging_table_id,
+            trigger_time,
+        );
 
-        if actors.list.is_empty() && actors.fetch.is_empty() && actors.mview.is_empty() {
+        let Some(actors) = actors else {
             tracing::warn!(%table_id, %trigger_time, "RefreshStart collected for a table that is no longer in the graph, the cycle is not tracked");
 
             return Ok(());
-        }
+        };
 
-        let roles = LoadRoles::new(&spec, actors.list, actors.fetch, actors.mview)?;
         // Installed before the row moves, so the row never says `Refreshing` without it.
         self.cycles.lock().trackers.insert(
             table_id,
             RunningCycle {
-                tracker: LoadTracker::new(spec, roles),
+                tracker: LoadTracker::new(spec, actors),
                 start_time: Instant::now(),
             },
         );

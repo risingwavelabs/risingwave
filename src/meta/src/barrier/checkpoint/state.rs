@@ -51,6 +51,7 @@ use crate::barrier::info::{
     BarrierInfo, CreateStreamingJobStatus, InflightDatabaseInfo, InflightStreamingJobInfo,
     SubscriberType,
 };
+use crate::barrier::load_tracker::{LoadActors, LoadSpec};
 use crate::barrier::partial_graph::{PartialGraphBarrierInfo, PartialGraphManager};
 use crate::barrier::rpc::to_partial_graph_id;
 use crate::barrier::schedule::PeriodicBarriers;
@@ -69,7 +70,7 @@ use crate::model::{
 use crate::notification::NotifierStarter;
 use crate::stream::cdc::parallel_cdc_table_backfill_fragment;
 use crate::stream::{
-    GlobalActorIdGen, RefreshCycleActors, ReplaceJobSplitPlan, SourceManager, SplitAssignment,
+    GlobalActorIdGen, ReplaceJobSplitPlan, SourceManager, SplitAssignment,
     fill_snapshot_backfill_epoch,
 };
 use crate::{MetaError, MetaResult};
@@ -1613,9 +1614,24 @@ impl DatabaseCheckpointControl {
                 trigger_time,
             }) => {
                 let mutation = Some(Command::start_load_mutation(associated_source_id));
-                let actors = RefreshCycleActors::from_fragments(
-                    self.database_info.job_fragment_infos(table_id.as_job_id()),
+                let spec = LoadSpec::refresh(
+                    self.database_info.database_id,
+                    table_id,
+                    associated_source_id,
+                    staging_table_id,
+                    trigger_time,
                 );
+                let job_id = table_id.as_job_id();
+                let actors = self
+                    .database_info
+                    .contains_job(job_id)
+                    .then(|| {
+                        LoadActors::from_fragments(
+                            &spec,
+                            self.database_info.job_fragment_infos(job_id),
+                        )
+                    })
+                    .transpose()?;
                 let (table_ids, node_actors) = self.collect_base_info();
                 (
                     mutation,
