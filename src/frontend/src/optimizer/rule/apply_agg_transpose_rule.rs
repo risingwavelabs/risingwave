@@ -171,6 +171,8 @@ impl Rule<Logical> for ApplyAggTransposeRule {
                         | PbAggKind::FirstValue
                         | PbAggKind::LastValue
                         | PbAggKind::InternalLastSeenValue
+                        // Internal, created by `UnifyFirstLastValueRule` after decorrelation.
+                        | PbAggKind::InternalFirstNonNullFields
                         // All statistical aggregates only consider non-null inputs.
                         | PbAggKind::ApproxPercentile
                         | PbAggKind::VarPop

@@ -1,0 +1,175 @@
+# Tests the streaming-only merging of agg calls in `UnifyFirstLastValueRule`:
+# - `first_value`/`last_value` calls that skip nulls with `FILTER (WHERE x IS NOT NULL AND ..)`
+# - `array_agg`/`jsonb_agg` calls with the same `ORDER BY` and `FILTER`
+# Batch queries don't apply these rewrites, so the view `v` serves as the reference result.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table t (
+    pid int,
+    id int primary key,
+    prio int,
+    ts int,
+    src varchar,
+    gn varchar,
+    fn varchar,
+    em varchar
+);
+
+statement ok
+create view v as
+select
+    pid,
+    first_value(gn order by prio, ts desc, id) filter (where gn is not null and src <> 'U') as first_gn,
+    first_value(fn order by prio, ts desc, id) filter (where fn is not null and src <> 'U') as first_fn,
+    first_value(em order by prio, ts desc, id) filter (where src <> 'U' and em is not null) as first_em,
+    last_value(gn order by prio, ts desc, id) filter (where gn is not null and src <> 'U') as last_gn,
+    last_value(fn order by prio, ts desc, id) filter (where fn is not null and src <> 'U') as last_fn,
+    first_value(gn order by prio, ts desc, id) as first_gn_with_nulls,
+    array_agg(gn order by prio, ts desc, id) as gns,
+    array_agg(fn order by prio, ts desc, id) as fns,
+    jsonb_agg(em order by prio, ts desc, id) as ems,
+    array_agg(gn order by prio, ts desc, id) filter (where src <> 'U') as gns_no_u,
+    jsonb_agg(em order by prio, ts desc, id) filter (where src <> 'U') as ems_no_u
+from t
+group by pid;
+
+statement ok
+create materialized view mv as select * from v;
+
+# The 11 agg calls share 5 state tables, one per (agg kind, order by, filter) group.
+query I
+select count(*) from rw_internal_tables where name like '%mv%hashaggcall%';
+----
+5
+
+statement ok
+insert into t values
+    (1, 1, 1, 10, 'A', null, 'F1', null),
+    (1, 2, 1, 20, 'A', 'G2', null, null),
+    (1, 3, 2, 5,  'B', 'G3', 'F3', 'e3'),
+    (1, 4, 0, 1,  'U', 'GU', 'FU', 'eU'),
+    (2, 5, 1, 1,  'A', null, null, null),
+    (3, 6, 1, 1,  'U', 'x',  'y',  'z');
+
+query ITTTTTTTTTTT rowsort
+select * from mv;
+----
+1 G2 F1 e3 G3 F3 GU {GU,G2,NULL,G3} {FU,NULL,F1,F3} ["eU", null, null, "e3"] {G2,NULL,G3} [null, null, "e3"]
+2 NULL NULL NULL NULL NULL NULL {NULL} {NULL} [null] {NULL} [null]
+3 NULL NULL NULL NULL NULL x {x} {y} ["z"] NULL []
+
+query I
+select count(*) from (select * from mv except select * from v);
+----
+0
+
+query I
+select count(*) from (select * from v except select * from mv);
+----
+0
+
+# Updates move the first non-null value of a single field to another row.
+statement ok
+update t set gn = null where id = 2;
+
+statement ok
+update t set src = 'A' where id = 6;
+
+statement ok
+delete from t where id = 3;
+
+statement ok
+insert into t values
+    (2, 7, 5, 1, 'A', 'late', null, 'e7'),
+    (2, 8, 0, 9, 'A', null,  'early', null);
+
+query ITTTTTTTTTTT rowsort
+select * from mv;
+----
+1 NULL F1 NULL NULL F1 GU {GU,NULL,NULL} {FU,NULL,F1} ["eU", null, null] {NULL,NULL} [null, null]
+2 late early e7 late early NULL {NULL,NULL,late} {early,NULL,NULL} [null, null, "e7"] {NULL,NULL,late} [null, null, "e7"]
+3 x y z x y x {x} {y} ["z"] {x} ["z"]
+
+query I
+select count(*) from (select * from mv except select * from v);
+----
+0
+
+query I
+select count(*) from (select * from v except select * from mv);
+----
+0
+
+# Deleting all rows of a group removes the group.
+statement ok
+delete from t where pid = 1;
+
+query ITTTTTTTTTTT rowsort
+select pid, first_gn, first_fn, first_em, last_gn, last_fn from mv;
+----
+2 late early e7 late early
+3 x y z x y
+
+statement ok
+drop materialized view mv;
+
+statement ok
+drop view v;
+
+statement ok
+drop table t;
+
+# `jsonb_agg` read back from a merged `array_agg` must convert values the same way.
+statement ok
+create table t3 (g int, id int primary key, n numeric, b boolean, d date, s struct<x int, y varchar>, j jsonb);
+
+statement ok
+create view v3 as
+select
+    g,
+    jsonb_agg(n order by id) as jn,
+    jsonb_agg(b order by id) as jb,
+    jsonb_agg(d order by id) as jd,
+    jsonb_agg(s order by id) as js,
+    jsonb_agg(j order by id) as jj,
+    array_agg(s order by id) as arr_s
+from t3
+group by g;
+
+statement ok
+create materialized view mv3 as select * from v3;
+
+statement ok
+insert into t3 values
+    (1, 1, 1.50, true, '2024-01-02', row(1, 'a'), '{"k": [1, 2]}'),
+    (1, 2, null, null, null, null, null),
+    (1, 3, -0.001, false, '1999-12-31', row(null, 'c'), 'null'),
+    (2, 4, 10, true, '2000-01-01', row(4, null), '"s"');
+
+query TTTTTT rowsort
+select g, jn, jb, jd, js, jj from mv3;
+----
+1 [1.5, null, -0.001] [true, null, false] ["2024-01-02", null, "1999-12-31"] [{"x": 1, "y": "a"}, null, {"x": null, "y": "c"}] [{"k": [1, 2]}, null, null]
+2 [10.0] [true] ["2000-01-01"] [{"x": 4, "y": null}] ["s"]
+
+query I
+select count(*) from (select * from mv3 except select * from v3);
+----
+0
+
+query I
+select count(*) from (select * from v3 except select * from mv3);
+----
+0
+
+statement ok
+drop materialized view mv3;
+
+statement ok
+drop view v3;
+
+statement ok
+drop table t3;

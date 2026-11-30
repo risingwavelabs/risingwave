@@ -381,6 +381,18 @@ static SIMPLIFY_AGG: LazyLock<OptimizationStage> = LazyLock::new(|| {
     )
 });
 
+static SIMPLIFY_AGG_FOR_STREAM: LazyLock<OptimizationStage> = LazyLock::new(|| {
+    OptimizationStage::new(
+        "Simplify Aggregation",
+        vec![
+            AggGroupBySimplifyRule::create(),
+            AggCallMergeRule::create(),
+            UnifyFirstLastValueRule::create_for_stream(),
+        ],
+        ApplyOrder::TopDown,
+    )
+});
+
 static JOIN_COMMUTE: LazyLock<OptimizationStage> = LazyLock::new(|| {
     OptimizationStage::new(
         "Join Commute".to_owned(),
@@ -825,7 +837,7 @@ impl LogicalOptimizer {
             plan.optimize_by_rules(&CONVERT_DISTINCT_AGG_FOR_STREAM)?
         };
 
-        plan = plan.optimize_by_rules(&SIMPLIFY_AGG)?;
+        plan = plan.optimize_by_rules(&SIMPLIFY_AGG_FOR_STREAM)?;
 
         plan = plan.optimize_by_rules(&JOIN_COMMUTE)?;
 

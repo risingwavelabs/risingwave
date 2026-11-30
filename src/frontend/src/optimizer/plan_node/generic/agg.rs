@@ -475,6 +475,7 @@ impl Agg<StreamPlanRef> {
                             AggType::Builtin(
                                 PbAggKind::FirstValue
                                 | PbAggKind::LastValue
+                                | PbAggKind::InternalFirstNonNullFields
                                 | PbAggKind::StringAgg
                                 | PbAggKind::ArrayAgg
                                 | PbAggKind::JsonbAgg
@@ -532,6 +533,7 @@ impl Agg<StreamPlanRef> {
                         AggType::Builtin(
                             PbAggKind::FirstValue
                             | PbAggKind::LastValue
+                            | PbAggKind::InternalFirstNonNullFields
                             | PbAggKind::StringAgg
                             | PbAggKind::ArrayAgg
                             | PbAggKind::JsonbAgg

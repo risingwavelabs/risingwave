@@ -134,6 +134,7 @@ impl MaterializedInputState {
             AggType::Builtin(
                 PbAggKind::StringAgg
                 | PbAggKind::ArrayAgg
+                | PbAggKind::InternalFirstNonNullFields
                 | PbAggKind::JsonbAgg
                 | PbAggKind::JsonbObjectAgg
                 | PbAggKind::PercentileCont

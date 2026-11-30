@@ -27,3 +27,66 @@
   expected_outputs:
     - batch_plan
     - stream_plan
+- name: unify first_value calls that skip nulls with a shared filter (stream only)
+  sql: |
+    create table t(person_id int, given_name varchar, family_name varchar, email varchar, source varchar, source_priority int, updated_at timestamp, layer_id int);
+    select
+      person_id,
+      first_value(given_name order by source_priority, updated_at desc, layer_id) filter (where given_name is not null and source <> 'X') as given_name,
+      first_value(family_name order by source_priority, updated_at desc, layer_id) filter (where family_name is not null and source <> 'X') as family_name,
+      first_value(email order by source_priority, updated_at desc, layer_id) filter (where source <> 'X' and email is not null) as email
+    from t group by person_id;
+  expected_outputs:
+    - batch_plan
+    - stream_plan
+- name: unify last_value calls that skip nulls, separately from first_value calls that don't skip nulls
+  sql: |
+    create table t(a int, b int, c int, d int, g int);
+    select
+      last_value(a order by d) filter (where a is not null) as last_a,
+      last_value(b order by d) filter (where b is not null) as last_b,
+      first_value(a order by d) as first_a,
+      first_value(c order by d) as first_c
+    from t group by g;
+  expected_outputs:
+    - stream_plan
+- name: do not treat IS NOT NULL on another column or on a struct as skipping nulls
+  sql: |
+    create table t(a int, b int, s struct<x int, y int>, d int, g int);
+    select
+      first_value(a order by d) filter (where b is not null) as fa,
+      first_value(b order by d) filter (where a is not null) as fb,
+      first_value(s order by d) filter (where s is not null) as fs
+    from t group by g;
+  expected_outputs:
+    - stream_plan
+- name: do not merge a single first_value call that skips nulls
+  sql: |
+    create table t(a int, b int, d int, g int);
+    select
+      first_value(a order by d) filter (where a is not null) as fa,
+      first_value(b order by d) as fb
+    from t group by g;
+  expected_outputs:
+    - stream_plan
+- name: unify array_agg and jsonb_agg calls with the same order by and filter (stream only)
+  sql: |
+    create table t(a int, b varchar, c int, d int, g int);
+    select
+      g,
+      array_agg(a order by d, c desc) as arr_a,
+      array_agg(b order by d, c desc) as arr_b,
+      jsonb_agg(c order by d, c desc) as json_c,
+      array_agg(a order by d) filter (where c > 0) as arr_a_filtered,
+      array_agg(distinct b order by b) as arr_b_distinct,
+      array_agg(distinct a order by a) as arr_a_distinct
+    from t group by g;
+  expected_outputs:
+    - batch_plan
+    - stream_plan
+- name: unify array_agg calls in a simple agg
+  sql: |
+    create table t(a int, b int, d int);
+    select array_agg(a order by d) as arr_a, array_agg(b order by d) as arr_b from t;
+  expected_outputs:
+    - stream_plan

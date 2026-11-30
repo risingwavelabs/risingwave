@@ -14,14 +14,18 @@
 
 use std::collections::HashMap;
 
+use risingwave_common::array::ListValue;
 use risingwave_common::types::{DataType, StructType};
 use risingwave_common::util::sort_util::ColumnOrder;
 use risingwave_expr::aggregate::{AggType, PbAggKind};
 
 use super::prelude::{PlanRef, *};
-use crate::expr::{ExprImpl, ExprType, FunctionCall, InputRef, Literal};
+use crate::expr::{
+    Expr, ExprImpl, ExprType, FunctionCall, FunctionCallWithLambda, InputRef, Literal,
+};
 use crate::optimizer::plan_node::generic::{Agg, PlanAggCall};
 use crate::optimizer::plan_node::{LogicalProject, PlanTreeNodeUnary};
+use crate::utils::Condition;
 
 /// Unifies `FIRST_VALUE` and `LAST_VALUE` aggregation calls with the same ordering to reuse a single aggregation call with ROW construction.
 ///
@@ -81,7 +85,50 @@ use crate::optimizer::plan_node::{LogicalProject, PlanTreeNodeUnary};
 /// ```
 ///
 /// The key benefit: **4 aggregation states → 1 aggregation state** for streaming performance!
-pub struct UnifyFirstLastValueRule {}
+///
+/// # Streaming-only extensions
+///
+/// When created with [`UnifyFirstLastValueRule::create_for_stream`], the rule also merges the
+/// following calls, which only pays off when every agg call keeps its own state table:
+///
+/// - `FIRST_VALUE(x ORDER BY o) FILTER (WHERE x IS NOT NULL AND p)` calls that share `o` and
+///   `p`. The `x IS NOT NULL` conjunct makes the call skip nulls, so each call may pick its
+///   value from a different row, and a merged `FIRST_VALUE(ROW(..))` can't answer them. They are
+///   merged into `INTERNAL_FIRST_NON_NULL_FIELDS(ROW(x1, .., xn) ORDER BY o) FILTER (WHERE p AND
+///   (x1 IS NOT NULL OR .. OR xn IS NOT NULL))`, which returns the first non-null value of each
+///   field. `LAST_VALUE` calls are handled the same way, with the ordering reversed.
+/// - `ARRAY_AGG(x ORDER BY o) FILTER (WHERE p)` and `JSONB_AGG(x ORDER BY o) FILTER (WHERE p)`
+///   calls that share `o` and `p`, mixed in any way. They are merged into
+///   `ARRAY_AGG(ROW(x1, .., xn) ORDER BY o) FILTER (WHERE p)`, and each original output is read
+///   back as `ARRAY_TRANSFORM(merged, |r| (r).fi)`. For `JSONB_AGG`, it is further wrapped in
+///   `TO_JSONB(COALESCE(.., ARRAY[]))`, since `JSONB_AGG` returns `[]` instead of NULL when no row
+///   is aggregated.
+pub struct UnifyFirstLastValueRule {
+    /// Whether to apply the streaming-only extensions.
+    for_stream: bool,
+}
+
+/// How a group of agg calls is merged into a single agg call.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum MergeKind {
+    /// `FIRST_VALUE` or `LAST_VALUE` over `ROW(..)`, read back with field access.
+    FirstLast(AggType),
+    /// `INTERNAL_FIRST_NON_NULL_FIELDS` over `ROW(..)`, read back with field access.
+    FirstNonNull,
+    /// `ARRAY_AGG` over `ROW(..)`, read back with `ARRAY_TRANSFORM`.
+    OrderedList,
+}
+
+/// How to read an original agg call's output back from the merged agg call's output.
+#[derive(Clone, Copy, Debug)]
+enum ReadBack {
+    /// The call was not merged.
+    Direct,
+    /// Field access on the merged struct.
+    Field(usize),
+    /// `ARRAY_TRANSFORM` on the merged array of structs, optionally converted to jsonb.
+    ArrayField { field_idx: usize, to_jsonb: bool },
+}
 
 impl Rule<Logical> for UnifyFirstLastValueRule {
     fn apply(&self, plan: PlanRef) -> Option<PlanRef> {
@@ -93,37 +140,13 @@ impl Rule<Logical> for UnifyFirstLastValueRule {
             return None;
         }
 
-        // Group calls by their "pattern" (agg_type + order_by + distinct + filter)
+        // Group calls by their "pattern" (merge kind + order_by + distinct + filter)
         let mut pattern_groups: HashMap<AggPattern, Vec<(usize, &PlanAggCall)>> = HashMap::new();
 
         for (idx, call) in calls.iter().enumerate() {
-            let PlanAggCall {
-                agg_type,
-                return_type: _,
-                inputs,
-                distinct,
-                order_by,
-                filter,
-                direct_args: _,
-            } = call;
-
-            if !self.is_supported_agg_type(agg_type) {
-                continue;
+            if let Some(pattern) = self.pattern_of(call) {
+                pattern_groups.entry(pattern).or_default().push((idx, call));
             }
-
-            // Only support single input aggregations for now
-            if inputs.len() != 1 {
-                continue;
-            }
-
-            let pattern = AggPattern {
-                agg_type: agg_type.clone(),
-                order_by: order_by.clone(),
-                distinct: *distinct,
-                filter: filter.clone(),
-            };
-
-            pattern_groups.entry(pattern).or_default().push((idx, call));
         }
 
         // Find ALL patterns with multiple calls that can be merged
@@ -173,7 +196,7 @@ impl Rule<Logical> for UnifyFirstLastValueRule {
 
             let field_types = mergeable_calls
                 .iter()
-                .map(|(_, call)| call.return_type.clone());
+                .map(|(_, call)| call.inputs[0].return_type());
             let row_data_type = DataType::Struct(StructType::unnamed(field_types));
 
             let row_expr = FunctionCall::new_unchecked(ExprType::Row, row_inputs, row_data_type);
@@ -197,19 +220,47 @@ impl Rule<Logical> for UnifyFirstLastValueRule {
                 .data_type
                 .clone();
 
+            let (agg_type, return_type, filter) = match &pattern.kind {
+                MergeKind::FirstLast(agg_type) => (
+                    agg_type.clone(),
+                    row_data_type.clone(),
+                    pattern.filter.clone(),
+                ),
+                MergeKind::FirstNonNull => {
+                    // Rows whose fields are all null contribute nothing, so filter them out to
+                    // keep them out of the state table.
+                    let any_not_null = ExprImpl::or(mergeable_calls.iter().map(|(_, call)| {
+                        FunctionCall::new_unchecked(
+                            ExprType::IsNotNull,
+                            vec![call.inputs[0].clone().into()],
+                            DataType::Boolean,
+                        )
+                        .into()
+                    }));
+                    (
+                        PbAggKind::InternalFirstNonNullFields.into(),
+                        row_data_type.clone(),
+                        pattern
+                            .filter
+                            .clone()
+                            .and(Condition::with_expr(any_not_null)),
+                    )
+                }
+                MergeKind::OrderedList => (
+                    PbAggKind::ArrayAgg.into(),
+                    DataType::list(row_data_type.clone()),
+                    pattern.filter.clone(),
+                ),
+            };
+
             // Create aggregation call that operates on the ROW column
             let merged_call = PlanAggCall {
-                agg_type: pattern.agg_type.clone(),
-                return_type: row_data_type,
-                inputs: vec![InputRef::new(
-                    row_col_idx,
-                    pre_projection.schema().fields()[row_col_idx]
-                        .data_type
-                        .clone(),
-                )],
+                agg_type,
+                return_type,
+                inputs: vec![InputRef::new(row_col_idx, row_data_type)],
                 distinct: pattern.distinct,
                 order_by: pattern.order_by.clone(),
-                filter: pattern.filter.clone(),
+                filter,
                 direct_args: vec![],
             };
 
@@ -217,8 +268,15 @@ impl Rule<Logical> for UnifyFirstLastValueRule {
             new_calls.push(merged_call);
 
             // Map each original call to its field in the merged result
-            for (field_idx, (original_idx, _)) in mergeable_calls.iter().enumerate() {
-                original_to_output_mapping.push((*original_idx, merged_call_idx, Some(field_idx)));
+            for (field_idx, (original_idx, call)) in mergeable_calls.iter().enumerate() {
+                let read_back = match pattern.kind {
+                    MergeKind::FirstLast(_) | MergeKind::FirstNonNull => ReadBack::Field(field_idx),
+                    MergeKind::OrderedList => ReadBack::ArrayField {
+                        field_idx,
+                        to_jsonb: call.agg_type == AggType::Builtin(PbAggKind::JsonbAgg),
+                    },
+                };
+                original_to_output_mapping.push((*original_idx, merged_call_idx, read_back));
             }
         }
 
@@ -231,7 +289,7 @@ impl Rule<Logical> for UnifyFirstLastValueRule {
             {
                 let new_call_idx = new_calls.len();
                 new_calls.push(call.clone());
-                original_to_output_mapping.push((original_idx, new_call_idx, None));
+                original_to_output_mapping.push((original_idx, new_call_idx, ReadBack::Direct));
             }
         }
 
@@ -255,35 +313,67 @@ impl Rule<Logical> for UnifyFirstLastValueRule {
         }
 
         // Add aggregation result columns with proper field extraction
-        for (original_idx, new_call_idx, field_idx_opt) in original_to_output_mapping {
+        for (original_idx, new_call_idx, read_back) in original_to_output_mapping {
             let original_return_type = calls[original_idx].return_type.clone();
+            let merged_ref = InputRef::new(
+                agg.group_key().len() + new_call_idx,
+                new_agg.schema().fields()[agg.group_key().len() + new_call_idx]
+                    .data_type
+                    .clone(),
+            );
 
-            if let Some(field_idx) = field_idx_opt {
-                // Extract field from ROW result using proper field access
-                let struct_ref = InputRef::new(
-                    agg.group_key().len() + new_call_idx,
-                    new_agg.schema().fields()[agg.group_key().len() + new_call_idx]
-                        .data_type
-                        .clone(),
-                );
-
-                let field_access = FunctionCall::new_unchecked(
-                    ExprType::Field,
-                    vec![
-                        struct_ref.into(),
-                        Literal::new(Some((field_idx as i32).into()), DataType::Int32).into(),
-                    ],
-                    original_return_type,
-                );
-
-                post_proj_exprs.push(field_access.into());
-            } else {
-                // Direct reference to non-merged call
-                post_proj_exprs.push(
-                    InputRef::new(agg.group_key().len() + new_call_idx, original_return_type)
-                        .into(),
-                );
-            }
+            let expr: ExprImpl = match read_back {
+                ReadBack::Direct => merged_ref.into(),
+                ReadBack::Field(field_idx) => {
+                    field_access(merged_ref.into(), field_idx, original_return_type)
+                }
+                ReadBack::ArrayField {
+                    field_idx,
+                    to_jsonb,
+                } => {
+                    let DataType::List(list_type) = merged_ref.return_type() else {
+                        unreachable!("merged array_agg must return a list");
+                    };
+                    let row_type = list_type.into_elem();
+                    let elem_type = calls[original_idx].inputs[0].return_type();
+                    // The lambda argument is bound as `InputRef(0)` of the element type.
+                    let lambda = field_access(
+                        InputRef::new(0, row_type).into(),
+                        field_idx,
+                        elem_type.clone(),
+                    );
+                    let list_type = DataType::list(elem_type.clone());
+                    let transform: ExprImpl = FunctionCallWithLambda::new_unchecked(
+                        ExprType::ArrayTransform,
+                        vec![merged_ref.into()],
+                        lambda,
+                        list_type.clone(),
+                    )
+                    .into();
+                    if to_jsonb {
+                        // `jsonb_agg` returns `[]` when no row is aggregated, while `array_agg`
+                        // returns NULL and `to_jsonb(NULL)` returns jsonb `null`.
+                        let empty_list = Literal::new(
+                            Some(ListValue::empty(&elem_type).into()),
+                            list_type.clone(),
+                        );
+                        let transform = FunctionCall::new_unchecked(
+                            ExprType::Coalesce,
+                            vec![transform, empty_list.into()],
+                            list_type,
+                        );
+                        FunctionCall::new_unchecked(
+                            ExprType::ToJsonb,
+                            vec![transform.into()],
+                            original_return_type,
+                        )
+                        .into()
+                    } else {
+                        transform
+                    }
+                }
+            };
+            post_proj_exprs.push(expr);
         }
 
         Some(LogicalProject::create(new_agg, post_proj_exprs))
@@ -292,21 +382,125 @@ impl Rule<Logical> for UnifyFirstLastValueRule {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct AggPattern {
-    agg_type: AggType,
+    kind: MergeKind,
     order_by: Vec<ColumnOrder>,
     distinct: bool,
-    filter: crate::utils::Condition,
+    filter: Condition,
+}
+
+fn field_access(input: ExprImpl, field_idx: usize, return_type: DataType) -> ExprImpl {
+    FunctionCall::new_unchecked(
+        ExprType::Field,
+        vec![
+            input,
+            Literal::new(Some((field_idx as i32).into()), DataType::Int32).into(),
+        ],
+        return_type,
+    )
+    .into()
 }
 
 impl UnifyFirstLastValueRule {
+    /// Creates the rule for batch queries, which only merges `FIRST_VALUE`/`LAST_VALUE` calls that
+    /// don't skip nulls.
     pub fn create() -> BoxedRule {
-        Box::new(Self {})
+        Box::new(Self { for_stream: false })
     }
 
-    fn is_supported_agg_type(&self, agg_type: &AggType) -> bool {
-        matches!(
-            agg_type,
-            AggType::Builtin(PbAggKind::FirstValue) | AggType::Builtin(PbAggKind::LastValue)
-        )
+    /// Creates the rule for streaming queries, which also applies the streaming-only extensions.
+    pub fn create_for_stream() -> BoxedRule {
+        Box::new(Self { for_stream: true })
     }
+
+    /// Returns the pattern of an agg call, or `None` if the call can't be merged with others.
+    fn pattern_of(&self, call: &PlanAggCall) -> Option<AggPattern> {
+        let PlanAggCall {
+            agg_type,
+            return_type: _,
+            inputs,
+            distinct,
+            order_by,
+            filter,
+            direct_args: _,
+        } = call;
+
+        // Only support single input aggregations for now
+        if inputs.len() != 1 {
+            return None;
+        }
+
+        match agg_type {
+            AggType::Builtin(PbAggKind::FirstValue | PbAggKind::LastValue) => {
+                if self.for_stream
+                    && !*distinct
+                    && let Some(residual) = strip_is_not_null(filter, &inputs[0])
+                {
+                    // `last_value` skipping nulls is `first_value` skipping nulls in reversed order.
+                    let order_by = if *agg_type == AggType::Builtin(PbAggKind::LastValue) {
+                        order_by
+                            .iter()
+                            .map(|o| ColumnOrder::new(o.column_index, o.order_type.reverse()))
+                            .collect()
+                    } else {
+                        order_by.clone()
+                    };
+                    return Some(AggPattern {
+                        kind: MergeKind::FirstNonNull,
+                        order_by,
+                        distinct: false,
+                        filter: residual,
+                    });
+                }
+                Some(AggPattern {
+                    kind: MergeKind::FirstLast(agg_type.clone()),
+                    order_by: order_by.clone(),
+                    distinct: *distinct,
+                    filter: filter.clone(),
+                })
+            }
+            // `DISTINCT` on the merged row is not the same as `DISTINCT` on each field.
+            AggType::Builtin(PbAggKind::ArrayAgg | PbAggKind::JsonbAgg)
+                if self.for_stream && !*distinct =>
+            {
+                Some(AggPattern {
+                    kind: MergeKind::OrderedList,
+                    order_by: order_by.clone(),
+                    distinct: false,
+                    filter: filter.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// If `filter` contains an `input IS NOT NULL` conjunct, returns `filter` without it.
+///
+/// Struct inputs are not supported, because `IS NOT NULL` on a struct means none of its fields is
+/// null, not that the struct itself is non-null.
+fn strip_is_not_null(filter: &Condition, input: &InputRef) -> Option<Condition> {
+    if matches!(input.return_type(), DataType::Struct(_)) {
+        return None;
+    }
+    let is_input_not_null = |expr: &ExprImpl| {
+        if let ExprImpl::FunctionCall(func_call) = expr
+            && func_call.func_type() == ExprType::IsNotNull
+            && let [ExprImpl::InputRef(arg)] = func_call.inputs()
+        {
+            arg.index == input.index
+        } else {
+            false
+        }
+    };
+    if !filter.conjunctions.iter().any(is_input_not_null) {
+        return None;
+    }
+    Some(Condition {
+        conjunctions: filter
+            .conjunctions
+            .iter()
+            .filter(|expr| !is_input_not_null(expr))
+            .cloned()
+            .collect(),
+    })
 }

@@ -155,6 +155,7 @@ pub(crate) static AGG_FUNC_TABLE: LazyLock<HashMap<DataType, Vec<&'static FuncSi
                     // Ignored functions
                     && ![
                         PbAggKind::InternalLastSeenValue, // Use internally
+                        PbAggKind::InternalFirstNonNullFields, // Use internally
                         PbAggKind::Sum0, // Used internally
                         PbAggKind::ApproxCountDistinct,
                         PbAggKind::BitAnd,

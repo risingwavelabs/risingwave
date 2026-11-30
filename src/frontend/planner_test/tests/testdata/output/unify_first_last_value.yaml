@@ -60,3 +60,102 @@
         └─StreamExchange { dist: Single }
           └─StreamProject { exprs: [t.a, t.c, Row(t.a, t.b) as $expr1, t._row_id] }
             └─StreamTableScan { table: t, columns: [t.a, t.b, t.c, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: unify first_value calls that skip nulls with a shared filter (stream only)
+  sql: |
+    create table t(person_id int, given_name varchar, family_name varchar, email varchar, source varchar, source_priority int, updated_at timestamp, layer_id int);
+    select
+      person_id,
+      first_value(given_name order by source_priority, updated_at desc, layer_id) filter (where given_name is not null and source <> 'X') as given_name,
+      first_value(family_name order by source_priority, updated_at desc, layer_id) filter (where family_name is not null and source <> 'X') as family_name,
+      first_value(email order by source_priority, updated_at desc, layer_id) filter (where source <> 'X' and email is not null) as email
+    from t group by person_id;
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchHashAgg { group_key: [t.person_id], aggs: [first_value(t.given_name order_by(t.source_priority ASC, t.updated_at DESC, t.layer_id ASC)) filter(IsNotNull(t.given_name) AND (t.source <> 'X':Varchar)), first_value(t.family_name order_by(t.source_priority ASC, t.updated_at DESC, t.layer_id ASC)) filter(IsNotNull(t.family_name) AND (t.source <> 'X':Varchar)), first_value(t.email order_by(t.source_priority ASC, t.updated_at DESC, t.layer_id ASC)) filter((t.source <> 'X':Varchar) AND IsNotNull(t.email))] }
+      └─BatchExchange { order: [], dist: HashShard(t.person_id) }
+        └─BatchScan { table: t, columns: [t.person_id, t.given_name, t.family_name, t.email, t.source, t.source_priority, t.updated_at, t.layer_id], distribution: SomeShard }
+  stream_plan: |-
+    StreamMaterialize { columns: [person_id, given_name, family_name, email], stream_key: [person_id], pk_columns: [person_id], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [t.person_id, Field(internal_first_non_null_fields($expr1 order_by(t.source_priority ASC, t.updated_at DESC, t.layer_id ASC)) filter((t.source <> 'X':Varchar) AND ((IsNotNull(t.given_name) OR IsNotNull(t.family_name)) OR IsNotNull(t.email))), 0:Int32) as $expr2, Field(internal_first_non_null_fields($expr1 order_by(t.source_priority ASC, t.updated_at DESC, t.layer_id ASC)) filter((t.source <> 'X':Varchar) AND ((IsNotNull(t.given_name) OR IsNotNull(t.family_name)) OR IsNotNull(t.email))), 1:Int32) as $expr3, Field(internal_first_non_null_fields($expr1 order_by(t.source_priority ASC, t.updated_at DESC, t.layer_id ASC)) filter((t.source <> 'X':Varchar) AND ((IsNotNull(t.given_name) OR IsNotNull(t.family_name)) OR IsNotNull(t.email))), 2:Int32) as $expr4] }
+      └─StreamHashAgg { group_key: [t.person_id], aggs: [internal_first_non_null_fields($expr1 order_by(t.source_priority ASC, t.updated_at DESC, t.layer_id ASC)) filter((t.source <> 'X':Varchar) AND ((IsNotNull(t.given_name) OR IsNotNull(t.family_name)) OR IsNotNull(t.email))), count] }
+        └─StreamExchange { dist: HashShard(t.person_id) }
+          └─StreamProject { exprs: [t.person_id, t.given_name, t.family_name, t.email, t.source, t.source_priority, t.updated_at, t.layer_id, Row(t.given_name, t.family_name, t.email) as $expr1, t._row_id] }
+            └─StreamTableScan { table: t, columns: [t.person_id, t.given_name, t.family_name, t.email, t.source, t.source_priority, t.updated_at, t.layer_id, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: unify last_value calls that skip nulls, separately from first_value calls that don't skip nulls
+  sql: |
+    create table t(a int, b int, c int, d int, g int);
+    select
+      last_value(a order by d) filter (where a is not null) as last_a,
+      last_value(b order by d) filter (where b is not null) as last_b,
+      first_value(a order by d) as first_a,
+      first_value(c order by d) as first_c
+    from t group by g;
+  stream_plan: |-
+    StreamMaterialize { columns: [last_a, last_b, first_a, first_c, t.g(hidden)], stream_key: [t.g], pk_columns: [t.g], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [Field(internal_first_non_null_fields($expr1 order_by(t.d DESC)) filter((IsNotNull(t.a) OR IsNotNull(t.b))), 0:Int32) as $expr3, Field(internal_first_non_null_fields($expr1 order_by(t.d DESC)) filter((IsNotNull(t.a) OR IsNotNull(t.b))), 1:Int32) as $expr4, Field(first_value($expr2 order_by(t.d ASC)), 0:Int32) as $expr5, Field(first_value($expr2 order_by(t.d ASC)), 1:Int32) as $expr6, t.g] }
+      └─StreamHashAgg { group_key: [t.g], aggs: [internal_first_non_null_fields($expr1 order_by(t.d DESC)) filter((IsNotNull(t.a) OR IsNotNull(t.b))), first_value($expr2 order_by(t.d ASC)), count] }
+        └─StreamExchange { dist: HashShard(t.g) }
+          └─StreamProject { exprs: [t.a, t.b, t.d, t.g, Row(t.a, t.b) as $expr1, Row(t.a, t.c) as $expr2, t._row_id] }
+            └─StreamTableScan { table: t, columns: [t.a, t.b, t.c, t.d, t.g, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: do not treat IS NOT NULL on another column or on a struct as skipping nulls
+  sql: |
+    create table t(a int, b int, s struct<x int, y int>, d int, g int);
+    select
+      first_value(a order by d) filter (where b is not null) as fa,
+      first_value(b order by d) filter (where a is not null) as fb,
+      first_value(s order by d) filter (where s is not null) as fs
+    from t group by g;
+  stream_plan: |-
+    StreamMaterialize { columns: [fa, fb, fs, t.g(hidden)], stream_key: [t.g], pk_columns: [t.g], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [first_value(t.a order_by(t.d ASC)) filter(IsNotNull(t.b)), first_value(t.b order_by(t.d ASC)) filter(IsNotNull(t.a)), first_value(t.s order_by(t.d ASC)) filter(IsNotNull(t.s)), t.g] }
+      └─StreamHashAgg { group_key: [t.g], aggs: [first_value(t.a order_by(t.d ASC)) filter(IsNotNull(t.b)), first_value(t.b order_by(t.d ASC)) filter(IsNotNull(t.a)), first_value(t.s order_by(t.d ASC)) filter(IsNotNull(t.s)), count] }
+        └─StreamExchange { dist: HashShard(t.g) }
+          └─StreamTableScan { table: t, columns: [t.a, t.b, t.s, t.d, t.g, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: do not merge a single first_value call that skips nulls
+  sql: |
+    create table t(a int, b int, d int, g int);
+    select
+      first_value(a order by d) filter (where a is not null) as fa,
+      first_value(b order by d) as fb
+    from t group by g;
+  stream_plan: |-
+    StreamMaterialize { columns: [fa, fb, t.g(hidden)], stream_key: [t.g], pk_columns: [t.g], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [first_value(t.a order_by(t.d ASC)) filter(IsNotNull(t.a)), first_value(t.b order_by(t.d ASC)), t.g] }
+      └─StreamHashAgg { group_key: [t.g], aggs: [first_value(t.a order_by(t.d ASC)) filter(IsNotNull(t.a)), first_value(t.b order_by(t.d ASC)), count] }
+        └─StreamExchange { dist: HashShard(t.g) }
+          └─StreamTableScan { table: t, columns: [t.a, t.b, t.d, t.g, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: unify array_agg and jsonb_agg calls with the same order by and filter (stream only)
+  sql: |
+    create table t(a int, b varchar, c int, d int, g int);
+    select
+      g,
+      array_agg(a order by d, c desc) as arr_a,
+      array_agg(b order by d, c desc) as arr_b,
+      jsonb_agg(c order by d, c desc) as json_c,
+      array_agg(a order by d) filter (where c > 0) as arr_a_filtered,
+      array_agg(distinct b order by b) as arr_b_distinct,
+      array_agg(distinct a order by a) as arr_a_distinct
+    from t group by g;
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchHashAgg { group_key: [t.g], aggs: [array_agg(t.a order_by(t.d ASC, t.c DESC)), array_agg(t.b order_by(t.d ASC, t.c DESC)), jsonb_agg(t.c order_by(t.d ASC, t.c DESC)), array_agg(t.a order_by(t.d ASC)) filter((t.c > 0:Int32)), array_agg(distinct t.b order_by(t.b ASC)), array_agg(distinct t.a order_by(t.a ASC))] }
+      └─BatchExchange { order: [], dist: HashShard(t.g) }
+        └─BatchScan { table: t, columns: [t.a, t.b, t.c, t.d, t.g], distribution: SomeShard }
+  stream_plan: |-
+    StreamMaterialize { columns: [g, arr_a, arr_b, json_c, arr_a_filtered, arr_b_distinct, arr_a_distinct], stream_key: [g], pk_columns: [g], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [t.g, ArrayTransform(array_agg($expr1 order_by(t.d ASC, t.c DESC)), Field(t.g, 0:Int32)) as $expr2, ArrayTransform(array_agg($expr1 order_by(t.d ASC, t.c DESC)), Field(t.g, 1:Int32)) as $expr3, ToJsonb(Coalesce(ArrayTransform(array_agg($expr1 order_by(t.d ASC, t.c DESC)), Field(t.g, 2:Int32)), ARRAY[]:List(Int32))) as $expr4, array_agg(t.a order_by(t.d ASC)) filter((t.c > 0:Int32)), array_agg(distinct t.b order_by(t.b ASC)), array_agg(distinct t.a order_by(t.a ASC))] }
+      └─StreamHashAgg { group_key: [t.g], aggs: [array_agg($expr1 order_by(t.d ASC, t.c DESC)), array_agg(t.a order_by(t.d ASC)) filter((t.c > 0:Int32)), array_agg(distinct t.b order_by(t.b ASC)), array_agg(distinct t.a order_by(t.a ASC)), count] }
+        └─StreamExchange { dist: HashShard(t.g) }
+          └─StreamProject { exprs: [t.a, t.b, t.c, t.d, t.g, Row(t.a, t.b, t.c) as $expr1, t._row_id] }
+            └─StreamTableScan { table: t, columns: [t.a, t.b, t.c, t.d, t.g, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: unify array_agg calls in a simple agg
+  sql: |
+    create table t(a int, b int, d int);
+    select array_agg(a order by d) as arr_a, array_agg(b order by d) as arr_b from t;
+  stream_plan: |-
+    StreamMaterialize { columns: [arr_a, arr_b], stream_key: [], pk_columns: [], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [ArrayTransform(array_agg($expr1 order_by(t.d ASC)), Field(array_agg($expr1 order_by(t.d ASC)), 0:Int32)) as $expr2, ArrayTransform(array_agg($expr1 order_by(t.d ASC)), Field(array_agg($expr1 order_by(t.d ASC)), 1:Int32)) as $expr3] }
+      └─StreamSimpleAgg { aggs: [array_agg($expr1 order_by(t.d ASC)), count] }
+        └─StreamExchange { dist: Single }
+          └─StreamProject { exprs: [t.d, Row(t.a, t.b) as $expr1, t._row_id] }
+            └─StreamTableScan { table: t, columns: [t.a, t.b, t.d, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
