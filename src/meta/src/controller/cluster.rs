@@ -200,15 +200,14 @@ impl ClusterController {
                 .await;
         }
 
-        // Keep license manager in sync with the latest cluster resource.
-        self.update_cluster_resource_for_license().await?;
-
-        // Notify local subscribers.
-        // Note: Any type of workers may pin some hummock resource. So `HummockManager` expect this
-        // local notification.
+        // Any worker type may pin Hummock resources. Notify local subscribers before
+        // refreshing cluster resources so cleanup for the deleted worker is scheduled first.
         self.env
             .notification_manager()
             .notify_local_subscribers(LocalNotification::WorkerNodeDeleted(worker.clone()));
+
+        // Keep license manager in sync with the latest cluster resource.
+        self.update_cluster_resource_for_license().await?;
 
         Ok(worker)
     }
@@ -1004,7 +1003,11 @@ impl ClusterControllerInner {
 
 #[cfg(test)]
 mod tests {
+    use risingwave_hummock_sdk::version::MAX_HUMMOCK_VERSION_ID;
+    use risingwave_meta_model::hummock_pinned_version;
+
     use super::*;
+    use crate::hummock::test_utils::setup_compute_env;
 
     fn mock_worker_hosts_for_test(count: usize) -> Vec<HostAddress> {
         (0..count)
@@ -1099,6 +1102,48 @@ mod tests {
         assert_eq!(cluster_ctl.list_active_streaming_workers().await?.len(), 0);
         assert_eq!(cluster_ctl.list_active_serving_workers().await?.len(), 0);
         assert_eq!(cluster_ctl.list_active_worker_slots().await?.len(), 0);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_delete_worker_notifies_and_releases_pinned_version() -> MetaResult<()> {
+        let (env, hummock_manager, cluster_ctl, worker_id) = setup_compute_env(5013).await;
+        let worker = cluster_ctl.get_worker_by_id(worker_id).await?.unwrap();
+        let pinned_version = hummock_manager.pin_version(worker_id).await.unwrap();
+        assert_eq!(
+            hummock_manager.get_min_pinned_version_id().await,
+            pinned_version.id
+        );
+
+        let (notification_tx, mut notification_rx) = unbounded_channel();
+        env.notification_manager()
+            .insert_local_sender(notification_tx);
+
+        // Resource refresh is infallible on release-3.0 and reads in-memory worker resources.
+        // Verify deletion notifications and Hummock cleanup without injecting a database error.
+        cluster_ctl.delete_worker(worker.host.unwrap()).await?;
+        assert!(cluster_ctl.get_worker_by_id(worker_id).await?.is_none());
+        assert!(cluster_ctl.heartbeat(worker_id, None).await.is_err());
+        assert!(matches!(
+            notification_rx.try_recv().unwrap(),
+            LocalNotification::WorkerNodeDeleted(deleted) if deleted.id == worker_id
+        ));
+
+        // The running Hummock notification worker must release the pin without a meta restart.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while hummock_manager.get_min_pinned_version_id().await != MAX_HUMMOCK_VERSION_ID {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("deleted worker's Hummock pin was not released");
+        assert!(
+            hummock_pinned_version::Entity::find_by_id(worker_id)
+                .one(&env.meta_store_ref().conn)
+                .await?
+                .is_none()
+        );
 
         Ok(())
     }
