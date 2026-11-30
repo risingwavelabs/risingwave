@@ -62,8 +62,13 @@ public class DbzCdcEngine implements Runnable {
                         .using(dbzProps)
                         .using(
                                 (success, message, error) -> {
-                                    onCompletion.run();
-                                    completionCallback.handle(success, message, error);
+                                    try {
+                                        // Report the error before stopping the runner, so a failed
+                                        // handshake cannot hide it.
+                                        completionCallback.handle(success, message, error);
+                                    } finally {
+                                        onCompletion.run();
+                                    }
                                 })
                         .notifying(consumer)
                         .build();

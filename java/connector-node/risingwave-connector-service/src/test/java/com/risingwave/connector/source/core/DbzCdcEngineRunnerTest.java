@@ -78,6 +78,55 @@ public class DbzCdcEngineRunnerTest {
     }
 
     @Test(timeout = 10000)
+    public void startupFailureIsReportedBeforeRunnerStops() throws Exception {
+        checkStartupFailureCompletion(false);
+    }
+
+    @Test(timeout = 10000)
+    public void throwingCompletionCallbackStillStopsRunner() throws Exception {
+        checkStartupFailureCompletion(true);
+    }
+
+    private void checkStartupFailureCompletion(boolean throwFromCallback) throws Exception {
+        var source = source();
+        var config = source.getConfig();
+        var props = config.getResolvedDebeziumProps();
+        props.setProperty("connector.class", FailStartConnector.class.getName());
+        props.setProperty("offset.storage", MemoryOffsetBackingStore.class.getName());
+        var runnerRef = new AtomicReference<DbzCdcEngineRunner>();
+        var callbackFailure = new AtomicReference<Throwable>();
+        var runningDuringCallback = new AtomicBoolean();
+        var completed = new CountDownLatch(1);
+        var engine =
+                new DbzCdcEngine(
+                        source,
+                        config,
+                        (success, message, error) -> {
+                            callbackFailure.set(error);
+                            // Startup must keep waiting until the original error is published.
+                            runningDuringCallback.set(runnerRef.get().isRunning());
+                            completed.countDown();
+                            if (throwFromCallback) {
+                                throw new IllegalStateException("completion callback failed");
+                            }
+                        });
+        var runner = new DbzCdcEngineRunner(config, engine);
+        runnerRef.set(runner);
+        try {
+            runner.start(() -> false);
+            assertTrue(completed.await(5, TimeUnit.SECONDS));
+            assertNotNull(callbackFailure.get());
+            assertEquals("upstream permission denied", callbackFailure.get().getMessage());
+            awaitCondition(() -> !runner.isRunning());
+            assertTrue(
+                    "Runner stopped before reporting the startup error",
+                    runningDuringCallback.get());
+        } finally {
+            runner.stop();
+        }
+    }
+
+    @Test(timeout = 10000)
     public void receiverClosureDuringStartupAllowsEngineCleanup() throws Exception {
         var source = source();
         var config = source.getConfig();
@@ -618,6 +667,13 @@ public class DbzCdcEngineRunnerTest {
         @Override
         public String version() {
             return "1";
+        }
+    }
+
+    public static class FailStartConnector extends FailStopConnector {
+        @Override
+        public void start(Map<String, String> props) {
+            throw new IllegalStateException("upstream permission denied");
         }
     }
 
