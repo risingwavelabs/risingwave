@@ -684,8 +684,8 @@ impl HummockEventHandler {
         );
 
         self.uploader.clear(table_ids.clone());
-        // Recovery drains outstanding commits at meta before resetting these tables. A
-        // checkpoint that did commit is already protected by meta's version references.
+        // Recovery and independent-job DROP settle outstanding commits at meta before
+        // resetting these tables. Committed checkpoints are protected by version references.
         self.object_index_uploads
             .discard_sealed_on_reset(table_ids.as_ref());
 

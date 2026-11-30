@@ -173,6 +173,11 @@ enum PartialGraphStatus {
         term_id: String,
         state: PartialGraphRunningState,
     },
+    /// No more barriers will be collected, but compute must keep protecting the uploads in
+    /// this checkpoint until Meta finishes committing it.
+    ResetPendingCommit {
+        epoch: u64,
+    },
     Resetting(ResetPartialGraphCollector),
     Initializing {
         term_id: String,
@@ -198,7 +203,9 @@ impl PartialGraphStatus {
                     .barrier_collected(temp_ref)
                     .map(PartialGraphEvent::BarrierCollected)
             }
-            PartialGraphStatus::Resetting(_) => None,
+            PartialGraphStatus::ResetPendingCommit { .. } | PartialGraphStatus::Resetting(_) => {
+                None
+            }
             PartialGraphStatus::Initializing {
                 term_id,
                 epoch,
@@ -318,7 +325,9 @@ fn existing_graphs(
             | PartialGraphStatus::Initializing { term_id, .. } => {
                 Some((*partial_graph_id, term_id.as_str()))
             }
-            PartialGraphStatus::Resetting(_) => None,
+            PartialGraphStatus::ResetPendingCommit { .. } | PartialGraphStatus::Resetting(_) => {
+                None
+            }
         })
 }
 
@@ -454,7 +463,27 @@ impl PartialGraphManager {
         &mut self,
         partial_graph_ids: impl IntoIterator<Item = PartialGraphId>,
     ) {
-        let partial_graph_ids = partial_graph_ids.into_iter().collect_vec();
+        let partial_graph_ids = partial_graph_ids
+            .into_iter()
+            .filter(|partial_graph_id| {
+                let Some(graph) = self.graphs.get_mut(partial_graph_id) else {
+                    return true;
+                };
+                if let PartialGraphStatus::Running { state, .. } = graph
+                    && let Some(epoch) = state.completing_epoch
+                {
+                    *graph = PartialGraphStatus::ResetPendingCommit { epoch };
+                }
+                !matches!(graph, PartialGraphStatus::ResetPendingCommit { .. })
+            })
+            .collect_vec();
+        self.send_reset_partial_graphs(partial_graph_ids);
+    }
+
+    fn send_reset_partial_graphs(&mut self, partial_graph_ids: Vec<PartialGraphId>) {
+        if partial_graph_ids.is_empty() {
+            return;
+        }
         let remaining_workers = self
             .control_stream_manager
             .reset_partial_graphs(partial_graph_ids.clone());
@@ -474,6 +503,7 @@ impl PartialGraphManager {
                             unreachable!("should not reset again")
                         }
                         PartialGraphStatus::Running { .. }
+                        | PartialGraphStatus::ResetPendingCommit { .. }
                         | PartialGraphStatus::Initializing { .. } => {
                             *graph = PartialGraphStatus::Resetting(new_collector());
                         }
@@ -603,12 +633,20 @@ impl PartialGraphManager {
     }
 
     pub(super) fn ack_completed(&mut self, partial_graph_id: PartialGraphId, prev_epoch: u64) {
-        assert_eq!(
-            self.running_graph_mut(partial_graph_id)
-                .completing_epoch
-                .take(),
-            Some(prev_epoch)
-        );
+        match self
+            .graphs
+            .get_mut(&partial_graph_id)
+            .expect("should exist")
+        {
+            PartialGraphStatus::Running { state, .. } => {
+                assert_eq!(state.completing_epoch.take(), Some(prev_epoch));
+            }
+            PartialGraphStatus::ResetPendingCommit { epoch } => {
+                assert_eq!(*epoch, prev_epoch);
+                self.send_reset_partial_graphs(vec![partial_graph_id]);
+            }
+            state => unreachable!("should not acknowledge a checkpoint in {state:?}"),
+        }
     }
 
     pub(super) fn has_pending_checkpoint_barrier(&self, partial_graph_id: PartialGraphId) -> bool {
@@ -745,6 +783,7 @@ impl PartialGraphManager {
                         );
                     }
                 }
+                PartialGraphStatus::ResetPendingCommit { .. } => {}
                 PartialGraphStatus::Initializing {
                     term_id,
                     node_to_collect,
@@ -792,7 +831,8 @@ impl PartialGraphManager {
                                 .get_mut(&partial_graph_id)
                                 .expect("should exist");
                             match graph {
-                                PartialGraphStatus::Resetting(_) => {
+                                PartialGraphStatus::ResetPendingCommit { .. }
+                                | PartialGraphStatus::Resetting(_) => {
                                     // ignore reported error when resetting
                                 }
                                 PartialGraphStatus::Running { .. }
@@ -812,6 +852,7 @@ impl PartialGraphManager {
                                 .expect("should exist");
                             match graph {
                                 PartialGraphStatus::Running { .. }
+                                | PartialGraphStatus::ResetPendingCommit { .. }
                                 | PartialGraphStatus::Initializing { .. } => {
                                     if cfg!(debug_assertions) {
                                         unreachable!(
@@ -856,6 +897,7 @@ impl PartialGraphManager {
                                     collector.remaining_workers.remove(&worker_id);
                                     None
                                 }
+                                PartialGraphStatus::ResetPendingCommit { .. } => None,
                                 PartialGraphStatus::Initializing {
                                     node_to_collect, ..
                                 } => (!is_valid_after_worker_err(node_to_collect, worker_id))
@@ -889,6 +931,7 @@ mod tests {
 
     use super::*;
     use crate::barrier::TracedEpoch;
+    use crate::barrier::checkpoint::IndependentCheckpointJobControl;
 
     struct TestPartialGraphStat;
 
@@ -910,6 +953,70 @@ mod tests {
             None,
             HashSet::new(),
         )
+    }
+
+    #[tokio::test]
+    async fn test_partial_graph_reset_waits_for_inflight_checkpoint() {
+        let env = MetaSrvEnv::for_test().await;
+        let mut graphs = PartialGraphManager::uninitialized(env);
+        let committing_graph = 1.into();
+        let idle_graph = 2.into();
+        graphs
+            .add_partial_graph(committing_graph, "test", TestPartialGraphStat)
+            .added();
+        graphs
+            .add_partial_graph(idle_graph, "test", TestPartialGraphStat)
+            .added();
+
+        let mut info = barrier_info(1, 2);
+        info.barrier_info.kind = BarrierKind::Checkpoint(vec![1]);
+        let worker_id = 1.into();
+        let state = graphs.running_graph_mut(committing_graph);
+        state.enqueue(HashSet::from([worker_id]), info);
+        state
+            .barrier_item_collector
+            .collect(1, worker_id, BarrierCompleteResponse::default());
+        assert!(
+            state
+                .barrier_collected(&CollectedBarrierTempRef::new())
+                .is_some()
+        );
+        let (epoch, _, _) = graphs
+            .start_completing(committing_graph, Unbounded, |_, _, _| unreachable!())
+            .unwrap();
+
+        // Independent DROP requests a reset while Meta's checkpoint still owns the results.
+        graphs.reset_partial_graphs([committing_graph, idle_graph]);
+        assert!(!matches!(
+            graphs.graphs[&committing_graph],
+            PartialGraphStatus::Resetting(_)
+        ));
+        graphs.assert_resetting(idle_graph);
+
+        // A sync response for a later checkpoint must not reopen collection during DROP.
+        assert!(
+            graphs
+                .graphs
+                .get_mut(&committing_graph)
+                .unwrap()
+                .collect(
+                    worker_id,
+                    BarrierCompleteResponse {
+                        worker_id,
+                        epoch: 2,
+                        partial_graph_id: committing_graph,
+                        ..Default::default()
+                    },
+                    &CollectedBarrierTempRef::new(),
+                )
+                .is_none()
+        );
+
+        let mut dropped_job = IndependentCheckpointJobControl::resetting(HashSet::new());
+        dropped_job
+            .ack_completed(&mut graphs, committing_graph, epoch)
+            .unwrap();
+        graphs.assert_resetting(committing_graph);
     }
 
     #[test]

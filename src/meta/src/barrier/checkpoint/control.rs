@@ -1217,11 +1217,14 @@ impl DatabaseCheckpointControl {
                 assert_eq!(command_prev_epoch, None);
             };
             for (job_id, epoch) in independent_job_epochs {
-                if let Some(job) = self.independent_checkpoint_job_controls.get_mut(&job_id) {
-                    job.ack_completed(partial_graph_manager, epoch)?;
-                }
-                // If the job is not found, it was dropped and already removed
-                // by `on_partial_graph_reset` while the completing task was running.
+                self.independent_checkpoint_job_controls
+                    .get_mut(&job_id)
+                    .expect("independent job must remain until its checkpoint finishes")
+                    .ack_completed(
+                        partial_graph_manager,
+                        to_partial_graph_id(self.database_id, Some(job_id)),
+                        epoch,
+                    )?;
             }
         }
         Ok(())
