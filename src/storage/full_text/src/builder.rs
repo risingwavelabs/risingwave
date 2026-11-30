@@ -33,6 +33,9 @@ const WRITER_MEMORY_BUDGET: usize = 16 << 20;
 /// Tantivy doc ids must stay below `TERMINATED` (`i32::MAX`).
 const MAX_DOCS_PER_SEGMENT: usize = i32::MAX as usize - 1;
 
+/// Tantivy's postings arena caps the key at `u16::MAX` bytes, including the field ID.
+const MAX_TOKEN_BYTES: usize = u16::MAX as usize - size_of::<u32>();
+
 /// Builds one segment in memory.
 pub struct SegmentBuilder {
     directory: RamDirectory,
@@ -65,16 +68,27 @@ impl SegmentBuilder {
 
     /// Adds a document. Returns a temporary doc ID for use with [`Self::delete`].
     ///
-    /// `tokens` are indexed verbatim, without any further analysis.
+    /// `tokens` are indexed verbatim, without any further analysis. A token longer than
+    /// 65,531 bytes rejects the entire document.
     pub fn add(&mut self, key: &[u8], tokens: &mut FullTextTokenSource<'_>) -> FullTextResult<u32> {
         if self.num_docs() >= MAX_DOCS_PER_SEGMENT {
             return Err(FullTextError::other("full-text segment is full"));
         }
         let schema = full_text_schema();
         let mut doc = TantivyDocument::new();
+        let mut oversized_token = false;
         tokens(&mut |token| {
-            doc.add_bytes(schema.tokens, token.as_bytes());
+            if token.len() > MAX_TOKEN_BYTES {
+                oversized_token = true;
+            } else if !oversized_token {
+                doc.add_bytes(schema.tokens, token.as_bytes());
+            }
         });
+        if oversized_token {
+            return Err(FullTextError::other(format!(
+                "full-text token exceeds {MAX_TOKEN_BYTES} bytes"
+            )));
+        }
         self.writer
             .get_mut()
             .add_document(doc)

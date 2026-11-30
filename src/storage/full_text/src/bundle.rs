@@ -167,6 +167,11 @@ pub fn decode_bundle(bundle: Bytes) -> FullTextResult<HashMap<String, FileSlice>
         return Err(corrupted());
     }
     let num_files = table.get_u32_le() as usize;
+    // Each entry needs a name length, an offset, and a file length, even with no name bytes.
+    const MIN_ENTRY_LEN: usize = 2 + 8 + 8;
+    if num_files > table.remaining() / MIN_ENTRY_LEN {
+        return Err(corrupted());
+    }
     let mut entries = Vec::with_capacity(num_files);
     for _ in 0..num_files {
         if table.remaining() < 2 {

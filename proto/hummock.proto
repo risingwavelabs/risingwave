@@ -332,14 +332,15 @@ message FullTextSegmentInfo {
   bytes min_key = 5;
   bytes max_key = 6;
   optional FullTextDeletionVectorInfo deletion_vector = 7;
-  // Checkpoint epoch at flush, or the maximum input epoch at merge.
+  // Flush epoch, or the maximum input epoch at merge. A flush epoch is the writer's epoch plus
+  // the number of earlier flushes in that epoch, stored in the low 16 bits.
   uint64 epoch = 8;
 }
 
 message FullTextDeleteFileInfo {
   uint64 object_id = 1;
   uint64 file_size = 2;
-  // Checkpoint epoch. The file only affects segments with a strictly earlier epoch.
+  // Flush epoch. The file only affects segments with a strictly smaller epoch.
   uint64 epoch = 3;
   uint64 num_keys = 4;
   bytes min_key = 5;

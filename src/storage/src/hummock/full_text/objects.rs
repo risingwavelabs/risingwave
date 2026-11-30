@@ -27,6 +27,7 @@ use risingwave_hummock_sdk::full_text_index::{
     FullTextDeleteFileInfo, FullTextDeletionVectorInfo, FullTextIndex, FullTextSegmentInfo,
 };
 use risingwave_hummock_sdk::{HummockEpoch, HummockObjectId};
+use thiserror_ext::AsReport;
 
 use crate::hummock::store::object_index_writer::ObjectIndexFileIdManagerRef;
 use crate::hummock::{HummockError, HummockResult, SstableStoreRef};
@@ -38,12 +39,14 @@ pub struct CachedFullTextSegment {
 
 pub type CachedFullTextSegmentRef = Arc<CachedFullTextSegment>;
 
-async fn spawn_blocking<T: Send + 'static>(
+pub(super) async fn spawn_blocking<T: Send + 'static>(
     f: impl FnOnce() -> FullTextResult<T> + Send + 'static,
 ) -> HummockResult<T> {
     tokio::task::spawn_blocking(f)
         .await
-        .map_err(|e| HummockError::other(format!("full-text blocking task failed: {e}")))?
+        .map_err(|e| {
+            HummockError::other(format!("full-text blocking task failed: {}", e.as_report()))
+        })?
         .map_err(Into::into)
 }
 
@@ -326,28 +329,38 @@ pub async fn upload_delete_file(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use risingwave_common::config::ObjectStoreConfig;
     use risingwave_full_text::SegmentBuilder;
     use risingwave_hummock_sdk::HummockRawObjectId;
-    use risingwave_object_store::object::build_remote_object_store;
-    use risingwave_object_store::object::object_metrics::ObjectStoreMetrics;
 
     use super::*;
-    use crate::hummock::iterator::test_utils::mock_sstable_store_with_object_store;
     use crate::hummock::store::object_index_writer::ObjectIndexFileIdManager;
 
     #[derive(Default)]
-    struct TestFileIds(AtomicU64);
+    pub(in crate::hummock::full_text) struct TestFileIds {
+        next_id: AtomicU64,
+        fail_at: Option<u64>,
+    }
+
+    impl TestFileIds {
+        pub(in crate::hummock::full_text) fn failing_at(id: u64) -> Self {
+            Self {
+                fail_at: Some(id),
+                ..Default::default()
+            }
+        }
+    }
 
     #[async_trait::async_trait]
     impl ObjectIndexFileIdManager for TestFileIds {
         async fn get_new_file_object_id(&self) -> HummockResult<HummockRawObjectId> {
-            Ok(HummockRawObjectId::new(
-                self.0.fetch_add(1, Ordering::Relaxed),
-            ))
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            if self.fail_at == Some(id) {
+                return Err(HummockError::other("injected object ID allocation failure"));
+            }
+            Ok(HummockRawObjectId::new(id))
         }
 
         fn discard_unsealed_file(&self, _: HummockRawObjectId) {}
@@ -359,15 +372,30 @@ mod tests {
 
     #[tokio::test]
     async fn test_streaming_full_text_objects() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = build_remote_object_store(
-            &format!("fs://{}", temp.path().display()),
-            Arc::new(ObjectStoreMetrics::unused()),
-            "full_text_test",
-            Arc::new(ObjectStoreConfig::default()),
-        )
-        .await;
-        let store = mock_sstable_store_with_object_store(Arc::new(store)).await;
+        // The filesystem backend uses a real Tokio reactor, which madsim does not provide.
+        #[cfg(madsim)]
+        let store = crate::hummock::iterator::test_utils::mock_sstable_store().await;
+        #[cfg(not(madsim))]
+        let (_temp, store) = {
+            use risingwave_common::config::ObjectStoreConfig;
+            use risingwave_object_store::object::build_remote_object_store;
+            use risingwave_object_store::object::object_metrics::ObjectStoreMetrics;
+
+            use crate::hummock::iterator::test_utils::mock_sstable_store_with_object_store;
+
+            let temp = tempfile::tempdir().unwrap();
+            let store = build_remote_object_store(
+                &format!("fs://{}", temp.path().display()),
+                Arc::new(ObjectStoreMetrics::unused()),
+                "full_text_test",
+                Arc::new(ObjectStoreConfig::default()),
+            )
+            .await;
+            (
+                temp,
+                mock_sstable_store_with_object_store(Arc::new(store)).await,
+            )
+        };
         let ids: ObjectIndexFileIdManagerRef = Arc::new(TestFileIds::default());
         // Exceed both the encoding block size and the maximum bytes sent in a single write.
         let large_key = Bytes::from(vec![b'y'; 9 << 20]);
@@ -385,7 +413,7 @@ mod tests {
         let segment = open_segment(&store, &info).await.unwrap();
         assert_eq!(
             segment.segment.search(&["term".to_owned()]).unwrap(),
-            [large_key.clone()]
+            std::slice::from_ref(&large_key)
         );
 
         let keys: Vec<_> = (0..2048)

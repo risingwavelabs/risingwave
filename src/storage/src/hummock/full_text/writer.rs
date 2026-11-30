@@ -21,6 +21,11 @@
 //! per-segment deletion vectors and merges small or mostly-deleted segments. Its result is
 //! committed with a later epoch.
 //!
+//! The buffer may be flushed several times within an epoch. Each flush gets its own
+//! [`EpochWithGap`], the epoch plus the number of earlier flushes in it, and its segment and
+//! delete file both use that value. A delete file only applies to segments with a smaller value,
+//! so it covers earlier flushes, but not the segment of its own flush.
+//!
 //! At most one maintenance task runs at a time, and it is the only producer of removed
 //! segments, deletion vector updates and consumed delete files. Between its start and its
 //! commit, the index only gains new segments and new delete files, so its result always
@@ -33,6 +38,7 @@ use std::mem::take;
 use bytes::Bytes;
 use futures::FutureExt;
 use risingwave_common::catalog::TableId;
+use risingwave_common::util::epoch::MAX_SPILL_TIMES;
 use risingwave_full_text::{
     FULL_TEXT_FORMAT_VERSION, OpenedSegment, SegmentBuilder, merge_segments,
 };
@@ -40,12 +46,15 @@ use risingwave_hummock_sdk::full_text_index::{
     FullTextDeleteFileInfo, FullTextDeletionVectorInfo, FullTextIndex, FullTextIndexAdd,
     FullTextSegmentInfo,
 };
-use risingwave_hummock_sdk::{HummockEpoch, HummockFullTextSegmentId, ObjectIndexAdd};
+use risingwave_hummock_sdk::{
+    EpochWithGap, HummockEpoch, HummockFullTextSegmentId, ObjectIndexAdd,
+};
 use thiserror_ext::AsReport;
 use tokio::task::JoinHandle;
 
 use crate::hummock::full_text::objects::{
-    open_segment, read_delete_file, upload_delete_file, upload_deletion_vector, upload_segment,
+    open_segment, read_delete_file, spawn_blocking, upload_delete_file, upload_deletion_vector,
+    upload_segment,
 };
 use crate::hummock::local_version::pinned_version::PinnedVersion;
 use crate::hummock::store::object_index_writer::{
@@ -92,8 +101,18 @@ pub struct FullTextIndexWriter {
     builder: Option<SegmentBuilder>,
     /// Doc ids of alive documents in `builder`.
     builder_docs: HashMap<Bytes, u32>,
+    /// Memory usage of an empty `builder`, which preallocates its buffers.
+    builder_base_size: usize,
     /// Keys deleted since the last flush.
     deleted_keys: BTreeSet<Bytes>,
+    deleted_keys_size: usize,
+    /// `try_flush` flushes once the buffered data exceeds this many bytes. Zero disables it.
+    flush_threshold: usize,
+    /// Number of flushes in the current epoch that uploaded files.
+    flush_offset: u32,
+    /// Set before a flush consumes any state, and cleared only on success. Errors or
+    /// cancellation require a new writer so a partial epoch cannot be sealed.
+    flush_incomplete: bool,
 
     flushed_segments: Vec<FullTextSegmentInfo>,
     flushed_delete_files: Vec<FullTextDeleteFileInfo>,
@@ -115,6 +134,7 @@ impl FullTextIndexWriter {
         init_epoch: u64,
         sstable_store: SstableStoreRef,
         object_id_manager: ObjectIndexFileIdManagerRef,
+        flush_threshold: usize,
     ) -> Self {
         Self {
             table_id,
@@ -127,7 +147,12 @@ impl FullTextIndexWriter {
             current_epoch: init_epoch,
             builder: None,
             builder_docs: HashMap::new(),
+            builder_base_size: 0,
             deleted_keys: BTreeSet::new(),
+            deleted_keys_size: 0,
+            flush_threshold,
+            flush_offset: 0,
+            flush_incomplete: false,
             flushed_segments: vec![],
             flushed_delete_files: vec![],
             maintenance: None,
@@ -157,14 +182,37 @@ impl FullTextIndexWriter {
         self.state = version.full_text_indexes[&self.table_id].clone();
     }
 
+    fn ensure_flush_complete(&self) -> HummockResult<()> {
+        if self.flush_incomplete {
+            return Err(HummockError::other(
+                "full-text writer cannot be reused after an incomplete flush",
+            ));
+        }
+        Ok(())
+    }
+
+    fn buffered_size(&self) -> usize {
+        let builder_size = self.builder.as_ref().map_or(0, |builder| {
+            builder
+                .estimated_size()
+                .saturating_sub(self.builder_base_size)
+        });
+        builder_size + self.deleted_keys_size
+    }
+
     pub fn insert_document(
         &mut self,
         key: Bytes,
         tokens: &mut FullTextTokenSource<'_>,
     ) -> HummockResult<()> {
+        self.ensure_flush_complete()?;
         let builder = match &mut self.builder {
             Some(builder) => builder,
-            None => self.builder.insert(SegmentBuilder::new()?),
+            None => {
+                let builder = SegmentBuilder::new()?;
+                self.builder_base_size = builder.estimated_size();
+                self.builder.insert(builder)
+            }
         };
         let doc_id = builder.add(&key, tokens)?;
         if self.builder_docs.insert(key, doc_id).is_some() {
@@ -175,6 +223,7 @@ impl FullTextIndexWriter {
     }
 
     pub fn delete_document(&mut self, key: Bytes) -> HummockResult<()> {
+        self.ensure_flush_complete()?;
         if let Some(doc_id) = self.builder_docs.remove(&key) {
             self.builder
                 .as_mut()
@@ -182,11 +231,19 @@ impl FullTextIndexWriter {
                 .delete(doc_id);
         }
         // A document of the same key may also exist in a flushed segment.
-        self.deleted_keys.insert(key);
+        let key_len = key.len();
+        if self.deleted_keys.insert(key) {
+            self.deleted_keys_size += key_len;
+        }
         Ok(())
     }
 
     pub async fn flush(&mut self) -> HummockResult<usize> {
+        self.ensure_flush_complete()?;
+        let flush_offset = u16::try_from(self.flush_offset)
+            .map_err(|_| HummockError::other("too many full-text index flushes in one epoch"))?;
+        let flush_epoch = EpochWithGap::new(self.current_epoch, flush_offset).as_u64();
+        self.flush_incomplete = true;
         if self.state.pending_delete_files.len() >= MAX_PENDING_DELETE_FILES
             && let Some(handle) = self.maintenance.take()
         {
@@ -197,9 +254,7 @@ impl FullTextIndexWriter {
         let mut flushed_size = 0;
         if let Some(builder) = self.builder.take() {
             self.builder_docs.clear();
-            let built = tokio::task::spawn_blocking(move || builder.finish())
-                .await
-                .map_err(|e| HummockError::other(format!("failed to seal segment: {e}")))??;
+            let built = spawn_blocking(move || builder.finish()).await?;
             if let Some(built) = built
                 && built
                     .deletion_vector
@@ -209,7 +264,7 @@ impl FullTextIndexWriter {
                 let info = upload_segment(
                     &self.sstable_store,
                     &self.object_id_manager,
-                    self.current_epoch,
+                    flush_epoch,
                     built,
                 )
                 .await?;
@@ -219,23 +274,33 @@ impl FullTextIndexWriter {
         }
         if !self.deleted_keys.is_empty() {
             let keys: Vec<Bytes> = take(&mut self.deleted_keys).into_iter().collect();
-            // The segment and delete file share the checkpoint epoch. The markers affect only
-            // earlier checkpoints; the buffer has already applied its own deletes.
+            self.deleted_keys_size = 0;
+            // The segment and delete file share the flush epoch. The markers affect only
+            // earlier flushes; the buffer has already applied its own deletes.
             let info = upload_delete_file(
                 &self.sstable_store,
                 &self.object_id_manager,
-                self.current_epoch,
+                flush_epoch,
                 &keys,
             )
             .await?;
             flushed_size += info.file_size as usize;
             self.flushed_delete_files.push(info);
         }
+        if flushed_size > 0 {
+            self.flush_offset += 1;
+        }
+        self.flush_incomplete = false;
         Ok(flushed_size)
     }
 
     pub fn seal_current_epoch(&mut self, next_epoch: u64) -> Option<FullTextIndexAdd> {
+        assert!(
+            !self.flush_incomplete,
+            "cannot seal a full-text index epoch after an incomplete flush"
+        );
         assert!(next_epoch > self.current_epoch);
+        self.flush_offset = 0;
         self.sealed_upload_scope = None;
         let sealed_epoch = self.current_epoch;
         self.current_epoch = next_epoch;
@@ -355,6 +420,7 @@ impl ObjectIndexWriterImpl for FullTextIndexWriter {
             init_epoch,
             ctx.sstable_store.clone(),
             file_id_manager,
+            ctx.storage_opts.full_text_spill_threshold,
         ))
     }
 
@@ -372,8 +438,14 @@ impl ObjectIndexWriterImpl for FullTextIndexWriter {
     }
 
     async fn try_flush(&mut self) -> HummockResult<()> {
-        // Delete files do not apply within a checkpoint. Keep the buffer open until its
-        // checkpoint barrier so later operations can still delete documents in it.
+        self.ensure_flush_complete()?;
+        // Keep the last flush offset of the epoch for the barrier flush.
+        if self.flush_threshold != 0
+            && self.buffered_size() > self.flush_threshold
+            && self.flush_offset < MAX_SPILL_TIMES as u32
+        {
+            self.flush().await?;
+        }
         Ok(())
     }
 }
@@ -453,9 +525,7 @@ async fn resolve_deletes(
         }
         let opened = open_segment(sstable_store, segment).await?;
         let resolved =
-            tokio::task::spawn_blocking(move || opened.segment.resolve_deletes(&segment_keys))
-                .await
-                .map_err(|e| HummockError::other(format!("failed to resolve deletes: {e}")))??;
+            spawn_blocking(move || opened.segment.resolve_deletes(&segment_keys)).await?;
         if let Some((data, num_deleted)) = resolved {
             let dv =
                 upload_deletion_vector(sstable_store, object_id_manager, data, num_deleted).await?;
@@ -475,12 +545,11 @@ async fn merge(
     for input in &inputs {
         opened.push(open_segment(sstable_store, input).await?);
     }
-    let merged = tokio::task::spawn_blocking(move || {
+    let merged = spawn_blocking(move || {
         let segments: Vec<&OpenedSegment> = opened.iter().map(|s| &s.segment).collect();
         merge_segments(&segments)
     })
-    .await
-    .map_err(|e| HummockError::other(format!("failed to merge segments: {e}")))??;
+    .await?;
     let added_segments = match merged {
         Some(merged) => {
             vec![upload_segment(sstable_store, object_id_manager, epoch, merged).await?]
@@ -496,7 +565,200 @@ async fn merge(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use risingwave_common::util::epoch::test_epoch;
+    use risingwave_pb::catalog::PbFullTextIndexInfo;
+
     use super::*;
+    use crate::hummock::full_text::objects::search;
+    use crate::hummock::full_text::objects::tests::TestFileIds;
+    use crate::hummock::iterator::test_utils::mock_sstable_store;
+
+    fn new_index() -> FullTextIndex {
+        FullTextIndex::new(&PbFullTextIndexInfo {
+            format_version: FULL_TEXT_FORMAT_VERSION,
+            ..Default::default()
+        })
+    }
+
+    async fn search_keys(
+        store: &SstableStoreRef,
+        index: &FullTextIndex,
+        token: &str,
+    ) -> Vec<Bytes> {
+        search(store, index, vec![token.to_owned()], None)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_deletes_across_flushes_in_one_epoch() {
+        let store = mock_sstable_store().await;
+        let ids: ObjectIndexFileIdManagerRef = Arc::new(TestFileIds::default());
+        let mut index = new_index();
+        let epoch = test_epoch(1);
+        let mut writer =
+            FullTextIndexWriter::new(1.into(), &index, epoch, store.clone(), ids.clone(), 0);
+        let replaced = Bytes::from_static(b"replace");
+        let removed = Bytes::from_static(b"remove");
+        let kept = Bytes::from_static(b"keep");
+        for key in [&replaced, &removed, &kept] {
+            writer
+                .insert_document(key.clone(), &mut |emit| emit("old"))
+                .unwrap();
+        }
+        writer.flush().await.unwrap();
+        writer.delete_document(replaced.clone()).unwrap();
+        writer
+            .insert_document(replaced.clone(), &mut |emit| emit("new"))
+            .unwrap();
+        writer.flush().await.unwrap();
+        writer.delete_document(removed).unwrap();
+        writer.flush().await.unwrap();
+        // Nothing is buffered, so this flush does not take a flush offset.
+        writer.flush().await.unwrap();
+
+        let add = writer.seal_current_epoch(test_epoch(2)).unwrap();
+        assert_eq!(
+            add.added_segments
+                .iter()
+                .map(|s| s.epoch)
+                .collect::<Vec<_>>(),
+            [epoch, epoch + 1]
+        );
+        assert_eq!(
+            add.added_delete_files
+                .iter()
+                .map(|f| f.epoch)
+                .collect::<Vec<_>>(),
+            [epoch + 1, epoch + 2]
+        );
+        index.apply_add(&add);
+        assert_eq!(
+            search_keys(&store, &index, "old").await,
+            std::slice::from_ref(&kept)
+        );
+        assert_eq!(
+            search_keys(&store, &index, "new").await,
+            std::slice::from_ref(&replaced)
+        );
+
+        // Resolving the delete files later gives the same result.
+        let result = resolve_deletes(
+            &store,
+            &ids,
+            index.segments.clone(),
+            index.pending_delete_files.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.deletion_vector_updates.len(), 1);
+        assert_eq!(
+            result.deletion_vector_updates[0].0,
+            add.added_segments[0].object_id
+        );
+        assert_eq!(result.deletion_vector_updates[0].1.num_deleted, 2);
+        index.apply_add(&FullTextIndexAdd {
+            deletion_vector_updates: result.deletion_vector_updates,
+            consumed_delete_files: result.consumed_delete_files,
+            ..Default::default()
+        });
+        assert!(index.pending_delete_files.is_empty());
+        assert_eq!(search_keys(&store, &index, "old").await, [kept]);
+        assert_eq!(search_keys(&store, &index, "new").await, [replaced]);
+    }
+
+    #[tokio::test]
+    async fn test_try_flush_above_threshold() {
+        let store = mock_sstable_store().await;
+        let mut index = new_index();
+        let epoch = test_epoch(1);
+        let mut writer = FullTextIndexWriter::new(
+            1.into(),
+            &index,
+            epoch,
+            store.clone(),
+            Arc::new(TestFileIds::default()),
+            4096,
+        );
+        writer
+            .insert_document(Bytes::from_static(b"small"), &mut |emit| emit("term"))
+            .unwrap();
+        ObjectIndexWriterImpl::try_flush(&mut writer).await.unwrap();
+        // The buffer stays open across epochs while it is small.
+        assert!(writer.seal_current_epoch(test_epoch(2)).is_none());
+
+        let epoch = test_epoch(2);
+        for i in 0..2u32 {
+            for j in 0..1000u32 {
+                let key = Bytes::from(format!("{i}-{j:04}"));
+                writer
+                    .insert_document(key, &mut |emit| emit(&format!("token{j}")))
+                    .unwrap();
+            }
+            ObjectIndexWriterImpl::try_flush(&mut writer).await.unwrap();
+        }
+        // A delete of a flushed document only counts toward the threshold with its key size.
+        writer
+            .delete_document(Bytes::from(vec![b'0'; 5000]))
+            .unwrap();
+        ObjectIndexWriterImpl::try_flush(&mut writer).await.unwrap();
+        writer.flush().await.unwrap();
+        let add = writer.seal_current_epoch(test_epoch(3)).unwrap();
+        assert_eq!(
+            add.added_segments
+                .iter()
+                .map(|s| s.epoch)
+                .collect::<Vec<_>>(),
+            [epoch, epoch + 1]
+        );
+        assert_eq!(
+            add.added_delete_files
+                .iter()
+                .map(|f| f.epoch)
+                .collect::<Vec<_>>(),
+            [epoch + 2]
+        );
+        index.apply_add(&add);
+        assert_eq!(
+            search_keys(&store, &index, "term").await,
+            [Bytes::from_static(b"small")]
+        );
+        assert_eq!(search_keys(&store, &index, "token7").await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_failed_full_text_flush_cannot_be_retried_or_sealed() {
+        for fail_at in [0, 1] {
+            let store = mock_sstable_store().await;
+            let index = new_index();
+            let mut writer = FullTextIndexWriter::new(
+                1.into(),
+                &index,
+                test_epoch(1),
+                store,
+                Arc::new(TestFileIds::failing_at(fail_at)),
+                0,
+            );
+            // Fail before uploading the segment, or after its upload but before the delete file.
+            writer
+                .insert_document(Bytes::from_static(b"new"), &mut |emit| emit("term"))
+                .unwrap();
+            writer.delete_document(Bytes::from_static(b"old")).unwrap();
+            assert!(writer.flush().await.is_err());
+            assert!(writer.flush().await.is_err());
+            assert!(writer.delete_document(Bytes::from_static(b"new")).is_err());
+            assert!(
+                risingwave_common::util::panic::rw_catch_unwind(std::panic::AssertUnwindSafe(
+                    || {
+                        writer.seal_current_epoch(test_epoch(2));
+                    }
+                ))
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn test_merge_inputs_before_oldest_pending_delete() {

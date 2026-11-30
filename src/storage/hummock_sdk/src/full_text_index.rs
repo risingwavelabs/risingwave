@@ -69,7 +69,8 @@ pub struct FullTextSegmentInfo {
     pub file_size: u64,
     pub segment_meta: Bytes,
     pub num_docs: u64,
-    /// Checkpoint epoch at flush, or the maximum input epoch at merge.
+    /// Flush epoch, or the maximum input epoch at merge. A flush epoch is an `EpochWithGap` of
+    /// the writer's epoch and the number of earlier flushes in that epoch.
     pub epoch: u64,
     pub min_key: Bytes,
     pub max_key: Bytes,
@@ -126,7 +127,7 @@ impl From<FullTextSegmentInfo> for PbFullTextSegmentInfo {
 pub struct FullTextDeleteFileInfo {
     pub object_id: HummockFullTextDeleteFileId,
     pub file_size: u64,
-    /// Checkpoint epoch. The file only affects segments with a strictly earlier epoch.
+    /// Flush epoch. The file only affects segments with a strictly smaller epoch.
     pub epoch: u64,
     pub num_keys: u64,
     pub min_key: Bytes,

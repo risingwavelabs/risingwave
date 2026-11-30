@@ -153,6 +153,13 @@ pub fn read_alive_bitset(index: &Index, path: &Path, max_doc: u32) -> FullTextRe
     if data.len() != dense_len(max_doc) || data.as_slice()[..4] != max_doc.to_le_bytes() {
         return Err(corrupted());
     }
+    let used_bits = max_doc % 64;
+    if used_bits != 0 {
+        let mut last_word = &data.as_slice()[data.len() - 8..];
+        if last_word.get_u64_le() >> used_bits != 0 {
+            return Err(corrupted());
+        }
+    }
     Ok(AliveBitSet::open(data))
 }
 

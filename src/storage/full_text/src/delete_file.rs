@@ -151,7 +151,11 @@ pub fn decode_delete_file(data: &[u8]) -> FullTextResult<(u64, Vec<Bytes>)> {
         if buf.len() - offset < key_len {
             return Err(corrupted());
         }
-        keys.push(buf.slice(offset..offset + key_len));
+        let key = buf.slice(offset..offset + key_len);
+        if keys.last().is_some_and(|previous| previous >= &key) {
+            return Err(corrupted());
+        }
+        keys.push(key);
         offset += key_len;
     }
     if offset != buf.len() {

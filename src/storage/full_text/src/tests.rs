@@ -74,6 +74,27 @@ fn test_pre_analyzed_tokens_are_indexed_verbatim() {
 }
 
 #[test]
+fn test_token_length_limit() {
+    let token = "é".repeat(32_765) + "a";
+    assert_eq!(token.len(), 65_531);
+    let too_long = token.clone() + "a";
+    let mut builder = SegmentBuilder::new().unwrap();
+    assert!(
+        builder
+            .add(b"rejected", &mut |emit| {
+                emit("short");
+                emit(&too_long);
+            })
+            .is_err()
+    );
+    assert!(builder.is_empty());
+    add_doc(&mut builder, b"accepted", &[&token]);
+    let segment = open(&builder.finish().unwrap().unwrap());
+    assert_eq!(search(&segment, &[&token]), keys(&["accepted"]));
+    assert!(search(&segment, &["short"]).is_empty());
+}
+
+#[test]
 fn test_builder_consumes_tokens_before_buffer_is_reused() {
     let mut builder = SegmentBuilder::new().unwrap();
     builder
