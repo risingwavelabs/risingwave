@@ -93,7 +93,7 @@ impl JsonAccessBuilder {
         if let Some(mode) = config.bigint_unsigned_handling {
             json_parse_options.bigint_unsigned_handling = mode;
         }
-        json_parse_options.handle_toast_columns = config.handle_toast_columns;
+        json_parse_options.handle_postgres_toast_columns = config.handle_postgres_toast_columns;
         Ok(Self {
             value: None,
             payload_start_idx: if config.use_schema_registry { 5 } else { 0 },
@@ -498,6 +498,7 @@ mod tests {
             column_type: SourceColumnType::Normal,
             is_pk: true,
             is_hidden_addition_col: false,
+            default_value: None,
             additional_column: AdditionalColumn {
                 column_type: Some(AdditionalColumnType::Key(AdditionalColumnKey {})),
             },
