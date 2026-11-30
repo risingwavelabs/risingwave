@@ -145,6 +145,7 @@ impl StreamReaderBuilder {
                             Err(e) => {
                                 tracing::error!(
                                     target: "auto_schema_change",
+                                    cdc_table_ids = ?schema_change.table_ids(),
                                     error = %e.as_report(), "schema change error");
 
                                 let _ = finish_tx.send(());
