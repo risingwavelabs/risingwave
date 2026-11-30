@@ -46,6 +46,8 @@ use crate::barrier::command::{
     extract_throttle_config,
 };
 use crate::barrier::edge_builder::{FragmentEdgeBuildResult, FragmentEdgeBuilder};
+use crate::barrier::load_progress::LoadReport;
+use crate::barrier::load_tracker::{LoadActors, LoadSpec, LoadTracker, Loads};
 use crate::barrier::progress::{CreateMviewProgressTracker, StagingCommitInfo};
 use crate::barrier::rpc::{ControlStreamManager, to_partial_graph_id};
 use crate::barrier::{
@@ -454,6 +456,7 @@ pub struct InflightDatabaseInfo {
     jobs: HashMap<JobId, InflightStreamingJobInfo>,
     fragment_location: HashMap<FragmentId, JobId>,
     pub(super) shared_actor_infos: SharedActorInfos,
+    loads: Loads,
 }
 
 impl InflightDatabaseInfo {
@@ -621,6 +624,8 @@ impl InflightDatabaseInfo {
         resps: &HashMap<WorkerId, BarrierCompleteResponse>,
         version_stats: &HummockVersionStats,
     ) {
+        self.loads.apply_reports(LoadReport::from_responses(resps));
+
         if let PostCollectCommand::CreateStreamingJob { info, job_type, .. } = command {
             match job_type {
                 CreateStreamingJobType::Normal | CreateStreamingJobType::SinkIntoTable(_) => {
@@ -786,10 +791,16 @@ impl InflightDatabaseInfo {
                 finished_cdc_table_backfill.push(*job_id);
             }
         }
+
+        let jobs = &self.jobs;
+        self.loads.retain(|job_id| jobs.contains_key(&job_id));
+        let load_actions = self.loads.take_actions();
+
         StagingCommitInfo {
             finished_jobs,
             table_ids_to_truncate,
             finished_cdc_table_backfill,
+            load_actions,
         }
     }
 
@@ -858,6 +869,7 @@ impl InflightDatabaseInfo {
             jobs: Default::default(),
             fragment_location: Default::default(),
             shared_actor_infos,
+            loads: Default::default(),
         }
     }
 
@@ -1365,6 +1377,14 @@ impl InflightDatabaseInfo {
         }
         shared_actor_writer.finish();
         Some(job)
+    }
+
+    pub(super) fn start_refresh(&mut self, spec: LoadSpec) -> MetaResult<()> {
+        let fragments = self.job_fragment_infos(spec.job_id);
+        let actors = LoadActors::from_fragments(&spec, fragments)?;
+        let tracker = LoadTracker::new(spec, actors);
+
+        self.loads.start(tracker)
     }
 }
 

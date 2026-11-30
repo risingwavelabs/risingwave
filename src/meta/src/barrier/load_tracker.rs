@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::anyhow;
 use chrono::NaiveDateTime;
+use itertools::Itertools;
 use risingwave_common::catalog::{DatabaseId, TableId};
 use risingwave_common::id::{ActorId, JobId, SourceId};
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_body;
@@ -237,10 +238,6 @@ impl LoadTracker {
         }
     }
 
-    pub fn spec(&self) -> &LoadSpec {
-        &self.spec
-    }
-
     pub fn apply_barrier<'a>(&mut self, reports: impl IntoIterator<Item = &'a LoadReport>) {
         if self.is_terminal() {
             return;
@@ -301,14 +298,15 @@ impl LoadTracker {
         }
     }
 
+    // identifies which role of actors (listers, readers, mergers) does this report come from
     fn classify(&self, report: &LoadReport) -> anyhow::Result<Option<Role>> {
         let actor_id = report.actor_id;
 
-        let (expected_role, expected_phase) = match report.progress {
+        let expected_role = match report.progress {
             LoadProgress::Failed => return Err(anyhow!("actor {actor_id} failed")),
-            LoadProgress::ListFinished => (Role::Lister, Phase::Listing),
-            LoadProgress::ReaderDone => (Role::Reader, Phase::Reading),
-            LoadProgress::MergeDone => (Role::Merger, Phase::Merging),
+            LoadProgress::ListFinished => Role::Lister,
+            LoadProgress::ReaderDone => Role::Reader,
+            LoadProgress::MergeDone => Role::Merger,
         };
 
         let Some(progress) = self
@@ -324,14 +322,6 @@ impl LoadTracker {
 
         if progress.finished.contains(&actor_id) {
             return Ok(None);
-        }
-
-        if self.phase != expected_phase {
-            return Err(anyhow!(
-                "actor {actor_id} reported {:?} during {:?}, before {expected_phase:?}",
-                report.progress,
-                self.phase
-            ));
         }
 
         Ok(Some(expected_role))
@@ -356,5 +346,56 @@ impl LoadTracker {
 
     pub fn is_terminal(&self) -> bool {
         matches!(self.phase, Phase::Completed | Phase::Failed)
+    }
+}
+
+// maps a the source id of a refresh table / bounded ingestion job to it's tracker
+#[derive(Debug, Default)]
+pub(crate) struct Loads {
+    trackers: HashMap<SourceId, LoadTracker>,
+}
+
+impl Loads {
+    pub fn start(&mut self, tracker: LoadTracker) -> MetaResult<()> {
+        let source_id = tracker.spec.source_id;
+
+        if self.trackers.contains_key(&source_id) {
+            return Err(anyhow!("a load of source {source_id} is already running").into());
+        }
+
+        self.trackers.insert(source_id, tracker);
+
+        Ok(())
+    }
+
+    /// Update the role progress of each trackers based on reports from compute actors
+    pub fn apply_reports(&mut self, reports: impl IntoIterator<Item = LoadReport>) {
+        for (source_id, reports) in reports
+            .into_iter()
+            .into_group_map_by(|report| report.source_id)
+        {
+            match self.trackers.get_mut(&source_id) {
+                Some(tracker) => tracker.apply_barrier(&reports),
+                None => {
+                    tracing::warn!(%source_id, ?reports, "ignore load reports without a running load")
+                }
+            }
+        }
+    }
+
+    pub fn take_actions(&mut self) -> Vec<LoadAction> {
+        let actions = self
+            .trackers
+            .values_mut()
+            .filter_map(|tracker| tracker.take_action())
+            .collect_vec();
+
+        self.trackers.retain(|_, tracker| !tracker.is_terminal());
+
+        actions
+    }
+
+    pub fn retain(&mut self, keep: impl Fn(JobId) -> bool) {
+        self.trackers.retain(|_, tracker| keep(tracker.spec.job_id));
     }
 }
