@@ -586,7 +586,7 @@ impl IndexSelectionRule {
             }
         }
 
-        let primary_access = generic::TableScan::new(
+        let primary_access = generic::TableScan::new_for_batch(
             primary_table
                 .pk
                 .iter()
@@ -628,7 +628,7 @@ impl IndexSelectionRule {
         }
 
         Some(
-            generic::TableScan::new(
+            generic::TableScan::new_for_batch(
                 index
                     .primary_table_pk_ref_to_index_table()
                     .iter()
