@@ -48,16 +48,43 @@ use crate::get_notification_client_for_test;
 use crate::local_state_store_test_utils::LocalStateStoreTestExt;
 use crate::test_utils::{TestIngestBatch, gen_key_from_str, with_hummock_storage};
 
+async fn commit_epoch_for_test(
+    hummock_storage: &HummockStorage,
+    meta_client: &dyn HummockMetaClient,
+    epoch: u64,
+    table_id: TableId,
+) {
+    let sync_result = hummock_storage
+        .seal_and_sync_epoch(epoch, HashSet::from([table_id]))
+        .await
+        .unwrap();
+    meta_client.commit_epoch(epoch, sync_result).await.unwrap();
+    hummock_storage
+        .try_wait_epoch(
+            HummockReadEpoch::Committed(epoch),
+            TryWaitEpochOptions::for_test(table_id),
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn test_empty_read() {
-    let (hummock_storage, _meta_client) = with_hummock_storage(Default::default()).await;
+    let table_id = TableId::default();
+    let (hummock_storage, meta_client) = with_hummock_storage(table_id).await;
+    let version = meta_client
+        .hummock_manager_ref()
+        .get_current_version()
+        .await;
+    let epoch = version.table_committed_epoch(table_id).unwrap();
+    hummock_storage.wait_version(version).await;
     assert!(
         hummock_storage
             .get(
                 gen_key_from_str(VirtualNode::ZERO, "test_key"),
-                u64::MAX,
+                epoch,
                 ReadOptions {
-                    table_id: 2333.into(),
+                    table_id,
                     cache_policy: CachePolicy::Fill(Hint::Normal),
                     ..Default::default()
                 },
@@ -72,9 +99,9 @@ async fn test_empty_read() {
                 (Bound::<Bytes>::Unbounded, Bound::<Bytes>::Unbounded),
                 VirtualNode::ZERO,
             ),
-            u64::MAX,
+            epoch,
             ReadOptions {
-                table_id: TableId::new(2333),
+                table_id,
                 cache_policy: CachePolicy::Fill(Hint::Normal),
                 ..Default::default()
             },
@@ -150,6 +177,13 @@ async fn test_basic() {
     let epoch2 = epoch1.next_epoch();
     hummock_storage.start_epoch(epoch2, HashSet::from_iter([Default::default()]));
     local.seal_current_epoch(epoch2, SealCurrentEpochOptions::for_test());
+    commit_epoch_for_test(
+        &hummock_storage,
+        meta_client.as_ref(),
+        epoch1,
+        local.table_id(),
+    )
+    .await;
 
     // Get the value after flushing to remote.
     let value = hummock_storage
@@ -199,6 +233,13 @@ async fn test_basic() {
     let epoch3 = epoch2.next_epoch();
     hummock_storage.start_epoch(epoch3, HashSet::from_iter([Default::default()]));
     local.seal_current_epoch(epoch3, SealCurrentEpochOptions::for_test());
+    commit_epoch_for_test(
+        &hummock_storage,
+        meta_client.as_ref(),
+        epoch2,
+        local.table_id(),
+    )
+    .await;
 
     // Get the value after flushing to remote.
     let value = hummock_storage
@@ -220,6 +261,13 @@ async fn test_basic() {
     local.ingest_batch(batch3).await.unwrap();
 
     local.seal_current_epoch(u64::MAX, SealCurrentEpochOptions::for_test());
+    commit_epoch_for_test(
+        &hummock_storage,
+        meta_client.as_ref(),
+        epoch3,
+        local.table_id(),
+    )
+    .await;
 
     // Get the value after flushing to remote.
     let value = hummock_storage
@@ -342,18 +390,6 @@ async fn test_basic() {
         .unwrap();
     let len = count_stream(iter).await;
     assert_eq!(len, 4);
-    let res = hummock_storage
-        .seal_and_sync_epoch(epoch1, HashSet::from_iter([local.table_id()]))
-        .await
-        .unwrap();
-    meta_client.commit_epoch(epoch1, res).await.unwrap();
-    hummock_storage
-        .try_wait_epoch(
-            HummockReadEpoch::Committed(epoch1),
-            TryWaitEpochOptions::for_test(local.table_id()),
-        )
-        .await
-        .unwrap();
     let value = hummock_storage
         .get(
             gen_key_from_str(VirtualNode::ZERO, "bb"),
@@ -1243,9 +1279,7 @@ async fn test_clear_shared_buffer() {
     hummock_storage.clear_shared_buffer().await;
 }
 
-/// Test the following behaviours:
-/// 1. `LocalStateStore` can read replicated `ReadVersion`.
-/// 2. `GlobalStateStore` cannot read replicated `ReadVersion`.
+/// Test that `LocalStateStore` can read replicated `ReadVersion`.
 #[tokio::test]
 async fn test_replicated_local_hummock_storage() {
     use risingwave_storage::store::ReadOptions;
@@ -1346,89 +1380,6 @@ async fn test_replicated_local_hummock_storage() {
                     ),
                 ),
             ]
-        "#]];
-        expected.assert_debug_eq(&actual);
-    }
-
-    let epoch2 = epoch1.next_epoch();
-
-    let mut local_hummock_storage_2 = hummock_storage
-        .new_local(NewLocalOptions::for_test(TEST_TABLE_ID))
-        .await;
-
-    local_hummock_storage_2.init_for_test(epoch1).await.unwrap();
-    local_hummock_storage_2.seal_current_epoch(epoch2, SealCurrentEpochOptions::for_test());
-
-    // ingest 16B batch
-    let mut batch2 = vec![
-        (
-            gen_key_from_str(VirtualNode::ZERO, "cccc"),
-            StorageValue::new_put("3333"),
-        ),
-        (
-            gen_key_from_str(VirtualNode::ZERO, "dddd"),
-            StorageValue::new_put("4444"),
-        ),
-    ];
-    batch2.sort_by(|(k1, _), (k2, _)| k1.cmp(k2));
-
-    local_hummock_storage_2.ingest_batch(batch2).await.unwrap();
-
-    // Test Global State Store iter, epoch2
-    {
-        let actual = hummock_storage
-            .iter(
-                prefixed_range_with_vnode(
-                    (Bound::<Bytes>::Unbounded, Bound::<Bytes>::Unbounded),
-                    VirtualNode::ZERO,
-                ),
-                epoch2,
-                test_read_options.clone(),
-            )
-            .await
-            .unwrap()
-            .into_stream(to_owned_item)
-            .collect::<Vec<_>>()
-            .await;
-
-        let expected = expect![[r#"
-            [
-                Ok(
-                    (
-                        FullKey { UserKey { 233, TableKey { 000063636363 } }, epoch: 196608, epoch_with_gap: 196608, spill_offset: 0},
-                        b"3333",
-                    ),
-                ),
-                Ok(
-                    (
-                        FullKey { UserKey { 233, TableKey { 000064646464 } }, epoch: 196608, epoch_with_gap: 196608, spill_offset: 0},
-                        b"4444",
-                    ),
-                ),
-            ]
-        "#]];
-        expected.assert_debug_eq(&actual);
-    }
-
-    // Test Global State Store iter, epoch1
-    {
-        let actual = hummock_storage
-            .iter(
-                prefixed_range_with_vnode(
-                    (Bound::<Bytes>::Unbounded, Bound::<Bytes>::Unbounded),
-                    VirtualNode::ZERO,
-                ),
-                epoch1,
-                test_read_options,
-            )
-            .await
-            .unwrap()
-            .into_stream(to_owned_item)
-            .collect::<Vec<_>>()
-            .await;
-
-        let expected = expect![[r#"
-            []
         "#]];
         expected.assert_debug_eq(&actual);
     }
@@ -1771,6 +1722,13 @@ async fn test_get_keyed_row() {
     let epoch2 = epoch1.next_epoch();
     hummock_storage.start_epoch(epoch2, HashSet::from_iter([Default::default()]));
     local.seal_current_epoch(epoch2, SealCurrentEpochOptions::for_test());
+    commit_epoch_for_test(
+        &hummock_storage,
+        meta_client.as_ref(),
+        epoch1,
+        local.table_id(),
+    )
+    .await;
 
     // Get the value after flushing to remote.
     let (key, value) = hummock_storage
@@ -1825,6 +1783,13 @@ async fn test_get_keyed_row() {
     let epoch3 = epoch2.next_epoch();
     hummock_storage.start_epoch(epoch3, HashSet::from_iter([Default::default()]));
     local.seal_current_epoch(epoch3, SealCurrentEpochOptions::for_test());
+    commit_epoch_for_test(
+        &hummock_storage,
+        meta_client.as_ref(),
+        epoch2,
+        local.table_id(),
+    )
+    .await;
 
     // Get the value after flushing to remote.
     let (key, value) = hummock_storage
@@ -1846,6 +1811,13 @@ async fn test_get_keyed_row() {
     local.ingest_batch(batch3).await.unwrap();
 
     local.seal_current_epoch(u64::MAX, SealCurrentEpochOptions::for_test());
+    commit_epoch_for_test(
+        &hummock_storage,
+        meta_client.as_ref(),
+        epoch3,
+        local.table_id(),
+    )
+    .await;
 
     // Get the value after flushing to remote.
     let res = hummock_storage
@@ -1893,18 +1865,6 @@ async fn test_get_keyed_row() {
     assert_eq!(key, FullKey::new(table_id, anchor.clone(), epoch2));
     assert_eq!(value, Bytes::from("111111"));
 
-    let res = hummock_storage
-        .seal_and_sync_epoch(epoch1, HashSet::from_iter([local.table_id()]))
-        .await
-        .unwrap();
-    meta_client.commit_epoch(epoch1, res).await.unwrap();
-    hummock_storage
-        .try_wait_epoch(
-            HummockReadEpoch::Committed(epoch1),
-            TryWaitEpochOptions::for_test(local.table_id()),
-        )
-        .await
-        .unwrap();
     let (key, value) = hummock_storage
         .get_keyed_row(
             gen_key_from_str(VirtualNode::ZERO, "bb"),
