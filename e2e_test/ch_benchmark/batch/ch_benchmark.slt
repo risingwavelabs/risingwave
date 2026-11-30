@@ -7,7 +7,7 @@ SET QUERY_MODE TO distributed;
 # Create materialized sources from tpcc tables
 include ../create_sources.slt.part
 
-# Ensure that the upstream data is fully consumed
+# Commit data consumed so far. Kafka ingestion may still be in progress.
 statement ok
 flush;
 

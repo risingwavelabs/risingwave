@@ -1,4 +1,5 @@
-query ITTITTTT
+# Kafka ingestion is asynchronous; FLUSH does not wait for all source records to arrive.
+query ITTITTTT retry 30 backoff 1s
 select 	 su_suppkey, su_name, n_name, i_id, i_name, su_address, su_phone, su_comment
 from	 item, supplier, stock, nation, region,
 	     (select s_i_id as m_i_id, min(s_quantity) as m_s_quantity
