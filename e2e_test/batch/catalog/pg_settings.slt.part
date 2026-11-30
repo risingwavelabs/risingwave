@@ -83,6 +83,7 @@ user streaming_enable_unaligned_join
 user streaming_force_filter_inside_join
 user streaming_join_encoding
 user streaming_max_parallelism
+user streaming_merge_first_last_value_ignore_nulls
 user streaming_over_window_cache_policy
 user streaming_parallelism
 user streaming_parallelism_for_backfill

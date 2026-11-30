@@ -1,10 +1,14 @@
 # Tests the streaming-only merging of agg calls in `UnifyFirstLastValueRule`:
-# - `first_value`/`last_value` calls that skip nulls with `FILTER (WHERE x IS NOT NULL AND ..)`
+# - `first_value`/`last_value` calls that skip nulls with `FILTER (WHERE x IS NOT NULL AND ..)`,
+#   enabled by `streaming_merge_first_last_value_ignore_nulls`
 # - `array_agg`/`jsonb_agg` calls with the same `ORDER BY` and `FILTER`
 # Batch queries don't apply these rewrites, so the view `v` serves as the reference result.
 
 statement ok
 SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+SET streaming_merge_first_last_value_ignore_nulls TO true;
 
 statement ok
 create table t (
@@ -113,6 +117,30 @@ select pid, first_gn, first_fn, first_em, last_gn, last_fn from mv;
 2 late early e7 late early
 3 x y z x y
 
+# Without the session variable, `first_value`/`last_value` calls that skip nulls keep their own
+# state tables: 5 of them, plus the plain `first_value` and the 2 merged `array_agg` groups.
+statement ok
+SET streaming_merge_first_last_value_ignore_nulls TO false;
+
+statement ok
+create materialized view mv_default as select * from v;
+
+query I
+select count(*) from rw_internal_tables where name like '%mv_default%hashaggcall%';
+----
+8
+
+query I
+select count(*) from (select * from mv_default except select * from v);
+----
+0
+
+statement ok
+drop materialized view mv_default;
+
+statement ok
+SET streaming_merge_first_last_value_ignore_nulls TO true;
+
 statement ok
 drop materialized view mv;
 
@@ -173,3 +201,37 @@ drop view v3;
 
 statement ok
 drop table t3;
+
+# A merged `jsonb_agg` in a simple agg keeps returning `[]` on empty input.
+statement ok
+create table t4 (id int primary key, a int, b int);
+
+statement ok
+create materialized view mv4 as select jsonb_agg(a order by id) as ja, jsonb_agg(b order by id) as jb from t4;
+
+query TT
+select ja, jb from mv4;
+----
+[] []
+
+statement ok
+insert into t4 values (1, 1, null), (2, null, 2);
+
+query TT
+select ja, jb from mv4;
+----
+[1, null] [null, 2]
+
+statement ok
+delete from t4;
+
+query TT
+select ja, jb from mv4;
+----
+[] []
+
+statement ok
+drop materialized view mv4;
+
+statement ok
+drop table t4;

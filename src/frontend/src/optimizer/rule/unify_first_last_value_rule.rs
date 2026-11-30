@@ -23,7 +23,7 @@ use super::prelude::{PlanRef, *};
 use crate::expr::{
     Expr, ExprImpl, ExprType, FunctionCall, FunctionCallWithLambda, InputRef, Literal,
 };
-use crate::optimizer::plan_node::generic::{Agg, PlanAggCall};
+use crate::optimizer::plan_node::generic::{Agg, GenericPlanRef, PlanAggCall};
 use crate::optimizer::plan_node::{LogicalProject, PlanTreeNodeUnary};
 use crate::utils::Condition;
 
@@ -91,12 +91,15 @@ use crate::utils::Condition;
 /// When created with [`UnifyFirstLastValueRule::create_for_stream`], the rule also merges the
 /// following calls, which only pays off when every agg call keeps its own state table:
 ///
-/// - `FIRST_VALUE(x ORDER BY o) FILTER (WHERE x IS NOT NULL AND p)` calls that share `o` and
+/// - Only when the session variable `streaming_merge_first_last_value_ignore_nulls` is enabled,
+///   `FIRST_VALUE(x ORDER BY o) FILTER (WHERE x IS NOT NULL AND p)` calls that share `o` and
 ///   `p`. The `x IS NOT NULL` conjunct makes the call skip nulls, so each call may pick its
 ///   value from a different row, and a merged `FIRST_VALUE(ROW(..))` can't answer them. They are
 ///   merged into `INTERNAL_FIRST_NON_NULL_FIELDS(ROW(x1, .., xn) ORDER BY o) FILTER (WHERE p AND
 ///   (x1 IS NOT NULL OR .. OR xn IS NOT NULL))`, which returns the first non-null value of each
-///   field. `LAST_VALUE` calls are handled the same way, with the ordering reversed.
+///   field. `LAST_VALUE` calls are handled the same way, with the ordering reversed. This is
+///   opt-in because the merged state keeps and scans all rows of a group, while a separate
+///   `FIRST_VALUE` state only needs its first row.
 /// - `ARRAY_AGG(x ORDER BY o) FILTER (WHERE p)` and `JSONB_AGG(x ORDER BY o) FILTER (WHERE p)`
 ///   calls that share `o` and `p`, mixed in any way. They are merged into
 ///   `ARRAY_AGG(ROW(x1, .., xn) ORDER BY o) FILTER (WHERE p)`, and each original output is read
@@ -143,8 +146,15 @@ impl Rule<Logical> for UnifyFirstLastValueRule {
         // Group calls by their "pattern" (merge kind + order_by + distinct + filter)
         let mut pattern_groups: HashMap<AggPattern, Vec<(usize, &PlanAggCall)>> = HashMap::new();
 
+        let merge_ignore_nulls = self.for_stream
+            && agg
+                .base
+                .ctx()
+                .session_ctx()
+                .config()
+                .streaming_merge_first_last_value_ignore_nulls();
         for (idx, call) in calls.iter().enumerate() {
-            if let Some(pattern) = self.pattern_of(call) {
+            if let Some(pattern) = self.pattern_of(call, merge_ignore_nulls) {
                 pattern_groups.entry(pattern).or_default().push((idx, call));
             }
         }
@@ -413,7 +423,9 @@ impl UnifyFirstLastValueRule {
     }
 
     /// Returns the pattern of an agg call, or `None` if the call can't be merged with others.
-    fn pattern_of(&self, call: &PlanAggCall) -> Option<AggPattern> {
+    ///
+    /// `merge_ignore_nulls` enables merging `FIRST_VALUE`/`LAST_VALUE` calls that skip nulls.
+    fn pattern_of(&self, call: &PlanAggCall, merge_ignore_nulls: bool) -> Option<AggPattern> {
         let PlanAggCall {
             agg_type,
             return_type: _,
@@ -431,7 +443,7 @@ impl UnifyFirstLastValueRule {
 
         match agg_type {
             AggType::Builtin(PbAggKind::FirstValue | PbAggKind::LastValue) => {
-                if self.for_stream
+                if merge_ignore_nulls
                     && !*distinct
                     && let Some(residual) = strip_is_not_null(filter, &inputs[0])
                 {

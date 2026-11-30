@@ -490,6 +490,17 @@ pub struct SessionConfig {
     #[parameter(default = false)]
     streaming_enable_unaligned_join: bool,
 
+    /// Whether to merge `first_value`/`last_value` calls that skip nulls in streaming queries,
+    /// i.e. calls with a `FILTER (WHERE x IS NOT NULL AND ..)` clause on their own argument `x`.
+    /// Calls that share the same `ORDER BY` and the rest of the filter are merged into a single
+    /// aggregation state, which saves state tables when there are many such calls.
+    ///
+    /// The merged state keeps all rows of a group in memory and scans them on every change, which
+    /// can be costly for large groups. Takes effect for new streaming jobs created in the current
+    /// session.
+    #[parameter(default = false)]
+    streaming_merge_first_last_value_ignore_nulls: bool,
+
     /// The timeout for reading from the buffer of the sync log store on barrier.
     /// Every epoch we will attempt to read the full buffer of the sync log store.
     /// If we hit the timeout, we will stop reading and continue.

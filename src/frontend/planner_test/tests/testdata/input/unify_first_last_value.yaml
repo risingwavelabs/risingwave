@@ -27,8 +27,9 @@
   expected_outputs:
     - batch_plan
     - stream_plan
-- name: unify first_value calls that skip nulls with a shared filter (stream only)
+- name: unify first_value calls that skip nulls with a shared filter (stream only, opt-in)
   sql: |
+    set streaming_merge_first_last_value_ignore_nulls = true;
     create table t(person_id int, given_name varchar, family_name varchar, email varchar, source varchar, source_priority int, updated_at timestamp, layer_id int);
     select
       person_id,
@@ -41,6 +42,7 @@
     - stream_plan
 - name: unify last_value calls that skip nulls, separately from first_value calls that don't skip nulls
   sql: |
+    set streaming_merge_first_last_value_ignore_nulls = true;
     create table t(a int, b int, c int, d int, g int);
     select
       last_value(a order by d) filter (where a is not null) as last_a,
@@ -52,6 +54,7 @@
     - stream_plan
 - name: do not treat IS NOT NULL on another column or on a struct as skipping nulls
   sql: |
+    set streaming_merge_first_last_value_ignore_nulls = true;
     create table t(a int, b int, s struct<x int, y int>, d int, g int);
     select
       first_value(a order by d) filter (where b is not null) as fa,
@@ -62,10 +65,20 @@
     - stream_plan
 - name: do not merge a single first_value call that skips nulls
   sql: |
+    set streaming_merge_first_last_value_ignore_nulls = true;
     create table t(a int, b int, d int, g int);
     select
       first_value(a order by d) filter (where a is not null) as fa,
       first_value(b order by d) as fb
+    from t group by g;
+  expected_outputs:
+    - stream_plan
+- name: do not merge first_value calls that skip nulls by default
+  sql: |
+    create table t(a int, b int, d int, g int);
+    select
+      first_value(a order by d) filter (where a is not null) as fa,
+      first_value(b order by d) filter (where b is not null) as fb
     from t group by g;
   expected_outputs:
     - stream_plan
