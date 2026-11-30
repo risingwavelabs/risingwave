@@ -151,9 +151,9 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
         unreachable!()
     }
 
-    async fn handle_refresh_load_progress(
+    async fn apply_load_action(
         &self,
-        _refresh_load_progress: Vec<crate::barrier::load_progress::LoadReport>,
+        _action: crate::barrier::load_tracker::LoadAction,
     ) -> MetaResult<()> {
         unimplemented!()
     }

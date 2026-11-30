@@ -29,7 +29,7 @@ use tokio::task::JoinHandle;
 use crate::barrier::checkpoint::CheckpointControl;
 use crate::barrier::context::GlobalBarrierWorkerContext;
 use crate::barrier::info::BarrierInfo;
-use crate::barrier::load_progress::LoadReport;
+use crate::barrier::load_tracker::LoadAction;
 use crate::barrier::partial_graph::{PartialGraphBarrierInfo, PartialGraphManager};
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::rpc::from_partial_graph_id;
@@ -64,8 +64,7 @@ pub(super) struct CompleteBarrierTask {
     pub(super) finished_cdc_table_backfill: Vec<JobId>,
     /// `partial_graph_id` -> barrier info for post-collect processing
     pub(super) epoch_infos: HashMap<PartialGraphId, PartialGraphBarrierInfo>,
-    /// Load progress of refresh cycles, which schedules their `ListFinish` and `LoadFinish`
-    pub(super) refresh_load_progress: Vec<LoadReport>,
+    pub(super) load_actions: Vec<LoadAction>,
     /// Iceberg pk-index sink reports and optional compaction overwrite metadata collected during
     /// this barrier. They are grouped per sink into one pre-commit before Hummock commits.
     pub(super) iceberg_pk_index_pre_commit_metadata: Vec<IcebergPkIndexPreCommitMetadata>,
@@ -151,12 +150,8 @@ impl CompleteBarrierTask {
                 }
             }
 
-            // Refresh stage reports come after the commands of the barrier took effect: a stage
-            // may finish within the barrier that started the cycle.
-            if !self.refresh_load_progress.is_empty() {
-                context
-                    .handle_refresh_load_progress(self.refresh_load_progress)
-                    .await?;
+            for action in self.load_actions {
+                context.apply_load_action(action).await?;
             }
 
             wait_commit_timer.observe_duration();

@@ -36,7 +36,7 @@ use crate::barrier::command::{
     PostCollectCommand, ResumeBackfillTarget, SinceTimestampResolvedEpoch,
 };
 use crate::barrier::context::{GlobalBarrierWorkerContext, GlobalBarrierWorkerContextImpl};
-use crate::barrier::load_progress::LoadReport;
+use crate::barrier::load_tracker::{LoadAction, LoadOwner};
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::schedule::MarkReadyOptions;
 use crate::barrier::{
@@ -345,12 +345,10 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         self.reload_database_runtime_info_impl(database_id).await
     }
 
-    async fn handle_refresh_load_progress(
-        &self,
-        refresh_load_progress: Vec<LoadReport>,
-    ) -> MetaResult<()> {
-        self.refresh_manager
-            .apply_load_barrier(&refresh_load_progress)
+    async fn apply_load_action(&self, action: LoadAction) -> MetaResult<()> {
+        match action.spec.owner {
+            LoadOwner::Refresh(_) => self.refresh_manager.apply_load_action(action),
+        }
     }
 
     async fn load_batch_refresh_trigger_context(
@@ -665,21 +663,12 @@ impl PostCollectCommand {
             PostCollectCommand::RefreshStarted {
                 table_id,
                 database_id,
-                associated_source_id,
-                staging_table_id,
                 trigger_time,
-                actors,
+                ..
             } => {
                 barrier_manager_context
                     .refresh_manager
-                    .cycle_started(
-                        table_id,
-                        database_id,
-                        associated_source_id,
-                        staging_table_id,
-                        trigger_time,
-                        actors,
-                    )
+                    .cycle_started(table_id, database_id, trigger_time)
                     .await?;
             }
             PostCollectCommand::FinishRefresh {

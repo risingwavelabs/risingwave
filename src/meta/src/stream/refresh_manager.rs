@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDateTime, Utc};
-use itertools::Itertools;
 use parking_lot::Mutex;
 use risingwave_common::catalog::{DatabaseId, TableId};
 use risingwave_common::metrics::{LabelGuardedIntCounter, LabelGuardedUintGauge};
@@ -32,10 +31,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
 use super::ScaleControllerRef;
-use crate::barrier::load_progress::LoadReport;
-use crate::barrier::load_tracker::{
-    LoadAction, LoadActors, LoadOwner, LoadSpec, LoadStep, LoadTracker, RefreshCycle,
-};
+use crate::barrier::load_tracker::{LoadAction, LoadOwner, LoadSpec, LoadStep, RefreshCycle};
 use crate::barrier::{BarrierScheduler, Command};
 use crate::manager::MetadataManager;
 use crate::rpc::metrics::GLOBAL_META_METRICS;
@@ -54,9 +50,7 @@ enum TriggerReason {
 /// `last_trigger_time`, and both transitions are the post-collect of a barrier (`RefreshStart` moves
 /// the job to `Refreshing`, `FinishRefresh` back to `Idle`). A recovery kills every cycle of the
 /// databases it re-initializes and moves their rows back to `Idle` before those databases accept
-/// commands again (`abandon_cycles`), so nothing has to infer an abandoned cycle afterwards. The
-/// in-memory tracker of a cycle is installed by the same barrier that started it, before the row
-/// moves.
+/// commands again (`abandon_cycles`), so nothing has to infer an abandoned cycle afterwards.
 pub struct GlobalRefreshManager {
     metadata_manager: MetadataManager,
     barrier_scheduler: BarrierScheduler,
@@ -67,9 +61,9 @@ pub struct GlobalRefreshManager {
 
 #[derive(Default)]
 struct Cycles {
-    trackers: HashMap<TableId, RunningCycle>,
+    running: HashMap<TableId, RunningCycle>,
     /// Tables whose `RefreshStart` barrier is being scheduled.
-    starting: HashSet<TableId>,
+    starting: HashMap<TableId, TriggerReason>,
     retry: HashMap<TableId, RetryState>,
     metrics: HashMap<TableId, RefreshJobMetrics>,
 }
@@ -130,19 +124,25 @@ impl GlobalRefreshManager {
     ) -> MetaResult<()> {
         {
             let mut cycles = self.cycles.lock();
-            if cycles.trackers.contains_key(&table_id) || !cycles.starting.insert(table_id) {
+
+            if cycles.running.contains_key(&table_id) || cycles.starting.contains_key(&table_id) {
                 return Err(MetaError::invalid_parameter(format!(
                     "Table {} is not in idle state: a refresh cycle is in progress",
                     table_id
                 )));
             }
+
+            cycles.starting.insert(table_id, reason);
         }
+
         let this = self.clone();
         let result = tokio::spawn(async move {
             let result = this
                 .start_cycle(table_id, associated_source_id, reason)
                 .await;
+
             this.cycles.lock().starting.remove(&table_id);
+
             result
         })
         .await;
@@ -198,6 +198,7 @@ impl GlobalRefreshManager {
 
         let trigger_time = now_millis();
         tracing::info!(%table_id, %trigger_time, ?reason, "scheduling refresh cycle");
+
         self.barrier_scheduler
             .schedule_command(
                 database_id,
@@ -212,9 +213,9 @@ impl GlobalRefreshManager {
 
         let mut cycles = self.cycles.lock();
         if !cycles
-            .trackers
+            .running
             .get(&table_id)
-            .is_some_and(|cycle| cycle.trigger_time() == trigger_time)
+            .is_some_and(|cycle| cycle.trigger_time == trigger_time)
         {
             return Err(anyhow!(
                 "refresh of table {} is not running: the table was dropped or a recovery abandoned the cycle",
@@ -222,13 +223,12 @@ impl GlobalRefreshManager {
             )
             .into());
         }
+
         match reason {
-            TriggerReason::Manual => {}
             TriggerReason::Cron => cycles.job_metrics(table_id).cron_trigger_count.inc(),
-            TriggerReason::RetryAfterAbort => {
-                cycles.retry.insert(table_id, RetryState::Used);
-            }
+            TriggerReason::Manual | TriggerReason::RetryAfterAbort => {}
         }
+
         Ok(())
     }
 
@@ -237,120 +237,77 @@ impl GlobalRefreshManager {
         &self,
         table_id: TableId,
         database_id: DatabaseId,
-        associated_source_id: SourceId,
-        staging_table_id: TableId,
         trigger_time: NaiveDateTime,
-        actors: Option<LoadActors>,
     ) -> MetaResult<()> {
-        let spec = LoadSpec::refresh(
-            database_id,
-            table_id,
-            associated_source_id,
-            staging_table_id,
-            trigger_time,
-        );
-
-        let Some(actors) = actors else {
-            tracing::warn!(%table_id, %trigger_time, "RefreshStart collected for a table that is no longer in the graph, the cycle is not tracked");
-
-            return Ok(());
-        };
-
-        // Installed before the row moves, so the row never says `Refreshing` without it.
-        self.cycles.lock().trackers.insert(
-            table_id,
-            RunningCycle {
-                tracker: LoadTracker::new(spec, actors),
-                start_time: Instant::now(),
-            },
-        );
         if !self
             .metadata_manager
             .begin_refresh_job(table_id, trigger_time)
             .await?
         {
-            let mut cycles = self.cycles.lock();
-            if cycles
-                .trackers
-                .get(&table_id)
-                .is_some_and(|cycle| cycle.trigger_time() == trigger_time)
-            {
-                cycles.trackers.remove(&table_id);
-            }
             tracing::warn!(%table_id, %trigger_time, "RefreshStart collected for a table that is not idle, the cycle is not tracked");
             return Ok(());
         }
+
+        let mut cycles = self.cycles.lock();
+
+        cycles.running.insert(
+            table_id,
+            RunningCycle {
+                database_id,
+                trigger_time,
+                start_time: Instant::now(),
+            },
+        );
+
+        if cycles.starting.get(&table_id) == Some(&TriggerReason::RetryAfterAbort) {
+            cycles.retry.insert(table_id, RetryState::Used);
+        }
+
         tracing::info!(%table_id, %trigger_time, "refresh cycle started");
         Ok(())
     }
 
-    pub(crate) fn apply_load_barrier(&self, reports: &[LoadReport]) -> MetaResult<()> {
-        let actions = {
-            let mut cycles = self.cycles.lock();
+    pub(crate) fn apply_load_action(&self, action: LoadAction) -> MetaResult<()> {
+        let LoadAction { spec, step } = action;
+        let LoadSpec {
+            database_id,
+            job_id,
+            source_id,
+            owner,
+        } = spec;
+        let LoadOwner::Refresh(RefreshCycle {
+            staging_table_id,
+            trigger_time,
+        }) = owner;
+        let table_id = job_id.as_mv_table_id();
 
-            reports
-                .iter()
-                .into_group_map_by(|report| report.source_id)
-                .into_iter()
-                .filter_map(|(source_id, reports)| {
-                    let Some(cycle) = cycles
-                        .trackers
-                        .values_mut()
-                        .find(|cycle| cycle.tracker.spec().source_id == source_id)
-                    else {
-                        // The cycle was abandoned or the table dropped meanwhile.
-                        tracing::warn!(%source_id, ?reports, "ignore load reports without a refresh cycle");
-                        return None;
-                    };
-
-                    cycle.tracker.apply_barrier(reports);
-
-                    cycle.tracker.take_action()
-                })
-                .collect_vec()
-        };
-
-        for LoadAction { spec, step } in actions {
-            let LoadSpec {
-                database_id,
-                job_id,
-                source_id,
-                owner,
-            } = spec;
-            let LoadOwner::Refresh(RefreshCycle {
+        let command = match step {
+            LoadStep::ListFinish => Command::ListFinish { source_id },
+            LoadStep::ReadFinish => Command::LoadFinish {
+                table_id,
+                associated_source_id: source_id,
+            },
+            LoadStep::Complete => Command::FinishRefresh {
+                table_id,
                 staging_table_id,
                 trigger_time,
-            }) = owner;
-            let table_id = job_id.as_mv_table_id();
+            },
+            LoadStep::Fail => {
+                return Err(
+                    anyhow!("refresh cycle {trigger_time} of table {table_id} failed").into(),
+                );
+            }
+        };
 
-            let command = match step {
-                LoadStep::ListFinish => Command::ListFinish { source_id },
-                LoadStep::ReadFinish => Command::LoadFinish {
-                    table_id,
-                    associated_source_id: source_id,
-                },
-                LoadStep::Complete => Command::FinishRefresh {
-                    table_id,
-                    staging_table_id,
-                    trigger_time,
-                },
-                LoadStep::Fail => {
-                    return Err(
-                        anyhow!("refresh cycle {trigger_time} of table {table_id} failed").into(),
-                    );
-                }
-            };
-
-            // The queue only refuses a command while the database is recovering, and that
-            // recovery abandons the cycle itself.
-            match self
-                .barrier_scheduler
-                .run_command_no_wait(database_id, command)
-            {
-                Ok(()) => tracing::info!(%table_id, ?step, "refresh step scheduled"),
-                Err(err) => {
-                    tracing::warn!(%table_id, ?step, error = %err.as_report(), "failed to schedule the refresh step, the recovery in progress abandons the cycle")
-                }
+        // The queue only refuses a command while the database is recovering, and that
+        // recovery abandons the cycle itself.
+        match self
+            .barrier_scheduler
+            .run_command_no_wait(database_id, command)
+        {
+            Ok(()) => tracing::info!(%table_id, ?step, "refresh step scheduled"),
+            Err(err) => {
+                tracing::warn!(%table_id, ?step, error = %err.as_report(), "failed to schedule the refresh step, the recovery in progress abandons the cycle")
             }
         }
 
@@ -369,10 +326,10 @@ impl GlobalRefreshManager {
             .await?;
         let mut cycles = self.cycles.lock();
         let tracker = cycles
-            .trackers
+            .running
             .get(&table_id)
-            .is_some_and(|cycle| cycle.trigger_time() == trigger_time)
-            .then(|| cycles.trackers.remove(&table_id))
+            .is_some_and(|cycle| cycle.trigger_time == trigger_time)
+            .then(|| cycles.running.remove(&table_id))
             .flatten();
         if !finished {
             tracing::warn!(%table_id, %trigger_time, "FinishRefresh collected for a cycle that is no longer current");
@@ -395,28 +352,28 @@ impl GlobalRefreshManager {
             .metadata_manager
             .list_refreshing_jobs(database_id)
             .await?;
-        let mut abandoned = Vec::with_capacity(jobs.len());
         for job in jobs {
+            let table_id = job.table_id;
             let Some(trigger_time) = job.last_trigger_time.map(millis_to_datetime) else {
-                tracing::error!(table_id = %job.table_id, status = ?job.current_status, "refresh job is not idle but has no trigger time");
+                tracing::error!(%table_id, status = ?job.current_status, "refresh job is not idle but has no trigger time");
                 continue;
             };
-            if self
+
+            if !self
                 .metadata_manager
-                .finish_refresh_job(job.table_id, trigger_time, false)
+                .finish_refresh_job(table_id, trigger_time, false)
                 .await?
             {
-                abandoned.push((job.table_id, trigger_time));
+                continue;
             }
-        }
-        let mut cycles = self.cycles.lock();
-        for (table_id, trigger_time) in abandoned {
-            let tracker = cycles.trackers.remove(&table_id);
+
+            let mut cycles = self.cycles.lock();
+            let cycle = cycles.running.remove(&table_id);
             tracing::info!(%table_id, %trigger_time, aborted = true, "refresh cycle finished");
             cycles.record_finished(
                 table_id,
                 "aborted",
-                cycle_duration_secs(tracker.as_ref(), trigger_time),
+                cycle_duration_secs(cycle.as_ref(), trigger_time),
             );
             if cycles.retry.get(&table_id) == Some(&RetryState::Used) {
                 tracing::warn!(%table_id, "abandoned refresh was already re-run once, waiting for the next trigger");
@@ -424,19 +381,23 @@ impl GlobalRefreshManager {
                 cycles.retry.insert(table_id, RetryState::Owed);
             }
         }
+
+        let mut cycles = self.cycles.lock();
+
         match database_id {
-            None => cycles.trackers.clear(),
+            None => cycles.running.clear(),
             Some(database_id) => cycles
-                .trackers
-                .retain(|_, cycle| cycle.tracker.spec().database_id != database_id),
+                .running
+                .retain(|_, cycle| cycle.database_id != database_id),
         }
+
         Ok(())
     }
 
     /// Called when the table is dropped; `status` labels the metrics of an interrupted cycle.
     pub fn remove_progress_tracker(&self, table_id: TableId, status: &str) {
         let mut cycles = self.cycles.lock();
-        if let Some(cycle) = cycles.trackers.remove(&table_id) {
+        if let Some(cycle) = cycles.running.remove(&table_id) {
             cycles.record_finished(table_id, status, cycle.start_time.elapsed().as_secs());
         }
         cycles.retry.remove(&table_id);
@@ -507,7 +468,7 @@ impl GlobalRefreshManager {
             }
             let reason = {
                 let cycles = self.cycles.lock();
-                if cycles.starting.contains(&table_id) {
+                if cycles.starting.contains_key(&table_id) {
                     continue;
                 }
                 if cycles.retry.get(&table_id) == Some(&RetryState::Owed) {
@@ -649,13 +610,7 @@ impl RefreshFinishedMetrics {
 }
 
 struct RunningCycle {
-    tracker: LoadTracker,
+    database_id: DatabaseId,
+    trigger_time: NaiveDateTime,
     start_time: Instant,
-}
-
-impl RunningCycle {
-    fn trigger_time(&self) -> NaiveDateTime {
-        let LoadOwner::Refresh(cycle) = self.tracker.spec().owner;
-        cycle.trigger_time
-    }
 }
