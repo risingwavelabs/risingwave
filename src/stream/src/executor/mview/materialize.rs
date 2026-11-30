@@ -50,7 +50,7 @@ use crate::executor::mview::RefreshProgressTable;
 use crate::executor::mview::cache::{MaterializeCache, placeholder};
 use crate::executor::prelude::*;
 use crate::executor::{BarrierInner, BarrierMutationType, LoadAction};
-use crate::task::LocalBarrierManager;
+use crate::task::{LoadProgress, LocalBarrierManager};
 
 #[derive(Debug, Clone)]
 pub enum MaterializeStreamState<M> {
@@ -742,10 +742,11 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
                                 continue 'main_loop;
                             }
                             Message::Barrier(barrier) => {
-                                self.local_barrier_manager.report_refresh_finished(
+                                self.local_barrier_manager.report_load_progress(
                                     barrier.epoch,
                                     self.actor_context.id,
-                                    refresh_args.table_id,
+                                    refresh_args.associated_source_id,
+                                    LoadProgress::MergeDone,
                                 );
                                 tracing::debug!(table_id = %refresh_args.table_id, "on_load_finish: reported refresh finished");
 

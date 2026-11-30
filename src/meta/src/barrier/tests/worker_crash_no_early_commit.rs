@@ -162,15 +162,6 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
         unimplemented!()
     }
 
-    async fn handle_refresh_finished_actors(
-        &self,
-        _refresh_finished_actors: Vec<
-            risingwave_pb::stream_service::barrier_complete_response::PbRefreshFinishedActor,
-        >,
-    ) -> MetaResult<()> {
-        unimplemented!()
-    }
-
     async fn load_batch_refresh_trigger_context(
         &self,
         _job_id: JobId,

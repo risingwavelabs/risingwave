@@ -26,7 +26,6 @@ use risingwave_common::util::epoch::EpochPair;
 use risingwave_meta_model::SinkId;
 use risingwave_pb::common::WorkerNode;
 use risingwave_pb::hummock::HummockVersionStats;
-use risingwave_pb::stream_service::barrier_complete_response::PbRefreshFinishedActor;
 use risingwave_rpc_client::StreamingControlHandle;
 
 use crate::MetaResult;
@@ -152,11 +151,6 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
     fn handle_refresh_load_progress(
         &self,
         refresh_load_progress: Vec<LoadReport>,
-    ) -> impl Future<Output = MetaResult<()>> + Send + '_;
-
-    fn handle_refresh_finished_actors(
-        &self,
-        refresh_finished_actors: Vec<PbRefreshFinishedActor>,
     ) -> impl Future<Output = MetaResult<()>> + Send + '_;
 
     /// Load the trigger context for a batch refresh job: fragment metadata, job model,

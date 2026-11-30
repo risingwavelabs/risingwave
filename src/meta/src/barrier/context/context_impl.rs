@@ -29,7 +29,6 @@ use risingwave_pb::common::WorkerNode;
 use risingwave_pb::hummock::HummockVersionStats;
 use risingwave_pb::meta::PbTableRefillRuntimeConfig;
 use risingwave_pb::meta::subscribe_response::{Info, Operation};
-use risingwave_pb::stream_service::barrier_complete_response::PbRefreshFinishedActor;
 use risingwave_rpc_client::StreamingControlHandle;
 use thiserror_ext::AsReport;
 
@@ -354,6 +353,7 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
     ) -> MetaResult<()> {
         let mut list_finished = vec![];
         let mut read_finished = vec![];
+        let mut merge_done = vec![];
 
         for report in refresh_load_progress {
             let reporter = (report.source_id, report.actor_id);
@@ -361,6 +361,7 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
             match report.progress {
                 LoadProgress::ListFinished => list_finished.push(reporter),
                 LoadProgress::ReaderDone => read_finished.push(reporter),
+                LoadProgress::MergeDone => merge_done.push(reporter),
                 // A refresh load retries forever, so its actors never report `Failed`.
                 LoadProgress::Failed => {
                     tracing::warn!(?report, "ignore unexpected refresh load progress")
@@ -371,26 +372,12 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         for (stage, reports) in [
             (RefreshStage::List, list_finished),
             (RefreshStage::Fetch, read_finished),
+            (RefreshStage::Mview, merge_done),
         ] {
             for (source_id, actors) in group_reporters(reports.into_iter()) {
                 self.refresh_manager
                     .report_source_stage(source_id, stage, actors)?;
             }
-        }
-        Ok(())
-    }
-
-    async fn handle_refresh_finished_actors(
-        &self,
-        refresh_finished: Vec<PbRefreshFinishedActor>,
-    ) -> MetaResult<()> {
-        for (table_id, actors) in group_reporters(
-            refresh_finished
-                .into_iter()
-                .map(|report| (report.table_id, report.reporter_actor_id)),
-        ) {
-            self.refresh_manager
-                .report_stage(table_id, RefreshStage::Mview, actors)?;
         }
         Ok(())
     }

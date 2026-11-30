@@ -24,7 +24,6 @@ use risingwave_common::must_match;
 use risingwave_common::util::deployment::Deployment;
 use risingwave_pb::hummock::HummockVersionStats;
 use risingwave_pb::id::{DatabaseId, PartialGraphId};
-use risingwave_pb::stream_service::barrier_complete_response::PbRefreshFinishedActor;
 use tokio::task::JoinHandle;
 
 use crate::barrier::checkpoint::CheckpointControl;
@@ -67,8 +66,6 @@ pub(super) struct CompleteBarrierTask {
     pub(super) epoch_infos: HashMap<PartialGraphId, PartialGraphBarrierInfo>,
     /// Load progress of refresh cycles, which schedules their `ListFinish` and `LoadFinish`
     pub(super) refresh_load_progress: Vec<LoadReport>,
-    /// Materialize actors that have finished their part of a table refresh
-    pub(super) refresh_finished_actors: Vec<PbRefreshFinishedActor>,
     /// Iceberg pk-index sink reports and optional compaction overwrite metadata collected during
     /// this barrier. They are grouped per sink into one pre-commit before Hummock commits.
     pub(super) iceberg_pk_index_pre_commit_metadata: Vec<IcebergPkIndexPreCommitMetadata>,
@@ -159,11 +156,6 @@ impl CompleteBarrierTask {
             if !self.refresh_load_progress.is_empty() {
                 context
                     .handle_refresh_load_progress(self.refresh_load_progress)
-                    .await?;
-            }
-            if !self.refresh_finished_actors.is_empty() {
-                context
-                    .handle_refresh_finished_actors(self.refresh_finished_actors)
                     .await?;
             }
 
