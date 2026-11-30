@@ -22,7 +22,7 @@ use risingwave_pb::stream_service::barrier_complete_response::load_progress::Pro
 
 /// The progress of a [`PbLoadProgress`], from its `progress` oneof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum LoadProgress {
+pub(crate) enum LoadProgress {
     ListFinished,
     ReaderDone,
     MergeDone,
@@ -32,7 +32,7 @@ pub(super) enum LoadProgress {
 /// A load progress report of an actor, carried by a collected barrier. Parsed from
 /// [`PbLoadProgress`], with its `load_id` and `progress` required.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct LoadReport {
+pub(crate) struct LoadReport {
     pub actor_id: ActorId,
     pub source_id: SourceId,
     pub progress: LoadProgress,

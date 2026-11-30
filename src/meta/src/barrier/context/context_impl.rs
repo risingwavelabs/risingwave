@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +22,6 @@ use risingwave_common::catalog::{DatabaseId, FragmentTypeFlag, TableId};
 use risingwave_common::id::{JobId, PartialGraphId, SinkId};
 use risingwave_common::util::epoch::EpochPair;
 use risingwave_hummock_sdk::change_log::TableChangeLogs;
-use risingwave_meta_model::ActorId;
 use risingwave_meta_model::streaming_job::BackfillOrders;
 use risingwave_pb::common::WorkerNode;
 use risingwave_pb::hummock::HummockVersionStats;
@@ -38,7 +36,7 @@ use crate::barrier::command::{
     PostCollectCommand, ResumeBackfillTarget, SinceTimestampResolvedEpoch,
 };
 use crate::barrier::context::{GlobalBarrierWorkerContext, GlobalBarrierWorkerContextImpl};
-use crate::barrier::load_progress::{LoadProgress, LoadReport};
+use crate::barrier::load_progress::LoadReport;
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::schedule::MarkReadyOptions;
 use crate::barrier::{
@@ -55,7 +53,7 @@ use crate::manager::sink_coordination::{RecoveryStart, RecoverySucceeded};
 use crate::manager::{LocalNotification, StreamingJob};
 use crate::model::FragmentDownstreamRelation;
 use crate::serving::{fetch_serving_infos, sync_serving_table_vnode_mappings_to_hummock};
-use crate::stream::{RefreshStage, SourceChange, cleanup_dropped_streaming_jobs};
+use crate::stream::{SourceChange, cleanup_dropped_streaming_jobs};
 use crate::{MetaError, MetaResult};
 
 const DRAIN_OLD_SINK_COMMITS_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -351,35 +349,8 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         &self,
         refresh_load_progress: Vec<LoadReport>,
     ) -> MetaResult<()> {
-        let mut list_finished = vec![];
-        let mut read_finished = vec![];
-        let mut merge_done = vec![];
-
-        for report in refresh_load_progress {
-            let reporter = (report.source_id, report.actor_id);
-
-            match report.progress {
-                LoadProgress::ListFinished => list_finished.push(reporter),
-                LoadProgress::ReaderDone => read_finished.push(reporter),
-                LoadProgress::MergeDone => merge_done.push(reporter),
-                // A refresh load retries forever, so its actors never report `Failed`.
-                LoadProgress::Failed => {
-                    tracing::warn!(?report, "ignore unexpected refresh load progress")
-                }
-            }
-        }
-
-        for (stage, reports) in [
-            (RefreshStage::List, list_finished),
-            (RefreshStage::Fetch, read_finished),
-            (RefreshStage::Mview, merge_done),
-        ] {
-            for (source_id, actors) in group_reporters(reports.into_iter()) {
-                self.refresh_manager
-                    .report_source_stage(source_id, stage, actors)?;
-            }
-        }
-        Ok(())
+        self.refresh_manager
+            .apply_load_barrier(&refresh_load_progress)
     }
 
     async fn load_batch_refresh_trigger_context(
@@ -1022,16 +993,6 @@ impl PostCollectCommand {
 
         Ok(())
     }
-}
-
-fn group_reporters<K: Hash + Eq>(
-    reports: impl Iterator<Item = (K, ActorId)>,
-) -> HashMap<K, HashSet<ActorId>> {
-    let mut grouped: HashMap<K, HashSet<ActorId>> = HashMap::new();
-    for (key, actor_id) in reports {
-        grouped.entry(key).or_default().insert(actor_id);
-    }
-    grouped
 }
 
 #[cfg(test)]
