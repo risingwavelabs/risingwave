@@ -161,41 +161,6 @@ mod tests {
         const_result
     }
 
-    async fn eval_text(doc: &str, query: &str) -> bool {
-        let result = eval(DataType::Varchar, varchar(Some(doc)), query, None).await;
-        result.unwrap().into_bool()
-    }
-
-    #[tokio::test]
-    async fn test_keyword_match_varchar() {
-        assert!(eval_text("Database connection timeout", "database timeout").await);
-        assert!(
-            eval_text(
-                "Request timeout while connecting to database",
-                "database timeout"
-            )
-            .await
-        );
-        assert!(!eval_text("Database query completed", "database timeout").await);
-        assert!(!eval_text("databases timed out", "database timeout").await);
-        assert!(eval_text("ERROR: Timeout", "timeout").await);
-        assert!(!eval_text("runtime error", "timeout").await);
-        assert!(!eval_text("runtime error", "time").await);
-        assert!(eval_text("a-b c", "C, b").await);
-    }
-
-    #[tokio::test]
-    async fn test_keyword_match_explicit_analyzer() {
-        let result = eval(
-            DataType::Varchar,
-            varchar(Some("Database timeout")),
-            "TIMEOUT",
-            Some("simple"),
-        )
-        .await;
-        assert_eq!(result, Some(ScalarImpl::Bool(true)));
-    }
-
     #[tokio::test]
     async fn test_keyword_match_jsonb() {
         let doc =

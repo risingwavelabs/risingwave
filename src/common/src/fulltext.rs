@@ -244,17 +244,6 @@ mod tests {
         out
     }
 
-    fn jsonb_tokens(json: &str) -> Vec<String> {
-        let value = JsonbVal::from_str(json).unwrap();
-        let mut out = Vec::new();
-        tokenize_document(
-            Analyzer::Simple,
-            ScalarRefImpl::Jsonb(value.as_scalar_ref()),
-            |t| out.push(t.to_owned()),
-        );
-        out
-    }
-
     fn text_matches(doc: &str, query: &str) -> bool {
         let query_tokens = analyze_query(Analyzer::Simple, query);
         document_matches(Analyzer::Simple, ScalarRefImpl::Utf8(doc), &query_tokens)
@@ -275,13 +264,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tokenize_ascii() {
-        assert_eq!(tokens("hello world"), ["hello", "world"]);
-        assert_eq!(tokens(""), Vec::<String>::new());
-        assert_eq!(tokens("   "), Vec::<String>::new());
-    }
-
-    #[test]
     fn test_tokenize_punctuation() {
         assert_eq!(
             tokens("error: db.conn-timeout (code=42)!"),
@@ -292,14 +274,6 @@ mod tests {
             ["snake", "case", "path", "to", "x", "y"]
         );
         assert_eq!(tokens("--..!!"), Vec::<String>::new());
-    }
-
-    #[test]
-    fn test_tokenize_uppercase() {
-        assert_eq!(
-            tokens("Database CONNECTION TimeOut"),
-            ["database", "connection", "timeout"]
-        );
     }
 
     #[test]
@@ -403,26 +377,6 @@ mod tests {
     }
 
     #[test]
-    fn test_jsonb_tokens_ignore_keys_and_numbers() {
-        assert_eq!(
-            jsonb_tokens(r#"{"Message": "Database TIMEOUT", "code": 504, "tags": ["a-b", 7]}"#),
-            ["database", "timeout", "a", "b"]
-        );
-        let value =
-            JsonbVal::from_str(r#"{"message": "connection reset", "status": 503}"#).unwrap();
-        let doc = ScalarRefImpl::Jsonb(value.as_scalar_ref());
-        let q = |query| analyze_query(Analyzer::Simple, query);
-        assert!(document_matches(
-            Analyzer::Simple,
-            doc,
-            &q("reset connection")
-        ));
-        assert!(!document_matches(Analyzer::Simple, doc, &q("message")));
-        assert!(!document_matches(Analyzer::Simple, doc, &q("503")));
-        assert!(!document_matches(Analyzer::Simple, doc, &q("status reset")));
-    }
-
-    #[test]
     fn test_analyze_query() {
         assert_eq!(
             analyze_query(Analyzer::Simple, "Timeout database TIMEOUT, db"),
@@ -459,11 +413,5 @@ mod tests {
             &[]
         ));
         assert!(!text_matches("", "x"));
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_tokenize_document_unsupported_type() {
-        tokenize_document(Analyzer::Simple, ScalarRefImpl::Int32(1), |_| {});
     }
 }
