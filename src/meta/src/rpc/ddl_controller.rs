@@ -48,6 +48,7 @@ use risingwave_meta_model::{
     SchemaId, SecretId, SinkId, SourceId, StreamingParallelism, SubscriptionId, UserId, ViewId,
     streaming_job,
 };
+use risingwave_pb::catalog::table::PbTableType;
 use risingwave_pb::catalog::{
     Comment, Connection, CreateType, Database, Function, PbTable, Schema, Secret, Source,
     Subscription, Table, View,
@@ -1121,6 +1122,20 @@ impl DdlController {
         }
     }
 
+    #[expect(deprecated)] // Account for TTL configured through the legacy watermark field.
+    fn validate_full_text_index(state_store: &str, primary_table: &PbTable) -> MetaResult<()> {
+        if !state_store.starts_with("hummock+") {
+            bail_invalid_parameter!("full-text indexes require the Hummock state store");
+        }
+        if primary_table.retention_seconds.is_some()
+            || !primary_table.clean_watermark_indices.is_empty()
+            || primary_table.clean_watermark_index_in_pk.is_some()
+        {
+            bail_invalid_parameter!("full-text indexes are not supported on relations with TTL");
+        }
+        Ok(())
+    }
+
     /// For [`CreateType::Foreground`], the function will only return after backfilling finishes
     /// ([`crate::manager::MetadataManager::wait_streaming_job_finished`]).
     #[await_tree::instrument(boxed, "create_streaming_job({streaming_job})")]
@@ -1135,6 +1150,17 @@ impl DdlController {
         replace_sink: Option<SinkId>,
         since_timestamp_epoch: Option<u64>,
     ) -> MetaResult<NotificationVersion> {
+        if let StreamingJob::Index(index, table) = &streaming_job
+            && table.table_type() == PbTableType::FullTextIndex
+        {
+            let primary_table = self
+                .metadata_manager
+                .catalog_controller
+                .get_table_by_id(index.primary_table_id)
+                .await?;
+            let params = self.env.system_params_reader().await;
+            Self::validate_full_text_index(params.state_store().expose(), &primary_table)?;
+        }
         let replace_sink_info = if let Some(old_sink_id) = replace_sink {
             let StreamingJob::Sink(sink, _) = &streaming_job else {
                 bail!("replace sink requires a sink job")
@@ -2603,6 +2629,38 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use super::*;
+
+    #[test]
+    #[expect(deprecated)]
+    fn test_full_text_index_requires_hummock_without_ttl() {
+        let table = PbTable::default();
+        assert!(DdlController::validate_full_text_index("hummock+memory", &table).is_ok());
+        for backend in ["in-memory", "sled://data"] {
+            let err = DdlController::validate_full_text_index(backend, &table).unwrap_err();
+            assert!(err.to_string().contains("require the Hummock state store"));
+        }
+        for table in [
+            PbTable {
+                retention_seconds: Some(60),
+                ..Default::default()
+            },
+            PbTable {
+                clean_watermark_indices: vec![0],
+                ..Default::default()
+            },
+            PbTable {
+                clean_watermark_index_in_pk: Some(0),
+                ..Default::default()
+            },
+        ] {
+            let err =
+                DdlController::validate_full_text_index("hummock+memory", &table).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("not supported on relations with TTL")
+            );
+        }
+    }
 
     #[test]
     fn test_validate_specified_parallelism_accepts_within_max() {

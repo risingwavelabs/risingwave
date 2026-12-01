@@ -18,80 +18,73 @@ use risingwave_common::fulltext::{self, Analyzer, DEFAULT_ANALYZER};
 use risingwave_common::types::{JsonbRef, ScalarRefImpl};
 use risingwave_expr::{ExprError, Result, function};
 
-/// An analyzed `keyword_match` query.
+/// A prebuilt query, with validation errors deferred until a non-NULL row uses it.
 #[derive(Debug)]
-pub struct KeywordMatchQuery {
-    analyzer: Analyzer,
-    /// Sorted and de-duplicated, never empty.
-    tokens: Vec<String>,
+enum KeywordMatchQuery {
+    Valid {
+        analyzer: Analyzer,
+        /// Sorted and de-duplicated, never empty.
+        tokens: Vec<String>,
+    },
+    UnknownAnalyzer(String),
+    EmptyQuery,
 }
 
 impl KeywordMatchQuery {
-    fn new(query: &str, analyzer: &str) -> Result<Self> {
-        let analyzer = Analyzer::from_name(analyzer).ok_or_else(|| ExprError::InvalidParam {
-            name: "analyzer",
-            reason: format!("unknown full-text analyzer \"{analyzer}\"").into(),
-        })?;
+    fn new(query: &str, name: &str) -> Self {
+        let Some(analyzer) = Analyzer::from_name(name) else {
+            return Self::UnknownAnalyzer(name.to_owned());
+        };
         let tokens = fulltext::analyze_query(analyzer, query);
         if tokens.is_empty() {
-            return Err(ExprError::InvalidParam {
-                name: "query",
-                reason: "keyword_match query must contain at least one token".into(),
-            });
+            Self::EmptyQuery
+        } else {
+            Self::Valid { analyzer, tokens }
         }
-        Ok(Self { analyzer, tokens })
     }
 
-    fn with_default_analyzer(query: &str) -> Result<Self> {
+    fn with_default_analyzer(query: &str) -> Self {
         Self::new(query, DEFAULT_ANALYZER)
     }
 
-    fn matches(&self, doc: ScalarRefImpl<'_>) -> bool {
-        fulltext::document_matches(self.analyzer, doc, &self.tokens)
+    fn matches(&self, doc: ScalarRefImpl<'_>) -> Result<bool> {
+        match self {
+            Self::Valid { analyzer, tokens } => {
+                Ok(fulltext::document_matches(*analyzer, doc, tokens))
+            }
+            Self::UnknownAnalyzer(name) => Err(ExprError::InvalidParam {
+                name: "analyzer",
+                reason: format!("unknown full-text analyzer \"{name}\"").into(),
+            }),
+            Self::EmptyQuery => Ok(false),
+        }
     }
 }
 
 /// Returns true if the document contains every token of the query. Both are tokenized with the
 /// same analyzer (`simple` by default). Matching is by token, not by substring, and token order
-/// does not matter.
-///
-/// ```slt
-/// query T
-/// select keyword_match('Database connection timeout', 'TIMEOUT database');
-/// ----
-/// t
-///
-/// query T
-/// select keyword_match('runtime error', 'time');
-/// ----
-/// f
-///
-/// query T
-/// select keyword_match('{"msg": "Database timeout", "code": 504}'::jsonb, 'database timeout', 'simple');
-/// ----
-/// t
-/// ```
+/// does not matter. A query that produces no tokens matches nothing.
 #[function(
     "keyword_match(varchar, varchar) -> boolean",
-    prebuild = "KeywordMatchQuery::with_default_analyzer($1)?"
+    prebuild = "KeywordMatchQuery::with_default_analyzer($1)"
 )]
 #[function(
     "keyword_match(varchar, varchar, varchar) -> boolean",
-    prebuild = "KeywordMatchQuery::new($1, $2)?"
+    prebuild = "KeywordMatchQuery::new($1, $2)"
 )]
-fn keyword_match_varchar(doc: &str, query: &KeywordMatchQuery) -> bool {
+fn keyword_match_varchar(doc: &str, query: &KeywordMatchQuery) -> Result<bool> {
     query.matches(ScalarRefImpl::Utf8(doc))
 }
 
 #[function(
     "keyword_match(jsonb, varchar) -> boolean",
-    prebuild = "KeywordMatchQuery::with_default_analyzer($1)?"
+    prebuild = "KeywordMatchQuery::with_default_analyzer($1)"
 )]
 #[function(
     "keyword_match(jsonb, varchar, varchar) -> boolean",
-    prebuild = "KeywordMatchQuery::new($1, $2)?"
+    prebuild = "KeywordMatchQuery::new($1, $2)"
 )]
-fn keyword_match_jsonb(doc: JsonbRef<'_>, query: &KeywordMatchQuery) -> bool {
+fn keyword_match_jsonb(doc: JsonbRef<'_>, query: &KeywordMatchQuery) -> Result<bool> {
     query.matches(ScalarRefImpl::Jsonb(doc))
 }
 
@@ -99,12 +92,16 @@ fn keyword_match_jsonb(doc: JsonbRef<'_>, query: &KeywordMatchQuery) -> bool {
 mod tests {
     use std::str::FromStr;
 
+    use risingwave_common::array::{Array, DataChunk, Utf8Array};
     use risingwave_common::row::OwnedRow;
     use risingwave_common::types::{DataType, Datum, JsonbVal, ScalarImpl};
+    use risingwave_expr::ExprError;
     use risingwave_expr::expr::{
-        BoxedExpression, InputRefExpression, LiteralExpression, SyncExpressionBoxExt, build_func,
+        BoxedExpression, InputRefExpression, LiteralExpression, LogReport, NonStrictExpression,
+        SyncExpressionBoxExt, build_func,
     };
     use risingwave_pb::expr::expr_node::PbType;
+    use thiserror_ext::AsReport;
 
     fn varchar(s: Option<&str>) -> Datum {
         s.map(|s| ScalarImpl::Utf8(s.into()))
@@ -223,35 +220,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_keyword_match_errors() {
-        let const_err = |query: &str, analyzer: &str| {
-            build(vec![
+    async fn test_keyword_match_no_tokens() {
+        for query in ["", " \t\n", " ,.! "] {
+            for analyzer in [None, Some("simple")] {
+                for (ty, doc) in [
+                    (DataType::Varchar, varchar(Some("some text"))),
+                    (DataType::Varchar, varchar(Some(""))),
+                    (DataType::Jsonb, jsonb(r#"{"msg":"some text"}"#)),
+                ] {
+                    assert_eq!(
+                        eval(ty.clone(), doc, query, analyzer).await,
+                        Some(ScalarImpl::Bool(false)),
+                        "query: {query:?}, analyzer: {analyzer:?}"
+                    );
+                    assert_eq!(eval(ty, None, query, analyzer).await, None);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_keyword_match_unknown_analyzer() {
+        let doc = OwnedRow::new(vec![varchar(Some("x"))]);
+        let null_doc = OwnedRow::new(vec![None]);
+        for query in ["x", ""] {
+            let expr = build(vec![
                 input(DataType::Varchar, 0),
                 literal(DataType::Varchar, varchar(Some(query))),
-                literal(DataType::Varchar, varchar(Some(analyzer))),
+                literal(DataType::Varchar, varchar(Some("english"))),
             ])
-            .unwrap_err()
-            .to_string()
-        };
-        let err = const_err(" ,.! ", "simple");
-        assert!(
-            err.contains("keyword_match query must contain at least one token"),
-            "{err}"
-        );
-        let err = const_err("x", "english");
-        assert!(err.contains("unknown full-text analyzer"), "{err}");
+            .unwrap();
+            let err = expr.eval_row(&doc).await.unwrap_err().to_report_string();
+            assert!(err.contains("unknown full-text analyzer"), "{err}");
+            assert_eq!(expr.eval_row(&null_doc).await.unwrap(), None);
+        }
+    }
 
-        // Non-constant query: the error is raised during evaluation.
+    #[tokio::test]
+    async fn test_keyword_match_batch_keeps_valid_rows() {
         let expr = build(vec![
             input(DataType::Varchar, 0),
             input(DataType::Varchar, 1),
+            input(DataType::Varchar, 2),
         ])
         .unwrap();
-        let row = OwnedRow::new(vec![varchar(Some("x")), varchar(Some("..."))]);
-        let err = expr.eval_row(&row).await.unwrap_err().to_string();
-        assert!(
-            err.contains("keyword_match query must contain at least one token"),
-            "{err}"
+        let docs = Utf8Array::from_iter([Some("hello"), Some("hello"), Some("hello"), None]);
+        let queries = Utf8Array::from_iter(["...", "hello", "hello", "..."]);
+        let analyzers = Utf8Array::from_iter(["simple", "simple", "english", "simple"]);
+        let chunk = DataChunk::new(
+            vec![docs.into_ref(), queries.into_ref(), analyzers.into_ref()],
+            4,
         );
+        let Err(ExprError::Multiple(partial, errors)) = expr.eval(&chunk).await else {
+            panic!("keyword_match must report row errors with partial results");
+        };
+        assert_eq!(errors.into_iter().count(), 1);
+        let expected = [
+            Some(ScalarImpl::Bool(false)),
+            Some(ScalarImpl::Bool(true)),
+            None,
+            None,
+        ];
+        for (i, datum) in expected.iter().enumerate() {
+            assert_eq!(&partial.datum_at(i), datum);
+        }
+        let wrapped = NonStrictExpression::new_topmost(expr, LogReport);
+        let output = wrapped.eval_infallible(&chunk).await;
+        assert_eq!(output, partial);
     }
 }

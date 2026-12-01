@@ -18,10 +18,9 @@ use itertools::Itertools;
 use risingwave_common::array::Op;
 use risingwave_common::bitmap::Bitmap;
 use risingwave_common::catalog::TableId;
-use risingwave_common::fulltext::{Analyzer, tokenize_document};
+use risingwave_common::fulltext::{Analyzer, document_key_serde, tokenize_document};
 use risingwave_common::row::{Row, RowExt};
 use risingwave_common::util::row_serde::OrderedRowSerde;
-use risingwave_common::util::sort_util::OrderType;
 use risingwave_storage::StateStore;
 use risingwave_storage::store::{
     InitOptions, NewFullTextWriterOptions, SealCurrentEpochOptions, StateStoreWriteEpochControl,
@@ -60,11 +59,7 @@ impl<S: StateStore> FullTextIndexWriteExecutor<S> {
         actor_context: ActorContextRef,
         vnode_bitmap: Bitmap,
     ) -> StreamExecutorResult<Self> {
-        let key_types = input.schema().data_types()[1..].to_vec();
-        let key_serde = OrderedRowSerde::new(
-            key_types.clone(),
-            vec![OrderType::ascending(); key_types.len()],
-        );
+        let key_serde = document_key_serde(input.schema().data_types()[1..].to_vec());
         let writer = store
             .new_full_text_writer(NewFullTextWriterOptions { table_id })
             .await;
@@ -90,7 +85,7 @@ impl<S: StateStore> FullTextIndexWriteExecutor<S> {
         self.writer
             .set_maintenance_enabled(self.maintenance_enabled);
 
-        let mut tokens = vec![];
+        let analyzer = self.analyzer;
         while let Some(msg) = input.try_next().await? {
             match msg {
                 Message::Barrier(barrier) => {
@@ -113,21 +108,25 @@ impl<S: StateStore> FullTextIndexWriteExecutor<S> {
                     }
                 }
                 Message::Chunk(chunk) => {
-                    for (op, row) in chunk.rows() {
+                    // The input only has the document and the stream key, so an update of any
+                    // other column of the base relation arrives as a no-op update. Rewriting the
+                    // document for it would produce a delete file and a new segment.
+                    let changes = chunk.clone().eliminate_adjacent_noop_update();
+                    for (op, row) in changes.rows() {
+                        // Rows with a NULL document are never indexed, so they need no delete
+                        // either.
+                        let Some(doc) = row.datum_at(0) else {
+                            continue;
+                        };
                         let mut key = BytesMut::new();
                         self.key_serde
                             .serialize(row.project(&key_indices), &mut key);
                         let key = key.freeze();
                         match op {
                             Op::Insert | Op::UpdateInsert => {
-                                let Some(doc) = row.datum_at(0) else {
-                                    continue;
-                                };
-                                tokens.clear();
-                                tokenize_document(self.analyzer, doc, |token| {
-                                    tokens.push(token.to_owned())
-                                });
-                                self.writer.insert_document(key, &tokens)?;
+                                self.writer.insert_document(key, &mut |emit| {
+                                    tokenize_document(analyzer, doc, emit);
+                                })?;
                             }
                             Op::Delete | Op::UpdateDelete => {
                                 self.writer.delete_document(key)?;

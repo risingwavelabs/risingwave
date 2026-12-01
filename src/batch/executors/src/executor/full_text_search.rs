@@ -12,17 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use anyhow::anyhow;
+use anyhow::Context;
 use futures::prelude::stream::StreamExt;
 use futures_async_stream::try_stream;
 use risingwave_common::array::DataChunk;
 use risingwave_common::catalog::{Field, Schema, TableId, TableOption};
+use risingwave_common::fulltext::document_key_serde;
 use risingwave_common::types::DataType;
 use risingwave_common::util::chunk_coalesce::DataChunkBuilder;
 use risingwave_common::util::row_serde::OrderedRowSerde;
-use risingwave_common::util::sort_util::OrderType;
 use risingwave_pb::batch_plan::plan_node::NodeBody;
-use risingwave_pb::common::BatchQueryEpoch;
+use risingwave_pb::common::{BatchQueryEpoch, batch_query_epoch};
 use risingwave_storage::store::{NewReadSnapshotOptions, StateStoreReadFullText};
 use risingwave_storage::{StateStore, dispatch_state_store};
 
@@ -64,13 +64,17 @@ impl BoxedExecutorBuilder for FullTextSearchExecutorBuilder {
                 .map(|(i, data_type)| Field::new(format!("key_{i}"), data_type.clone()))
                 .collect(),
         );
-        let key_serde = OrderedRowSerde::new(
-            key_types.clone(),
-            vec![OrderType::ascending(); key_types.len()],
-        );
+        let key_serde = document_key_serde(key_types);
         let query_epoch = node
             .query_epoch
-            .ok_or_else(|| anyhow!("query_epoch not set in full-text search"))?;
+            .context("query_epoch not set in full-text search")?;
+        ensure!(
+            matches!(
+                query_epoch.epoch,
+                Some(batch_query_epoch::Epoch::Committed(_))
+            ),
+            "full-text search requires a pinned committed snapshot"
+        );
 
         dispatch_state_store!(source.context().state_store(), state_store, {
             Ok(Box::new(FullTextSearchExecutor {
@@ -78,7 +82,7 @@ impl BoxedExecutorBuilder for FullTextSearchExecutorBuilder {
                 schema,
                 chunk_size: source.context().get_config().developer.chunk_size,
                 state_store,
-                table_id: node.table_id.into(),
+                table_id: node.table_id,
                 tokens: node.tokens.clone(),
                 query_epoch,
                 limit: node.limit.map(|limit| limit as usize),
@@ -124,7 +128,7 @@ impl<S: StateStore> FullTextSearchExecutor<S> {
             let row = self
                 .key_serde
                 .deserialize(&key)
-                .map_err(|e| anyhow!("failed to decode full-text index key: {e}"))?;
+                .context("failed to decode full-text index key")?;
             if let Some(chunk) = builder.append_one_row(row) {
                 yield chunk;
             }

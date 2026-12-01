@@ -14,6 +14,7 @@
 
 use risingwave_common::bail;
 use risingwave_common::fulltext::Analyzer;
+use risingwave_common::types::DataType;
 use risingwave_pb::stream_plan::FullTextIndexWriteNode;
 use risingwave_storage::StateStore;
 
@@ -54,6 +55,16 @@ impl ExecutorBuilder for FullTextIndexWriteExecutorBuilder {
                 info.analyzer_version,
                 analyzer.version()
             )
+        }
+        let doc_type = &input.schema().fields[0].data_type;
+        match (doc_type, info.is_jsonb) {
+            (DataType::Varchar, false) | (DataType::Jsonb, true) => {}
+            _ => bail!(
+                "full-text index table {} expects a {} document, but the input document is {}",
+                table.id,
+                if info.is_jsonb { "jsonb" } else { "varchar" },
+                doc_type
+            ),
         }
         let executor = FullTextIndexWriteExecutor::new(
             input,

@@ -64,6 +64,9 @@ for_all_wrapped_id_fields! (
         DeleteNode {
             table_id: TableId,
         }
+        FullTextSearchNode {
+            table_id: TableId,
+        }
         InsertNode {
             table_id: TableId,
         }
