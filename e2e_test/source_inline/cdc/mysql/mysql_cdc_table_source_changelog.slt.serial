@@ -42,6 +42,9 @@ sleep 2s
 
 statement ok
 CREATE SOURCE ts_cl (*)
+INCLUDE timestamp AS commit_ts
+INCLUDE database_name AS db_name
+INCLUDE table_name AS tbl_name
 WITH (snapshot = 'false')
 FROM s_cl TABLE 'risedev.t_cl';
 
@@ -73,6 +76,11 @@ WITH sub AS CHANGELOG FROM ts_cl SELECT changelog_op, count(*) AS n FROM sub GRO
 statement ok
 CREATE MATERIALIZED VIEW cl_on_cl AS
 SELECT changelog_op, count(*) AS n FROM cl_full GROUP BY changelog_op;
+
+# Keeps the additional columns.
+statement ok
+CREATE MATERIALIZED VIEW cl_include AS
+WITH sub AS CHANGELOG FROM ts_cl SELECT id, commit_ts, db_name, tbl_name, changelog_op FROM sub;
 
 # Every changelog job carries its own singleton CDC scan and CdcFilter.
 query I
@@ -132,6 +140,12 @@ SELECT changelog_op, n FROM cl_on_cl;
 ----
 1 5
 2 1
+
+# A DELETE still carries the additional columns.
+query ITTT retry 20 backoff 1s
+SELECT id, commit_ts IS NOT NULL, db_name, tbl_name FROM cl_include WHERE changelog_op = 2;
+----
+1 t risedev t_cl
 
 # Rescale every changelog consumer, including down to a single actor.
 statement ok
@@ -287,6 +301,9 @@ DROP MATERIALIZED VIEW cl_nopk;
 
 statement ok
 DROP MATERIALIZED VIEW cl_full;
+
+statement ok
+DROP MATERIALIZED VIEW cl_include;
 
 statement ok
 DROP SOURCE ts_cl;
