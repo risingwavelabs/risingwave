@@ -20,8 +20,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 use risingwave_full_text::{
-    BuiltSegment, FULL_TEXT_FORMAT_VERSION, FullTextResult, OpenedSegment, decode_delete_file,
-    encode_delete_file,
+    BuiltSegment, FullTextResult, OpenedSegment, decode_delete_file, encode_delete_file,
 };
 use risingwave_hummock_sdk::full_text_index::{
     FullTextDeleteFileInfo, FullTextDeletionVectorInfo, FullTextIndex, FullTextSegmentInfo,
@@ -104,11 +103,6 @@ pub async fn search(
     tokens: Vec<String>,
     limit: Option<usize>,
 ) -> HummockResult<Vec<Bytes>> {
-    if index.info.format_version != FULL_TEXT_FORMAT_VERSION {
-        return Err(HummockError::invalid_format_version(
-            index.info.format_version,
-        ));
-    }
     if tokens.is_empty() {
         return Err(HummockError::other(
             "full-text search requires at least one token",

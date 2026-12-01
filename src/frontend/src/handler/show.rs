@@ -1187,6 +1187,45 @@ mod tests {
     use crate::test_utils::{LocalFrontend, PROTO_FILE_DATA, create_proto_file};
 
     #[tokio::test]
+    async fn test_show_full_text_index_expressions() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        for sql in [
+            "CREATE TABLE docs (doc varchar PRIMARY KEY, body varchar)",
+            "CREATE INDEX ft_doc ON docs USING fulltext (doc)",
+            "CREATE INDEX ft_lower ON docs USING fulltext (lower(body))",
+        ] {
+            frontend.run_sql(sql).await.unwrap();
+        }
+        let rows = frontend
+            .query_formatted_result("SHOW INDEXES FROM docs")
+            .await;
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("doc USING fulltext (analyzer = 'simple')")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Lower(body) USING fulltext (analyzer = 'simple')")),
+            "{rows:?}"
+        );
+
+        let rows = frontend
+            .query_formatted_result("SHOW CREATE INDEX ft_doc")
+            .await;
+        assert!(
+            rows.iter().any(|row| row.contains("USING fulltext")),
+            "{rows:?}"
+        );
+        let err = frontend
+            .run_sql("CREATE INDEX ft_on_index ON ft_doc (doc)")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is an index"), "{err}");
+    }
+
+    #[tokio::test]
     async fn test_show_source() {
         let frontend = LocalFrontend::new(Default::default()).await;
 

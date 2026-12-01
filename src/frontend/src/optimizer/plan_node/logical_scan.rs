@@ -25,13 +25,13 @@ use super::generic::{GenericPlanNode, GenericPlanRef};
 use super::utils::{Distill, childless_record};
 use super::{
     BackfillType, BatchFilter, BatchPlanRef, BatchProject, ColPrunable, ExprRewritable, Logical,
-    LogicalPlanRef as PlanRef, PlanBase, PlanNodeId, PredicatePushdown, StreamFilter,
-    StreamProject, StreamTableScan, ToBatch, ToStream, generic,
+    LogicalPlanRef as PlanRef, PlanBase, PlanNodeId, PlanTreeNodeBinary, PredicatePushdown,
+    StreamFilter, StreamProject, StreamTableScan, ToBatch, ToStream, generic,
 };
 use crate::TableCatalog;
 use crate::binder::BoundBaseTable;
 use crate::catalog::ColumnId;
-use crate::catalog::index_catalog::{IndexType, TableIndex, VectorIndex};
+use crate::catalog::index_catalog::{FullTextIndex, IndexType, TableIndex, VectorIndex};
 use crate::error::{ErrorCode, Result};
 use crate::expr::{CorrelatedInputRef, ExprImpl, ExprRewriter, ExprVisitor, InputRef};
 use crate::optimizer::ApplyResult;
@@ -43,7 +43,7 @@ use crate::optimizer::plan_node::{
     PredicatePushdownContext, RewriteStreamContext, ToStreamContext,
 };
 use crate::optimizer::property::{Cardinality, FunctionalDependencySet, Order, WatermarkColumns};
-use crate::optimizer::rule::{IndexSelectionRule, StreamingIndexSelectionRule};
+use crate::optimizer::rule::{FullTextSearchRule, IndexSelectionRule, StreamingIndexSelectionRule};
 use crate::utils::{ColIndexMapping, Condition, ConditionDisplay};
 
 /// `LogicalScan` returns contents of a table or other equivalent object
@@ -101,6 +101,7 @@ impl LogicalScan {
             table_catalog,
             vec![],
             vec![],
+            vec![],
             ctx,
             Condition::true_cond(),
             as_of,
@@ -117,10 +118,12 @@ impl LogicalScan {
         let output_col_idx: Vec<usize> = (0..table_catalog.columns().len()).collect();
         let mut table_indexes = vec![];
         let mut vector_indexes = vec![];
+        let mut full_text_indexes = vec![];
         for index in &base_table.table_indexes {
             match &index.index_type {
                 IndexType::Table(index) => table_indexes.push(index.clone()),
                 IndexType::Vector(index) => vector_indexes.push(index.clone()),
+                IndexType::FullText(index) => full_text_indexes.push(index.clone()),
             }
         }
         generic::TableScan::new(
@@ -128,6 +131,7 @@ impl LogicalScan {
             table_catalog,
             table_indexes,
             vector_indexes,
+            full_text_indexes,
             ctx,
             Condition::true_cond(),
             as_of,
@@ -170,6 +174,11 @@ impl LogicalScan {
     /// Get all vector indexes on this table
     pub fn vector_indexes(&self) -> &[Arc<VectorIndex>] {
         &self.core.vector_indexes
+    }
+
+    /// Get all full-text indexes on this table
+    pub fn full_text_indexes(&self) -> &[Arc<FullTextIndex>] {
+        &self.core.full_text_indexes
     }
 
     /// Get the logical scan's filter predicate
@@ -331,6 +340,7 @@ impl LogicalScan {
             self.core.table_catalog.clone(),
             self.table_indexes().to_vec(),
             self.vector_indexes().to_vec(),
+            self.full_text_indexes().to_vec(),
             self.ctx(),
             Condition::true_cond(),
             self.as_of(),
@@ -349,6 +359,7 @@ impl LogicalScan {
             self.table().clone(),
             self.table_indexes().to_vec(),
             self.vector_indexes().to_vec(),
+            self.full_text_indexes().to_vec(),
             self.base.ctx(),
             predicate,
             self.as_of(),
@@ -363,6 +374,7 @@ impl LogicalScan {
             self.core.table_catalog.clone(),
             self.table_indexes().to_vec(),
             self.vector_indexes().to_vec(),
+            self.full_text_indexes().to_vec(),
             self.base.ctx(),
             self.predicate().clone(),
             self.as_of(),
@@ -551,6 +563,34 @@ impl LogicalScan {
         }
     }
 
+    /// Returns whether the predicate restricts the scan to equality prefixes of the order key,
+    /// e.g. a point lookup on the primary key.
+    fn has_equality_scan_range(&self) -> Result<bool> {
+        let (scan_ranges, predicate) = self.predicate().clone().split_to_scan_ranges(
+            self.table(),
+            self.base.ctx().session_ctx().config().max_split_range_gap() as u64,
+        )?;
+        Ok(predicate.always_false()
+            || (!scan_ranges.is_empty()
+                && scan_ranges.iter().all(|range| !range.eq_conds.is_empty())))
+    }
+
+    /// Returns whether a plan chosen by [`IndexSelectionRule`] reads its index by equality
+    /// prefixes of the index order key.
+    fn index_plan_has_equality_scan_range(plan: &PlanRef) -> Result<bool> {
+        if let Some(index_scan) = plan.as_logical_scan() {
+            return index_scan.has_equality_scan_range();
+        }
+        let join = plan
+            .as_logical_join()
+            .expect("index selection returns a scan or a join");
+        match join.left().as_logical_scan() {
+            Some(index_scan) => index_scan.has_equality_scan_range(),
+            // Index merge is only chosen for disjunctions of conditions on indexes.
+            None => Ok(true),
+        }
+    }
+
     // For every index, check if the order of the index satisfies the required_order
     // If yes, use an index scan
     fn use_index_scan_if_order_is_satisfied(
@@ -582,30 +622,52 @@ impl ToBatch for LogicalScan {
         required_order: &Order,
     ) -> Result<crate::optimizer::plan_node::BatchPlanRef> {
         let new = self.clone_with_predicate(self.predicate().clone());
+        let enable_index_selection = self
+            .base
+            .ctx()
+            .session_ctx()
+            .config()
+            .enable_index_selection();
 
-        if !new.table_indexes().is_empty()
-            && self
-                .base
-                .ctx()
-                .session_ctx()
-                .config()
-                .enable_index_selection()
-        {
-            let index_selection_rule = IndexSelectionRule::create();
-            if let ApplyResult::Ok(applied) = index_selection_rule.apply(new.clone().into()) {
-                if let Some(scan) = applied.as_logical_scan() {
-                    // covering index
-                    return required_order.enforce_if_not_satisfies(scan.to_batch()?);
-                } else if let Some(join) = applied.as_logical_join() {
-                    // index lookup join
-                    if let Some(lookup_join) = join.index_lookup_join_to_batch_lookup_join()? {
-                        return required_order.enforce_if_not_satisfies(lookup_join);
-                    }
-                } else {
-                    unreachable!();
-                }
+        let index_selection = if enable_index_selection && !new.table_indexes().is_empty() {
+            match IndexSelectionRule::create().apply(new.clone().into()) {
+                ApplyResult::Ok(applied) => Some(applied),
+                _ => None,
             }
+        } else {
+            None
+        };
 
+        // A full-text search reads every row containing the query tokens, so it does not replace
+        // an equality lookup on the primary key or on a table index.
+        if enable_index_selection
+            && !new.full_text_indexes().is_empty()
+            && !new.has_equality_scan_range()?
+            && !index_selection
+                .as_ref()
+                .map(Self::index_plan_has_equality_scan_range)
+                .transpose()?
+                .unwrap_or(false)
+            && let Some(plan) = FullTextSearchRule::to_batch(&new)?
+        {
+            return required_order.enforce_if_not_satisfies(plan);
+        }
+
+        if let Some(applied) = index_selection {
+            if let Some(scan) = applied.as_logical_scan() {
+                // covering index
+                return required_order.enforce_if_not_satisfies(scan.to_batch()?);
+            } else if let Some(join) = applied.as_logical_join() {
+                // index lookup join
+                if let Some(lookup_join) = join.index_lookup_join_to_batch_lookup_join()? {
+                    return required_order.enforce_if_not_satisfies(lookup_join);
+                }
+            } else {
+                unreachable!();
+            }
+        }
+
+        if enable_index_selection && !new.table_indexes().is_empty() {
             // Try to make use of index if it satisfies the required order.
             // Also reach here when a cost-selected non-covering index candidate cannot be
             // converted to a physical lookup join.

@@ -512,7 +512,6 @@ mod tests {
             analyzer: "simple".to_owned(),
             analyzer_version: 1,
             is_jsonb: false,
-            format_version: 1,
         };
         let mut indexes = HashMap::new();
         let init = FullTextIndexDelta::Init(info.clone());

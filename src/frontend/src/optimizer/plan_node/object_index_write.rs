@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Catalog derivation for indexes stored in separate objects.
+//! Shared by [`super::StreamVectorIndexWrite`] and [`super::StreamFullTextIndexWrite`].
 
 use std::num::NonZeroU32;
 
@@ -22,7 +22,7 @@ use risingwave_common::catalog::{
 };
 use risingwave_common::hash::VnodeCount;
 use risingwave_common::id::FragmentId;
-use risingwave_pb::catalog::PbVectorIndexInfo;
+use risingwave_pb::catalog::{PbFullTextIndexInfo, PbVectorIndexInfo};
 
 use crate::TableCatalog;
 use crate::catalog::table_catalog::TableType;
@@ -36,6 +36,7 @@ use crate::optimizer::property::{Cardinality, Order, RequiredDist};
 /// Info of an object index, i.e. an index whose data is stored in its own objects instead of SSTs.
 pub(super) enum ObjectIndexTableInfo {
     Vector(PbVectorIndexInfo),
+    FullText(PbFullTextIndexInfo),
 }
 
 /// Derives the catalog of an object index. Rows are kept in index objects, not a state table.
@@ -55,8 +56,9 @@ pub(super) fn derive_object_index_table_catalog(
     info: ObjectIndexTableInfo,
 ) -> crate::error::Result<TableCatalog> {
     let input = rewritten_input;
-    let (table_type, vector_index_info) = match info {
-        ObjectIndexTableInfo::Vector(info) => (TableType::VectorIndex, Some(info)),
+    let (table_type, vector_index_info, full_text_index_info) = match info {
+        ObjectIndexTableInfo::Vector(info) => (TableType::VectorIndex, Some(info), None),
+        ObjectIndexTableInfo::FullText(info) => (TableType::FullTextIndex, None, Some(info)),
     };
 
     let value_indices = (0..columns.len()).collect_vec();
@@ -131,7 +133,7 @@ pub(super) fn derive_object_index_table_catalog(
         clean_watermark_indices: vec![],
         refreshable: false,
         vector_index_info,
-        full_text_index_info: None,
+        full_text_index_info,
         cdc_table_type: None,
     })
 }

@@ -112,6 +112,9 @@ impl ReadSnapshot {
                     &mut vector_index_read.query_epoch,
                     vector_index_read.reader_desc.as_ref().unwrap().table_id,
                 ),
+                NodeBody::FullTextSearch(full_text_search) => {
+                    (&mut full_text_search.query_epoch, full_text_search.table_id)
+                }
                 _ => {
                     return;
                 }
@@ -179,7 +182,7 @@ impl std::fmt::Debug for PinnedSnapshot {
 pub type PinnedSnapshotRef = Arc<PinnedSnapshot>;
 
 impl PinnedSnapshot {
-    fn batch_query_epoch(
+    pub(crate) fn batch_query_epoch(
         &self,
         read_storage_tables: &HashSet<TableId>,
     ) -> Result<Epoch, SchedulerError> {
