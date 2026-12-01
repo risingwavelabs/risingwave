@@ -594,7 +594,7 @@ impl IndexSelectionRule {
             }
         }
 
-        let primary_access = generic::TableScan::new(
+        let primary_access = generic::TableScan::new_for_batch(
             primary_table
                 .pk
                 .iter()
@@ -639,7 +639,7 @@ impl IndexSelectionRule {
         let primary_table_pk_ref = index.primary_table_pk_ref_to_index_table()?;
 
         Some(
-            generic::TableScan::new(
+            generic::TableScan::new_for_batch(
                 primary_table_pk_ref
                     .iter()
                     .map(|x| x.column_index)
@@ -776,6 +776,10 @@ impl<'a> TableScanIoEstimator<'a> {
             + table
                 .columns
                 .iter()
+                // The query-only vnode column aliases the key prefix already counted above.
+                .filter(|column| {
+                    column.column_id() != risingwave_common::catalog::RW_VNODE_COLUMN_ID
+                })
                 // add order key twice for its appearance both in key and value
                 .chain(table.pk.iter().map(|x| &table.columns[x.column_index]))
                 .map(|x| TableScanIoEstimator::estimate_data_type_size(&x.data_type))

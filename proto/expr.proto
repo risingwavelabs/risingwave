@@ -385,12 +385,14 @@ message ExprNode {
     RW_CLUSTER_ID = 2417;
     RW_FRAGMENT_VNODES = 2418;
     RW_ACTOR_VNODES = 2419;
+    RW_WARMUP = 2420;
 
     // EXTERNAL
     ICEBERG_TRANSFORM = 2201;
 
     // AI model functions
     OPENAI_EMBEDDING = 2501;
+    AI_DECIDE = 2502;
   }
   // Only use this field for function call. For other types of expression, it should be UNSPECIFIED.
   Type function_type = 1;
