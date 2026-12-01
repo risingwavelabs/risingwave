@@ -29,6 +29,7 @@ use risingwave_common::types::DataType;
 use risingwave_common::util::stream_graph_visitor;
 use risingwave_connector::sink::iceberg::ENABLE_PK_INDEX;
 use risingwave_meta::barrier::{BarrierScheduler, Command, ResumeBackfillTarget};
+use risingwave_meta::controller::utils::extract_cdc_excluded_columns_from_definition;
 use risingwave_meta::manager::{EventLogManagerRef, MetadataManager, iceberg_compaction};
 use risingwave_meta::model::TableParallelism as ModelTableParallelism;
 use risingwave_meta::rpc::metrics::MetaMetrics;
@@ -40,6 +41,7 @@ use risingwave_pb::catalog::table::{CdcTableType as PbCdcTableType, OptionalAsso
 use risingwave_pb::catalog::{Comment, Connection, PbCreateType, Secret, Table};
 use risingwave_pb::common::WorkerType;
 use risingwave_pb::common::worker_node::State;
+use risingwave_pb::ddl_service::auto_schema_change_result::Outcome as SchemaChangeOutcome;
 use risingwave_pb::ddl_service::create_iceberg_table_request::{PbSinkJobInfo, PbTableJobInfo};
 use risingwave_pb::ddl_service::ddl_service_server::DdlService;
 use risingwave_pb::ddl_service::drop_table_request::PbSourceId;
@@ -58,7 +60,6 @@ use tonic::{Request, Response, Status};
 use crate::MetaError;
 use crate::barrier::BarrierManagerRef;
 use crate::manager::iceberg_pk_index_sink::IcebergPkIndexSinkManager;
-use crate::manager::sink_coordination::SinkCoordinatorManager;
 use crate::manager::{MetaSrvEnv, StreamingJob};
 use crate::rpc::ddl_controller::{
     DdlCommand, DdlController, DropMode, ReplaceStreamJobInfo, StreamingJobId,
@@ -84,7 +85,6 @@ impl DdlServiceImpl {
         stream_manager: GlobalStreamManagerRef,
         source_manager: SourceManagerRef,
         barrier_manager: BarrierManagerRef,
-        sink_manager: SinkCoordinatorManager,
         meta_metrics: Arc<MetaMetrics>,
         iceberg_compaction_manager: iceberg_compaction::IcebergCompactionManagerRef,
         barrier_scheduler: BarrierScheduler,
@@ -96,7 +96,6 @@ impl DdlServiceImpl {
             stream_manager,
             source_manager,
             barrier_manager,
-            sink_manager,
             iceberg_pk_index_sink_manager.clone(),
         )
         .await;
@@ -1356,6 +1355,7 @@ impl DdlService for DdlServiceImpl {
             ));
         };
 
+        let mut results = Vec::new();
         for table_change in schema_change.table_changes {
             for c in &table_change.columns {
                 let c = ColumnCatalog::from(c.clone());
@@ -1387,6 +1387,14 @@ impl DdlService for DdlServiceImpl {
                 .get_table_catalog_by_cdc_table_id(&table_change.cdc_table_id)
                 .await?;
 
+            if tables.is_empty() {
+                results.push(AutoSchemaChangeResult {
+                    cdc_table_id: table_change.cdc_table_id.clone(),
+                    table_id: None,
+                    outcome: SchemaChangeOutcome::Noop as _,
+                });
+            }
+
             for table in tables {
                 // Since we only support `ADD` and `DROP` column, we check whether the new columns and the original columns
                 // is a subset of the other.
@@ -1416,11 +1424,15 @@ impl DdlService for DdlServiceImpl {
                     &original_columns_by_name,
                 );
 
+                let excluded_columns =
+                    extract_cdc_excluded_columns_from_definition(&table.definition);
+
                 let collect_new_columns = |table_change: &TableSchemaChange| {
                     let mut new_columns: HashSet<(String, DataType)> =
                         HashSet::from_iter(table_change.columns.iter().filter_map(|col| {
                             let col = ColumnCatalog::from(col.clone());
                             cdc_auto_schema_change_comparable_column(&col)
+                                .filter(|(name, _)| !excluded_columns.contains(name))
                         }));
 
                     // For subset/superset check, we need to add visible connector additional columns defined by INCLUDE in the original table to new_columns.
@@ -1498,16 +1510,24 @@ impl DdlService for DdlServiceImpl {
                 }
                 // skip the schema change if there is no change to original columns
                 if original_columns == new_columns {
-                    tracing::warn!(target: "auto_schema_change",
+                    tracing::debug!(target: "auto_schema_change",
                                    table_id = %table.id,
                                    cdc_table_id = table.cdc_table_id,
                                    upstraem_ddl = table_change.upstream_ddl,
                                     original_columns = ?original_columns,
                                     new_columns = ?new_columns,
                                    "No change to columns, skipping the schema change");
+                    results.push(AutoSchemaChangeResult {
+                        cdc_table_id: table_change.cdc_table_id.clone(),
+                        table_id: Some(table.id),
+                        outcome: SchemaChangeOutcome::Noop as _,
+                    });
                     continue;
                 }
 
+                // Planning/replacement failures are logged below without failing the whole RPC.
+                // Only a completed replacement can be reported as applied.
+                let mut outcome = SchemaChangeOutcome::Failed;
                 let latency_timer = self
                     .meta_metrics
                     .auto_schema_change_latency
@@ -1544,6 +1564,7 @@ impl DdlService for DdlServiceImpl {
 
                             match replace_res {
                                 Ok(_) => {
+                                    outcome = SchemaChangeOutcome::Applied;
                                     tracing::info!(
                                         target: "auto_schema_change",
                                         table_id = %table.id,
@@ -1578,6 +1599,13 @@ impl DdlService for DdlServiceImpl {
                                     );
                                 }
                             };
+                        } else {
+                            tracing::error!(
+                                target: "auto_schema_change",
+                                table_id = %table.id,
+                                cdc_table_id = table_change.cdc_table_id,
+                                "frontend returned no replacement plan",
+                            );
                         }
                     }
                     Err(e) => {
@@ -1601,10 +1629,15 @@ impl DdlService for DdlServiceImpl {
                         );
                     }
                 };
+                results.push(AutoSchemaChangeResult {
+                    cdc_table_id: table_change.cdc_table_id.clone(),
+                    table_id: Some(table.id),
+                    outcome: outcome as _,
+                });
             }
         }
 
-        Ok(Response::new(AutoSchemaChangeResponse {}))
+        Ok(Response::new(AutoSchemaChangeResponse { results }))
     }
 
     async fn wait_iceberg_pk_index_sink_epoch(

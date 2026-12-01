@@ -43,6 +43,10 @@ impl ImpureAnalyzer {
 }
 
 impl ExprVisitor for ImpureAnalyzer {
+    fn visit_function_call_with_lambda(&mut self, call: &super::FunctionCallWithLambda) {
+        self.visit_function_call(&call.to_full_function_call());
+    }
+
     fn visit_user_defined_function(&mut self, func_call: &super::UserDefinedFunction) {
         if func_call.catalog.is_immutable {
             func_call.args.iter().for_each(|expr| self.visit_expr(expr));
@@ -404,12 +408,14 @@ impl ExprVisitor for ImpureAnalyzer {
             | Type::MakeTimestamptz
             | Type::PgIsInRecovery
             | Type::RwRecoveryStatus
+            | Type::RwWarmup
             | Type::RwClusterId
             | Type::RwFragmentVnodes
             | Type::RwActorVnodes
             | Type::PgTableIsVisible
             | Type::HasFunctionPrivilege
             | Type::OpenaiEmbedding
+            | Type::AiDecide
             | Type::HasDatabasePrivilege
             | Type::Random
             | Type::ClockTimestamp

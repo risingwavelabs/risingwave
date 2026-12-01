@@ -80,6 +80,9 @@ enum Commands {
     /// Commands for profiling nodes
     #[clap(subcommand)]
     Profile(ProfileCommands),
+    /// Inspect, update, or reset runtime stdout/stderr log filters
+    #[clap(subcommand)]
+    Log(cmd_impl::log::LogCommands),
     #[clap(subcommand)]
     Throttle(ThrottleCommands),
     /// Commands for Self-testing
@@ -359,14 +362,6 @@ enum HummockCommands {
 enum RefillCommands {
     /// Collect table cache refill stats from compute nodes.
     Stats,
-    /// Warm up a Hummock-backed table in the streaming compute node caches.
-    WarmUp {
-        #[clap(long)]
-        table_id: TableId,
-        /// Maximum number of vnodes scanned concurrently on each compute node.
-        #[clap(long, default_value_t = 16)]
-        concurrency: u32,
-    },
 }
 
 #[derive(Subcommand)]
@@ -689,6 +684,7 @@ pub async fn start_fallible(opts: CliOpts, context: &CtlContext) -> Result<()> {
 
 async fn start_impl(opts: CliOpts, context: &CtlContext) -> Result<()> {
     match opts.command {
+        Commands::Log(command) => cmd_impl::log::run(context, command).await?,
         Commands::Compute(ComputeCommands::ShowConfig { host }) => {
             cmd_impl::compute::show_config(&host).await?
         }
@@ -973,10 +969,6 @@ async fn start_impl(opts: CliOpts, context: &CtlContext) -> Result<()> {
         Commands::Hummock(HummockCommands::Refill(RefillCommands::Stats)) => {
             cmd_impl::hummock::refill_stats(context).await?
         }
-        Commands::Hummock(HummockCommands::Refill(RefillCommands::WarmUp {
-            table_id,
-            concurrency,
-        })) => cmd_impl::hummock::warm_up_table_cache(context, table_id, concurrency).await?,
         Commands::Table(TableCommands::Scan {
             mv_name,
             data_dir,

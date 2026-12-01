@@ -726,7 +726,7 @@ impl CatalogWriter for MockCatalogWriter {
             for schema in database.iter_schemas() {
                 if let Some(subscription) = schema.get_subscription_by_id(subscription_id) {
                     let mut pb_subscription = subscription.to_proto();
-                    pb_subscription.retention_seconds = retention_seconds;
+                    pb_subscription.retention_seconds = Some(retention_seconds);
                     pb_subscription.definition = definition;
                     self.catalog.write().update_subscription(&pb_subscription);
                     return Ok(());
@@ -1391,6 +1391,15 @@ impl FrontendMetaClient for MockFrontendMetaClient {
 
     async fn get_cluster_recovery_status(&self) -> RpcResult<RecoveryStatus> {
         Ok(RecoveryStatus::StatusRunning)
+    }
+
+    async fn warm_up_table_cache(
+        &self,
+        _table_id: risingwave_common::id::TableId,
+        _concurrency: u32,
+        _user_id: UserId,
+    ) -> RpcResult<(u64, u32)> {
+        unimplemented!()
     }
 
     async fn get_cluster_limits(&self) -> RpcResult<Vec<ClusterLimit>> {
