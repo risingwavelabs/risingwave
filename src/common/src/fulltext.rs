@@ -328,9 +328,9 @@ mod tests {
     #[test]
     fn test_tokenize_unicode_normalization() {
         // Decomposed (NFD) and precomposed (NFC) forms produce the same token.
-        assert_eq!(tokens("Cafe\u{301}"), ["caf\u{e9}"]);
-        assert!(text_matches("cafe\u{301}", "caf\u{e9}"));
-        assert!(text_matches("caf\u{e9}", "CAFE\u{301}"));
+        assert_eq!(tokens("Cafe\u{301}"), ["café"]);
+        assert!(text_matches("cafe\u{301}", "café"));
+        assert!(text_matches("café", "CAFE\u{301}"));
         // Compatibility forms are folded: fullwidth letters, digits and spaces, and ligatures.
         assert_eq!(
             tokens("\u{ff25}\u{ff32}\u{ff32}\u{ff2f}\u{ff32}\u{3000}\u{ff15}\u{ff10}\u{ff13}"),
