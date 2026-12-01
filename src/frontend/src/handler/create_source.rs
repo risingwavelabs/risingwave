@@ -834,12 +834,7 @@ pub fn bind_connector_props(
                     CDC_TRANSACTIONAL_KEY
                 ))
             })?
-            && !dispatch_cdc_source_type!(
-                with_properties.cdc_source_type(),
-                T,
-                T::CAN_USE_TRANSACTION_METADATA,
-                false
-            )
+            && !with_properties.can_use_transaction_metadata()
         {
             return Err(ErrorCode::NotSupported(
                 format!(
@@ -906,8 +901,9 @@ pub fn bind_connector_props(
         with_properties.insert(CDC_SNAPSHOT_MODE_KEY.into(), CDC_SNAPSHOT_BACKFILL.into());
         // enable cdc sharing mode, which will capture all tables in the given `database.name`
         with_properties.insert(CDC_SHARING_MODE_KEY.into(), "true".into());
-        // enable transactional cdc if not already specified by user
-        if with_properties.enable_transaction_metadata()
+        // enable transactional cdc by default, only for the connectors that support transaction
+        // metadata and only if not already specified by user
+        if with_properties.can_use_transaction_metadata()
             && !with_properties.contains_key(CDC_TRANSACTIONAL_KEY)
         {
             with_properties.insert(CDC_TRANSACTIONAL_KEY.into(), "true".into());

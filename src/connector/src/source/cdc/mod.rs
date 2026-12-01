@@ -107,9 +107,10 @@ pub trait CdcSourceRuntimeFlags: CdcSourceTypeTrait {
     /// When true, the planner may choose parallelized backfill.
     const CAN_BACKFILL_IN_PARALLEL: bool = false;
     /// When true, the connector accepts `transactional = true`, which sets Debezium's
-    /// `provide.transaction.metadata`, so that all rows of one upstream transaction go into a
-    /// single chunk. A shared source of such a connector enables it unless the user sets
-    /// `transactional = false`.
+    /// `provide.transaction.metadata`. RisingWave then tries to keep all rows of one upstream
+    /// transaction in a single chunk. This is best effort: a transaction with too many rows, or
+    /// a rate-limited source, is still split across chunks. A shared source of such a connector
+    /// enables it unless the user sets `transactional = false`.
     const CAN_USE_TRANSACTION_METADATA: bool = false;
     /// When true, the connector accepts `auto.schema.change = true`, which makes Debezium emit
     /// schema change events that RisingWave applies to the CDC tables of the source. Set it only
