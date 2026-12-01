@@ -21,7 +21,7 @@ use pretty_xmlish::Pretty;
 use risingwave_common::catalog::{ColumnCatalog, Field, Schema};
 use risingwave_common::types::DataType;
 use risingwave_common::util::column_index_mapping::ColIndexMapping;
-use risingwave_common::util::sort_util::ColumnOrder;
+use risingwave_common::util::sort_util::{ColumnOrder, OrderType};
 use risingwave_hummock_sdk::HummockVersionId;
 
 use crate::TableCatalog;
@@ -50,6 +50,8 @@ pub struct LogScan {
 
     pub epoch_range: (u64, u64),
     pub version_id: HummockVersionId,
+    pub emit_resume_metadata: bool,
+    pub resume_after: Option<(Vec<u8>, u8)>,
 }
 
 impl LogScan {
@@ -72,6 +74,9 @@ impl LogScan {
             .map(|&i| format!("{}.{}", self.table_name, self.table.columns[i].name))
             .collect();
         out_column_names.push(format!("{}.{}", self.table_name, OP_NAME));
+        if self.emit_resume_metadata {
+            out_column_names.push("_rw_resume_position".to_owned());
+        }
         out_column_names
     }
 
@@ -82,6 +87,9 @@ impl LogScan {
             .map(|&i| self.table.columns[i].name.clone())
             .collect();
         out_column_names.push(OP_NAME.to_owned());
+        if self.emit_resume_metadata {
+            out_column_names.push("_rw_resume_position".to_owned());
+        }
         out_column_names
     }
 
@@ -116,6 +124,8 @@ impl LogScan {
             ctx,
             epoch_range,
             version_id,
+            emit_resume_metadata: false,
+            resume_after: None,
         }
     }
 
@@ -144,12 +154,17 @@ impl LogScan {
             OP_TYPE,
             format!("{}.{}", self.table_name, OP_NAME),
         ));
+        if self.emit_resume_metadata {
+            fields.push(Field::with_name(DataType::Bytea, "_rw_resume_position"));
+        }
         Schema { fields }
     }
 
     pub(crate) fn out_fields(&self) -> FixedBitSet {
+        if self.emit_resume_metadata {
+            return FixedBitSet::from_iter(0..self.output_col_idx.len() + 2);
+        }
         let mut out_fields_vec = self.output_col_idx.clone();
-        // add op column
         out_fields_vec.push(self.output_col_idx.len());
         FixedBitSet::from_iter(out_fields_vec)
     }
@@ -192,7 +207,16 @@ impl LogScan {
                 })
                 .collect(),
         );
-        self.i2o_col_mapping().rewrite_provided_order(&order)
+        let order = self.i2o_col_mapping().rewrite_provided_order(&order);
+        if self.emit_resume_metadata {
+            // Each PK belongs to one vnode. For equal PKs, the packed metadata orders by op.
+            order.concat(Order::new(vec![ColumnOrder::new(
+                self.output_col_idx.len() + 1,
+                OrderType::ascending(),
+            )]))
+        } else {
+            order
+        }
     }
 
     /// get the Mapping of columnIndex from internal column index to output column index
