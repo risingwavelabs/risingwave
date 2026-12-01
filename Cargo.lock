@@ -13366,6 +13366,7 @@ dependencies = [
  "tracing-futures",
  "tracing-opentelemetry",
  "twox-hash",
+ "unicode-normalization",
  "unit-prefix",
  "url",
  "uuid",
