@@ -86,7 +86,7 @@ WITH sub AS CHANGELOG FROM ts_cl SELECT id, commit_ts, db_name, tbl_name, change
 query I
 SELECT count(*)
 FROM rw_fragments f JOIN rw_materialized_views m ON f.table_id = m.id
-WHERE m.name IN ('cl_full', 'cl_nopk', 'cl_oponly', 'cl_filtered', 'cl_agg')
+WHERE m.name IN ('cl_full', 'cl_nopk', 'cl_oponly', 'cl_filtered', 'cl_agg', 'cl_include')
   AND ('STREAM_CDC_SCAN' = ANY(f.flags) OR 'CDC_FILTER' = ANY(f.flags))
   AND (f.parallelism <> 1 OR f.distribution_type <> 'SINGLE');
 ----
@@ -166,7 +166,7 @@ ALTER MATERIALIZED VIEW cl_agg SET PARALLELISM = ADAPTIVE;
 query I
 SELECT count(*)
 FROM rw_fragments f JOIN rw_materialized_views m ON f.table_id = m.id
-WHERE m.name IN ('cl_full', 'cl_nopk', 'cl_oponly', 'cl_filtered', 'cl_agg')
+WHERE m.name IN ('cl_full', 'cl_nopk', 'cl_oponly', 'cl_filtered', 'cl_agg', 'cl_include')
   AND ('STREAM_CDC_SCAN' = ANY(f.flags) OR 'CDC_FILTER' = ANY(f.flags))
   AND (f.parallelism <> 1 OR f.distribution_type <> 'SINGLE');
 ----
