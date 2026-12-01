@@ -117,7 +117,7 @@ pub(crate) async fn new_hummock_java_binding_iter(
         let reader = HummockVersionReader::new(
             sstable_store,
             Arc::new(HummockStateStoreMetrics::unused()),
-            0,
+            1,
         );
 
         let table = read_plan.table_catalog.unwrap();

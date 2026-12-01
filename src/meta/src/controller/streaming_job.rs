@@ -38,10 +38,14 @@ use risingwave_connector::connector_common::validate_connection;
 use risingwave_connector::error::ConnectorError;
 use risingwave_connector::sink::file_sink::fs::FsSink;
 use risingwave_connector::sink::{CONNECTOR_TYPE_KEY, SinkError};
+use risingwave_connector::source::cdc::{CdcSourceDdlValidator, CdcSourceType};
+use risingwave_connector::source::ingest_mode::IngestMode;
 use risingwave_connector::source::{
     ConnectorProperties, UPSTREAM_SOURCE_KEY, pb_connection_type_to_connection_type,
 };
-use risingwave_connector::{WithOptionsSecResolved, WithPropertiesExt, match_sink_name_str};
+use risingwave_connector::{
+    WithOptionsSecResolved, WithPropertiesExt, dispatch_cdc_source_type, match_sink_name_str,
+};
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::prelude::{StreamingJob as StreamingJobModel, *};
 use risingwave_meta_model::refresh_job::RefreshState;
@@ -60,9 +64,6 @@ use risingwave_pb::meta::subscribe_response::{
 };
 use risingwave_pb::meta::{ObjectDependency as PbObjectDependency, PbObject, PbObjectGroup};
 use risingwave_pb::plan_common::PbColumnCatalog;
-use risingwave_pb::plan_common::source_refresh_mode::{
-    RefreshMode, SourceRefreshModeFullReload, SourceRefreshModeStreaming,
-};
 use risingwave_pb::secret::PbSecretRef;
 use risingwave_pb::stream_plan::stream_fragment_graph::Parallelism;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
@@ -73,8 +74,8 @@ use risingwave_sqlparser::parser::{Parser, ParserError};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, Query, SimpleExpr};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, JoinType,
-    NotSet, PaginatorTrait, QueryFilter, QuerySelect, RelationTrait, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseTransaction, EntityTrait, IntoActiveModel,
+    JoinType, NotSet, PaginatorTrait, QueryFilter, QuerySelect, RelationTrait, TransactionTrait,
 };
 use thiserror_ext::AsReport;
 
@@ -82,14 +83,15 @@ use super::rename::IndexItemRewriter;
 use crate::barrier::Command;
 use crate::controller::ObjectModel;
 use crate::controller::catalog::{
-    CatalogController, DropTableConnectorContext, load_object_models,
+    CatalogController, CrossDbSubscriptionInfo, DropTableConnectorContext, load_object_models,
+    resolve_cross_db_subscriptions,
 };
 use crate::controller::fragment::FragmentTypeMaskExt;
 use crate::controller::utils::{
     PartialObject, build_object_group_for_delete, check_if_belongs_to_iceberg_table,
     check_relation_name_duplicate, check_sink_into_table_cycle, ensure_job_not_canceled,
-    ensure_object_id, ensure_user_id, fetch_target_fragments, get_belong_objects,
-    get_belong_objects_by_ids, get_referring_objects, get_table_columns,
+    ensure_object_id, ensure_user_id, fetch_target_fragments, format_with_option_secret_resolved,
+    get_belong_objects, get_belong_objects_by_ids, get_referring_objects, get_table_columns,
     grant_default_privileges_automatically, insert_fragment_relations,
     list_object_dependencies_by_object_id, list_user_info_by_ids, upsert_user_privileges,
 };
@@ -108,12 +110,14 @@ pub struct AbortCreatingJobResult {
     pub aborted: bool,
     /// The database of the job, if the job was found.
     pub database_id: Option<DatabaseId>,
-    /// The aborted sinks; the caller should clear their iceberg maintenance state via
-    /// `IcebergCompactionManager::clear_maintenance_for_aborted_job`.
+    /// The aborted sinks; the caller should retire their maintenance state and stop their
+    /// coordinators, using only sinks actually removed.
     pub aborted_sink_ids: Vec<SinkId>,
     /// Runtime and state cleanup information captured before deleting the catalog rows.
     /// This is returned only when handling an explicit cancellation.
     pub cancel_info: Option<CancelStreamingJobInfo>,
+    /// Internal subscriptions to drop from upstream databases after downstream cleanup.
+    pub cross_db_subscriptions: Vec<CrossDbSubscriptionInfo>,
 }
 
 /// Runtime and state cleanup information for canceling a creating streaming job.
@@ -126,6 +130,26 @@ pub struct CancelStreamingJobInfo {
     pub state_table_ids: Vec<TableId>,
 }
 
+#[derive(Debug)]
+pub struct CommittedEpochTruncateJob {
+    pub job_id: JobId,
+    pub state_table_ids: HashSet<TableId>,
+    pub upstream_table_snapshot_epochs: HashMap<TableId, Option<u64>>,
+}
+
+#[derive(Debug)]
+pub struct TableChangeLogTruncateInfo {
+    pub subscription_retention_seconds: HashMap<TableId, u64>,
+    pub progress_table_subscribers: Vec<ProgressTableChangeLogSubscriber>,
+    pub committed_epoch_truncate_jobs: Vec<CommittedEpochTruncateJob>,
+}
+
+#[derive(Debug)]
+pub struct ProgressTableChangeLogSubscriber {
+    pub subscriber_job_id: JobId,
+    pub upstream_table_id: TableId,
+    pub progress_table_id: TableId,
+}
 fn serverless_backfill_resource_group_placeholder(job_id: JobId) -> String {
     format!("SERVERLESS_BACKFILL_RESOURCE_GROUP_TBD_FOR_{job_id}")
 }
@@ -212,6 +236,30 @@ impl From<streaming_job::Model> for ReplaceOriginalJobInfo {
     }
 }
 
+fn update_source_node_rate_limit(
+    node: &mut PbNodeBody,
+    rate_limit: Option<u32>,
+) -> MetaResult<bool> {
+    let (properties, current_limit) = match node {
+        PbNodeBody::Source(node) => match &mut node.source_inner {
+            Some(inner) => (&inner.with_properties, &mut inner.rate_limit),
+            None => return Ok(false),
+        },
+        PbNodeBody::StreamFsFetch(node) => match &mut node.node_inner {
+            Some(inner) => (&inner.with_properties, &mut inner.rate_limit),
+            None => return Ok(false),
+        },
+        _ => return Ok(false),
+    };
+    if properties.is_iceberg_update_source() {
+        return Err(MetaError::invalid_parameter(
+            "Iceberg streaming_updates does not support rate limiting",
+        ));
+    }
+    *current_limit = rate_limit;
+    Ok(true)
+}
+
 fn update_sink_node_rate_limit(node: &mut PbNodeBody, rate_limit: Option<u32>) -> MetaResult<bool> {
     let PbNodeBody::Sink(node) = node else {
         return Ok(false);
@@ -226,6 +274,225 @@ fn update_sink_node_rate_limit(node: &mut PbNodeBody, rate_limit: Option<u32>) -
 }
 
 impl CatalogController {
+    pub async fn get_table_change_log_truncate_info(
+        &self,
+    ) -> MetaResult<TableChangeLogTruncateInfo> {
+        let inner = self.inner.read().await;
+
+        let subscriptions: Vec<(SubscriptionId, TableId, Option<i64>)> = Subscription::find()
+            .select_only()
+            .columns([
+                subscription::Column::SubscriptionId,
+                subscription::Column::DependentTableId,
+                subscription::Column::RetentionSeconds,
+            ])
+            .filter(subscription::Column::CrossDbDownstreamJobId.is_null())
+            .into_tuple()
+            .all(&inner.db)
+            .await?;
+        let mut subscription_retention_seconds = HashMap::new();
+        for (subscription_id, table_id, retention_seconds) in subscriptions {
+            let Some(retention_seconds) = retention_seconds else {
+                return Err(anyhow!(
+                    "user subscription {} on table {} has no retention",
+                    subscription_id,
+                    table_id
+                )
+                .into());
+            };
+            let retention_seconds = u64::try_from(retention_seconds).map_err(|_| {
+                anyhow!(
+                    "subscription on table {} has invalid retention seconds {}",
+                    table_id,
+                    retention_seconds
+                )
+            })?;
+            subscription_retention_seconds
+                .entry(table_id)
+                .and_modify(|retention: &mut u64| *retention = (*retention).max(retention_seconds))
+                .or_insert(retention_seconds);
+        }
+
+        let committed_epoch_truncate_job_ids: HashSet<JobId> = StreamingJobModel::find()
+            .select_only()
+            .column(streaming_job::Column::JobId)
+            .filter(
+                Condition::any()
+                    .add(streaming_job::Column::JobStatus.eq(JobStatus::Creating))
+                    .add(streaming_job::Column::RefreshIntervalSec.is_not_null()),
+            )
+            .into_tuple::<JobId>()
+            .all(&inner.db)
+            .await?
+            .into_iter()
+            .collect();
+        let fragments: Vec<(FragmentId, JobId, i32, StreamNode, TableIdArray)> = Fragment::find()
+            .select_only()
+            .columns([
+                fragment::Column::FragmentId,
+                fragment::Column::JobId,
+                fragment::Column::FragmentTypeMask,
+                fragment::Column::StreamNode,
+                fragment::Column::StateTableIds,
+            ])
+            .filter(FragmentTypeMask::intersects_any([
+                FragmentTypeFlag::IcebergWithPkIndexWriter,
+                FragmentTypeFlag::SnapshotBackfillStreamScan,
+                FragmentTypeFlag::CrossDbSnapshotBackfillStreamScan,
+            ]))
+            .into_tuple()
+            .all(&inner.db)
+            .await?;
+        let iceberg_job_ids: HashSet<_> = fragments
+            .iter()
+            .filter(|(_, _, fragment_type_mask, _, _)| {
+                FragmentTypeMask::from(*fragment_type_mask)
+                    .contains(FragmentTypeFlag::IcebergWithPkIndexWriter)
+            })
+            .map(|(_, job_id, _, _, _)| *job_id)
+            .collect();
+        let mut committed_epoch_truncate_job_info: HashMap<_, _> = committed_epoch_truncate_job_ids
+            .into_iter()
+            .filter(|job_id| !iceberg_job_ids.contains(job_id))
+            .map(|job_id| {
+                (
+                    job_id,
+                    CommittedEpochTruncateJob {
+                        job_id,
+                        state_table_ids: HashSet::new(),
+                        upstream_table_snapshot_epochs: HashMap::new(),
+                    },
+                )
+            })
+            .collect();
+        let mut progress_table_subscribers = Vec::new();
+        // Progress-table subscribers come from Iceberg snapshot backfills and cross-database
+        // snapshot backfills. Process cross-database fragments independently because one job may
+        // also participate in the local committed-epoch truncation path.
+        for (fragment_id, job_id, fragment_type_mask, stream_node, state_table_ids) in fragments {
+            let fragment_type_mask = FragmentTypeMask::from(fragment_type_mask);
+            if fragment_type_mask.contains(FragmentTypeFlag::SnapshotBackfillStreamScan) {
+                if iceberg_job_ids.contains(&job_id) {
+                    let mut collection_error = None;
+                    visit_stream_node_stream_scan(&stream_node.to_protobuf(), |stream_scan| {
+                        let scan_type = match StreamScanType::try_from(stream_scan.stream_scan_type)
+                        {
+                            Ok(scan_type) => scan_type,
+                            Err(err) => {
+                                collection_error = Some(anyhow::Error::new(err).context(format!(
+                                    "invalid persisted stream scan type {} in job {} fragment {}",
+                                    stream_scan.stream_scan_type, job_id, fragment_id
+                                )));
+                                return;
+                            }
+                        };
+                        if scan_type != StreamScanType::SnapshotBackfill {
+                            return;
+                        }
+                        let Some(progress_table) = stream_scan.state_table.as_ref() else {
+                            collection_error = Some(anyhow!(
+                                "snapshot backfill in Iceberg V3 job {} has no progress table",
+                                job_id
+                            ));
+                            return;
+                        };
+                        progress_table_subscribers.push(ProgressTableChangeLogSubscriber {
+                            subscriber_job_id: job_id,
+                            upstream_table_id: stream_scan.table_id,
+                            progress_table_id: progress_table.id,
+                        });
+                    });
+                    if let Some(err) = collection_error {
+                        return Err(err.into());
+                    }
+                } else if let Some(info) = committed_epoch_truncate_job_info.get_mut(&job_id) {
+                    info.state_table_ids
+                        .extend(state_table_ids.inner_ref().iter().copied());
+                    let mut collection_error = None;
+                    visit_stream_node_stream_scan(&stream_node.to_protobuf(), |stream_scan| {
+                        let scan_type = match StreamScanType::try_from(stream_scan.stream_scan_type)
+                        {
+                            Ok(scan_type) => scan_type,
+                            Err(err) => {
+                                collection_error = Some(anyhow::Error::new(err).context(format!(
+                                    "invalid persisted stream scan type {} in job {} fragment {}",
+                                    stream_scan.stream_scan_type, job_id, fragment_id
+                                )));
+                                return;
+                            }
+                        };
+                        if scan_type != StreamScanType::SnapshotBackfill {
+                            return;
+                        }
+                        match info
+                            .upstream_table_snapshot_epochs
+                            .entry(stream_scan.table_id)
+                        {
+                            std::collections::hash_map::Entry::Occupied(entry) => {
+                                if entry.get() != &stream_scan.snapshot_backfill_epoch {
+                                    collection_error = Some(anyhow!(
+                                        "job {} has inconsistent snapshot epochs for upstream table {}",
+                                        job_id,
+                                        stream_scan.table_id
+                                    ));
+                                }
+                            }
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                entry.insert(stream_scan.snapshot_backfill_epoch);
+                            }
+                        }
+                    });
+                    if let Some(err) = collection_error {
+                        return Err(err.into());
+                    }
+                }
+            }
+
+            if fragment_type_mask.contains(FragmentTypeFlag::CrossDbSnapshotBackfillStreamScan) {
+                let mut collection_error = None;
+                visit_stream_node_stream_scan(&stream_node.to_protobuf(), |stream_scan| {
+                    let scan_type = match StreamScanType::try_from(stream_scan.stream_scan_type) {
+                        Ok(scan_type) => scan_type,
+                        Err(err) => {
+                            collection_error = Some(anyhow::Error::new(err).context(format!(
+                                "invalid persisted stream scan type {} in job {} fragment {}",
+                                stream_scan.stream_scan_type, job_id, fragment_id
+                            )));
+                            return;
+                        }
+                    };
+                    if scan_type != StreamScanType::CrossDbSnapshotBackfill {
+                        return;
+                    }
+                    let Some(progress_table) = stream_scan.state_table.as_ref() else {
+                        collection_error = Some(anyhow!(
+                            "cross-database backfill in job {} has no progress table",
+                            job_id
+                        ));
+                        return;
+                    };
+                    progress_table_subscribers.push(ProgressTableChangeLogSubscriber {
+                        subscriber_job_id: job_id,
+                        upstream_table_id: stream_scan.table_id,
+                        progress_table_id: progress_table.id,
+                    });
+                });
+                if let Some(err) = collection_error {
+                    return Err(err.into());
+                }
+            }
+        }
+        let committed_epoch_truncate_jobs = committed_epoch_truncate_job_info
+            .into_values()
+            .filter(|info| !info.upstream_table_snapshot_epochs.is_empty())
+            .collect();
+        Ok(TableChangeLogTruncateInfo {
+            subscription_retention_seconds,
+            progress_table_subscribers,
+            committed_epoch_truncate_jobs,
+        })
+    }
+
     pub async fn get_pinned_snapshot_epochs(&self) -> MetaResult<HashMap<TableId, HashSet<u64>>> {
         // Hold the catalog read lock across both queries so a job cannot transition out of
         // `Creating` while its fragments are being inspected.
@@ -574,18 +841,11 @@ impl CatalogController {
                 Table::insert(table_model).exec(&txn).await?;
 
                 if table.refreshable {
-                    let trigger_interval_secs = src
-                        .as_ref()
-                        .and_then(|source_catalog| source_catalog.refresh_mode)
-                        .and_then(
-                            |source_refresh_mode| match source_refresh_mode.refresh_mode {
-                                Some(RefreshMode::FullReload(SourceRefreshModeFullReload {
-                                    refresh_interval_sec,
-                                })) => refresh_interval_sec,
-                                Some(RefreshMode::Streaming(SourceRefreshModeStreaming {})) => None,
-                                None => None,
-                            },
-                        );
+                    let trigger_interval_secs = IngestMode::from_proto(
+                        src.as_ref()
+                            .and_then(|source_catalog| source_catalog.ingest_mode.as_ref()),
+                    )?
+                    .refresh_interval_sec();
 
                     RefreshJob::insert(refresh_job::ActiveModel {
                         table_id: Set(table.id),
@@ -913,6 +1173,7 @@ impl CatalogController {
                 database_id: None,
                 aborted_sink_ids: vec![],
                 cancel_info: None,
+                cross_db_subscriptions: vec![],
             });
         };
         let database_id = obj
@@ -928,6 +1189,7 @@ impl CatalogController {
                     database_id: Some(database_id),
                     aborted_sink_ids: vec![],
                     cancel_info: None,
+                    cross_db_subscriptions: vec![],
                 });
             }
 
@@ -948,6 +1210,7 @@ impl CatalogController {
                         database_id: Some(database_id),
                         aborted_sink_ids: vec![],
                         cancel_info: None,
+                        cross_db_subscriptions: vec![],
                     });
                 }
             }
@@ -967,6 +1230,7 @@ impl CatalogController {
             .all(&txn)
             .await?;
         let object_models = load_object_models(&txn, &objects_to_abort).await?;
+        let cross_db_subscriptions = resolve_cross_db_subscriptions(&txn, &object_models).await?;
 
         let fragments: Vec<(FragmentId, i32, TableIdArray)> = Fragment::find()
             .select_only()
@@ -1087,7 +1351,8 @@ impl CatalogController {
         if !objs.is_empty() {
             // We also have notified the frontend about these objects,
             // so we need to notify the frontend to delete them here.
-            self.notify_frontend(Operation::Delete, build_object_group_for_delete(objs))
+            let _version = self
+                .notify_frontend(Operation::Delete, build_object_group_for_delete(objs))
                 .await;
         }
         let aborted_sink_ids = objects_to_abort
@@ -1100,6 +1365,7 @@ impl CatalogController {
             database_id: Some(database_id),
             aborted_sink_ids,
             cancel_info,
+            cross_db_subscriptions,
         })
     }
 
@@ -1360,15 +1626,15 @@ impl CatalogController {
 
         txn.commit().await?;
 
+        let mut notifications = self.frontend_notification_batch();
         if let Some(objects) = creating_objects {
-            self.notify_frontend(
+            notifications.add(
                 NotificationOperation::Add,
                 NotificationInfo::ObjectGroup(PbObjectGroup {
                     objects,
                     dependencies: vec![],
                 }),
-            )
-            .await;
+            );
         }
 
         let Some((
@@ -1381,6 +1647,9 @@ impl CatalogController {
             updated_user_info,
         )) = replace_sink_post_collect
         else {
+            if let Some(version) = notifications.publish().await {
+                tracing::debug!(job_id = %job_id, version, "notified frontend of creating streaming job");
+            }
             return Ok(None);
         };
 
@@ -1395,28 +1664,27 @@ impl CatalogController {
                 old_fragment_ids.iter().map(|id| *id as _).collect(),
             );
 
-        let _ = self
-            .notify_frontend(
-                NotificationOperation::Delete,
-                build_object_group_for_delete(old_objects),
-            )
-            .await;
+        notifications.add(
+            NotificationOperation::Delete,
+            build_object_group_for_delete(old_objects),
+        );
 
-        let _ = self
-            .notify_frontend(
-                // The replacement sink is not pre-notified to frontend while creating, so the
-                // cutover should add the new finalized sink after deleting the old one.
-                NotificationOperation::Add,
-                NotificationInfo::ObjectGroup(PbObjectGroup {
-                    objects: new_objects,
-                    dependencies,
-                }),
-            )
-            .await;
+        // The replacement sink is not pre-notified to frontend while creating, so the cutover
+        // should add the new finalized sink after deleting the old one.
+        notifications.add(
+            NotificationOperation::Add,
+            NotificationInfo::ObjectGroup(PbObjectGroup {
+                objects: new_objects,
+                dependencies,
+            }),
+        );
 
-        if !updated_user_info.is_empty() {
-            let _ = self.notify_users_update(updated_user_info).await;
-        }
+        Self::add_users_update_notifications(&mut notifications, updated_user_info);
+        let version = notifications
+            .publish()
+            .await
+            .expect("the replacement notification batch contains the replacement sink");
+        tracing::debug!(job_id = %job_id, version, "notified frontend of replacement streaming job");
 
         Ok(Some(old_state_table_ids))
     }
@@ -1566,20 +1834,21 @@ impl CatalogController {
 
         txn.commit().await?;
 
-        let mut version = self
-            .notify_frontend(
-                notification_op,
-                NotificationInfo::ObjectGroup(PbObjectGroup {
-                    objects,
-                    dependencies,
-                }),
-            )
-            .await;
+        let mut notifications = self.frontend_notification_batch();
+        notifications.add(
+            notification_op,
+            NotificationInfo::ObjectGroup(PbObjectGroup {
+                objects,
+                dependencies,
+            }),
+        );
 
         // notify users about the default privileges
-        if !updated_user_info.is_empty() {
-            version = self.notify_users_update(updated_user_info).await;
-        }
+        Self::add_users_update_notifications(&mut notifications, updated_user_info);
+        let version = notifications
+            .publish()
+            .await
+            .expect("the streaming job notification batch contains the streaming job");
 
         inner
             .creating_table_finish_notifier
@@ -1827,25 +2096,26 @@ impl CatalogController {
             new_fragment_ids.iter().map(|id| *id as _).collect(),
         );
 
-        let mut version = self
-            .notify_frontend(
-                NotificationOperation::Update,
-                NotificationInfo::ObjectGroup(PbObjectGroup {
-                    objects,
-                    dependencies: vec![],
-                }),
-            )
-            .await;
+        let mut notifications = self.frontend_notification_batch();
+        notifications.add(
+            NotificationOperation::Update,
+            NotificationInfo::ObjectGroup(PbObjectGroup {
+                objects,
+                dependencies: vec![],
+            }),
+        );
 
         if let Some((user_infos, to_drop_objects)) = delete_notification_objs {
-            self.notify_users_update(user_infos).await;
-            version = self
-                .notify_frontend(
-                    NotificationOperation::Delete,
-                    build_object_group_for_delete(to_drop_objects),
-                )
-                .await;
+            Self::add_users_update_notifications(&mut notifications, user_infos);
+            notifications.add(
+                NotificationOperation::Delete,
+                build_object_group_for_delete(to_drop_objects),
+            );
         }
+        let version = notifications
+            .publish()
+            .await
+            .expect("the replacement notification batch contains the updated object");
 
         Ok(version)
     }
@@ -2380,7 +2650,15 @@ impl CatalogController {
                 MetaError::catalog_id_not_found(ObjectType::Source.as_str(), source_id)
             })?;
 
-        let is_fs_source = source.with_properties.inner_ref().is_new_fs_connector();
+        if source
+            .with_properties
+            .inner_ref()
+            .is_iceberg_update_source()
+        {
+            return Err(MetaError::invalid_parameter(
+                "Iceberg streaming_updates does not support rate limiting",
+            ));
+        }
         let streaming_job_ids: Vec<JobId> =
             if let Some(table_id) = source.optional_associated_table_id {
                 vec![table_id.as_job_id()]
@@ -2441,21 +2719,19 @@ impl CatalogController {
                     }
                 });
             }
-            if is_fs_source {
-                // in older versions, there's no fragment type flag for `FsFetch` node,
-                // so we just scan all fragments for StreamFsFetch node if using fs connector
-                visit_stream_node_mut(stream_node, |node| {
-                    if let PbNodeBody::StreamFsFetch(node) = node {
-                        fragment_type_mask.add(FragmentTypeFlag::FsFetch);
-                        if let Some(node_inner) = &mut node.node_inner
-                            && node_inner.source_id == source_id
-                        {
-                            node_inner.rate_limit = rate_limit;
-                            found = true;
-                        }
+            // Fragments from older versions carry no `FsFetch` flag, so scan every fragment
+            // for the node and backfill the flag.
+            visit_stream_node_mut(stream_node, |node| {
+                if let PbNodeBody::StreamFsFetch(node) = node {
+                    fragment_type_mask.add(FragmentTypeFlag::FsFetch);
+                    if let Some(node_inner) = &mut node.node_inner
+                        && node_inner.source_id == source_id
+                    {
+                        node_inner.rate_limit = rate_limit;
+                        found = true;
                     }
-                });
-            }
+                }
+            });
             found
         });
 
@@ -2658,6 +2934,10 @@ impl CatalogController {
                             node.rate_limit = rate_limit;
                             found = true;
                         }
+                        PbNodeBody::LocalityProvider(node) => {
+                            node.rate_limit = rate_limit;
+                            found = true;
+                        }
                         _ => {}
                     });
                 }
@@ -2745,6 +3025,8 @@ impl CatalogController {
             .ok_or_else(|| {
                 MetaError::catalog_id_not_found(ObjectType::Source.as_str(), source_id)
             })?;
+        ensure_source_props_not_set_by_connection(&txn, &source, &alter_props, &alter_secret_refs)
+            .await?;
         let connector = source.with_properties.0.get_connector().unwrap();
         let is_shared_source = source.is_shared();
 
@@ -2772,14 +3054,21 @@ impl CatalogController {
 
         // Only check alter-on-fly restrictions for SQL ALTER SOURCE, not for admin risectl operations
         if !skip_alter_on_fly_check {
-            let prop_keys: Vec<String> = alter_props
-                .keys()
-                .chain(alter_secret_refs.keys())
-                .cloned()
-                .collect();
-            risingwave_connector::allow_alter_on_fly_fields::check_source_allow_alter_on_fly_fields(
-                &connector, &prop_keys,
-            )?;
+            dispatch_cdc_source_type!(
+                CdcSourceType::from(connector.as_str()),
+                T,
+                T::check_alter_with_options(&alter_props, &alter_secret_refs)?,
+                {
+                    let prop_keys: Vec<String> = alter_props
+                        .keys()
+                        .chain(alter_secret_refs.keys())
+                        .cloned()
+                        .collect();
+                    risingwave_connector::allow_alter_on_fly_fields::check_source_allow_alter_on_fly_fields(
+                        &connector, &prop_keys,
+                    )?
+                }
+            );
         }
 
         let mut options_with_secret = WithOptionsSecResolved::new(
@@ -2789,6 +3078,8 @@ impl CatalogController {
                 .map(|secret_ref| secret_ref.to_protobuf())
                 .unwrap_or_default(),
         );
+        let altered_options_with_secret =
+            WithOptionsSecResolved::new(alter_props.clone(), alter_secret_refs.clone());
         let (to_add_secret_dep, to_remove_secret_dep) =
             options_with_secret.handle_update(alter_props, alter_secret_refs)?;
 
@@ -2819,50 +3110,18 @@ impl CatalogController {
                 .try_into()
                 .unwrap();
 
-            /// Formats SQL options with secret values properly resolved
-            ///
-            /// This function processes configuration options that may contain sensitive data:
-            /// - Plaintext options are directly converted to `SqlOption`
-            /// - Secret options are retrieved from the database and formatted as "SECRET {name}"
-            ///   without exposing the actual secret value
-            ///
-            /// # Arguments
-            /// * `txn` - Database transaction for retrieving secrets
-            /// * `options_with_secret` - Container of options with both plaintext and secret values
-            ///
-            /// # Returns
-            /// * `MetaResult<Vec<SqlOption>>` - List of formatted SQL options or error
-            async fn format_with_option_secret_resolved(
-                txn: &DatabaseTransaction,
-                options_with_secret: &WithOptionsSecResolved,
-            ) -> MetaResult<Vec<SqlOption>> {
-                let mut options = Vec::new();
-                for (k, v) in options_with_secret.as_plaintext() {
-                    let sql_option = SqlOption::try_from((k, &format!("'{}'", v)))
-                        .map_err(|e| MetaError::invalid_parameter(e.to_report_string()))?;
-                    options.push(sql_option);
-                }
-                for (k, v) in options_with_secret.as_secret() {
-                    if let Some(secret_model) = Secret::find_by_id(v.secret_id).one(txn).await? {
-                        let sql_option =
-                            SqlOption::try_from((k, &format!("SECRET {}", secret_model.name)))
-                                .map_err(|e| MetaError::invalid_parameter(e.to_report_string()))?;
-                        options.push(sql_option);
-                    } else {
-                        return Err(MetaError::catalog_id_not_found("secret", v.secret_id));
-                    }
-                }
-                Ok(options)
-            }
-
             match &mut stmt {
                 Statement::CreateSource { stmt } => {
-                    stmt.with_properties.0 =
-                        format_with_option_secret_resolved(&txn, &options_with_secret).await?;
+                    let altered_sql_options =
+                        format_with_option_secret_resolved(&txn, &altered_options_with_secret)
+                            .await?;
+                    merge_with_options(&mut stmt.with_properties.0, altered_sql_options);
                 }
                 Statement::CreateTable { with_options, .. } => {
-                    *with_options =
-                        format_with_option_secret_resolved(&txn, &options_with_secret).await?;
+                    let altered_sql_options =
+                        format_with_option_secret_resolved(&txn, &altered_options_with_secret)
+                            .await?;
+                    merge_with_options(with_options, altered_sql_options);
                     associate_table_id = source.optional_associated_table_id;
                     preferred_id = associate_table_id.unwrap().as_object_id();
                 }
@@ -2980,14 +3239,15 @@ impl CatalogController {
 
         txn.commit().await?;
 
-        self.notify_frontend(
-            NotificationOperation::Update,
-            NotificationInfo::ObjectGroup(PbObjectGroup {
-                objects: to_update_objs,
-                dependencies: vec![],
-            }),
-        )
-        .await;
+        let _version = self
+            .notify_frontend(
+                NotificationOperation::Update,
+                NotificationInfo::ObjectGroup(PbObjectGroup {
+                    objects: to_update_objs,
+                    dependencies: vec![],
+                }),
+            )
+            .await;
 
         Ok(options_with_secret)
     }
@@ -3005,7 +3265,7 @@ impl CatalogController {
             .one(&txn)
             .await?
             .ok_or_else(|| MetaError::catalog_id_not_found(ObjectType::Sink.as_str(), sink_id))?;
-        validate_sink_props(&sink, &props)?;
+        validate_sink_props(&sink, &props, &props.keys().cloned().collect_vec())?;
         let definition = sink.definition.clone();
         let [mut stmt]: [_; 1] = Parser::parse_sql(&definition)
             .map_err(|e| SinkError::Config(anyhow!(e)))?
@@ -3014,7 +3274,9 @@ impl CatalogController {
         if let Statement::CreateSink { stmt } = &mut stmt {
             update_stmt_with_props(&mut stmt.with_properties.0, &props)?;
         } else {
-            panic!("definition is not a create sink statement")
+            return Err(MetaError::invalid_parameter(
+                "cannot alter an internal Iceberg sink; use ALTER TABLE ... CONNECTOR WITH (...) instead",
+            ));
         }
         let mut new_config = sink.properties.clone().into_inner();
         new_config.extend(props.clone());
@@ -3075,7 +3337,7 @@ impl CatalogController {
             .one(&txn)
             .await?
             .ok_or_else(|| MetaError::catalog_id_not_found(ObjectType::Sink.as_str(), sink_id))?;
-        validate_sink_props(&sink, &props)?;
+        validate_sink_props(&sink, &props, &props.keys().cloned().collect_vec())?;
 
         let definition = sink.definition.clone();
         let [mut stmt]: [_; 1] = Parser::parse_sql(&definition)
@@ -3096,7 +3358,9 @@ impl CatalogController {
             }
             update_stmt_with_props(with_options, &props)?;
         } else {
-            panic!("definition is not a create iceberg table statement")
+            return Err(MetaError::invalid_parameter(
+                "definition is not a create iceberg table statement",
+            ));
         }
         let mut new_config = sink.properties.clone().into_inner();
         new_config.extend(props.clone());
@@ -3494,34 +3758,7 @@ impl CatalogController {
             for (sink, _obj) in sinks_with_objs {
                 let sink_id = sink.sink_id;
 
-                // Validate that sink props can be altered
-                match sink.properties.inner_ref().get(CONNECTOR_TYPE_KEY) {
-                    Some(connector) => {
-                        let connector_type = connector.to_lowercase();
-                        check_sink_allow_alter_on_fly_fields(&connector_type, &prop_keys)
-                            .map_err(|e| SinkError::Config(anyhow!(e)))?;
-
-                        match_sink_name_str!(
-                            connector_type.as_str(),
-                            SinkType,
-                            {
-                                let mut new_sink_props = sink.properties.0.clone();
-                                new_sink_props.extend(alter_props.clone());
-                                SinkType::validate_alter_config(&new_sink_props)
-                            },
-                            |sink: &str| Err(SinkError::Config(anyhow!(
-                                "unsupported sink type {}",
-                                sink
-                            )))
-                        )?
-                    }
-                    None => {
-                        return Err(SinkError::Config(anyhow!(
-                            "connector not specified when alter sink"
-                        ))
-                        .into());
-                    }
-                };
+                validate_sink_props(&sink, &alter_props, &prop_keys)?;
 
                 let mut new_sink_props = sink.properties.0.clone();
                 new_sink_props.extend(alter_props.clone());
@@ -3626,14 +3863,15 @@ impl CatalogController {
 
         // Notify frontend about all updated objects
         if !updated_objects.is_empty() {
-            self.notify_frontend(
-                NotificationOperation::Update,
-                NotificationInfo::ObjectGroup(PbObjectGroup {
-                    objects: updated_objects,
-                    dependencies: vec![],
-                }),
-            )
-            .await;
+            let _version = self
+                .notify_frontend(
+                    NotificationOperation::Update,
+                    NotificationInfo::ObjectGroup(PbObjectGroup {
+                        objects: updated_objects,
+                        dependencies: vec![],
+                    }),
+                )
+                .await;
         }
 
         Ok((
@@ -3654,20 +3892,15 @@ impl CatalogController {
             let mut found = Ok(false);
             match throttle_type {
                 ThrottleType::Source => {
-                    visit_stream_node_mut(stream_node, |node| match node {
-                        PbNodeBody::Source(node) => {
-                            if let Some(node_inner) = &mut node.source_inner {
-                                node_inner.rate_limit = rate_limit;
-                                found = Ok(true);
-                            }
+                    visit_stream_node_mut(stream_node, |node| {
+                        if found.is_err() {
+                            return;
                         }
-                        PbNodeBody::StreamFsFetch(node) => {
-                            if let Some(node_inner) = &mut node.node_inner {
-                                node_inner.rate_limit = rate_limit;
-                                found = Ok(true);
-                            }
+                        match update_source_node_rate_limit(node, rate_limit) {
+                            Ok(true) => found = Ok(true),
+                            Ok(false) => {}
+                            Err(err) => found = Err(err),
                         }
-                        _ => {}
                     });
                 }
                 ThrottleType::Backfill => {
@@ -3684,6 +3917,10 @@ impl CatalogController {
                                 found = Ok(true);
                             }
                             PbNodeBody::SourceBackfill(node) => {
+                                node.rate_limit = rate_limit;
+                                found = Ok(true);
+                            }
+                            PbNodeBody::LocalityProvider(node) => {
                                 node.rate_limit = rate_limit;
                                 found = Ok(true);
                             }
@@ -3785,6 +4022,10 @@ impl CatalogController {
                         rate_limit = node.rate_limit;
                         node_name = Some("STREAM_CDC_SCAN");
                     }
+                    PbNodeBody::LocalityProvider(node) => {
+                        rate_limit = node.rate_limit;
+                        node_name = Some("LOCALITY_PROVIDER");
+                    }
                     PbNodeBody::Sink(node) => {
                         rate_limit = node.rate_limit;
                         node_name = Some("SINK");
@@ -3812,32 +4053,39 @@ impl CatalogController {
     }
 }
 
-fn validate_sink_props(sink: &sink::Model, props: &BTreeMap<String, String>) -> MetaResult<()> {
-    // Validate that props can be altered
-    match sink.properties.inner_ref().get(CONNECTOR_TYPE_KEY) {
-        Some(connector) => {
-            let connector_type = connector.to_lowercase();
-            let field_names: Vec<String> = props.keys().cloned().collect();
-            check_sink_allow_alter_on_fly_fields(&connector_type, &field_names)
-                .map_err(|e| SinkError::Config(anyhow!(e)))?;
-
-            match_sink_name_str!(
-                connector_type.as_str(),
-                SinkType,
-                {
-                    let mut new_props = sink.properties.0.clone();
-                    new_props.extend(props.clone());
-                    SinkType::validate_alter_config(&new_props)
-                },
-                |sink: &str| Err(SinkError::Config(anyhow!("unsupported sink type {}", sink)))
-            )?
-        }
-        None => {
-            return Err(
-                SinkError::Config(anyhow!("connector not specified when alter sink")).into(),
-            );
-        }
+/// Validates altering `alter_props` of a sink. `altered_field_names` are all the keys being
+/// altered, including secret-backed ones that are not part of `alter_props`.
+fn validate_sink_props(
+    sink: &sink::Model,
+    alter_props: &BTreeMap<String, String>,
+    altered_field_names: &[String],
+) -> MetaResult<()> {
+    let Some(connector) = sink.properties.inner_ref().get(CONNECTOR_TYPE_KEY) else {
+        return Err(SinkError::Config(anyhow!("connector not specified when alter sink")).into());
     };
+    let connector_type = connector.to_lowercase();
+    check_sink_allow_alter_on_fly_fields(&connector_type, altered_field_names)
+        .map_err(|e| SinkError::Config(anyhow!(e)))?;
+
+    // Validate against the config the sink actually runs with: properties stored as secrets
+    // live in `secret_ref` rather than `properties`, and some of them are required fields.
+    let mut new_props = LocalSecretManager::global()
+        .fill_secrets(
+            sink.properties.0.clone(),
+            sink.secret_ref
+                .as_ref()
+                .map(|secret_ref| secret_ref.to_protobuf())
+                .unwrap_or_default(),
+        )
+        .map_err(MetaError::from)?;
+    new_props.extend(alter_props.clone());
+
+    match_sink_name_str!(
+        connector_type.as_str(),
+        SinkType,
+        SinkType::validate_alter_config_change(&new_props, alter_props),
+        |sink: &str| Err(SinkError::Config(anyhow!("unsupported sink type {}", sink)))
+    )?;
     Ok(())
 }
 
@@ -3863,46 +4111,107 @@ fn update_stmt_with_props(
     Ok(())
 }
 
+fn merge_with_options(with_properties: &mut Vec<SqlOption>, altered_options: Vec<SqlOption>) {
+    for altered_option in altered_options {
+        if let Some(existing_option) = with_properties
+            .iter_mut()
+            .find(|option| option.name.real_value() == altered_option.name.real_value())
+        {
+            *existing_option = altered_option;
+        } else {
+            with_properties.push(altered_option);
+        }
+    }
+}
+
+async fn ensure_source_props_not_set_by_connection(
+    txn: &DatabaseTransaction,
+    source: &source::Model,
+    alter_props: &BTreeMap<String, String>,
+    alter_secret_refs: &BTreeMap<String, PbSecretRef>,
+) -> MetaResult<()> {
+    let Some(connection_id) = source.connection_id else {
+        return Ok(());
+    };
+
+    let connection = Connection::find_by_id(connection_id)
+        .one(txn)
+        .await?
+        .ok_or_else(|| {
+            MetaError::catalog_id_not_found(ObjectType::Connection.as_str(), connection_id)
+        })?;
+    let connection_params = connection.params.to_protobuf();
+
+    if let Some(key) = alter_props
+        .keys()
+        .chain(alter_secret_refs.keys())
+        .find(|key| {
+            connection_params.properties.contains_key(*key)
+                || connection_params.secret_refs.contains_key(*key)
+        })
+    {
+        return Err(MetaError::invalid_parameter(format!(
+            "Cannot alter source connector property `{key}` because it is set by CONNECTION `{}`. Use ALTER CONNECTION instead.",
+            connection.name
+        )));
+    }
+
+    Ok(())
+}
+
+fn update_sink_node_props(
+    node: &mut PbNodeBody,
+    sink_id: SinkId,
+    props: &BTreeMap<String, String>,
+) -> bool {
+    let sink_desc = match node {
+        PbNodeBody::Sink(node) => &mut node.sink_desc,
+        PbNodeBody::IcebergWithPkIndexWriter(node) => &mut node.sink_desc,
+        PbNodeBody::IcebergWithPkIndexPositionDeleteMerger(node) => &mut node.sink_desc,
+        PbNodeBody::CompactionResolver(node) if node.sink_id == sink_id => {
+            node.properties.extend(props.clone());
+            return true;
+        }
+        _ => return false,
+    };
+    if let Some(sink_desc) = sink_desc
+        && sink_desc.id == sink_id
+    {
+        sink_desc.properties.extend(props.clone());
+        true
+    } else {
+        false
+    }
+}
+
 async fn update_sink_fragment_props(
     txn: &DatabaseTransaction,
     sink_id: SinkId,
     props: BTreeMap<String, String>,
 ) -> MetaResult<()> {
-    let fragments: Vec<(FragmentId, i32, StreamNode)> = Fragment::find()
+    let fragments: Vec<(FragmentId, StreamNode)> = Fragment::find()
         .select_only()
-        .columns([
-            fragment::Column::FragmentId,
-            fragment::Column::FragmentTypeMask,
-            fragment::Column::StreamNode,
-        ])
+        .columns([fragment::Column::FragmentId, fragment::Column::StreamNode])
         .filter(fragment::Column::JobId.eq(sink_id))
         .into_tuple()
         .all(txn)
         .await?;
     let fragments = fragments
         .into_iter()
-        .filter(|(_, fragment_type_mask, _)| {
-            *fragment_type_mask & FragmentTypeFlag::Sink as i32 != 0
-        })
-        .filter_map(|(id, _, stream_node)| {
+        .filter_map(|(id, stream_node)| {
             let mut stream_node = stream_node.to_protobuf();
             let mut found = false;
             visit_stream_node_mut(&mut stream_node, |node| {
-                if let PbNodeBody::Sink(node) = node
-                    && let Some(sink_desc) = &mut node.sink_desc
-                    && sink_desc.id == sink_id
-                {
-                    sink_desc.properties.extend(props.clone());
-                    found = true;
-                }
+                found |= update_sink_node_props(node, sink_id, &props);
             });
             if found { Some((id, stream_node)) } else { None }
         })
         .collect_vec();
-    assert!(
-        !fragments.is_empty(),
-        "sink id should be used by at least one fragment"
-    );
+    if fragments.is_empty() {
+        return Err(MetaError::invalid_parameter(format!(
+            "sink {sink_id} is not used by any fragment"
+        )));
+    }
     for (id, stream_node) in fragments {
         Fragment::update(fragment::ActiveModel {
             fragment_id: Set(id),
@@ -3983,4 +4292,95 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use risingwave_pb::stream_plan::{
+        CompactionResolverNode, IcebergWithPkIndexPositionDeleteMergerNode,
+        IcebergWithPkIndexWriterNode, SinkDesc, SinkNode,
+    };
+    use risingwave_sqlparser::ast::{SqlOption, Statement};
+
+    use super::{Parser, PbNodeBody, SinkId, merge_with_options, update_sink_node_props};
+
+    #[test]
+    fn test_update_sink_props_in_all_sink_nodes() {
+        let sink_id = SinkId::new(42);
+        let props = BTreeMap::from([("enable_compaction".to_owned(), "true".to_owned())]);
+        let sink_desc = SinkDesc {
+            id: sink_id,
+            properties: BTreeMap::from([
+                ("connector".to_owned(), "iceberg".to_owned()),
+                ("enable_compaction".to_owned(), "false".to_owned()),
+            ]),
+            ..Default::default()
+        };
+        let nodes = [
+            PbNodeBody::Sink(Box::new(SinkNode {
+                sink_desc: Some(sink_desc.clone()),
+                ..Default::default()
+            })),
+            PbNodeBody::IcebergWithPkIndexWriter(Box::new(IcebergWithPkIndexWriterNode {
+                sink_desc: Some(sink_desc.clone()),
+                ..Default::default()
+            })),
+            PbNodeBody::IcebergWithPkIndexPositionDeleteMerger(Box::new(
+                IcebergWithPkIndexPositionDeleteMergerNode {
+                    sink_desc: Some(sink_desc.clone()),
+                },
+            )),
+            PbNodeBody::CompactionResolver(Box::new(CompactionResolverNode {
+                sink_id,
+                properties: sink_desc.properties,
+                ..Default::default()
+            })),
+        ];
+        for mut node in nodes {
+            assert!(!update_sink_node_props(&mut node, SinkId::new(43), &props));
+            assert!(update_sink_node_props(&mut node, sink_id, &props));
+            let properties = match &node {
+                PbNodeBody::Sink(node) => &node.sink_desc.as_ref().unwrap().properties,
+                PbNodeBody::IcebergWithPkIndexWriter(node) => {
+                    &node.sink_desc.as_ref().unwrap().properties
+                }
+                PbNodeBody::IcebergWithPkIndexPositionDeleteMerger(node) => {
+                    &node.sink_desc.as_ref().unwrap().properties
+                }
+                PbNodeBody::CompactionResolver(node) => &node.properties,
+                _ => unreachable!(),
+            };
+            assert_eq!(properties["enable_compaction"], "true");
+            assert_eq!(properties["connector"], "iceberg");
+        }
+    }
+
+    #[test]
+    fn test_merge_with_options_normalizes_altered_option_name() {
+        let mut statements = Parser::parse_sql(
+            "CREATE SOURCE s WITH (properties.receive.message.max.bytes = 'old', \
+             connection = kafka_conn) FORMAT PLAIN ENCODE JSON",
+        )
+        .unwrap();
+        let Statement::CreateSource { stmt } = statements.remove(0) else {
+            unreachable!()
+        };
+        let mut with_properties = stmt.with_properties.0;
+        let altered_name = "properties.receive.message.max.bytes".to_owned();
+        let altered_value = "new".to_owned();
+
+        merge_with_options(
+            &mut with_properties,
+            vec![SqlOption::try_from((&altered_name, &altered_value)).unwrap()],
+        );
+
+        assert_eq!(with_properties.len(), 2);
+        assert_eq!(
+            with_properties[0].to_string(),
+            "properties.receive.\"message\".\"max\".bytes = 'new'"
+        );
+        assert_eq!(with_properties[1].to_string(), "connection = kafka_conn");
+    }
 }

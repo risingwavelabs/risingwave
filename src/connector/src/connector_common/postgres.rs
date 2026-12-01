@@ -41,16 +41,20 @@ use crate::error::ConnectorResult;
 /// Match `pg_class` and `pg_namespace` by exact catalog names instead of casting a
 /// constructed string to `regclass`, as unquoted `regclass` input folds mixed-case
 /// table names to lower case.
+/// `pg_constraint.conkey` contains only the constrained columns, excluding non-key
+/// attributes from an `INCLUDE` clause, and is available on PostgreSQL 10.
 const DISCOVER_PRIMARY_KEY_QUERY: &str = r#"
     SELECT a.attname as column_name
-    FROM pg_index i
-    JOIN pg_class c ON c.oid = i.indrelid
+    FROM pg_constraint con
+    JOIN pg_class c ON c.oid = con.conrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
-    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+    JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS key(attnum, ordinality)
+      ON true
+    JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = key.attnum
     WHERE n.nspname = $1
       AND c.relname = $2
-      AND i.indisprimary = true
-    ORDER BY array_position(i.indkey, a.attnum)
+      AND con.contype = 'p'
+    ORDER BY key.ordinality
 "#;
 
 /// Discover pgvector columns with both `atttypmod` (dimension) and `format_type` text.
@@ -167,7 +171,7 @@ pub async fn create_pg_client_from_properties(
     tcp_keepalive: Option<TcpKeepaliveConfig>,
 ) -> ConnectorResult<PgClient> {
     let config = pg_connection_config_from_properties(props)?;
-    create_pg_client(&config, tcp_keepalive)
+    create_pg_client(&config, tcp_keepalive, None)
         .await
         .map_err(Into::into)
 }
@@ -564,6 +568,7 @@ impl std::str::FromStr for SslMode {
 pub async fn create_pg_client(
     config: &PgConnectionConfig,
     tcp_keepalive: Option<TcpKeepaliveConfig>,
+    application_name: Option<&str>,
 ) -> anyhow::Result<PgClient> {
     let mut pg_config = tokio_postgres::Config::new();
     pg_config
@@ -572,6 +577,9 @@ pub async fn create_pg_client(
         .host(&config.host)
         .port(config.port)
         .dbname(&config.database);
+    if let Some(application_name) = application_name {
+        pg_config.application_name(application_name);
+    }
 
     // Configure TCP keepalive if provided
     if let Some(keepalive) = tcp_keepalive {
@@ -656,6 +664,13 @@ pub async fn create_pg_client(
     Ok(client)
 }
 
+pub fn postgres_point_type() -> DataType {
+    DataType::Struct(StructType::new(vec![
+        ("x", DataType::Float64),
+        ("y", DataType::Float64),
+    ]))
+}
+
 // Used for both source and sink connector
 pub fn sea_type_to_rw_type(col_type: &SeaType) -> ConnectorResult<DataType> {
     let dtype = match col_type {
@@ -673,10 +688,7 @@ pub fn sea_type_to_rw_type(col_type: &SeaType) -> ConnectorResult<DataType> {
         SeaType::Time(_) | SeaType::TimeWithTimeZone(_) => DataType::Time,
         SeaType::Interval(_) => DataType::Interval,
         SeaType::Boolean => DataType::Boolean,
-        SeaType::Point => DataType::Struct(StructType::new(vec![
-            ("x", DataType::Float32),
-            ("y", DataType::Float32),
-        ])),
+        SeaType::Point => postgres_point_type(),
         SeaType::Uuid => DataType::Varchar,
         SeaType::Xml => DataType::Varchar,
         SeaType::Json => DataType::Jsonb,

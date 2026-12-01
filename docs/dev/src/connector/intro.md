@@ -159,6 +159,54 @@ For example, run the Redis sink test locally without preparing Redis separately:
 ./risedev k
 ```
 
+Run the ClickHouse sink test in the same way:
+
+```sh
+./risedev d local-clickhouse-sink-test
+./risedev slt './e2e_test/sink/clickhouse_sink.slt'
+./risedev k
+```
+
+For the Cassandra sink test, Start your Docker daemon and enable `ENABLE_MINIO=true` and
+`ENABLE_BUILD_RW_CONNECTOR=true` in `risedev-components.user.env` (or use `./risedev configure`).
+The Cassandra sink requires the Java connector libraries even though Cassandra itself runs in Docker.
+Ensure JDK 21 is available to the build and runtime, and rebuild with `./risedev b` after enabling the connector.
+
+From the repository root, run:
+
+```sh
+./risedev d local-cassandra-sink-test
+./risedev slt './e2e_test/sink/cassandra_sink.slt'
+./risedev k
+```
+
+Run the Doris sink test in the same way:
+
+```sh
+./risedev d local-doris-sink-test
+./risedev slt './e2e_test/sink/doris_sink.slt'
+./risedev k
+```
+
+Run the ClickHouse sink test in the same way:
+
+```sh
+./risedev d local-clickhouse-sink-test
+./risedev slt './e2e_test/sink/clickhouse_sink.slt'
+./risedev k
+```
+
+To run the StarRocks sink test locally, use the Docker-backed StarRocks profile:
+
+```sh
+./risedev d local-starrocks-sink-test
+./risedev slt './e2e_test/sink/starrocks_sink.slt'
+./risedev k
+```
+
+When running this test against user-managed StarRocks, configure the endpoint and admin credentials, and set
+`database-is-disposable: true`. The test drops the configured database and its test users during setup and cleanup.
+
 ### Tips for writing `system` commands
 
 Refer to

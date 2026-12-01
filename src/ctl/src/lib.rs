@@ -80,6 +80,9 @@ enum Commands {
     /// Commands for profiling nodes
     #[clap(subcommand)]
     Profile(ProfileCommands),
+    /// Inspect, update, or reset runtime stdout/stderr log filters
+    #[clap(subcommand)]
+    Log(cmd_impl::log::LogCommands),
     #[clap(subcommand)]
     Throttle(ThrottleCommands),
     /// Commands for Self-testing
@@ -339,6 +342,16 @@ enum HummockCommands {
         meta_cache_capacity_mb: Option<u64>,
         #[clap(long)]
         data_cache_capacity_mb: Option<u64>,
+        #[clap(
+            long,
+            help = "Clear the local file-backed meta cache on all compute nodes (best effort)"
+        )]
+        clear_meta_cache: bool,
+        #[clap(
+            long,
+            help = "Clear the local file-backed data cache on all compute nodes (best effort)"
+        )]
+        clear_data_cache: bool,
     },
     /// Table cache refill tools.
     #[clap(subcommand)]
@@ -628,6 +641,22 @@ pub enum ProfileCommands {
 /// Note: use [`start_fallible`] if you want to call functionalities of `risectl`
 /// in an embedded manner.
 pub async fn start(opts: CliOpts, shutdown: CancellationToken) {
+    // Object-store benchmarks own cooperative shutdown, so they can write a
+    // partial report and clean up after Ctrl-C instead of being dropped here.
+    #[cfg(not(madsim))]
+    if matches!(
+        &opts.command,
+        Commands::Bench(BenchCommands::ObjectStore(_))
+    ) {
+        let Commands::Bench(BenchCommands::ObjectStore(args)) = opts.command else {
+            unreachable!()
+        };
+        if let Err(error) = cmd_impl::bench::object_store::run(args, shutdown).await {
+            eprintln!("Error: {}", error.as_report());
+            std::process::exit(1);
+        }
+        return;
+    }
     let context = CtlContext::default();
 
     tokio::select! {
@@ -655,6 +684,7 @@ pub async fn start_fallible(opts: CliOpts, context: &CtlContext) -> Result<()> {
 
 async fn start_impl(opts: CliOpts, context: &CtlContext) -> Result<()> {
     match opts.command {
+        Commands::Log(command) => cmd_impl::log::run(context, command).await?,
         Commands::Compute(ComputeCommands::ShowConfig { host }) => {
             cmd_impl::compute::show_config(&host).await?
         }
@@ -923,12 +953,16 @@ async fn start_impl(opts: CliOpts, context: &CtlContext) -> Result<()> {
         Commands::Hummock(HummockCommands::ResizeCache {
             meta_cache_capacity_mb,
             data_cache_capacity_mb,
+            clear_meta_cache,
+            clear_data_cache,
         }) => {
             const MIB: u64 = 1024 * 1024;
             cmd_impl::hummock::resize_cache(
                 context,
                 meta_cache_capacity_mb.map(|v| v * MIB),
                 data_cache_capacity_mb.map(|v| v * MIB),
+                clear_meta_cache,
+                clear_data_cache,
             )
             .await?
         }

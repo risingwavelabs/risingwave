@@ -144,6 +144,7 @@ for_all_wrapped_id_fields! (
         Subscription {
             id: SubscriptionId,
             dependent_table_id: TableId,
+            cross_db_downstream_job_id: JobId,
             schema_id: SchemaId,
             database_id: DatabaseId,
             owner: UserId,
@@ -175,6 +176,9 @@ for_all_wrapped_id_fields! (
             worker_node_id: WorkerId,
         }
         BatchQueryCommittedEpoch {
+            hummock_version_id: HummockVersionId,
+        }
+        BatchQueryLatestCommittedEpoch {
             hummock_version_id: HummockVersionId,
         }
         WorkerNode {
@@ -257,6 +261,9 @@ for_all_wrapped_id_fields! (
             src_object_id: ObjectId,
             dst_object_id: ObjectId,
         }
+        AutoSchemaChangeResult {
+            table_id: TableId,
+        }
         CompactIcebergTableRequest {
             sink_id: SinkId,
         }
@@ -332,6 +339,9 @@ for_all_wrapped_id_fields! (
         }
         GetTablesResponse {
             tables: TableId,
+        }
+        RemoveIcebergTableOrphanFilesRequest {
+            sink_id: SinkId,
         }
         ReplaceJobPlan.ReplaceSink {
             old_sink_id: SinkId,
@@ -571,6 +581,7 @@ for_all_wrapped_id_fields! (
         }
         SubscribeIcebergCompactionEventRequest.ReportTask {
             task_id: IcebergCompactionTaskId,
+            sink_id: SinkId,
         }
     }
     meta {
@@ -684,6 +695,10 @@ for_all_wrapped_id_fields! (
             fragment_id: FragmentId,
             worker_id: WorkerId,
         }
+        ListBoundedJobsResponse.BoundedJob {
+            job_id: JobId,
+            source_id: SourceId,
+        }
         ListCdcProgressResponse {
             cdc_progress: JobId,
         }
@@ -739,6 +754,10 @@ for_all_wrapped_id_fields! (
             upstream_fragment_ids: FragmentId,
             state_table_ids: TableId,
             table_id: JobId,
+        }
+        WarmUpTableCacheRequest {
+            table_id: TableId,
+            user_id: UserId,
         }
         WorkerReschedule {
             worker_actor_diff: WorkerId,
@@ -811,7 +830,7 @@ for_all_wrapped_id_fields! (
             upstream_source_id: SourceId,
         }
         CompactionResolverNode {
-            compaction_task_id: IcebergCompactionTaskId,
+            sink_id: SinkId,
         }
         DeltaIndexJoinNode {
             left_table_id: TableId,
@@ -833,6 +852,9 @@ for_all_wrapped_id_fields! (
         }
         LoadFinishMutation {
             associated_source_id: SourceId,
+        }
+        LoadId {
+            source_id: SourceId,
         }
         LookupNode {
             table_id: TableId,
@@ -935,8 +957,6 @@ for_all_wrapped_id_fields! (
     }
     stream_service {
         BarrierCompleteResponse {
-            truncate_tables: TableId,
-            refresh_finished_tables: TableId,
             table_watermarks: TableId,
             vector_index_adds: TableId,
             worker_id: WorkerId,
@@ -970,8 +990,20 @@ for_all_wrapped_id_fields! (
             table_id: TableId,
             associated_source_id: SourceId,
         }
+        BarrierCompleteResponse.LoadProgress {
+            reporter_actor_id: ActorId,
+        }
         BarrierCompleteResponse.LocalSstableInfo {
             table_stats_map: TableId,
+        }
+        BarrierCompleteResponse.RefreshFinishedActor {
+            reporter_actor_id: ActorId,
+            table_id: TableId,
+        }
+        BarrierCompleteResponse.TableChangeLogProgress {
+            fragment_id: FragmentId,
+            upstream_table_id: TableId,
+            progress_table_id: TableId,
         }
         GetMinUncommittedObjectIdResponse {
             min_uncommitted_object_id: HummockRawObjectId,
@@ -989,12 +1021,6 @@ for_all_wrapped_id_fields! (
         InjectBarrierRequest.FragmentBuildActorInfo {
             fragment_id: FragmentId,
         }
-        StreamingControlStreamRequest.ControlCompactionWriterRequest {
-            partial_graph_id: PartialGraphId,
-            sink_id: SinkId,
-            task_id: IcebergCompactionTaskId,
-            actor_ids: ActorId,
-        }
         StreamingControlStreamRequest.CreatePartialGraphRequest {
             partial_graph_id: PartialGraphId,
         }
@@ -1009,6 +1035,9 @@ for_all_wrapped_id_fields! (
         }
         StreamingControlStreamResponse.ResetPartialGraphResponse {
             partial_graph_id: PartialGraphId,
+        }
+        WarmUpTableCacheRequest {
+            table_id: TableId,
         }
     }
     task_service {
@@ -1135,6 +1164,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ".connector_service.ValidateSourceRequest",
         ".connector_service.GetEventStreamRequest",
         ".connector_service.SinkParam",
+        ".stream_plan.CompactionResolverNode",
         ".stream_plan.SinkDesc",
         ".stream_plan.StreamFsFetch",
         ".stream_plan.SourceBackfillNode",
@@ -1240,6 +1270,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .boxed(".stream_plan.StreamNode.node_body.iceberg_with_pk_index_writer")
         .boxed(".stream_plan.StreamNode.node_body.iceberg_with_pk_index_position_delete_merger")
         .boxed(".stream_plan.StreamNode.node_body.compaction_resolver")
+        .boxed(".stream_plan.StreamNode.node_body.match_recognize")
         // `Udf` is 248 bytes, while 2nd largest field is 32 bytes.
         .boxed(".expr.ExprNode.rex_node.udf")
         // prost-build 0.14+ only derives `Eq`/`Hash` for a subset of messages/oneofs.
@@ -1255,6 +1286,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .type_attribute("expr.FunctionCall", "#[derive(Eq, Hash)]")
         .type_attribute("expr.UserDefinedFunction", "#[derive(Eq, Hash)]")
         .type_attribute("plan_common.ColumnDesc", "#[derive(Eq, Hash)]")
+        .type_attribute("plan_common.CdcKeyOrdering", "#[derive(Eq, Hash)]")
         .type_attribute("plan_common.ExternalTableDesc", "#[derive(Eq, Hash)]")
         .type_attribute(
             "plan_common.ColumnDesc.generated_or_default_column",
@@ -1270,6 +1302,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .type_attribute("plan_common.AdditionalColumn", "#[derive(Eq, Hash)]")
         // proto version enums
         .type_attribute("stream_plan.AggNodeVersion", "#[derive(prost_helpers::Version)]")
+        .type_attribute(
+            "stream_plan.EowcOverWindowNodeVersion",
+            "#[derive(prost_helpers::Version)]",
+        )
         .type_attribute(
             "plan_common.ColumnDescVersion",
             "#[derive(prost_helpers::Version)]",

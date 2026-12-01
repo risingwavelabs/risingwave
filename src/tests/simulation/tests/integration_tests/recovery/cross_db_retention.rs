@@ -13,9 +13,11 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use risingwave_common::util::worker_util::DEFAULT_RESOURCE_GROUP;
 use risingwave_simulation::cluster::{Cluster, Configuration, Session};
 use tokio::time::sleep;
@@ -23,6 +25,7 @@ use tokio::time::sleep;
 use crate::utils::wait_all_database_recovered;
 
 const WAIT_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+const TABLE_CHANGE_LOG_TRUNCATE_INTERVAL_SEC: u64 = 10;
 
 async fn wait_for_query_result(
     session: &mut Session,
@@ -50,6 +53,26 @@ async fn recovery_event_count(session: &mut Session) -> Result<u64> {
     Ok(result.trim().parse()?)
 }
 
+async fn max_table_change_log_epoch(session: &mut Session) -> Result<u64> {
+    let result = session
+        .run(
+            r#"
+WITH epochs AS (
+    SELECT
+        (jsonb_array_elements_text((jsonb_array_elements(change_log->'changeLogs'))->'epochs'))::bigint AS epoch
+    FROM rw_catalog.rw_hummock_table_change_log
+    WHERE table_id = (SELECT id FROM rw_catalog.rw_tables WHERE name = 't')
+)
+SELECT max(epoch) FROM epochs;
+"#,
+        )
+        .await?;
+    result
+        .trim()
+        .parse()
+        .context("failed to get the latest change-log epoch for table t")
+}
+
 fn init_logger() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -58,10 +81,17 @@ fn init_logger() {
 }
 
 #[tokio::test]
-async fn test_cross_db_retention_miss_after_restart_does_not_recover() -> Result<()> {
+async fn test_cross_db_retention_protects_offline_downstream() -> Result<()> {
     init_logger();
 
     let mut config = Configuration::for_background_ddl();
+    let mut config_file = OpenOptions::new()
+        .append(true)
+        .open(config.config_path.as_str())?;
+    writeln!(
+        config_file,
+        "\n[meta.developer]\ntable_change_log_truncate_interval_sec = {TABLE_CHANGE_LOG_TRUNCATE_INTERVAL_SEC}"
+    )?;
     config.compute_resource_groups = HashMap::from([
         (1, "src_group".to_owned()),
         (2, "dst_group".to_owned()),
@@ -121,13 +151,35 @@ async fn test_cross_db_retention_miss_after_restart_does_not_recover() -> Result
         .run("insert into t select i, i from generate_series(50001, 50100) as g(i);")
         .await?;
     session.run("flush;").await?;
+    let first_offline_batch_max_epoch = max_table_change_log_epoch(&mut session).await?;
     sleep(Duration::from_secs(3)).await;
     session.run("insert into t values (50101, 50101);").await?;
     session.run("flush;").await?;
 
-    // The upstream subscription retention is one second. Keep the downstream actor offline
-    // long enough that it restarts after its next changelog epoch is out of retention.
-    sleep(Duration::from_secs(3)).await;
+    // Wait through one async truncation interval, then confirm that the implicit subscription
+    // still protects the changelog prefix needed by the offline actor after the explicit
+    // subscription's retention has expired.
+    sleep(Duration::from_secs(TABLE_CHANGE_LOG_TRUNCATE_INTERVAL_SEC)).await;
+    let retained_prefix = session
+        .run(&format!(
+            r#"
+WITH epochs AS (
+    SELECT
+        (jsonb_array_elements_text((jsonb_array_elements(change_log->'changeLogs'))->'epochs'))::bigint AS epoch
+    FROM rw_catalog.rw_hummock_table_change_log
+    WHERE table_id = (SELECT id FROM rw_catalog.rw_tables WHERE name = 't')
+)
+SELECT CASE WHEN count(*) > 0 THEN 1 ELSE 0 END
+FROM epochs
+WHERE epoch <= {first_offline_batch_max_epoch};
+"#
+        ))
+        .await?;
+    assert_eq!(
+        retained_prefix.trim(),
+        "1",
+        "the implicit subscription should protect the changelog needed by the offline downstream"
+    );
 
     cluster.simple_restart_nodes([downstream_node]).await;
     wait_all_database_recovered(&mut cluster).await;
@@ -140,20 +192,19 @@ async fn test_cross_db_retention_miss_after_restart_does_not_recover() -> Result
         "recovery count should not decrease: before={recovery_count_before_kill}, after_restart={recovery_count_after_restart}"
     );
 
-    sleep(Duration::from_secs(20)).await;
-
-    let recovery_count_after_retention_miss = recovery_event_count(&mut session).await?;
-    assert_eq!(
-        recovery_count_after_retention_miss, recovery_count_after_restart,
-        "cross-db retention miss should not trigger another recovery after compute restart"
-    );
-
     session.run("use dst_db;").await?;
-    let mv_count_after_retention_miss = session.run("select count(*) from mv_retention;").await?;
+    wait_for_query_result(
+        &mut session,
+        "select count(*) from mv_retention;",
+        "50101",
+        100,
+    )
+    .await?;
+
+    let recovery_count_after_catch_up = recovery_event_count(&mut session).await?;
     assert_eq!(
-        mv_count_after_retention_miss.trim(),
-        mv_count_after_snapshot.trim(),
-        "cross-db MV should stop producing further changes after upstream changelog retention is exceeded"
+        recovery_count_after_catch_up, recovery_count_after_restart,
+        "catching up from the protected changelog should not trigger another recovery"
     );
 
     Ok(())

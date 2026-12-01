@@ -15,20 +15,17 @@
 pub mod cdc_progress;
 pub mod progress;
 
-use std::sync::Arc;
-
 pub use progress::CreateMviewProgressReporter;
 use risingwave_common::id::{SourceId, TableId};
 use risingwave_common::util::epoch::EpochPair;
 use risingwave_pb::connector_service::SinkMetadata;
 use risingwave_pb::id::{FragmentId, PartialGraphId, SinkId};
 use risingwave_pb::stream_service::PbIcebergPkIndexSinkRole;
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{mpsc, oneshot};
 
-use crate::error::{IntoUnexpectedExit, StreamError};
+use crate::error::{IntoUnexpectedExit, StreamError, StreamResult};
 use crate::executor::exchange::permit;
-use crate::executor::monitor::StreamingMetrics;
 use crate::executor::{Barrier, BarrierInner};
 use crate::task::barrier_manager::progress::BackfillState;
 use crate::task::cdc_progress::CdcTableBackfillState;
@@ -48,6 +45,10 @@ pub(super) enum LocalBarrierEvent {
         actor: ActorId,
         state: BackfillState,
     },
+    ReportTableChangeLogProgress {
+        epoch: EpochPair,
+        progress: progress::TableChangeLogProgress,
+    },
     ReportSourceListFinished {
         epoch: EpochPair,
         actor_id: ActorId,
@@ -64,7 +65,6 @@ pub(super) enum LocalBarrierEvent {
         epoch: EpochPair,
         actor_id: ActorId,
         table_id: TableId,
-        staging_table_id: TableId,
     },
     RegisterBarrierSender {
         actor_id: ActorId,
@@ -74,7 +74,8 @@ pub(super) enum LocalBarrierEvent {
         actor_id: ActorId,
         upstream_actor_id: ActorId,
         upstream_partial_graph_id: PartialGraphId,
-        tx: permit::Sender,
+        term_id: String,
+        result_sender: oneshot::Sender<StreamResult<permit::Receiver>>,
     },
     ReportCdcTableBackfillProgress {
         actor_id: ActorId,
@@ -169,28 +170,17 @@ impl LocalBarrierManager {
         &self,
         actor_id: ActorId,
         upstream_actor_id: ActorId,
-        upstream_fragment_id: FragmentId,
         upstream_partial_graph_id: PartialGraphId,
-        metrics: Arc<StreamingMetrics>,
-    ) -> permit::Receiver {
-        let upstream_fragment_id_str = upstream_fragment_id.to_string();
-        let fragment_channel_buffered_bytes = metrics
-            .fragment_channel_buffered_bytes
-            .with_guarded_label_values(&[&upstream_fragment_id_str]);
-        let (tx, rx) = permit::channel_from_config_with_metrics(
-            self.env.global_config(),
-            permit::ChannelMetrics {
-                sender_actor_channel_buffered_bytes: fragment_channel_buffered_bytes.clone(),
-                receiver_actor_channel_buffered_bytes: fragment_channel_buffered_bytes,
-            },
-        );
+    ) -> oneshot::Receiver<StreamResult<permit::Receiver>> {
+        let (result_sender, result_receiver) = oneshot::channel();
         self.send_event(LocalBarrierEvent::RegisterLocalUpstreamOutput {
             actor_id,
             upstream_actor_id,
             upstream_partial_graph_id,
-            tx,
+            term_id: self.term_id.clone(),
+            result_sender,
         });
-        rx
+        result_receiver
     }
 
     pub fn report_source_list_finished(
@@ -223,18 +213,11 @@ impl LocalBarrierManager {
         });
     }
 
-    pub fn report_refresh_finished(
-        &self,
-        epoch: EpochPair,
-        actor_id: ActorId,
-        table_id: TableId,
-        staging_table_id: TableId,
-    ) {
+    pub fn report_refresh_finished(&self, epoch: EpochPair, actor_id: ActorId, table_id: TableId) {
         self.send_event(LocalBarrierEvent::RefreshFinished {
             epoch,
             actor_id,
             table_id,
-            staging_table_id,
         });
     }
 

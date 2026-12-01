@@ -102,7 +102,13 @@ pub fn merge_streaming_config_section(
     base: &StreamingConfig,
     partial: &str,
 ) -> Result<Option<StreamingConfig>, ConfigMergeError> {
-    merge_config(base, partial, ["streaming"])
+    let merged: Option<StreamingConfig> = merge_config(base, partial, ["streaming"])?;
+    if let Some(config) = &merged {
+        // Validate after merging so inherited values, including the compute node's actual
+        // global settings, are checked together with the job override.
+        config.validate()?;
+    }
+    Ok(merged)
 }
 
 #[cfg(test)]
@@ -112,6 +118,63 @@ mod tests {
 
     use super::*;
     use crate::config::StreamingConfig;
+
+    #[test]
+    fn test_exchange_permits_validate_inherited_values() {
+        let base = StreamingConfig::default();
+        for initial in [128, 256] {
+            let partial = format!("[streaming.developer]\nexchange_initial_permits = {initial}");
+            let error = merge_streaming_config_section(&base, &partial).unwrap_err();
+            assert_eq!(
+                error.to_report_string(),
+                format!(
+                    "exchange_initial_permits ({initial}) must be greater than exchange_batched_permits (256)"
+                )
+            );
+        }
+
+        let partial = "[streaming.developer]\nexchange_batched_permits = 2048";
+        assert!(merge_streaming_config_section(&base, partial).is_err());
+    }
+
+    #[test]
+    fn test_exchange_permits_validate_actual_base() {
+        let mut base = StreamingConfig::default();
+        base.developer.exchange_batched_permits = 512;
+        let partial = "[streaming.developer]\nexchange_initial_permits = 512";
+        // This override is valid with defaults, but not with the actual inherited batch size.
+        assert!(merge_streaming_config_section(&StreamingConfig::default(), partial).is_ok());
+        assert!(merge_streaming_config_section(&base, partial).is_err());
+
+        base.developer.exchange_batched_permits = 64;
+        let partial = "[streaming.developer]\nexchange_initial_permits = 128";
+        let merged = merge_streaming_config_section(&base, partial)
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged.developer.exchange_initial_permits, 128);
+        assert_eq!(merged.developer.exchange_batched_permits, 64);
+    }
+
+    #[test]
+    fn test_exchange_permits_valid_overrides() {
+        let base = StreamingConfig::default();
+        for (partial, initial, batched) in [
+            ("exchange_initial_permits = 512", 512, 256),
+            ("exchange_batched_permits = 128", 2048, 128),
+            (
+                "exchange_initial_permits = 128\nexchange_batched_permits = 64",
+                128,
+                64,
+            ),
+        ] {
+            let partial = format!("[streaming.developer]\n{partial}");
+            let merged = merge_streaming_config_section(&base, &partial)
+                .unwrap()
+                .unwrap();
+            assert_eq!(merged.developer.exchange_initial_permits, initial);
+            assert_eq!(merged.developer.exchange_batched_permits, batched);
+        }
+    }
 
     #[test]
     fn test_merge_streaming_config() {
@@ -153,6 +216,31 @@ mod tests {
 
             pretty_assertions::assert_eq!(format!("{base:?}"), format!("{merged:?}"));
         }
+    }
+
+    #[test]
+    fn test_projection_job_overrides_are_independent() {
+        let mut base = StreamingConfig::default();
+        base.developer.project_expr_concurrency = 3;
+        base.developer.project_expr_inflight_request_concurrency = 20;
+        let job_a = merge_streaming_config_section(
+            &base,
+            "[streaming.developer]\nproject_expr_concurrency = 7\nproject_expr_inflight_request_concurrency = 0",
+        )
+        .unwrap()
+        .unwrap();
+        let job_b = merge_streaming_config_section(
+            &base,
+            "[streaming.developer]\nproject_expr_inflight_request_concurrency = 5",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(job_a.developer.project_expr_concurrency, 7);
+        assert_eq!(job_a.developer.project_expr_inflight_request_concurrency, 0);
+        assert_eq!(job_b.developer.project_expr_concurrency, 3);
+        assert_eq!(job_b.developer.project_expr_inflight_request_concurrency, 5);
+        assert_eq!(base.developer.project_expr_concurrency, 3);
+        assert_eq!(base.developer.project_expr_inflight_request_concurrency, 20);
     }
 
     #[test]

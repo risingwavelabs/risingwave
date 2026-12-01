@@ -828,12 +828,14 @@ impl MetaClient {
             .ok_or_else(|| anyhow!("wait version not set"))?)
     }
 
-    pub async fn auto_schema_change(&self, schema_change: SchemaChangeEnvelope) -> Result<()> {
+    pub async fn auto_schema_change(
+        &self,
+        schema_change: SchemaChangeEnvelope,
+    ) -> Result<AutoSchemaChangeResponse> {
         let request = AutoSchemaChangeRequest {
             schema_change: Some(schema_change),
         };
-        let _ = self.inner.auto_schema_change(request).await?;
-        Ok(())
+        self.inner.auto_schema_change(request).await
     }
 
     /// Block until the pk-index sink `sink_id`'s database has committed through `epoch`, returning
@@ -922,6 +924,14 @@ impl MetaClient {
         let request = ExpireIcebergTableSnapshotsRequest { sink_id };
         let _resp = self.inner.expire_iceberg_table_snapshots(request).await?;
         Ok(())
+    }
+
+    pub async fn remove_iceberg_table_orphan_files(
+        &self,
+        sink_id: SinkId,
+    ) -> Result<RemoveIcebergTableOrphanFilesResponse> {
+        let request = RemoveIcebergTableOrphanFilesRequest { sink_id };
+        self.inner.remove_iceberg_table_orphan_files(request).await
     }
 
     pub async fn drop_view(&self, view_id: ViewId, cascade: bool) -> Result<WaitVersion> {
@@ -1677,6 +1687,20 @@ impl MetaClient {
         Ok(resp.params.map(SystemParamsReader::from))
     }
 
+    pub async fn clear_file_cache(
+        &self,
+        clear_meta_cache: bool,
+        clear_data_cache: bool,
+    ) -> Result<()> {
+        self.inner
+            .clear_file_cache(ClearFileCacheRequest {
+                clear_meta_cache,
+                clear_data_cache,
+            })
+            .await?;
+        Ok(())
+    }
+
     pub async fn get_session_params(&self) -> Result<String> {
         let req = GetSessionParamsRequest {};
         let resp = self.inner.get_session_params(req).await?;
@@ -1745,6 +1769,23 @@ impl MetaClient {
             })
             .collect();
         Ok(mappings)
+    }
+
+    pub async fn warm_up_table_cache(
+        &self,
+        table_id: TableId,
+        concurrency: u32,
+        user_id: UserId,
+    ) -> Result<(u64, u32)> {
+        let response = self
+            .inner
+            .warm_up_table_cache(WarmUpTableCacheRequest {
+                table_id,
+                concurrency,
+                user_id: Some(user_id),
+            })
+            .await?;
+        Ok((response.key_count, response.worker_count))
     }
 
     pub async fn risectl_list_compaction_status(
@@ -2306,14 +2347,20 @@ impl GrpcMetaClientCore {
             DdlServiceClient::new(channel.clone()).max_decoding_message_size(usize::MAX);
         let hummock_client =
             HummockManagerServiceClient::new(channel.clone()).max_decoding_message_size(usize::MAX);
-        let notification_client =
-            NotificationServiceClient::new(channel.clone()).max_decoding_message_size(usize::MAX);
+        // Accept zstd-compressed notifications: the initial `MetaSnapshot` on `Subscribe`
+        // carries the full hummock version, and a single uncompressed gRPC message larger
+        // than `i32::MAX` bytes is silently reset by hyper/h2 and can never be delivered.
+        let notification_client = NotificationServiceClient::new(channel.clone())
+            .accept_compressed(tonic::codec::CompressionEncoding::Zstd)
+            .max_decoding_message_size(usize::MAX);
         let stream_client =
             StreamManagerServiceClient::new(channel.clone()).max_decoding_message_size(usize::MAX);
         let user_client = UserServiceClient::new(channel.clone());
         let scale_client =
             ScaleServiceClient::new(channel.clone()).max_decoding_message_size(usize::MAX);
-        let backup_client = BackupServiceClient::new(channel.clone());
+        let backup_client = BackupServiceClient::new(channel.clone())
+            .accept_compressed(tonic::codec::CompressionEncoding::Zstd)
+            .max_decoding_message_size(usize::MAX);
         let telemetry_client =
             TelemetryInfoServiceClient::new(channel.clone()).max_decoding_message_size(usize::MAX);
         let system_params_client = SystemParamsServiceClient::new(channel.clone());
@@ -2770,6 +2817,7 @@ macro_rules! for_all_meta_rpc {
             ,{ ddl_client, compact_iceberg_table, CompactIcebergTableRequest, CompactIcebergTableResponse }
             ,{ ddl_client, rewrite_iceberg_table_manifests, RewriteIcebergTableManifestsRequest, RewriteIcebergTableManifestsResponse }
             ,{ ddl_client, expire_iceberg_table_snapshots, ExpireIcebergTableSnapshotsRequest, ExpireIcebergTableSnapshotsResponse }
+            ,{ ddl_client, remove_iceberg_table_orphan_files, RemoveIcebergTableOrphanFilesRequest, RemoveIcebergTableOrphanFilesResponse }
             ,{ ddl_client, create_iceberg_table, CreateIcebergTableRequest, CreateIcebergTableResponse }
             ,{ ddl_client, wait_iceberg_pk_index_sink_epoch, WaitIcebergPkIndexSinkEpochRequest, WaitIcebergPkIndexSinkEpochResponse }
             ,{ hummock_client, unpin_version_before, UnpinVersionBeforeRequest, UnpinVersionBeforeResponse }
@@ -2820,9 +2868,11 @@ macro_rules! for_all_meta_rpc {
             ,{ telemetry_client, get_telemetry_info, GetTelemetryInfoRequest, TelemetryInfoResponse}
             ,{ system_params_client, get_system_params, GetSystemParamsRequest, GetSystemParamsResponse }
             ,{ system_params_client, set_system_param, SetSystemParamRequest, SetSystemParamResponse }
+            ,{ system_params_client, clear_file_cache, ClearFileCacheRequest, ClearFileCacheResponse }
             ,{ session_params_client, get_session_params, GetSessionParamsRequest, GetSessionParamsResponse }
             ,{ session_params_client, set_session_param, SetSessionParamRequest, SetSessionParamResponse }
             ,{ serving_client, get_serving_vnode_mappings, GetServingVnodeMappingsRequest, GetServingVnodeMappingsResponse }
+            ,{ serving_client, warm_up_table_cache, WarmUpTableCacheRequest, WarmUpTableCacheResponse }
             ,{ cloud_client, rw_cloud_validate_source, RwCloudValidateSourceRequest, RwCloudValidateSourceResponse }
             ,{ event_log_client, list_event_log, ListEventLogRequest, ListEventLogResponse }
             ,{ event_log_client, add_event_log, AddEventLogRequest, AddEventLogResponse }

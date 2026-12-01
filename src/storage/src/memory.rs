@@ -957,7 +957,7 @@ impl<R: RangeKv> StateStore for RangeKvStateStore<R> {
         epoch: HummockReadEpoch,
         options: NewReadSnapshotOptions,
     ) -> StorageResult<Self::ReadSnapshot> {
-        Ok(self.new_read_snapshot_impl(epoch.get_epoch(), options.table_id))
+        Ok(self.new_read_snapshot_impl(epoch.get_epoch().unwrap_or(u64::MAX), options.table_id))
     }
 
     async fn new_vector_writer(&self, options: NewVectorWriterOptions) -> Self::VectorWriter {

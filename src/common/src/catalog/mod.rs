@@ -127,6 +127,8 @@ pub const USER_COLUMN_ID_OFFSET: i32 = ROW_ID_COLUMN_ID.next().get_id();
 
 pub const RW_TIMESTAMP_COLUMN_NAME: &str = "_rw_timestamp";
 pub const RW_TIMESTAMP_COLUMN_ID: ColumnId = ColumnId::new(-1);
+pub const RW_VNODE_COLUMN_NAME: &str = "_rw_vnode";
+pub const RW_VNODE_COLUMN_ID: ColumnId = ColumnId::new(-2);
 
 /// The column name for the projected row ID in `ProjectSet`.
 /// This is a hidden column used to track row indices when expanding set-returning functions.
@@ -144,6 +146,11 @@ pub const CDC_TABLE_NAME_COLUMN_NAME: &str = "_rw_table_name";
 
 pub const ICEBERG_SOURCE_PREFIX: &str = "__iceberg_source_";
 pub const ICEBERG_SINK_PREFIX: &str = "__iceberg_sink_";
+
+/// Iceberg snapshot summary property containing the highest RisingWave epoch committed by the
+/// sink. Append-only Iceberg engine batch reads use it to exclude committed rows from the sink
+/// log store.
+pub const RISINGWAVE_ICEBERG_COMMIT_EPOCH: &str = "risingwave.commit.epoch";
 
 /// The local system catalog reader in the frontend node.
 pub trait SysCatalogReader: Sync + Send + 'static {
@@ -338,7 +345,8 @@ macro_rules! for_all_fragment_type_flags {
                 StreamCdcScan,
                 VectorIndexWrite,
                 UpstreamSinkUnion,
-                LocalityProvider
+                LocalityProvider,
+                IcebergWithPkIndexWriter
             },
             {},
             0
@@ -419,7 +427,13 @@ impl FragmentTypeFlag {
 
     /// Fragments that may be affected by `BACKFILL_RATE_LIMIT`.
     pub fn backfill_rate_limit_fragments() -> impl Iterator<Item = FragmentTypeFlag> {
-        [FragmentTypeFlag::SourceScan, FragmentTypeFlag::StreamScan].into_iter()
+        [
+            FragmentTypeFlag::SourceScan,
+            FragmentTypeFlag::StreamScan,
+            FragmentTypeFlag::StreamCdcScan,
+            FragmentTypeFlag::LocalityProvider,
+        ]
+        .into_iter()
     }
 
     /// Fragments that may be affected by `SOURCE_RATE_LIMIT`.
@@ -599,6 +613,11 @@ mod tests {
                     131072,
                     "LOCALITY_PROVIDER",
                 ),
+                (
+                    IcebergWithPkIndexWriter,
+                    262144,
+                    "ICEBERG_WITH_PK_INDEX_WRITER",
+                ),
             ]
         "#]]
         .assert_debug_eq(
@@ -610,5 +629,15 @@ mod tests {
         for flag in FRAGMENT_TYPE_FLAG_LIST {
             assert_eq!(FragmentTypeFlag::try_from(flag as u32).unwrap(), flag);
         }
+    }
+
+    #[test]
+    fn test_backfill_rate_limit_fragments_include_cdc_scan() {
+        // `ALTER TABLE ... SET BACKFILL_RATE_LIMIT` on a CDC table must reach the
+        // `StreamCdcScan` fragment, otherwise meta reports "stream scan node not found".
+        assert!(
+            FragmentTypeFlag::backfill_rate_limit_fragments()
+                .any(|f| f == FragmentTypeFlag::StreamCdcScan)
+        );
     }
 }

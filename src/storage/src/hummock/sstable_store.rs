@@ -47,9 +47,7 @@ use super::{
     BatchUploadWriter, Block, BlockMeta, BlockResponse, RecentFilter, Sstable, SstableMeta,
     SstableWriterOptions,
 };
-use crate::hummock::block_stream::{
-    BlockDataStream, BlockStream, MemoryUsageTracker, PrefetchBlockStream,
-};
+use crate::hummock::block_stream::{BlockDataStream, MemoryUsageTracker, PrefetchBlockStream};
 use crate::hummock::none::NoneRecentFilter;
 use crate::hummock::vector::file::{VectorBlock, VectorBlockMeta, VectorFileMeta};
 use crate::hummock::vector::monitor::VectorStoreCacheStats;
@@ -112,7 +110,50 @@ impl<T> Deref for VectorMetaFileHolder<T> {
     }
 }
 
-pub type TableHolder = HybridCacheEntry<HummockSstableObjectId, Box<Sstable>>;
+/// Meta-cache value with the existing bincode format and allocation-free filter sizing.
+///
+/// A separate type lets this cache override `Code::estimated_size` without changing
+/// `Sstable`'s serde implementation or conflicting with Foyer's serde blanket impl.
+#[derive(Debug)]
+pub struct SstableMetaCacheValue(Box<Sstable>);
+
+impl From<Sstable> for SstableMetaCacheValue {
+    fn from(sstable: Sstable) -> Self {
+        Self(Box::new(sstable))
+    }
+}
+
+impl Deref for SstableMetaCacheValue {
+    type Target = Sstable;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<Sstable> for SstableMetaCacheValue {
+    fn as_ref(&self) -> &Sstable {
+        &self.0
+    }
+}
+
+impl foyer::Code for SstableMetaCacheValue {
+    fn encode(&self, writer: &mut impl std::io::Write) -> foyer::Result<()> {
+        bincode::serialize_into(writer, &self.0).map_err(foyer::Error::bincode_error)
+    }
+
+    fn decode(reader: &mut impl std::io::Read) -> foyer::Result<Self> {
+        bincode::deserialize_from(reader)
+            .map(Self)
+            .map_err(foyer::Error::bincode_error)
+    }
+
+    fn estimated_size(&self) -> usize {
+        self.0.serde_encoded_size()
+    }
+}
+
+pub type TableHolder = HybridCacheEntry<HummockSstableObjectId, SstableMetaCacheValue>;
 
 pub type VectorBlockHolder = CacheEntry<(HummockVectorFileId, usize), Box<VectorBlock>>;
 
@@ -198,7 +239,7 @@ pub struct SstableStoreConfig {
     pub use_new_object_prefix_strategy: bool,
     pub skip_bloom_filter_in_serde: bool,
 
-    pub meta_cache: HybridCache<HummockSstableObjectId, Box<Sstable>>,
+    pub meta_cache: HybridCache<HummockSstableObjectId, SstableMetaCacheValue>,
     pub block_cache: HybridCache<SstableBlockIndex, Box<Block>>,
 
     pub vector_meta_cache: Cache<HummockRawObjectId, HummockVectorIndexMetaFile>,
@@ -206,10 +247,10 @@ pub struct SstableStoreConfig {
 }
 
 pub struct SstableStore {
-    path: String,
+    path: Arc<str>,
     store: ObjectStoreRef,
 
-    meta_cache: HybridCache<HummockSstableObjectId, Box<Sstable>>,
+    meta_cache: HybridCache<HummockSstableObjectId, SstableMetaCacheValue>,
     block_cache: HybridCache<SstableBlockIndex, Box<Block>>,
     pub vector_meta_cache: Cache<HummockRawObjectId, HummockVectorIndexMetaFile>,
     pub vector_block_cache: Cache<(HummockVectorFileId, usize), Box<VectorBlock>>,
@@ -243,7 +284,7 @@ impl SstableStore {
         // error until first write attempt.
 
         Self {
-            path: config.path,
+            path: config.path.into(),
             store: config.store,
 
             meta_cache: config.meta_cache,
@@ -273,10 +314,12 @@ impl SstableStore {
         let meta_cache = HybridCacheBuilder::new()
             .memory(meta_cache_capacity)
             .with_shards(1)
-            .with_weighter(|_: &HummockSstableObjectId, value: &Box<Sstable>| {
-                std::mem::size_of::<HummockSstableObjectId>()
-                    + value.estimated_meta_cache_memory_weight()
-            })
+            .with_weighter(
+                |_: &HummockSstableObjectId, value: &SstableMetaCacheValue| {
+                    std::mem::size_of::<HummockSstableObjectId>()
+                        + value.estimated_meta_cache_memory_weight()
+                },
+            )
             .storage()
             .build()
             .await
@@ -294,7 +337,7 @@ impl SstableStore {
             .map_err(HummockError::foyer_error)?;
 
         Ok(Self {
-            path,
+            path: path.into(),
             store,
 
             prefetch_buffer_usage: Arc::new(AtomicUsize::new(0)),
@@ -320,11 +363,6 @@ impl SstableStore {
         Ok(())
     }
 
-    pub fn delete_cache(&self, object_id: HummockSstableObjectId) -> HummockResult<()> {
-        self.meta_cache.remove(&object_id);
-        Ok(())
-    }
-
     pub(crate) async fn put_sst_data(
         &self,
         object_id: HummockSstableObjectId,
@@ -337,6 +375,9 @@ impl SstableStore {
             .map_err(Into::into)
     }
 
+    /// Buffers consecutive decoded blocks starting at `block_index`, up to `end_index` (exclusive).
+    /// Cache hits, the memory budget, and the prefetch limit may shorten the returned sequence.
+    /// All I/O and decoding errors are returned here, before the buffered blocks are consumed.
     pub async fn prefetch_blocks(
         &self,
         sst: &Sstable,
@@ -344,7 +385,7 @@ impl SstableStore {
         end_index: usize,
         policy: CachePolicy,
         stats: &mut StoreLocalStatistic,
-    ) -> HummockResult<Box<dyn BlockStream>> {
+    ) -> HummockResult<Box<PrefetchBlockStream>> {
         let object_id = sst.id;
         if self.prefetch_buffer_usage.load(Ordering::Acquire) > self.prefetch_buffer_capacity {
             let block = self.get(sst, block_index, policy, stats).await?;
@@ -354,14 +395,15 @@ impl SstableStore {
                 None,
             )));
         }
-        if let Some(entry) = self
-            .block_cache
-            .get(&SstableBlockIndex {
-                sst_id: object_id,
-                block_idx: block_index as _,
-            })
-            .await
-            .map_err(HummockError::foyer_error)?
+        if policy != CachePolicy::Disable
+            && let Some(entry) = self
+                .block_cache
+                .get(&SstableBlockIndex {
+                    sst_id: object_id,
+                    block_idx: block_index as _,
+                })
+                .await
+                .map_err(HummockError::foyer_error)?
         {
             stats.cache_data_block_total += 1;
             if entry.source() == foyer::Source::Outer {
@@ -374,26 +416,32 @@ impl SstableStore {
                 None,
             )));
         }
-        let end_index = std::cmp::min(end_index, block_index + self.max_prefetch_block_number);
+        let end_index = std::cmp::min(
+            end_index,
+            block_index.saturating_add(self.max_prefetch_block_number),
+        );
         let mut end_index = std::cmp::min(end_index, sst.meta.block_metas.len());
         let start_offset = sst.meta.block_metas[block_index].offset as usize;
-        let mut min_hit_index = end_index;
-        let mut hit_count = 0;
-        for idx in block_index..end_index {
-            if self.block_cache.contains(&SstableBlockIndex {
-                sst_id: object_id,
-                block_idx: idx as _,
-            }) {
-                if min_hit_index > idx && idx > block_index {
-                    min_hit_index = idx;
+        if policy != CachePolicy::Disable {
+            let mut min_hit_index = end_index;
+            let mut hit_count = 0;
+            for idx in block_index..end_index {
+                if self.block_cache.contains(&SstableBlockIndex {
+                    sst_id: object_id,
+                    block_idx: idx as _,
+                }) {
+                    if min_hit_index > idx && idx > block_index {
+                        min_hit_index = idx;
+                    }
+                    hit_count += 1;
                 }
-                hit_count += 1;
             }
-        }
 
-        if hit_count * 3 >= (end_index - block_index) || min_hit_index * 2 > block_index + end_index
-        {
-            end_index = min_hit_index;
+            if hit_count * 3 >= (end_index - block_index)
+                || min_hit_index * 2 > block_index + end_index
+            {
+                end_index = min_hit_index;
+            }
         }
         stats.cache_data_prefetch_count += 1;
         stats.cache_data_prefetch_block_count += (end_index - block_index) as u64;
@@ -478,7 +526,7 @@ impl SstableStore {
         let store = self.store.clone();
 
         let file_size = sst.meta.estimated_size;
-        let data_path = Arc::new(self.get_sst_data_path(object_id));
+        let data_path = self.get_sst_data_path(object_id);
 
         let disable_cache: fn() -> bool = || {
             fail_point!("disable_block_cache", |_| true);
@@ -669,11 +717,25 @@ impl SstableStore {
     }
 
     pub fn get_object_data_path(&self, object_id: HummockObjectId) -> String {
-        let obj_prefix = self.store.get_object_prefix(
-            object_id.as_raw().as_raw_id(),
+        Self::build_object_data_path(
+            &self.store,
+            &self.path,
             self.use_new_object_prefix_strategy,
+            object_id,
+        )
+    }
+
+    fn build_object_data_path(
+        store: &ObjectStoreRef,
+        directory: &str,
+        use_new_object_prefix_strategy: bool,
+        object_id: HummockObjectId,
+    ) -> String {
+        let prefix = store.get_object_prefix(
+            object_id.as_raw().as_raw_id(),
+            use_new_object_prefix_strategy,
         );
-        risingwave_hummock_sdk::get_object_data_path(&obj_prefix, &self.path, object_id)
+        risingwave_hummock_sdk::get_object_data_path(&prefix, directory, object_id)
     }
 
     pub fn get_object_id_from_path(path: &str) -> HummockObjectId {
@@ -703,7 +765,7 @@ impl SstableStore {
     pub async fn sstable_cached(
         &self,
         sst_obj_id: HummockSstableObjectId,
-    ) -> HummockResult<Option<HybridCacheEntry<HummockSstableObjectId, Box<Sstable>>>> {
+    ) -> HummockResult<Option<TableHolder>> {
         self.meta_cache
             .get(&sst_obj_id)
             .await
@@ -718,23 +780,28 @@ impl SstableStore {
     ) -> HummockResult<TableHolder> {
         let object_id = sstable_info_ref.object_id;
         let store = self.store.clone();
-        let meta_path = self.get_sst_data_path(object_id);
+        let directory = self.path.clone();
+        let use_new_prefix = self.use_new_object_prefix_strategy;
         let stats_ptr = stats.remote_io_time.clone();
         let range = sstable_info_ref.meta_offset as usize..;
         let skip_bloom_filter_in_serde = self.skip_bloom_filter_in_serde;
 
         let fetch = self.meta_cache.get_or_fetch(&object_id, || async move {
+            let meta_path = Self::build_object_data_path(
+                &store,
+                &directory,
+                use_new_prefix,
+                HummockObjectId::Sstable(object_id),
+            );
             let now = Instant::now();
             let buf = store
                 .read(&meta_path, range)
                 .instrument_await("get_meta_response".verbose())
                 .await?;
-            let meta = SstableMeta::decode(&buf[..])?;
-
-            let sst = Sstable::new(object_id, meta, skip_bloom_filter_in_serde);
+            let sst = Sstable::from_meta_bytes(object_id, &buf, skip_bloom_filter_in_serde)?;
             let add = (now.elapsed().as_secs_f64() * 1000.0).ceil();
             stats_ptr.fetch_add(add as u64, Ordering::Relaxed);
-            Ok::<_, anyhow::Error>(Box::new(sst))
+            Ok::<_, anyhow::Error>(SstableMetaCacheValue::from(sst))
         });
 
         stats.cache_meta_block_total += 1;
@@ -753,11 +820,9 @@ impl SstableStore {
     pub async fn list_sst_object_metadata_from_object_store(
         &self,
         prefix: Option<String>,
-        start_after: Option<String>,
-        limit: Option<usize>,
     ) -> HummockResult<ObjectMetadataIter> {
         let list_path = format!("{}/{}", self.path, prefix.unwrap_or("".into()));
-        let raw_iter = self.store.list(&list_path, start_after, limit).await?;
+        let raw_iter = self.store.list(&list_path).await?;
         let iter = raw_iter.filter(|r| match r {
             Ok(i) => future::ready(i.key.ends_with(&format!(".{}", SST_OBJECT_SUFFIX))),
             Err(_) => future::ready(true),
@@ -775,22 +840,8 @@ impl SstableStore {
 
     pub fn insert_meta_cache(&self, object_id: HummockSstableObjectId, meta: SstableMeta) {
         let sst = Sstable::new(object_id, meta, self.skip_bloom_filter_in_serde);
-        self.meta_cache.insert(object_id, Box::new(sst));
-    }
-
-    pub fn insert_block_cache(
-        &self,
-        object_id: HummockSstableObjectId,
-        block_index: u64,
-        block: Box<Block>,
-    ) {
-        self.block_cache.insert(
-            SstableBlockIndex {
-                sst_id: object_id,
-                block_idx: block_index,
-            },
-            block,
-        );
+        self.meta_cache
+            .insert(object_id, SstableMetaCacheValue::from(sst));
     }
 
     pub fn get_prefetch_memory_usage(&self) -> usize {
@@ -822,10 +873,10 @@ impl SstableStore {
                 )));
             }
         };
-        Ok(BlockDataStream::new(reader, metas.to_vec()))
+        Ok(BlockDataStream::new(reader, metas))
     }
 
-    pub fn meta_cache(&self) -> &HybridCache<HummockSstableObjectId, Box<Sstable>> {
+    pub fn meta_cache(&self) -> &HybridCache<HummockSstableObjectId, SstableMetaCacheValue> {
         &self.meta_cache
     }
 
@@ -859,7 +910,8 @@ mod tests {
     use crate::hummock::iterator::test_utils::{iterator_test_key_of, mock_sstable_store};
     use crate::hummock::sstable::SstableIteratorReadOptions;
     use crate::hummock::test_utils::{
-        default_builder_opt_for_test, gen_test_sstable_data, put_sst,
+        default_builder_opt_for_test, gen_default_test_sstable, gen_test_sstable_data, put_sst,
+        test_key_of,
     };
     use crate::hummock::value::HummockValue;
     use crate::hummock::{CachePolicy, SstableIterator, SstableMeta, SstableStore};
@@ -961,6 +1013,230 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_empty_prefetch_falls_back_to_block_get() {
+        let mut sstable_store = mock_sstable_store().await;
+        // Direct SstableStoreConfig construction can bypass the serde nonzero check.
+        Arc::get_mut(&mut sstable_store)
+            .unwrap()
+            .max_prefetch_block_number = 0;
+        let (sstable, info) =
+            gen_default_test_sstable(default_builder_opt_for_test(), 0, sstable_store.clone())
+                .await;
+        sstable_store.clear_block_cache().await.unwrap();
+        let mut iter = SstableIterator::new(
+            sstable,
+            sstable_store.clone(),
+            Arc::new(SstableIteratorReadOptions {
+                prefetch: true,
+                cache_policy: CachePolicy::Disable,
+                ..Default::default()
+            }),
+            &info,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), iter.rewind())
+            .await
+            .expect("empty prefetch must not cause an unbounded refill loop")
+            .unwrap();
+        assert_eq!(iter.key(), test_key_of(0).to_ref());
+        let mut stats = StoreLocalStatistic::default();
+        iter.collect_local_statistic(&mut stats);
+        assert_eq!(stats.cache_data_prefetch_count, 1);
+        assert_eq!(stats.cache_data_block_total, 1);
+        assert_eq!(sstable_store.get_prefetch_memory_usage(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_failure_falls_back_and_releases_tracker() {
+        for truncate in [true, false] {
+            let sstable_store = mock_sstable_store().await;
+            let (sstable, info) =
+                gen_default_test_sstable(default_builder_opt_for_test(), 0, sstable_store.clone())
+                    .await;
+            assert!(sstable.meta.block_metas.len() > 1);
+            sstable_store.clear_block_cache().await.unwrap();
+            let path = sstable_store.get_sst_data_path(sstable.id);
+            let mut data = sstable_store.store.read(&path, ..).await.unwrap().to_vec();
+            let second_offset = sstable.meta.block_metas[1].offset as usize;
+            if truncate {
+                // A multi-block read fails, but reading block 0 still succeeds.
+                data.truncate(second_offset);
+            } else {
+                // Decoding block 1 fails its checksum after block 0 was already decoded.
+                data[second_offset] ^= 1;
+            }
+            sstable_store
+                .store
+                .upload(&path, data.into())
+                .await
+                .unwrap();
+            let mut iter = SstableIterator::new(
+                sstable.clone(),
+                sstable_store.clone(),
+                Arc::new(SstableIteratorReadOptions {
+                    prefetch: true,
+                    cache_policy: CachePolicy::Disable,
+                    ..Default::default()
+                }),
+                &info,
+            );
+            iter.rewind().await.unwrap();
+            assert_eq!(iter.key(), test_key_of(0).to_ref());
+            assert_eq!(sstable_store.get_prefetch_memory_usage(), 0);
+            let mut stats = StoreLocalStatistic::default();
+            iter.collect_local_statistic(&mut stats);
+            assert_eq!(stats.cache_data_prefetch_count, 1);
+            assert_eq!(stats.cache_data_block_total, 1);
+            // If the single-block read also fails, the error must still reach the caller.
+            let second_key = risingwave_hummock_sdk::key::FullKey::decode(
+                &sstable.meta.block_metas[1].smallest_key,
+            );
+            assert!(iter.seek(second_key).await.is_err());
+            assert_eq!(sstable_store.get_prefetch_memory_usage(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_releases_old_budget_before_refill() {
+        let mut sstable_store = mock_sstable_store().await;
+        // The first prefetch may start at zero usage. A retained old tracker would force
+        // the next prefetch into the single-block path instead of reading another batch.
+        Arc::get_mut(&mut sstable_store)
+            .unwrap()
+            .prefetch_buffer_capacity = 0;
+        let (sstable, info) =
+            gen_default_test_sstable(default_builder_opt_for_test(), 0, sstable_store.clone())
+                .await;
+        sstable_store.clear_block_cache().await.unwrap();
+        let next_batch = sstable_store.max_prefetch_block_number;
+        assert!(sstable.meta.block_metas.len() > next_batch + 1);
+        let mut iter = SstableIterator::new(
+            sstable.clone(),
+            sstable_store.clone(),
+            Arc::new(SstableIteratorReadOptions {
+                prefetch: true,
+                cache_policy: CachePolicy::Disable,
+                ..Default::default()
+            }),
+            &info,
+        );
+        for idx in [0, next_batch] {
+            let key = risingwave_hummock_sdk::key::FullKey::decode(
+                &sstable.meta.block_metas[idx].smallest_key,
+            );
+            iter.seek(key).await.unwrap();
+            assert_eq!(iter.key(), key);
+            assert!(sstable_store.get_prefetch_memory_usage() > 0);
+        }
+        let mut stats = StoreLocalStatistic::default();
+        iter.collect_local_statistic(&mut stats);
+        assert_eq!(stats.cache_data_prefetch_count, 2);
+        assert_eq!(stats.cache_data_block_total, 0);
+        drop(iter);
+        assert_eq!(sstable_store.get_prefetch_memory_usage(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_producer_large_limit() {
+        let mut sstable_store = mock_sstable_store().await;
+        Arc::get_mut(&mut sstable_store)
+            .unwrap()
+            .max_prefetch_block_number = usize::MAX;
+        let (sstable, _) =
+            gen_default_test_sstable(default_builder_opt_for_test(), 0, sstable_store.clone())
+                .await;
+        sstable_store.clear_block_cache().await.unwrap();
+        let mut stats = StoreLocalStatistic::default();
+        let mut stream = sstable_store
+            .prefetch_blocks(&sstable, 1, 3, CachePolicy::Disable, &mut stats)
+            .await
+            .unwrap();
+        assert_eq!(stats.cache_data_prefetch_block_count, 2);
+        for idx in [1, 2] {
+            assert!(matches!(
+                stream.take_block(idx),
+                crate::hummock::block_stream::PrefetchLookup::Hit(_)
+            ));
+        }
+        assert!(matches!(
+            stream.take_block(3),
+            crate::hummock::block_stream::PrefetchLookup::Exhausted
+        ));
+        drop(stream);
+        assert_eq!(sstable_store.get_prefetch_memory_usage(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_producer_respects_disabled_cache() {
+        let sstable_store = mock_sstable_store().await;
+        let (sstable, _) =
+            gen_default_test_sstable(default_builder_opt_for_test(), 0, sstable_store.clone())
+                .await;
+        sstable_store.clear_block_cache().await.unwrap();
+        // A cached block in the requested range must not shorten a cache-disabled prefetch.
+        sstable_store
+            .get(
+                &sstable,
+                1,
+                CachePolicy::Fill(foyer::Hint::Normal),
+                &mut StoreLocalStatistic::default(),
+            )
+            .await
+            .unwrap();
+        let mut stats = StoreLocalStatistic::default();
+        let stream = sstable_store
+            .prefetch_blocks(&sstable, 0, 3, CachePolicy::Disable, &mut stats)
+            .await
+            .unwrap();
+        assert_eq!(stats.cache_data_prefetch_block_count, 3);
+        drop(stream);
+        assert!(
+            !sstable_store
+                .block_cache
+                .contains(&super::SstableBlockIndex {
+                    sst_id: sstable.id,
+                    block_idx: 0,
+                })
+        );
+
+        // With block 0 cached and the object removed, NotFill may succeed but Disable must fail.
+        sstable_store
+            .get(
+                &sstable,
+                0,
+                CachePolicy::Fill(foyer::Hint::Normal),
+                &mut StoreLocalStatistic::default(),
+            )
+            .await
+            .unwrap();
+        sstable_store.delete(sstable.id).await.unwrap();
+        assert!(
+            sstable_store
+                .prefetch_blocks(
+                    &sstable,
+                    0,
+                    3,
+                    CachePolicy::NotFill,
+                    &mut StoreLocalStatistic::default()
+                )
+                .await
+                .is_ok()
+        );
+        assert!(
+            sstable_store
+                .prefetch_blocks(
+                    &sstable,
+                    0,
+                    3,
+                    CachePolicy::Disable,
+                    &mut StoreLocalStatistic::default()
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(sstable_store.get_prefetch_memory_usage(), 0);
+    }
+
+    #[tokio::test]
     async fn test_basic() {
         let sstable_store = mock_sstable_store().await;
         let object_id = 123;
@@ -969,6 +1245,111 @@ mod tests {
         assert_eq!(
             SstableStore::get_object_id_from_path(&data_path),
             HummockObjectId::Sstable(object_id.into())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_clear_file_cache_and_refetch() {
+        let sstable_store = mock_sstable_store().await;
+        let x_range = 0..10;
+        let (data, meta) = gen_test_sstable_data(
+            default_builder_opt_for_test(),
+            x_range.map(|x| (iterator_test_key_of(x), get_hummock_value(x))),
+        )
+        .await;
+        let info = put_sst(
+            SST_ID,
+            data,
+            meta,
+            sstable_store.clone(),
+            SstableWriterOptions {
+                capacity_hint: None,
+                tracker: None,
+                policy: CachePolicy::Fill(foyer::Hint::Normal),
+            },
+            vec![0],
+        )
+        .await
+        .unwrap();
+
+        let mut stats = StoreLocalStatistic::default();
+        assert!(
+            sstable_store
+                .sstable_cached(info.object_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let sstable = sstable_store.sstable(&info, &mut stats).await.unwrap();
+        sstable_store
+            .get(
+                &sstable,
+                0,
+                CachePolicy::Fill(foyer::Hint::Normal),
+                &mut stats,
+            )
+            .await
+            .unwrap();
+        assert!(
+            sstable_store
+                .block_cache()
+                .get(&super::SstableBlockIndex {
+                    sst_id: info.object_id,
+                    block_idx: 0,
+                })
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        sstable_store.clear_meta_cache().await.unwrap();
+        assert!(
+            sstable_store
+                .sstable_cached(info.object_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        sstable_store.sstable(&info, &mut stats).await.unwrap();
+        assert!(
+            sstable_store
+                .sstable_cached(info.object_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        sstable_store.clear_block_cache().await.unwrap();
+        assert!(
+            sstable_store
+                .block_cache()
+                .get(&super::SstableBlockIndex {
+                    sst_id: info.object_id,
+                    block_idx: 0,
+                })
+                .await
+                .unwrap()
+                .is_none()
+        );
+        sstable_store
+            .get(
+                &sstable,
+                0,
+                CachePolicy::Fill(foyer::Hint::Normal),
+                &mut stats,
+            )
+            .await
+            .unwrap();
+        assert!(
+            sstable_store
+                .block_cache()
+                .get(&super::SstableBlockIndex {
+                    sst_id: info.object_id,
+                    block_idx: 0,
+                })
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 }

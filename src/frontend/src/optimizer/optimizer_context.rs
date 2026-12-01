@@ -19,9 +19,11 @@ use std::marker::PhantomData;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
+use risingwave_common::id::SourceId;
 use risingwave_sqlparser::ast::{ExplainFormat, ExplainOptions, ExplainType};
 
 use super::property::WatermarkGroupId;
+use crate::error::Result;
 use crate::expr::{CorrelatedId, SessionTimezone};
 use crate::handler::HandlerArgs;
 use crate::optimizer::plan_node::generic::Share;
@@ -100,9 +102,9 @@ pub struct OptimizerContext {
     /// Store the configs can be overwritten in with clause
     /// if not specified, use the value from session variable.
     overwrite_options: OverwriteOptions,
-    /// Mapping from iceberg table identifier to current snapshot id.
-    /// Used to keep same snapshot id when multiple scans from the same iceberg table exist in a query.
-    iceberg_snapshot_id_map: RefCell<HashMap<String, Option<i64>>>,
+    /// Mapping from Iceberg table identifier to the current snapshot and its RisingWave commit
+    /// boundary. Used to keep multiple scans of the same table consistent within one query.
+    iceberg_snapshot_info_map: RefCell<HashMap<SourceId, Option<IcebergSnapshotInfo>>>,
     /// Batch materialized view candidates for exact-match rewriting.
     batch_mview_candidates: RefCell<Vec<MaterializedViewCandidate>>,
 
@@ -130,6 +132,12 @@ pub struct MaterializedViewCandidate {
     pub table: Arc<TableCatalog>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IcebergSnapshotInfo {
+    pub(crate) snapshot_id: i64,
+    pub(crate) commit_epoch: Option<u64>,
+}
+
 pub(in crate::optimizer) struct LastAssignedIds {
     last_plan_node_id: i32,
     last_correlated_id: u32,
@@ -142,17 +150,17 @@ pub type OptimizerContextRef = Rc<OptimizerContext>;
 impl OptimizerContext {
     /// Create a new [`OptimizerContext`] from the given [`HandlerArgs`], with empty
     /// [`ExplainOptions`].
-    pub fn from_handler_args(handler_args: HandlerArgs) -> Self {
+    pub fn from_handler_args(handler_args: HandlerArgs) -> Result<Self> {
         Self::new(handler_args, ExplainOptions::default())
     }
 
     /// Create a new [`OptimizerContext`] from the given [`HandlerArgs`] and [`ExplainOptions`].
-    pub fn new(mut handler_args: HandlerArgs, explain_options: ExplainOptions) -> Self {
+    pub fn new(mut handler_args: HandlerArgs, explain_options: ExplainOptions) -> Result<Self> {
         let session_timezone = RefCell::new(SessionTimezone::new(
             handler_args.session.config().timezone(),
         ));
-        let overwrite_options = OverwriteOptions::new(&mut handler_args);
-        Self {
+        let overwrite_options = OverwriteOptions::new(&mut handler_args)?;
+        Ok(Self {
             session_ctx: handler_args.session,
             sql: handler_args.sql,
             normalized_sql: handler_args.normalized_sql,
@@ -163,7 +171,7 @@ impl OptimizerContext {
             session_timezone,
             total_rule_applied: RefCell::new(0),
             overwrite_options,
-            iceberg_snapshot_id_map: RefCell::new(HashMap::new()),
+            iceberg_snapshot_info_map: RefCell::new(HashMap::new()),
             batch_mview_candidates: RefCell::new(Vec::new()),
 
             last_plan_node_id: Cell::new(RESERVED_ID_NUM.into()),
@@ -176,7 +184,7 @@ impl OptimizerContext {
             stream_share_table: RefCell::new(ShareTable::default()),
 
             _phantom: Default::default(),
-        }
+        })
     }
 
     #[cfg(test)]
@@ -192,7 +200,7 @@ impl OptimizerContext {
             session_timezone: RefCell::new(SessionTimezone::new("UTC".into())),
             total_rule_applied: RefCell::new(0),
             overwrite_options: OverwriteOptions::default(),
-            iceberg_snapshot_id_map: RefCell::new(HashMap::new()),
+            iceberg_snapshot_info_map: RefCell::new(HashMap::new()),
             batch_mview_candidates: RefCell::new(Vec::new()),
 
             last_plan_node_id: Cell::new(0),
@@ -400,7 +408,7 @@ impl OptimizerContext {
     }
 
     pub fn take_trace(&self) -> Vec<String> {
-        self.optimizer_trace.borrow_mut().drain(..).collect()
+        std::mem::take(&mut *self.optimizer_trace.borrow_mut())
     }
 
     pub fn with_options(&self) -> &WithOptions {
@@ -448,8 +456,10 @@ impl OptimizerContext {
         self.session_timezone.borrow().timezone()
     }
 
-    pub fn iceberg_snapshot_id_map(&self) -> RefMut<'_, HashMap<String, Option<i64>>> {
-        self.iceberg_snapshot_id_map.borrow_mut()
+    pub(crate) fn iceberg_snapshot_info_map(
+        &self,
+    ) -> RefMut<'_, HashMap<SourceId, Option<IcebergSnapshotInfo>>> {
+        self.iceberg_snapshot_info_map.borrow_mut()
     }
 }
 

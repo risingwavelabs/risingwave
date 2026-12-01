@@ -13,8 +13,9 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, pin_mut, stream};
 use futures_async_stream::try_stream;
@@ -22,12 +23,14 @@ use itertools::Itertools;
 use risingwave_common::bail;
 use risingwave_common::catalog::{ColumnDesc, ColumnId, Field, Schema};
 use risingwave_common::row::OwnedRow;
-use risingwave_common::types::{DataType, ScalarImpl};
+use risingwave_common::types::ScalarImpl;
 use serde::{Deserialize, Serialize};
+use serde_with::{DisplayFromStr, serde_as};
 use tiberius::{Config, Query, QueryItem};
 
+use crate::connector_common::sql_server::{MssqlTimeouts, mssql_type_to_rw_type};
 use crate::error::{ConnectorError, ConnectorResult};
-use crate::parser::{ScalarImplTiberiusWrapper, sql_server_row_to_owned_row_with_strict_pk};
+use crate::parser::{ScalarImplTiberiusWrapper, SqlServerRowDecoder};
 use crate::sink::sqlserver::SqlServerClient;
 use crate::source::CdcTableSnapshotSplit;
 use crate::source::cdc::external::{
@@ -37,6 +40,35 @@ use crate::source::cdc::external::{
 
 // The maximum commit_lsn value in Sql Server
 const MAX_COMMIT_LSN: &str = "ffffffff:ffffffff:ffff";
+
+/// Timeouts of the connections that RisingWave opens to SQL Server itself: schema discovery, LSN
+/// queries and backfill. The change stream uses the Debezium connector's own settings.
+#[serde_as]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct SqlServerCdcTimeouts {
+    /// Milliseconds allowed to establish a connection: TCP connect, TLS and login. Unset or 0
+    /// means no limit.
+    #[serde(rename = "database.connect.timeout.ms", default)]
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    pub connect_timeout_ms: Option<u64>,
+    /// Milliseconds to wait for each response of SQL Server while a statement runs, including the
+    /// first one. This does not limit the total time of a statement. Unset or 0 means no limit.
+    #[serde(rename = "database.command.timeout.ms", default)]
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    pub command_timeout_ms: Option<u64>,
+}
+
+impl SqlServerCdcTimeouts {
+    pub fn from_properties(properties: &BTreeMap<String, String>) -> ConnectorResult<Self> {
+        let options = serde_json::from_value(serde_json::to_value(properties)?)
+            .context("invalid `database.connect.timeout.ms` or `database.command.timeout.ms`")?;
+        Ok(options)
+    }
+
+    pub fn timeouts(&self) -> MssqlTimeouts {
+        MssqlTimeouts::from_millis(self.connect_timeout_ms, self.command_timeout_ms)
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SqlServerOffset {
@@ -97,7 +129,9 @@ impl SqlServerExternalTable {
         }
         client_config.trust_cert();
 
-        let mut client = SqlServerClient::new_with_config(client_config).await?;
+        let mut client =
+            SqlServerClient::new_with_config(client_config, config.sql_server_timeouts.timeouts())
+                .await?;
 
         let mut column_descs = vec![];
         let mut pk_names = vec![];
@@ -110,7 +144,9 @@ impl SqlServerExternalTable {
                     INFORMATION_SCHEMA.COLUMNS
                 WHERE
                     TABLE_SCHEMA = '{}'
-                    AND TABLE_NAME = '{}'",
+                    AND TABLE_NAME = '{}'
+                ORDER BY
+                    ORDINAL_POSITION",
                 config.schema.clone(),
                 config.table.clone(),
             ));
@@ -125,7 +161,11 @@ impl SqlServerExternalTable {
                         column_descs.push(ColumnDesc::named(
                             col_name,
                             ColumnId::placeholder(),
-                            mssql_type_to_rw_type(col_type, col_name)?,
+                            mssql_type_to_rw_type(col_type).with_context(|| {
+                                format!(
+                                    "unsupported SQL Server data type {col_type:?}, column name: {col_name}"
+                                )
+                            })?,
                         ));
                     }
                 }
@@ -143,7 +183,9 @@ impl SqlServerExternalTable {
                     tc.TABLE_NAME = kcu.TABLE_NAME
                 WHERE
                     tc.CONSTRAINT_TYPE = 'PRIMARY KEY' AND
-                    tc.TABLE_SCHEMA = '{}' AND tc.TABLE_NAME = '{}'",
+                    tc.TABLE_SCHEMA = '{}' AND tc.TABLE_NAME = '{}'
+                ORDER BY
+                    kcu.ORDINAL_POSITION",
                 config.schema, config.table,
             ));
 
@@ -182,35 +224,6 @@ impl SqlServerExternalTable {
     pub fn pk_names(&self) -> &Vec<String> {
         &self.pk_names
     }
-}
-
-fn mssql_type_to_rw_type(col_type: &str, col_name: &str) -> ConnectorResult<DataType> {
-    let dtype = match col_type.to_lowercase().as_str() {
-        "bit" => DataType::Boolean,
-        "binary" | "varbinary" => DataType::Bytea,
-        "tinyint" | "smallint" => DataType::Int16,
-        "integer" | "int" => DataType::Int32,
-        "bigint" => DataType::Int64,
-        "real" => DataType::Float32,
-        "float" => DataType::Float64,
-        "decimal" | "numeric" => DataType::Decimal,
-        "date" => DataType::Date,
-        "time" => DataType::Time,
-        "datetime" | "datetime2" | "smalldatetime" => DataType::Timestamp,
-        "datetimeoffset" => DataType::Timestamptz,
-        "char" | "nchar" | "varchar" | "nvarchar" | "text" | "ntext" | "xml"
-        | "uniqueidentifier" => DataType::Varchar,
-        "money" => DataType::Decimal,
-        mssql_type => {
-            return Err(anyhow!(
-                "Unsupported Sql Server data type: {:?}, column name: {}",
-                mssql_type,
-                col_name
-            )
-            .into());
-        }
-    };
-    Ok(dtype)
 }
 
 #[derive(Debug)]
@@ -323,7 +336,9 @@ impl SqlServerExternalTableReader {
         }
         client_config.trust_cert();
 
-        let client = SqlServerClient::new_with_config(client_config).await?;
+        let client =
+            SqlServerClient::new_with_config(client_config, config.sql_server_timeouts.timeouts())
+                .await?;
 
         let field_names = rw_schema
             .fields
@@ -392,12 +407,21 @@ impl SqlServerExternalTableReader {
             }
         }
 
-        let stream = sql.query(&mut client.inner_client).await?.into_row_stream();
+        let mut query_stream = sql.query(&mut client.inner_client).await?;
+        let decoder = SqlServerRowDecoder::new(
+            query_stream
+                .columns()
+                .await?
+                .context("SQL Server snapshot query returned no result metadata")?,
+            &self.rw_schema,
+        )?;
+        let stream = query_stream.into_row_stream();
 
         let row_stream = stream.map(|res| {
             // convert sql server row into OwnedRow
             let mut row = res?;
-            sql_server_row_to_owned_row_with_strict_pk(&mut row, &self.rw_schema, &self.pk_indices)
+            decoder
+                .decode_with_strict_pk(&mut row, &self.pk_indices)
                 .map_err(ConnectorError::from)
         });
 
@@ -413,7 +437,8 @@ impl SqlServerExternalTableReader {
     pub fn get_normalized_table_name(table_name: &SchemaTableName) -> String {
         format!(
             "\"{}\".\"{}\"",
-            table_name.schema_name, table_name.table_name
+            table_name.schema_name.replace('"', "\"\""),
+            table_name.table_name.replace('"', "\"\"")
         )
     }
 
@@ -454,7 +479,7 @@ impl SqlServerExternalTableReader {
     }
 
     fn quote_column(column: &str) -> String {
-        format!("\"{}\"", column)
+        format!("\"{}\"", column.replace('"', "\"\""))
     }
 }
 

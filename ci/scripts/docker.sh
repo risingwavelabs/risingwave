@@ -23,20 +23,6 @@ sanitize_cache_component() {
   printf "%s" "$value"
 }
 
-build_secret_args=()
-docker_build_args=(
-  --build-arg "GIT_SHA=${BUILDKITE_COMMIT}"
-  --build-arg "CARGO_PROFILE=${CARGO_PROFILE}"
-  --build-arg "ENABLE_DOCKER_SCCACHE=${ENABLE_DOCKER_SCCACHE}"
-)
-
-cleanup_docker_sccache_credentials() {
-  if [[ -n "${docker_sccache_credentials_dir:-}" ]]; then
-    rm -rf "${docker_sccache_credentials_dir}"
-  fi
-}
-trap cleanup_docker_sccache_credentials EXIT
-
 echo "--- ghcr login"
 echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
 
@@ -53,6 +39,9 @@ if [[ -n "${ORIGINAL_IMAGE_TAG+x}" ]] && [[ -n "${NEW_IMAGE_TAG+x}" ]]; then
   exit 0
 fi
 
+echo "--- init Debezium submodule"
+git submodule update --init java/debezium
+
 # Build RisingWave docker image ${BUILDKITE_COMMIT}-${arch}
 echo "--- docker build and tag"
 echo "CARGO_PROFILE is set to ${CARGO_PROFILE}"
@@ -60,10 +49,40 @@ docker buildx create \
   --name container \
   --driver=docker-container
 
-pull_param=()
-if [[ "${ALWAYS_PULL:-false}" = "true" ]]; then
-  pull_param=(--pull)
+cache_ref="ghcr.io/risingwavelabs/risingwave-build-cache:${arch}"
+cache_mode=min
+if [[ "${ENABLE_DOCKER_SCCACHE}" == "true" ]]; then
+  # Keep the intermediate-layer cache when an opt-out build publishes its cache.
+  cache_ref="${cache_ref}-sccache"
+  cache_mode=max
 fi
+
+build_args=(
+  -f docker/Dockerfile
+  --build-arg "GIT_SHA=${BUILDKITE_COMMIT}"
+  --build-arg "CARGO_PROFILE=${CARGO_PROFILE}"
+  --build-arg "ENABLE_DOCKER_SCCACHE=${ENABLE_DOCKER_SCCACHE}"
+  --progress plain
+  --builder=container
+  --cache-from "type=registry,ref=${cache_ref}"
+)
+pull_args=()
+if [[ "${ALWAYS_PULL:-false}" = "true" ]]; then
+  pull_args=(--pull)
+fi
+
+cleanup() {
+  if [[ -n "${container_id:-}" ]]; then
+    docker rm -f "$container_id" >/dev/null || true
+  fi
+  if [[ -n "${test_image:-}" ]]; then
+    docker image rm "$test_image" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${docker_sccache_credentials_dir:-}" ]]; then
+    rm -rf -- "$docker_sccache_credentials_dir"
+  fi
+}
+trap cleanup EXIT
 
 if [[ "${ENABLE_DOCKER_SCCACHE}" == "true" ]]; then
   echo "--- configure docker sccache"
@@ -117,31 +136,25 @@ if [[ "${ENABLE_DOCKER_SCCACHE}" == "true" ]]; then
   DOCKER_SCCACHE_PREFIX=${DOCKER_SCCACHE_PREFIX:-"${DOCKER_SCCACHE_PREFIX_ROOT}/${cache_branch}/${arch}/${CARGO_PROFILE}"}
   echo "Docker sccache prefix: ${DOCKER_SCCACHE_PREFIX}"
 
-  build_secret_args+=(
+  build_args+=(
     --secret "id=aws_credentials,src=${docker_sccache_credentials_dir}/credentials"
     --secret "id=aws_config,src=${docker_sccache_credentials_dir}/config"
-  )
-  docker_build_args+=(
     --build-arg "DOCKER_SCCACHE_BUCKET=${DOCKER_SCCACHE_BUCKET}"
     --build-arg "DOCKER_SCCACHE_REGION=${DOCKER_SCCACHE_REGION}"
     --build-arg "DOCKER_SCCACHE_PREFIX=${DOCKER_SCCACHE_PREFIX}"
   )
 fi
+tag="${BUILDKITE_COMMIT}-${arch}"
+test_image="risingwave-image-test:${tag}"
 
-docker buildx build -f docker/Dockerfile \
-  "${docker_build_args[@]}" \
-  -t "${ghcraddr}:${BUILDKITE_COMMIT}-${arch}" \
-  --progress plain \
-  --builder=container \
-  --load \
-  "${pull_param[@]}" \
-  "${build_secret_args[@]}" \
-  --cache-to "type=registry,ref=ghcr.io/risingwavelabs/risingwave-build-cache:${arch}" \
-  --cache-from "type=registry,ref=ghcr.io/risingwavelabs/risingwave-build-cache:${arch}" \
+build_args+=("${pull_args[@]}")
+
+docker buildx build "${build_args[@]}" \
+  --target risingwave-nodwp --load -t "$test_image" \
   .
 
 echo "--- check the image can start correctly"
-container_id=$(docker run -d "${ghcraddr}:${BUILDKITE_COMMIT}-${arch}" playground)
+container_id=$(docker run -d "$test_image" playground)
 sleep 10
 container_status=$(docker inspect --format='{{.State.Status}}' "$container_id")
 if [ "$container_status" != "running" ]; then
@@ -151,16 +164,15 @@ if [ "$container_status" != "running" ]; then
   exit 1
 fi
 
-echo "--- docker images"
-docker images
-
-echo "--- docker push to ghcr"
-docker push "${ghcraddr}:${BUILDKITE_COMMIT}-${arch}"
-
-echo "--- docker push to dockerhub"
+echo "--- export and push the image with debug symbols"
+publish_tags=(-t "${ghcraddr}:${tag}")
 if [[ "${PUSH_DOCKERHUB}" == "true" ]]; then
-  docker tag "${ghcraddr}:${BUILDKITE_COMMIT}-${arch}" "${dockerhubaddr}:${BUILDKITE_COMMIT}-${arch}"
-  docker push "${dockerhubaddr}:${BUILDKITE_COMMIT}-${arch}"
-else
-  echo "Skipped because PUSH_DOCKERHUB=${PUSH_DOCKERHUB}"
+  publish_tags+=(-t "${dockerhubaddr}:${tag}")
 fi
+
+# Publish single-architecture manifests for multi-arch-docker.sh.
+docker buildx build "${build_args[@]}" \
+  --target risingwave --provenance=false --push \
+  "${publish_tags[@]}" \
+  --cache-to "type=registry,ref=${cache_ref},mode=${cache_mode}" \
+  .

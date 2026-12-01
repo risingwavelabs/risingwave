@@ -27,9 +27,9 @@ use risingwave_common::id::{ObjectId, TableId};
 use risingwave_common::system_param::adaptive_parallelism_strategy::parse_strategy;
 use risingwave_common::types::DataType;
 use risingwave_common::util::stream_graph_visitor;
-use risingwave_connector::sink::catalog::SinkId;
 use risingwave_connector::sink::iceberg::ENABLE_PK_INDEX;
 use risingwave_meta::barrier::{BarrierScheduler, Command, ResumeBackfillTarget};
+use risingwave_meta::controller::utils::extract_cdc_excluded_columns_from_definition;
 use risingwave_meta::manager::{EventLogManagerRef, MetadataManager, iceberg_compaction};
 use risingwave_meta::model::TableParallelism as ModelTableParallelism;
 use risingwave_meta::rpc::metrics::MetaMetrics;
@@ -41,6 +41,7 @@ use risingwave_pb::catalog::table::{CdcTableType as PbCdcTableType, OptionalAsso
 use risingwave_pb::catalog::{Comment, Connection, PbCreateType, Secret, Table};
 use risingwave_pb::common::WorkerType;
 use risingwave_pb::common::worker_node::State;
+use risingwave_pb::ddl_service::auto_schema_change_result::Outcome as SchemaChangeOutcome;
 use risingwave_pb::ddl_service::create_iceberg_table_request::{PbSinkJobInfo, PbTableJobInfo};
 use risingwave_pb::ddl_service::ddl_service_server::DdlService;
 use risingwave_pb::ddl_service::drop_table_request::PbSourceId;
@@ -59,7 +60,6 @@ use tonic::{Request, Response, Status};
 use crate::MetaError;
 use crate::barrier::BarrierManagerRef;
 use crate::manager::iceberg_pk_index_sink::IcebergPkIndexSinkManager;
-use crate::manager::sink_coordination::SinkCoordinatorManager;
 use crate::manager::{MetaSrvEnv, StreamingJob};
 use crate::rpc::ddl_controller::{
     DdlCommand, DdlController, DropMode, ReplaceStreamJobInfo, StreamingJobId,
@@ -71,7 +71,6 @@ pub struct DdlServiceImpl {
     env: MetaSrvEnv,
 
     metadata_manager: MetadataManager,
-    sink_manager: SinkCoordinatorManager,
     ddl_controller: DdlController,
     meta_metrics: Arc<MetaMetrics>,
     iceberg_compaction_manager: iceberg_compaction::IcebergCompactionManagerRef,
@@ -86,7 +85,6 @@ impl DdlServiceImpl {
         stream_manager: GlobalStreamManagerRef,
         source_manager: SourceManagerRef,
         barrier_manager: BarrierManagerRef,
-        sink_manager: SinkCoordinatorManager,
         meta_metrics: Arc<MetaMetrics>,
         iceberg_compaction_manager: iceberg_compaction::IcebergCompactionManagerRef,
         barrier_scheduler: BarrierScheduler,
@@ -98,15 +96,12 @@ impl DdlServiceImpl {
             stream_manager,
             source_manager,
             barrier_manager,
-            sink_manager.clone(),
-            iceberg_compaction_manager.clone(),
             iceberg_pk_index_sink_manager.clone(),
         )
         .await;
         Self {
             env,
             metadata_manager,
-            sink_manager,
             ddl_controller,
             meta_metrics,
             iceberg_compaction_manager,
@@ -500,12 +495,6 @@ impl DdlService for DdlServiceImpl {
         };
 
         let version = self.ddl_controller.run_command(command).await?;
-
-        self.sink_manager
-            .stop_sink_coordinator(vec![SinkId::from(sink_id)])
-            .await;
-        self.iceberg_compaction_manager
-            .clear_iceberg_maintenance_by_sink_id(SinkId::from(sink_id));
 
         Ok(Response::new(DropSinkResponse {
             status: None,
@@ -1366,6 +1355,7 @@ impl DdlService for DdlServiceImpl {
             ));
         };
 
+        let mut results = Vec::new();
         for table_change in schema_change.table_changes {
             for c in &table_change.columns {
                 let c = ColumnCatalog::from(c.clone());
@@ -1397,6 +1387,14 @@ impl DdlService for DdlServiceImpl {
                 .get_table_catalog_by_cdc_table_id(&table_change.cdc_table_id)
                 .await?;
 
+            if tables.is_empty() {
+                results.push(AutoSchemaChangeResult {
+                    cdc_table_id: table_change.cdc_table_id.clone(),
+                    table_id: None,
+                    outcome: SchemaChangeOutcome::Noop as _,
+                });
+            }
+
             for table in tables {
                 // Since we only support `ADD` and `DROP` column, we check whether the new columns and the original columns
                 // is a subset of the other.
@@ -1417,11 +1415,24 @@ impl DdlService for DdlServiceImpl {
                 let original_column_names: HashSet<String> =
                     HashSet::from_iter(original_column_types.keys().cloned());
 
+                let cdc_table_type =
+                    PbCdcTableType::try_from(table.cdc_table_type.unwrap_or_default())
+                        .unwrap_or(PbCdcTableType::Unspecified);
+                let table_change = normalize_cdc_auto_schema_change_column_names(
+                    table_change.clone(),
+                    cdc_table_type,
+                    &original_columns_by_name,
+                );
+
+                let excluded_columns =
+                    extract_cdc_excluded_columns_from_definition(&table.definition);
+
                 let collect_new_columns = |table_change: &TableSchemaChange| {
                     let mut new_columns: HashSet<(String, DataType)> =
                         HashSet::from_iter(table_change.columns.iter().filter_map(|col| {
                             let col = ColumnCatalog::from(col.clone());
                             cdc_auto_schema_change_comparable_column(&col)
+                                .filter(|(name, _)| !excluded_columns.contains(name))
                         }));
 
                     // For subset/superset check, we need to add visible connector additional columns defined by INCLUDE in the original table to new_columns.
@@ -1452,17 +1463,15 @@ impl DdlService for DdlServiceImpl {
                 let table_change =
                     if original_column_names != new_column_names && is_add_or_drop_by_name {
                         normalize_cdc_auto_schema_change_existing_column_types(
-                            table_change.clone(),
-                            PbCdcTableType::try_from(table.cdc_table_type.unwrap_or_default())
-                                .unwrap_or(PbCdcTableType::Unspecified),
+                            table_change,
+                            cdc_table_type,
                             &original_columns_by_name,
                         )
                     } else {
-                        // Keep the raw schema change for non-add/drop-only cases, such as a
-                        // mixed add-and-drop change. Existing validation below should see the
-                        // original change and reject unsupported schema changes without masking
-                        // them through type normalization.
-                        table_change.clone()
+                        // Keep the schema change without type normalization for non-add/drop-only
+                        // cases, such as a mixed add-and-drop change. Existing validation below
+                        // should reject unsupported schema changes without masking them.
+                        table_change
                     };
 
                 let original_columns: HashSet<(String, DataType)> = HashSet::from_iter(
@@ -1501,20 +1510,28 @@ impl DdlService for DdlServiceImpl {
                 }
                 // skip the schema change if there is no change to original columns
                 if original_columns == new_columns {
-                    tracing::warn!(target: "auto_schema_change",
+                    tracing::debug!(target: "auto_schema_change",
                                    table_id = %table.id,
                                    cdc_table_id = table.cdc_table_id,
                                    upstraem_ddl = table_change.upstream_ddl,
                                     original_columns = ?original_columns,
                                     new_columns = ?new_columns,
                                    "No change to columns, skipping the schema change");
+                    results.push(AutoSchemaChangeResult {
+                        cdc_table_id: table_change.cdc_table_id.clone(),
+                        table_id: Some(table.id),
+                        outcome: SchemaChangeOutcome::Noop as _,
+                    });
                     continue;
                 }
 
+                // Planning/replacement failures are logged below without failing the whole RPC.
+                // Only a completed replacement can be reported as applied.
+                let mut outcome = SchemaChangeOutcome::Failed;
                 let latency_timer = self
                     .meta_metrics
                     .auto_schema_change_latency
-                    .with_guarded_label_values(&[&table.id.to_string(), &table.name])
+                    .with_label_values(&[&table.id.to_string(), &table.name])
                     .start_timer();
                 // send a request to the frontend to get the ReplaceJobPlan
                 // will retry with exponential backoff if the request fails
@@ -1547,6 +1564,7 @@ impl DdlService for DdlServiceImpl {
 
                             match replace_res {
                                 Ok(_) => {
+                                    outcome = SchemaChangeOutcome::Applied;
                                     tracing::info!(
                                         target: "auto_schema_change",
                                         table_id = %table.id,
@@ -1555,10 +1573,7 @@ impl DdlService for DdlServiceImpl {
 
                                     self.meta_metrics
                                         .auto_schema_change_success_cnt
-                                        .with_guarded_label_values(&[
-                                            &table.id.to_string(),
-                                            &table.name,
-                                        ])
+                                        .with_label_values(&[&table.id.to_string(), &table.name])
                                         .inc();
                                     latency_timer.observe_duration();
                                 }
@@ -1584,6 +1599,13 @@ impl DdlService for DdlServiceImpl {
                                     );
                                 }
                             };
+                        } else {
+                            tracing::error!(
+                                target: "auto_schema_change",
+                                table_id = %table.id,
+                                cdc_table_id = table_change.cdc_table_id,
+                                "frontend returned no replacement plan",
+                            );
                         }
                     }
                     Err(e) => {
@@ -1607,10 +1629,15 @@ impl DdlService for DdlServiceImpl {
                         );
                     }
                 };
+                results.push(AutoSchemaChangeResult {
+                    cdc_table_id: table_change.cdc_table_id.clone(),
+                    table_id: Some(table.id),
+                    outcome: outcome as _,
+                });
             }
         }
 
-        Ok(Response::new(AutoSchemaChangeResponse {}))
+        Ok(Response::new(AutoSchemaChangeResponse { results }))
     }
 
     async fn wait_iceberg_pk_index_sink_epoch(
@@ -1780,6 +1807,31 @@ impl DdlService for DdlServiceImpl {
 
         Ok(Response::new(RewriteIcebergTableManifestsResponse {
             status: None,
+        }))
+    }
+
+    async fn remove_iceberg_table_orphan_files(
+        &self,
+        request: Request<RemoveIcebergTableOrphanFilesRequest>,
+    ) -> Result<Response<RemoveIcebergTableOrphanFilesResponse>, Status> {
+        let req = request.into_inner();
+        let sink_id = req.sink_id;
+
+        let orphan_file_count = self
+            .iceberg_compaction_manager
+            .remove_orphan_files(sink_id)
+            .await
+            .map_err(|e| {
+                Status::internal(format!(
+                    "Failed to remove orphan files for sink {}: {}",
+                    sink_id,
+                    e.as_report()
+                ))
+            })?;
+
+        Ok(Response::new(RemoveIcebergTableOrphanFilesResponse {
+            status: None,
+            orphan_file_count,
         }))
     }
 
@@ -2003,7 +2055,7 @@ impl DdlService for DdlServiceImpl {
 }
 
 fn add_auto_schema_change_fail_event_log(
-    meta_metrics: &Arc<MetaMetrics>,
+    meta_metrics: &MetaMetrics,
     table_id: TableId,
     table_name: String,
     cdc_table_id: String,
@@ -2013,7 +2065,7 @@ fn add_auto_schema_change_fail_event_log(
 ) {
     meta_metrics
         .auto_schema_change_failure_cnt
-        .with_guarded_label_values(&[&table_id.to_string(), &table_name])
+        .with_label_values(&[&table_id.to_string(), &table_name])
         .inc();
     let event = event_log::EventAutoSchemaChangeFail {
         table_id,
@@ -2031,6 +2083,53 @@ fn cdc_auto_schema_change_comparable_column(column: &ColumnCatalog) -> Option<(S
     } else {
         Some((column.column_desc.name.clone(), column.data_type().clone()))
     }
+}
+
+fn normalize_cdc_auto_schema_change_column_names(
+    mut table_change: TableSchemaChange,
+    cdc_table_type: PbCdcTableType,
+    original_columns_by_name: &HashMap<String, ColumnCatalog>,
+) -> TableSchemaChange {
+    if !matches!(
+        cdc_table_type,
+        PbCdcTableType::Mysql | PbCdcTableType::Mariadb
+    ) {
+        return table_change;
+    }
+
+    // MySQL column names are case-insensitive, while RisingWave catalog names may preserve
+    // explicitly quoted spelling. Reuse that spelling for existing columns and apply the same
+    // lowercase convention as MySQL snapshot discovery only to genuinely new columns.
+    let mut original_names_by_lowercase = HashMap::<String, Option<String>>::new();
+    for original_name in original_columns_by_name.keys() {
+        original_names_by_lowercase
+            .entry(original_name.to_lowercase())
+            .and_modify(|name| *name = None)
+            .or_insert_with(|| Some(original_name.clone()));
+    }
+
+    for column in &mut table_change.columns {
+        let mut column_catalog = ColumnCatalog::from(column.clone());
+        if column_catalog.is_generated() || column_catalog.is_hidden() {
+            continue;
+        }
+
+        let incoming_name = &column_catalog.column_desc.name;
+        let lowercase_name = incoming_name.to_lowercase();
+        let normalized_name = if original_columns_by_name.contains_key(incoming_name) {
+            incoming_name.clone()
+        } else {
+            original_names_by_lowercase
+                .get(&lowercase_name)
+                .and_then(|name| name.clone())
+                .unwrap_or(lowercase_name)
+        };
+
+        column_catalog.column_desc.name = normalized_name;
+        *column = column_catalog.to_protobuf();
+    }
+
+    table_change
 }
 
 fn normalize_cdc_auto_schema_change_existing_column_types(
@@ -2144,6 +2243,89 @@ mod tests {
         assert_eq!(columns["id"], DataType::Int64);
         assert_eq!(columns["v"], DataType::Varchar);
         assert_eq!(columns["note"], DataType::Varchar);
+    }
+
+    #[test]
+    fn test_mysql_cdc_auto_schema_change_normalizes_column_names() {
+        let original_columns_by_name = HashMap::from([
+            (
+                "Id".to_owned(),
+                ColumnCatalog::visible(ColumnDesc::named(
+                    "Id",
+                    ColumnId::placeholder(),
+                    DataType::Int64,
+                )),
+            ),
+            (
+                "Details".to_owned(),
+                ColumnCatalog::visible(ColumnDesc::named(
+                    "Details",
+                    ColumnId::placeholder(),
+                    DataType::Varchar,
+                )),
+            ),
+        ]);
+        let table_change = pb_table_change(vec![
+            pb_column("ID", DataType::Int32),
+            pb_column("details", DataType::Varchar),
+            pb_column("NewCol", DataType::Varchar),
+        ]);
+
+        let normalized = normalize_cdc_auto_schema_change_column_names(
+            table_change,
+            PbCdcTableType::Mysql,
+            &original_columns_by_name,
+        );
+        let normalized = normalize_cdc_auto_schema_change_existing_column_types(
+            normalized,
+            PbCdcTableType::Mysql,
+            &original_columns_by_name,
+        );
+        let columns = normalized
+            .columns
+            .into_iter()
+            .map(ColumnCatalog::from)
+            .map(|column| (column.column_desc.name, column.column_desc.data_type))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            columns,
+            vec![
+                ("Id".to_owned(), DataType::Int64),
+                ("Details".to_owned(), DataType::Varchar),
+                ("newcol".to_owned(), DataType::Varchar),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_non_mysql_cdc_auto_schema_change_preserves_column_names() {
+        let original_columns_by_name = HashMap::from([(
+            "Id".to_owned(),
+            ColumnCatalog::visible(ColumnDesc::named(
+                "Id",
+                ColumnId::placeholder(),
+                DataType::Int64,
+            )),
+        )]);
+        let table_change = pb_table_change(vec![
+            pb_column("ID", DataType::Int64),
+            pb_column("NewCol", DataType::Varchar),
+        ]);
+
+        let normalized = normalize_cdc_auto_schema_change_column_names(
+            table_change,
+            PbCdcTableType::Postgres,
+            &original_columns_by_name,
+        );
+        let column_names = normalized
+            .columns
+            .into_iter()
+            .map(ColumnCatalog::from)
+            .map(|column| column.column_desc.name)
+            .collect::<Vec<_>>();
+
+        assert_eq!(column_names, vec!["ID".to_owned(), "NewCol".to_owned()]);
     }
 
     #[test]

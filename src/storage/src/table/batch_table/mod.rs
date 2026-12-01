@@ -293,6 +293,9 @@ pub struct BatchTableInner<S: StateStore, SD: ValueRowSerde> {
     /// The index of system column `_rw_timestamp` in the output columns.
     epoch_idx: Option<usize>,
 
+    /// The table column index of the virtual vnode read from the storage key.
+    vnode_idx: Option<usize>,
+
     /// Row deserializer to deserialize the value in storage to a row.
     /// The row can be either complete or partial, depending on whether the row encoding is versioned.
     row_serde: Arc<SD>,
@@ -448,15 +451,23 @@ impl<S: StateStore> BatchTableInner<S, EitherSerde> {
 
         let mut value_output_indices = vec![];
         let mut key_output_indices = vec![];
-        // system column currently only contains `_rw_timestamp`
         let mut epoch_idx = None;
+        let mut vnode_idx = None;
 
         for idx in &output_indices {
             if value_indices.contains(idx) {
                 value_output_indices.push(*idx);
             } else if pk_indices.contains(idx) {
                 key_output_indices.push(*idx);
+            } else if table_columns[*idx].column_id
+                == risingwave_common::catalog::RW_VNODE_COLUMN_ID
+            {
+                vnode_idx = Some(*idx);
             } else {
+                assert_eq!(
+                    table_columns[*idx].column_id,
+                    risingwave_common::catalog::RW_TIMESTAMP_COLUMN_ID,
+                );
                 assert!(epoch_idx.is_none());
                 epoch_idx = Some(*idx);
             }
@@ -519,6 +530,7 @@ impl<S: StateStore> BatchTableInner<S, EitherSerde> {
             output_row_in_key_indices,
             mapping: Arc::new(mapping),
             epoch_idx,
+            vnode_idx,
             row_serde: Arc::new(row_serde),
             pk_indices,
             distribution,
@@ -571,14 +583,6 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         pk: impl Row,
         wait_epoch: HummockReadEpoch,
     ) -> StorageResult<Option<OwnedRow>> {
-        self.store
-            .try_wait_epoch(
-                wait_epoch,
-                TryWaitEpochOptions {
-                    table_id: self.table_id,
-                },
-            )
-            .await?;
         let serialized_pk = serialize_pk_with_vnode(
             &pk,
             &self.pk_serializer,
@@ -611,11 +615,15 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         match read_snapshot
             .on_key_value(serialized_pk, read_options, move |key, value| {
                 let row = self.row_serde.deserialize(value)?;
-                Ok((key.epoch_with_gap.pure_epoch(), row))
+                Ok((
+                    key.epoch_with_gap.pure_epoch(),
+                    key.user_key.table_key.vnode_part(),
+                    row,
+                ))
             })
             .await?
         {
-            Some((epoch, row)) => {
+            Some((epoch, vnode, row)) => {
                 let result_row_in_value = self.mapping.project(OwnedRow::new(row));
 
                 match &self.key_output_indices {
@@ -630,6 +638,8 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
                                 let epoch = Epoch::from(epoch);
                                 result_row_vec
                                     .push(risingwave_common::types::Datum::from(epoch.as_scalar()));
+                            } else if Some(*idx) == self.vnode_idx {
+                                result_row_vec.push(Some(vnode.to_scalar().into()));
                             } else if self.value_output_indices.contains(idx) {
                                 let item_position_in_value_indices = &self
                                     .value_output_indices
@@ -654,15 +664,18 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
                         let result_row = OwnedRow::new(result_row_vec);
                         Ok(Some(result_row))
                     }
-                    None => match &self.epoch_idx {
-                        Some(epoch_idx) => {
+                    None => match (self.epoch_idx, self.vnode_idx) {
+                        (None, None) => Ok(Some(result_row_in_value.into_owned_row())),
+                        _ => {
                             let mut result_row_vec = vec![];
                             for idx in &self.output_indices {
-                                if idx == epoch_idx {
+                                if Some(*idx) == self.epoch_idx {
                                     let epoch = Epoch::from(epoch);
                                     result_row_vec.push(risingwave_common::types::Datum::from(
                                         epoch.as_scalar(),
                                     ));
+                                } else if Some(*idx) == self.vnode_idx {
+                                    result_row_vec.push(Some(vnode.to_scalar().into()));
                                 } else {
                                     let item_position_in_value_indices = &self
                                         .value_output_indices
@@ -679,7 +692,6 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
                             let result_row = OwnedRow::new(result_row_vec);
                             Ok(Some(result_row))
                         }
-                        None => Ok(Some(result_row_in_value.into_owned_row())),
                     },
                 }
             }
@@ -914,6 +926,7 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
             iter,
             mapping: self.mapping.clone(),
             epoch_idx: self.epoch_idx,
+            vnode_idx: self.vnode_idx,
             row_deserializer: self.row_serde.clone(),
             pk_serializer,
             output_indices: self.output_indices.clone(),
@@ -924,7 +937,23 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         .into_stream::<K>()
     }
 
+    /// Serializes a pk range. A start bound that excludes the largest key leaves nothing to scan,
+    /// which becomes the empty range `[key, key)`.
+    fn serialize_pk_bounds(
+        &self,
+        pk_prefix: impl Row,
+        range_bounds: &impl RangeBounds<OwnedRow>,
+    ) -> (Bound<Bytes>, Bound<Bytes>) {
+        let start_key = self.serialize_pk_bound(&pk_prefix, range_bounds.start_bound(), true);
+        let end_key = self.serialize_pk_bound(&pk_prefix, range_bounds.end_bound(), false);
+        match start_key {
+            Excluded(key) => (Included(key.clone()), Excluded(key)),
+            start_key => (start_key, end_key),
+        }
+    }
+
     // TODO: directly use `prefixed_range`.
+    /// A start bound is only `Excluded` when no key comes after it. See [`Self::serialize_pk_bounds`].
     fn serialize_pk_bound(
         &self,
         pk_prefix: impl Row,
@@ -950,12 +979,13 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
                 let serialized_key = serialize_pk(&key, &pk_prefix_serializer);
                 if is_start_bound {
                     // Storage doesn't support excluded begin key yet, so transform it to
-                    // included.
-                    // We always serialize a u8 for null of datum which is not equal to '\xff',
-                    // so we can assert that the next_key would never be empty.
+                    // included. There is no next key if a descending key encodes as all 0xff.
                     let next_serialized_key = next_key(&serialized_key);
-                    assert!(!next_serialized_key.is_empty());
-                    Included(Bytes::from(next_serialized_key))
+                    if next_serialized_key.is_empty() {
+                        Excluded(serialized_key)
+                    } else {
+                        Included(Bytes::from(next_serialized_key))
+                    }
                 } else {
                     Excluded(serialized_key)
                 }
@@ -983,8 +1013,7 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         ordered: bool,
         prefetch_options: PrefetchOptions,
     ) -> StorageResult<impl Stream<Item = StorageResult<OwnedRow>> + Send> {
-        let start_key = self.serialize_pk_bound(&pk_prefix, range_bounds.start_bound(), true);
-        let end_key = self.serialize_pk_bound(&pk_prefix, range_bounds.end_bound(), false);
+        let (start_key, end_key) = self.serialize_pk_bounds(&pk_prefix, &range_bounds);
         assert!(pk_prefix.len() <= self.pk_indices.len());
         let pk_prefix_indices = (0..pk_prefix.len())
             .map(|index| self.pk_indices[index])
@@ -1180,13 +1209,11 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         }
         .convert_to_range_bounds(self);
 
-        let start_key = if let Some(start_pk) = start_pk {
-            self.start_bound_from_pk(Some(start_pk))
-        } else {
-            self.serialize_pk_bound(pk_prefix, normalized_range_bounds.start_bound(), true)
+        let (start_key, end_key) = self.serialize_pk_bounds(pk_prefix, &normalized_range_bounds);
+        let start_key = match start_pk {
+            Some(start_pk) => self.start_bound_from_pk(Some(start_pk)),
+            None => start_key,
         };
-        let end_key =
-            self.serialize_pk_bound(pk_prefix, normalized_range_bounds.end_bound(), false);
 
         let prefix_hint =
             if self.read_prefix_len_hint != 0 && self.read_prefix_len_hint <= pk_prefix.len() {
@@ -1268,8 +1295,7 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         range_bounds: impl RangeBounds<OwnedRow>,
         pk_prefix: impl Row,
     ) -> StorageResult<impl Stream<Item = StorageResult<ChangeLogRow>> + Send> {
-        let start_key = self.serialize_pk_bound(&pk_prefix, range_bounds.start_bound(), true);
-        let end_key = self.serialize_pk_bound(&pk_prefix, range_bounds.end_bound(), false);
+        let (start_key, end_key) = self.serialize_pk_bounds(&pk_prefix, &range_bounds);
         let vnodes = self.distribution.vnodes().iter_vnodes().collect_vec();
         build_vnode_stream(
             |vnode| {
@@ -1360,6 +1386,9 @@ struct BatchTableInnerIterInner<SI: StateStoreIter, SD: ValueRowSerde> {
     /// The index of system column `_rw_timestamp` in the output columns.
     epoch_idx: Option<usize>,
 
+    /// The table column index of the virtual vnode read from the storage key.
+    vnode_idx: Option<usize>,
+
     row_deserializer: Arc<SD>,
 
     /// Used for serializing and deserializing the primary key.
@@ -1409,6 +1438,8 @@ impl<SI: StateStoreIter, SD: ValueRowSerde> BatchTableInnerIterInner<SI, SD> {
                             let epoch = Epoch::from(epoch_with_gap.pure_epoch());
                             result_row_vec
                                 .push(risingwave_common::types::Datum::from(epoch.as_scalar()));
+                        } else if Some(*idx) == self.vnode_idx {
+                            result_row_vec.push(Some(table_key.vnode_part().to_scalar().into()));
                         } else if self.value_output_indices.contains(idx) {
                             let item_position_in_value_indices = &self
                                 .value_output_indices
@@ -1432,14 +1463,18 @@ impl<SI: StateStoreIter, SD: ValueRowSerde> BatchTableInnerIterInner<SI, SD> {
                     }
                     OwnedRow::new(result_row_vec)
                 }
-                None => match &self.epoch_idx {
-                    Some(epoch_idx) => {
+                None => match (self.epoch_idx, self.vnode_idx) {
+                    (None, None) => result_row_in_value.into_owned_row(),
+                    _ => {
                         let mut result_row_vec = vec![];
                         for idx in &self.output_indices {
-                            if idx == epoch_idx {
+                            if Some(*idx) == self.epoch_idx {
                                 let epoch = Epoch::from(epoch_with_gap.pure_epoch());
                                 result_row_vec
                                     .push(risingwave_common::types::Datum::from(epoch.as_scalar()));
+                            } else if Some(*idx) == self.vnode_idx {
+                                result_row_vec
+                                    .push(Some(table_key.vnode_part().to_scalar().into()));
                             } else {
                                 let item_position_in_value_indices = &self
                                     .value_output_indices
@@ -1455,7 +1490,6 @@ impl<SI: StateStoreIter, SD: ValueRowSerde> BatchTableInnerIterInner<SI, SD> {
                         }
                         OwnedRow::new(result_row_vec)
                     }
-                    None => result_row_in_value.into_owned_row(),
                 },
             };
             yield (K::copy_from_slice(table_key.as_ref()), row);
@@ -1495,7 +1529,12 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInnerIterLogInner<S, SD> {
             .await?;
         let iter = store
             .iter_log(
-                (start_epoch, end_epoch.get_epoch()),
+                (
+                    start_epoch,
+                    end_epoch
+                        .get_epoch()
+                        .expect("change-log reads require an explicit epoch"),
+                ),
                 table_key_range,
                 read_options,
             )

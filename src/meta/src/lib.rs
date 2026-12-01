@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #![allow(clippy::derive_partial_eq_without_eq)]
+#![recursion_limit = "256"]
 #![feature(trait_alias)]
 #![feature(type_alias_impl_trait)]
 #![feature(map_try_insert)]
@@ -27,6 +28,8 @@
 #![feature(duration_millis_float)]
 #![feature(iterator_try_reduce)]
 #![feature(iterator_try_collect)]
+#![feature(coroutines)]
+#![feature(yield_expr)]
 
 pub mod backup_restore;
 pub mod barrier;
@@ -37,6 +40,7 @@ pub mod error;
 pub mod hummock;
 pub mod manager;
 pub mod model;
+mod notification;
 pub mod rpc;
 pub mod serving;
 pub mod stream;
