@@ -91,15 +91,15 @@ use crate::utils::Condition;
 /// When created with [`UnifyFirstLastValueRule::create_for_stream`], the rule also merges the
 /// following calls, which only pays off when every agg call keeps its own state table:
 ///
-/// - With `streaming_merge_filtered_first_last_value`, calls with different pure FILTERs and
-///   the same effective ordering share `INTERNAL_FIRST_VALUE_FIELDS(values, eligibility)`.
+/// - With `streaming_merge_filtered_first_last_value`, calls with different infallible FILTERs
+///   and the same effective ordering share `INTERNAL_FIRST_VALUE_FIELDS(values, eligibility)`.
 ///   Each field selects its first eligible row, even when the selected value is NULL.
 ///   Eligibility is computed in a projection and stored with the values. Rows eligible for
 ///   no call are excluded. `LAST_VALUE` reverses the ordering, including NULL placement.
 ///   Identical FILTERs still use the cheaper ordinary `FIRST_VALUE(ROW(..))` path.
 ///   This is opt-in because the merged state keeps and scans all eligible rows of a group.
 /// - `ARRAY_AGG(x ORDER BY o) FILTER (WHERE p)` and `JSONB_AGG(x ORDER BY o) FILTER (WHERE p)`
-///   calls that share `o` and `p`, mixed in any way. They are merged into
+///   calls that share `o` and a pure `p`, mixed in any way. They are merged into
 ///   `ARRAY_AGG(ROW(x1, .., xn) ORDER BY o) FILTER (WHERE p)`, and each original output is read
 ///   back as `ARRAY_TRANSFORM(merged, |r| (r).fi)`. For `JSONB_AGG`, it is further wrapped in
 ///   `TO_JSONB(COALESCE(.., ARRAY[]))`, since `JSONB_AGG` returns `[]` instead of NULL when no row
@@ -450,6 +450,39 @@ fn field_access(input: ExprImpl, field_idx: usize, return_type: DataType) -> Exp
     .into()
 }
 
+/// A stream project handles errors at each subexpression; an aggregate FILTER handles them
+/// at the predicate root. Only move expressions composed entirely of infallible operations.
+fn can_project_filter_expr(expr: &ExprImpl) -> bool {
+    use ExprType::*;
+
+    match expr {
+        ExprImpl::InputRef(_) | ExprImpl::Literal(_) => true,
+        ExprImpl::FunctionCall(call) => {
+            matches!(
+                call.func_type(),
+                And | Or
+                    | Not
+                    | IsNull
+                    | IsNotNull
+                    | IsTrue
+                    | IsNotTrue
+                    | IsFalse
+                    | IsNotFalse
+                    | Equal
+                    | NotEqual
+                    | LessThan
+                    | LessThanOrEqual
+                    | GreaterThan
+                    | GreaterThanOrEqual
+                    | IsDistinctFrom
+                    | IsNotDistinctFrom
+                    | Coalesce
+            ) && call.inputs().iter().all(can_project_filter_expr)
+        }
+        _ => false,
+    }
+}
+
 impl UnifyFirstLastValueRule {
     /// Creates the rule for batch queries, which only merges `FIRST_VALUE`/`LAST_VALUE` calls
     /// with identical FILTERs and ordering.
@@ -464,7 +497,7 @@ impl UnifyFirstLastValueRule {
 
     /// Returns the pattern of an agg call, or `None` if the call can't be merged with others.
     ///
-    /// `merge_filtered` enables merging calls with independent, pure FILTERs.
+    /// `merge_filtered` enables merging calls with independent FILTERs that are safe to project.
     fn pattern_of(&self, call: &PlanAggCall, merge_filtered: bool) -> Option<AggPattern> {
         let PlanAggCall {
             agg_type,
@@ -486,7 +519,7 @@ impl UnifyFirstLastValueRule {
                 if merge_filtered
                     && !*distinct
                     && !order_by.is_empty()
-                    && filter.conjunctions.iter().all(ExprImpl::is_pure)
+                    && filter.conjunctions.iter().all(can_project_filter_expr)
                 {
                     // Normalize last-value scans to first-value scans in reversed order.
                     let order_by = if *agg_type == AggType::Builtin(PbAggKind::LastValue) {
@@ -513,7 +546,9 @@ impl UnifyFirstLastValueRule {
             }
             // `DISTINCT` on the merged row is not the same as `DISTINCT` on each field.
             AggType::Builtin(PbAggKind::ArrayAgg | PbAggKind::JsonbAgg)
-                if self.for_stream && !*distinct =>
+                if self.for_stream
+                    && !*distinct
+                    && filter.conjunctions.iter().all(ExprImpl::is_pure) =>
             {
                 Some(AggPattern {
                     kind: MergeKind::OrderedList,

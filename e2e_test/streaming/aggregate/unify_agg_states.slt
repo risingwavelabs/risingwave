@@ -368,3 +368,48 @@ drop table filtered_empty;
 
 statement ok
 SET streaming_merge_filtered_first_last_value = false;
+
+# An error in a FILTER excludes the row even when COALESCE could turn a NULL into a match.
+statement ok
+create table fallible_input (id int primary key, g int, a int, divisor int, p boolean);
+
+statement ok
+create view fallible_query as
+select g, first_value(a order by id) filter (where coalesce(10 / divisor, 1) > 0) as fa,
+          first_value(a order by id) filter (where p) as fb
+from fallible_input group by g;
+
+statement ok
+create materialized view fallible_off as select * from fallible_query;
+
+statement ok
+set streaming_merge_filtered_first_last_value = true;
+
+statement ok
+create materialized view fallible_on as select * from fallible_query;
+
+statement ok
+insert into fallible_input values (1, 1, 100, 0, true);
+
+statement ok
+insert into fallible_input values (2, 1, 200, 2, false);
+
+query IIII
+select l.fa, l.fb, r.fa, r.fb from fallible_off l join fallible_on r using (g);
+----
+200 100 200 100
+
+statement ok
+drop materialized view fallible_on;
+
+statement ok
+drop materialized view fallible_off;
+
+statement ok
+drop view fallible_query;
+
+statement ok
+drop table fallible_input;
+
+statement ok
+set streaming_merge_filtered_first_last_value = false;

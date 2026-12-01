@@ -245,3 +245,45 @@
       └─StreamHashAgg { group_key: [t.g], aggs: [first_value(t.a order_by(t.id ASC)) filter((Random > 0.5:Float64)), first_value(t.b order_by(t.id ASC)) filter((Random > 0.2:Float64)), count] }
         └─StreamExchange { dist: HashShard(t.g) }
           └─StreamTableScan { table: t, columns: [t.id, t.g, t.a, t.b], stream_scan_type: SnapshotBackfill, stream_key: [t.id], pk: [id], dist: UpstreamHashShard(t.id) }
+- name: leave a fallible filter on the aggregate while merging the other first values
+  sql: |
+    set streaming_merge_filtered_first_last_value = true;
+    create table t(id int primary key, g int, a int, b int, divisor int, p boolean);
+    select g,
+      first_value(a order by id) filter (where coalesce(10 / divisor, 1) > 0) as fa,
+      first_value(b order by id) filter (where p) as fb,
+      first_value(a order by id) filter (where divisor > 0) as fc
+    from t group by g;
+  stream_plan: |-
+    StreamMaterialize { columns: [g, fa, fb, fc], stream_key: [g], pk_columns: [g], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [t.g, first_value(t.a order_by(t.id ASC)) filter((Coalesce((10:Int32 / t.divisor), 1:Int32) > 0:Int32)), Field(internal_first_value_fields($expr1, $expr2 order_by(t.id ASC)) filter((ArrayAccess($expr2, 1:Int32) OR ArrayAccess($expr2, 2:Int32))), 0:Int32) as $expr3, Field(internal_first_value_fields($expr1, $expr2 order_by(t.id ASC)) filter((ArrayAccess($expr2, 1:Int32) OR ArrayAccess($expr2, 2:Int32))), 1:Int32) as $expr4] }
+      └─StreamHashAgg { group_key: [t.g], aggs: [internal_first_value_fields($expr1, $expr2 order_by(t.id ASC)) filter((ArrayAccess($expr2, 1:Int32) OR ArrayAccess($expr2, 2:Int32))), first_value(t.a order_by(t.id ASC)) filter((Coalesce((10:Int32 / t.divisor), 1:Int32) > 0:Int32)), count] }
+        └─StreamExchange { dist: HashShard(t.g) }
+          └─StreamProject { exprs: [t.id, t.g, t.a, t.divisor, Row(t.b, t.a) as $expr1, Array(IsTrue(t.p), IsTrue((t.divisor > 0:Int32))) as $expr2] }
+            └─StreamTableScan { table: t, columns: [t.id, t.g, t.a, t.b, t.divisor, t.p], stream_scan_type: SnapshotBackfill, stream_key: [t.id], pk: [id], dist: UpstreamHashShard(t.id) }
+- name: keep separate ordered array_agg and jsonb_agg calls for identical volatile filters
+  sql: |
+    create table t(id int primary key, g int, a int, b int) append only;
+    select g,
+      array_agg(a order by id) filter (where random() < 0.5) as a,
+      jsonb_agg(b order by id) filter (where random() < 0.5) as b
+    from t group by g;
+  stream_plan: |-
+    StreamMaterialize { columns: [g, a, b], stream_key: [g], pk_columns: [g], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [t.g, array_agg(t.a order_by(t.id ASC)) filter((Random < 0.5:Float64)), jsonb_agg(t.b order_by(t.id ASC)) filter((Random < 0.5:Float64))] }
+      └─StreamHashAgg [append_only] { group_key: [t.g], aggs: [array_agg(t.a order_by(t.id ASC)) filter((Random < 0.5:Float64)), jsonb_agg(t.b order_by(t.id ASC)) filter((Random < 0.5:Float64)), count] }
+        └─StreamExchange { dist: HashShard(t.g) }
+          └─StreamTableScan { table: t, columns: [t.id, t.g, t.a, t.b], stream_scan_type: SnapshotBackfill, stream_key: [t.id], pk: [id], dist: UpstreamHashShard(t.id) }
+- name: volatility inside a lambda prevents ordered array_agg calls from sharing a filter
+  sql: |
+    create table t(id int primary key, a int, b int, flags boolean[]) append only;
+    select
+      array_agg(a order by id) filter (where (array_transform(flags, |x| x and random() < 0.5))[1]) as a,
+      array_agg(b order by id) filter (where (array_transform(flags, |x| x and random() < 0.5))[1]) as b
+    from t;
+  stream_plan: |-
+    StreamMaterialize { columns: [a, b], stream_key: [], pk_columns: [], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [array_agg(t.a order_by(t.id ASC)) filter(ArrayAccess(ArrayTransform(t.flags, (t.id AND (Random < 0.5:Decimal::Float64))), 1:Int32)), array_agg(t.b order_by(t.id ASC)) filter(ArrayAccess(ArrayTransform(t.flags, (t.id AND (Random < 0.5:Decimal::Float64))), 1:Int32))] }
+      └─StreamSimpleAgg [append_only] { aggs: [array_agg(t.a order_by(t.id ASC)) filter(ArrayAccess(ArrayTransform(t.flags, (t.id AND (Random < 0.5:Decimal::Float64))), 1:Int32)), array_agg(t.b order_by(t.id ASC)) filter(ArrayAccess(ArrayTransform(t.flags, (t.id AND (Random < 0.5:Decimal::Float64))), 1:Int32)), count] }
+        └─StreamExchange { dist: Single }
+          └─StreamTableScan { table: t, columns: [t.id, t.a, t.b, t.flags], stream_scan_type: SnapshotBackfill, stream_key: [t.id], pk: [id], dist: UpstreamHashShard(t.id) }

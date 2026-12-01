@@ -491,7 +491,8 @@ pub struct SessionConfig {
     streaming_enable_unaligned_join: bool,
 
     /// Whether to merge streaming `first_value`/`last_value` calls with different FILTERs
-    /// over the same effective ordering. Each call keeps its own row eligibility, including
+    /// over the same effective ordering when the planner can prove the filters cannot error.
+    /// Each call keeps its own row eligibility, including
     /// whether a qualifying NULL value must be selected. Sharing the input state saves state
     /// tables when there are many such calls.
     ///

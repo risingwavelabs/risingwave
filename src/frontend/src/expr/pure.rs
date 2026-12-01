@@ -18,7 +18,7 @@ use expr_node::Type;
 use risingwave_pb::expr::expr_node;
 
 use super::{ExprImpl, ExprVisitor};
-use crate::expr::FunctionCall;
+use crate::expr::{FunctionCall, FunctionCallWithLambda};
 
 #[derive(Default)]
 pub(crate) struct ImpureAnalyzer {
@@ -43,6 +43,12 @@ impl ImpureAnalyzer {
 }
 
 impl ExprVisitor for ImpureAnalyzer {
+    fn visit_function_call_with_lambda(&mut self, call: &FunctionCallWithLambda) {
+        // ArrayTransform and MapFilter are pure only if their inputs and lambda body are pure.
+        call.inputs_with_lambda_arg()
+            .for_each(|expr| self.visit_expr(expr));
+    }
+
     fn visit_user_defined_function(&mut self, func_call: &super::UserDefinedFunction) {
         if func_call.catalog.is_immutable {
             func_call.args.iter().for_each(|expr| self.visit_expr(expr));

@@ -148,3 +148,32 @@
     from t group by g;
   expected_outputs:
     - stream_plan
+- name: leave a fallible filter on the aggregate while merging the other first values
+  sql: |
+    set streaming_merge_filtered_first_last_value = true;
+    create table t(id int primary key, g int, a int, b int, divisor int, p boolean);
+    select g,
+      first_value(a order by id) filter (where coalesce(10 / divisor, 1) > 0) as fa,
+      first_value(b order by id) filter (where p) as fb,
+      first_value(a order by id) filter (where divisor > 0) as fc
+    from t group by g;
+  expected_outputs:
+    - stream_plan
+- name: keep separate ordered array_agg and jsonb_agg calls for identical volatile filters
+  sql: |
+    create table t(id int primary key, g int, a int, b int) append only;
+    select g,
+      array_agg(a order by id) filter (where random() < 0.5) as a,
+      jsonb_agg(b order by id) filter (where random() < 0.5) as b
+    from t group by g;
+  expected_outputs:
+    - stream_plan
+- name: volatility inside a lambda prevents ordered array_agg calls from sharing a filter
+  sql: |
+    create table t(id int primary key, a int, b int, flags boolean[]) append only;
+    select
+      array_agg(a order by id) filter (where (array_transform(flags, |x| x and random() < 0.5))[1]) as a,
+      array_agg(b order by id) filter (where (array_transform(flags, |x| x and random() < 0.5))[1]) as b
+    from t;
+  expected_outputs:
+    - stream_plan
