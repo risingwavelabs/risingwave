@@ -227,6 +227,7 @@ parquet-variant = "=58.4.1"
 parquet-variant-compute = "=58.4.1"
 parquet-variant-json = "=58.4.1"
 pin-project-lite = "0.2"
+proptest = "1"
 prost = { version = "=0.14.3" }
 prost-build = { version = "=0.14.3" }
 prost-derive = { version = "=0.14.3" }
