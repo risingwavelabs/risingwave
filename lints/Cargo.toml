@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# Keep the lint crate independent, including in worktrees nested in another checkout.
+[workspace]
+
 [package.metadata.rust-analyzer]
 rustc_private = true
 
