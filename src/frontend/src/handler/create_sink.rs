@@ -1026,6 +1026,11 @@ pub(crate) fn derive_default_column_project_for_sink(
         let sink_col_pos = dml_idx;
         dml_idx += 1;
 
+        // Since #28103, the table catalog already stores default expressions with `now()` rewritten
+        // to `proctime()`, both when a column is created and when an `ALTER TABLE` re-binds the
+        // existing columns. This rewrite is only needed for tables created before that and not
+        // altered since: their catalog still holds `now()`, which the compute node cannot evaluate.
+        // Once every such table has been altered at least once, this is a no-op and can be retired.
         let default_col_expr =
             || -> ExprImpl { rewrite_now_to_proctime(default_column_exprs[idx].clone()) };
 
