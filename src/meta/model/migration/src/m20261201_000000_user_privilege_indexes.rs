@@ -5,9 +5,9 @@ use sea_orm_migration::prelude::*;
 pub struct Migration;
 
 const INDEXES: [(&str, UserPrivilege); 2] = [
-    ("idx_user_privilege_oid", UserPrivilege::Oid),
+    ("idx_user_privilege_oid_m20261201", UserPrivilege::Oid),
     (
-        "idx_user_privilege_dependent_id",
+        "idx_user_privilege_dependent_id_m20261201",
         UserPrivilege::DependentId,
     ),
 ];
@@ -20,10 +20,18 @@ impl MigrationTrait for Migration {
             // The existing (user_id, oid, action, granted_by) index cannot serve these lookups
             // efficiently. Reuse operator-created indexes and MySQL's implicit FK indexes too.
             if !has_supporting_index(manager, &column.to_string()).await? {
+                // An operator may have used even the migration's preferred name for an index
+                // that does not cover this lookup. Keep it and choose an unused name instead.
+                let mut index_name = name.to_owned();
+                let mut suffix = 0;
+                while index_name_exists(manager, &index_name).await? {
+                    suffix += 1;
+                    index_name = format!("{name}_{suffix}");
+                }
                 manager
                     .create_index(
                         Index::create()
-                            .name(name)
+                            .name(&index_name)
                             .table(UserPrivilege::Table)
                             .col(column)
                             .to_owned(),
@@ -34,21 +42,37 @@ impl MigrationTrait for Migration {
         Ok(())
     }
 
-    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        for (name, _) in INDEXES {
-            if manager.has_index("user_privilege", name).await? {
-                manager
-                    .drop_index(
-                        Index::drop()
-                            .name(name)
-                            .table(UserPrivilege::Table)
-                            .to_owned(),
-                    )
-                    .await?;
-            }
-        }
+    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
+        // These physical indexes are compatible with older versions. Keep them on rollback:
+        // reused operator indexes and collision-dependent names have no persisted ownership.
+        // Dropping the table will remove the indexes normally.
         Ok(())
     }
+}
+
+async fn index_name_exists(manager: &SchemaManager<'_>, name: &str) -> Result<bool, DbErr> {
+    let backend = manager.get_database_backend();
+    let sql = match backend {
+        // PostgreSQL and SQLite share index names with other relations in the same schema,
+        // so checking only indexes attached to user_privilege would miss name collisions.
+        DatabaseBackend::Postgres => {
+            "SELECT 1 FROM pg_class WHERE relname = $1 AND relnamespace = \
+             (SELECT relnamespace FROM pg_class WHERE oid = 'user_privilege'::regclass) LIMIT 1"
+        }
+        DatabaseBackend::MySql => {
+            "SELECT 1 FROM information_schema.statistics \
+             WHERE table_schema = DATABASE() AND table_name = 'user_privilege' \
+             AND LOWER(index_name) = LOWER(?) LIMIT 1"
+        }
+        DatabaseBackend::Sqlite => {
+            "SELECT 1 FROM sqlite_master WHERE name = ? COLLATE NOCASE LIMIT 1"
+        }
+    };
+    Ok(manager
+        .get_connection()
+        .query_one(Statement::from_sql_and_values(backend, sql, [name.into()]))
+        .await?
+        .is_some())
 }
 
 /// Require an unconditional index whose first key is the lookup column, regardless of its name.
@@ -177,9 +201,12 @@ mod tests {
         let db = legacy_database().await;
         let manager = SchemaManager::new(&db);
         // Simulate a non-transactional backend exiting between the two CREATE INDEX statements.
-        db.execute_unprepared("CREATE INDEX idx_user_privilege_oid ON user_privilege(oid)")
-            .await
-            .unwrap();
+        db.execute_unprepared(&format!(
+            "CREATE INDEX {} ON user_privilege(oid)",
+            INDEXES[0].0
+        ))
+        .await
+        .unwrap();
         Migration.up(&manager).await.unwrap();
         Migration.up(&manager).await.unwrap();
         for (name, _) in INDEXES {
@@ -189,7 +216,7 @@ mod tests {
         Migration.down(&manager).await.unwrap();
         Migration.down(&manager).await.unwrap();
         for (name, _) in INDEXES {
-            assert!(!manager.has_index("user_privilege", name).await.unwrap());
+            assert!(manager.has_index("user_privilege", name).await.unwrap());
         }
         assert!(
             manager
@@ -233,6 +260,83 @@ mod tests {
         Migration.up(&manager).await.unwrap();
         for (name, _) in INDEXES {
             assert!(manager.has_index("user_privilege", name).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_operator_index_names_do_not_block_upgrade() {
+        let db = legacy_database().await;
+        let manager = SchemaManager::new(&db);
+        let operator_indexes = ["idx_user_privilege_oid", "idx_user_privilege_dependent_id"];
+        for sql in [
+            "CREATE INDEX idx_user_privilege_oid ON user_privilege(oid) WHERE action = 'SELECT'",
+            "CREATE INDEX idx_user_privilege_dependent_id ON user_privilege(user_id, dependent_id)",
+        ] {
+            db.execute_unprepared(sql).await.unwrap();
+        }
+
+        Migration.up(&manager).await.unwrap();
+        Migration.up(&manager).await.unwrap();
+        for (name, column) in INDEXES {
+            assert!(manager.has_index("user_privilege", name).await.unwrap());
+            assert!(
+                has_supporting_index(&manager, &column.to_string())
+                    .await
+                    .unwrap()
+            );
+        }
+
+        Migration.down(&manager).await.unwrap();
+        for name in operator_indexes {
+            assert!(manager.has_index("user_privilege", name).await.unwrap());
+        }
+        for (_, column) in INDEXES {
+            assert!(
+                has_supporting_index(&manager, &column.to_string())
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_occupied_migration_names_and_cross_table_collision() {
+        let db = legacy_database().await;
+        let manager = SchemaManager::new(&db);
+        db.execute_unprepared("CREATE TABLE other_table (value INTEGER)")
+            .await
+            .unwrap();
+        for (name, _) in INDEXES {
+            db.execute_unprepared(&format!("CREATE INDEX {name} ON other_table(value)"))
+                .await
+                .unwrap();
+            // SQLite index names are case-insensitive, including names on other tables.
+            db.execute_unprepared(&format!(
+                "CREATE INDEX {}_1 ON user_privilege(user_id)",
+                name.to_uppercase()
+            ))
+            .await
+            .unwrap();
+        }
+
+        Migration.up(&manager).await.unwrap();
+        Migration.up(&manager).await.unwrap();
+        for (name, _) in INDEXES {
+            assert!(
+                manager
+                    .has_index("user_privilege", format!("{name}_2"))
+                    .await
+                    .unwrap()
+            );
+        }
+        Migration.down(&manager).await.unwrap();
+        for (name, column) in INDEXES {
+            assert!(manager.has_index("other_table", name).await.unwrap());
+            assert!(
+                has_supporting_index(&manager, &column.to_string())
+                    .await
+                    .unwrap()
+            );
         }
     }
 }
