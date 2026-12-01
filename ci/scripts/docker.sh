@@ -45,11 +45,12 @@ git submodule update --init java/debezium
 # Build RisingWave docker image ${BUILDKITE_COMMIT}-${arch}
 echo "--- docker build and tag"
 echo "CARGO_PROFILE is set to ${CARGO_PROFILE}"
+builder_name="pr26089-bench-${BUILDKITE_BUILD_NUMBER}"
 docker buildx create \
-  --name container \
+  --name "$builder_name" \
   --driver=docker-container
 
-cache_ref="ghcr.io/risingwavelabs/risingwave-build-cache:${arch}"
+cache_ref="ghcr.io/risingwavelabs/risingwave-build-cache:${arch}-pr26089-bench-20261201"
 cache_mode=min
 if [[ "${ENABLE_DOCKER_SCCACHE}" == "true" ]]; then
   # Keep the intermediate-layer cache when an opt-out build publishes its cache.
@@ -63,7 +64,7 @@ build_args=(
   --build-arg "CARGO_PROFILE=${CARGO_PROFILE}"
   --build-arg "ENABLE_DOCKER_SCCACHE=${ENABLE_DOCKER_SCCACHE}"
   --progress plain
-  --builder=container
+  --builder="$builder_name"
   --cache-from "type=registry,ref=${cache_ref}"
 )
 pull_args=()
@@ -72,6 +73,7 @@ if [[ "${ALWAYS_PULL:-false}" = "true" ]]; then
 fi
 
 cleanup() {
+  docker buildx rm "$builder_name" >/dev/null 2>&1 || true
   if [[ -n "${container_id:-}" ]]; then
     docker rm -f "$container_id" >/dev/null || true
   fi
@@ -97,6 +99,8 @@ if [[ "${ENABLE_DOCKER_SCCACHE}" == "true" ]]; then
       exit 1
     fi
 
+    credential_provider=$(aws configure list 2>/dev/null | awk '$1 == "access_key" {print $3}')
+    echo "AWS credential provider: ${credential_provider}"
     read -r AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN < <(
       aws sts assume-role \
         --role-arn "${DOCKER_SCCACHE_ROLE_ARN}" \
@@ -144,7 +148,7 @@ if [[ "${ENABLE_DOCKER_SCCACHE}" == "true" ]]; then
     --build-arg "DOCKER_SCCACHE_PREFIX=${DOCKER_SCCACHE_PREFIX}"
   )
 fi
-tag="${BUILDKITE_COMMIT}-${arch}"
+tag="$builder_name-${arch}"
 test_image="risingwave-image-test:${tag}"
 
 build_args+=("${pull_args[@]}")
