@@ -711,16 +711,15 @@ mod tests {
             .into_results()
             .await?;
         // Create each type in a separate batch before compiling statements that use it.
+        // SQL Server does not allow COLLATE on alias-typed columns; use an NVARCHAR
+        // alias for rejection and a base VARCHAR column for the explicit UTF-8 collation.
         for ddl in [
-            format!("CREATE TYPE [{schema}].[text_key] FROM varchar(200) NOT NULL"),
+            format!("CREATE TYPE [{schema}].[text_key] FROM nvarchar(40) NOT NULL"),
             format!("CREATE TYPE [{schema}].[integer_key] FROM int NOT NULL"),
             format!("CREATE TABLE [{schema}].[names] ([Id] int PRIMARY KEY)"),
+            format!("CREATE TABLE [{schema}].[bad_alias] ([Id] [{schema}].[text_key] PRIMARY KEY)"),
             format!(
-                "CREATE TABLE [{schema}].[bad_alias] ([Id] [{schema}].[text_key]
-                COLLATE Latin1_General_100_CI_AS PRIMARY KEY)"
-            ),
-            format!(
-                "CREATE TABLE [{schema}].[good_alias] ([Id] [{schema}].[text_key]
+                "CREATE TABLE [{schema}].[utf8_text] ([Id] varchar(200)
                 COLLATE Latin1_General_100_BIN2_UTF8 PRIMARY KEY)"
             ),
             format!(
@@ -776,10 +775,10 @@ mod tests {
             false,
         )
         .await;
-        let good_alias = SqlServerExternalTableReader::discover_pk_columns(
+        let utf8_text = SqlServerExternalTableReader::discover_pk_columns(
             &mut client,
             &schema,
-            "good_alias",
+            "utf8_text",
             &["Id".into()],
             false,
         )
@@ -793,12 +792,12 @@ mod tests {
         )
         .await;
 
-        // Exercise actual NVARCHAR parameter binding against a VARCHAR alias, regardless
+        // Exercise actual NVARCHAR parameter binding against a VARCHAR column, regardless
         // of the database code page. The long key catches accidental CAST length truncation.
         client
             .inner_client
             .simple_query(format!(
-                "INSERT INTO [{schema}].[good_alias] VALUES (REPLICATE('a', 80)),
+                "INSERT INTO [{schema}].[utf8_text] VALUES (REPLICATE('a', 80)),
              (NCHAR(57344)), (CONVERT(NVARCHAR(2), 0x00D800DC))",
             ))
             .await?
@@ -810,7 +809,7 @@ mod tests {
             },
             pk_indices: vec![0],
             field_names: "\"Id\"".into(),
-            pk_column_types: good_alias?,
+            pk_column_types: utf8_text?,
             client: tokio::sync::Mutex::new(client),
         };
         let expected = [
@@ -828,7 +827,7 @@ mod tests {
                 .snapshot_read(
                     SchemaTableName {
                         schema_name: schema.clone(),
-                        table_name: "good_alias".into(),
+                        table_name: "utf8_text".into(),
                     },
                     cursor,
                     vec!["Id".into()],
@@ -848,7 +847,7 @@ mod tests {
             .inner_client
             .simple_query(format!(
                 "DROP TABLE [{schema}].[names], [{schema}].[bad_alias],
-                 [{schema}].[good_alias], [{schema}].[numeric_alias];
+                 [{schema}].[utf8_text], [{schema}].[numeric_alias];
              DROP TYPE [{schema}].[text_key]; DROP TYPE [{schema}].[integer_key];
              DROP SCHEMA [{schema}];"
             ))
@@ -862,7 +861,7 @@ mod tests {
             bad_alias
                 .unwrap_err()
                 .to_string()
-                .contains("not a UTF-8 BIN2 collation")
+                .contains("Unicode text ordering")
         );
         assert_eq!(actual, expected);
         numeric_alias?;
