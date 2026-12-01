@@ -91,6 +91,8 @@ user streaming_parallelism_for_materialized_view
 user streaming_parallelism_for_sink
 user streaming_parallelism_for_source
 user streaming_parallelism_for_table
+user streaming_project_expr_concurrency
+user streaming_project_expr_inflight_request_concurrency
 user streaming_separate_consecutive_join
 user streaming_separate_sink
 user streaming_sync_log_store_buffer_size
@@ -105,7 +107,6 @@ user timezone
 user transaction_isolation
 user unsafe_enable_storage_retention_for_non_append_only_tables
 user upsert_dml
-user visibility_mode
 
 query TT
 SELECT * FROM pg_catalog.pg_settings where name='dummy';

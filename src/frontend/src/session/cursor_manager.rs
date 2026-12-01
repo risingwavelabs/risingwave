@@ -463,18 +463,12 @@ impl SubscriptionCursor {
                         })?
                         .committed_epoch
                 }
-                ReadSnapshot::Other(_) => {
+                ReadSnapshot::Backup(_) => {
                     return Err(ErrorCode::InternalError("Fetch Cursor can't start from specified query epoch. May run `set query_epoch = 0;`".to_owned()).into());
                 }
                 ReadSnapshot::LatestCommitted { .. } => {
                     return Err(ErrorCode::InternalError(
                         "Subscription snapshot must be frontend-pinned".to_owned(),
-                    )
-                    .into());
-                }
-                ReadSnapshot::ReadUncommitted => {
-                    return Err(ErrorCode::InternalError(
-                        "Fetch Cursor don't support read uncommitted".to_owned(),
                     )
                     .into());
                 }
@@ -1039,7 +1033,7 @@ impl SubscriptionCursor {
             let out_names = batch_log_seq_scan.core().column_names();
             (batch_log_seq_scan.into(), out_fields, out_names)
         } else {
-            let core = generic::TableScan::new(
+            let core = generic::TableScan::new_for_batch(
                 output_col_idx,
                 table_catalog.clone(),
                 vec![],
