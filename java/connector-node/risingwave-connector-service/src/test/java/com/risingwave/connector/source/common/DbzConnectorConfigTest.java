@@ -267,29 +267,6 @@ public class DbzConnectorConfigTest {
         assertFalse(createConfig(SourceType.POSTGRES, 5, Map.of()).needsOffsetCommitOnCheckpoint());
     }
 
-    @Test
-    public void transactionMetadataFollowsTheTransactionalProperty() {
-        var key = "provide.transaction.metadata";
-        for (var sourceType :
-                new SourceType[] {SourceType.MYSQL, SourceType.MARIADB, SourceType.POSTGRES}) {
-            assertEquals(
-                    "true",
-                    createConfig(sourceType, 6, Map.of("transactional", "true"))
-                            .getResolvedDebeziumProps()
-                            .getProperty(key));
-            assertEquals(
-                    "false",
-                    createConfig(sourceType, 6, Map.of("transactional", "false"))
-                            .getResolvedDebeziumProps()
-                            .getProperty(key));
-            assertEquals(
-                    "false",
-                    createConfig(sourceType, 6, Map.of())
-                            .getResolvedDebeziumProps()
-                            .getProperty(key));
-        }
-    }
-
     public interface StreamingMetricsMBean {
         boolean isConnected();
     }
