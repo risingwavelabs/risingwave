@@ -1339,6 +1339,22 @@ impl DatabaseCheckpointControl {
             }
         }
 
+        // A table dropped while its refresh was queued has no actors to track.
+        if let Some(Command::Refresh { table_id, .. }) = &command
+            && !self.database_info.contains_job(table_id.as_job_id())
+        {
+            let err: MetaError =
+                anyhow!("table {table_id} is not in the streaming graph, it was dropped").into();
+
+            warn!(%table_id, error = %err.as_report(), "reject refresh before injecting its barrier");
+
+            if let Some(notifier) = notifier_start {
+                notifier.notify_start_failed(err);
+            }
+
+            return Ok(());
+        }
+
         if !matches!(&command, Some(Command::CreateStreamingJob { .. }))
             && self.database_info.is_empty()
             && self
@@ -1368,22 +1384,6 @@ impl DatabaseCheckpointControl {
                         .into(),
                 );
             }
-            return Ok(());
-        }
-
-        // A table dropped while its refresh was queued has no actors to track.
-        if let Some(Command::Refresh { table_id, .. }) = &command
-            && !self.database_info.contains_job(table_id.as_job_id())
-        {
-            let err: MetaError =
-                anyhow!("table {table_id} is not in the streaming graph, it was dropped").into();
-
-            warn!(%table_id, error = %err.as_report(), "reject refresh before injecting its barrier");
-
-            if let Some(notifier) = notifier_start {
-                notifier.notify_start_failed(err);
-            }
-
             return Ok(());
         }
 
