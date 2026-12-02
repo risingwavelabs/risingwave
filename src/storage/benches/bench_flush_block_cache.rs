@@ -18,7 +18,8 @@
 //! `RW_FLUSH_CACHE_MODE=reuse cargo bench -p risingwave_storage --features test --bench bench_flush_block_cache`
 //!
 //! Modes: reuse, decode (old cache path), not-fill. `RW_FLUSH_CACHE_COMPRESSION` accepts none,
-//! lz4 (default), zstd. `RW_FLUSH_CACHE_ITERATIONS` defaults to 10. The first iteration is warmup.
+//! lz4, zstd. The default is none, matching L0 flush. `RW_FLUSH_CACHE_ITERATIONS` defaults to 10.
+//! The first iteration is warmup.
 //! CPU includes all process threads; peak RSS includes input, cache and the in-memory object
 //! store. This measures SST construction/upload/cache warming, not S3 or the full flush scheduler.
 //! Use the same jemalloc selection as the production binaries.
@@ -35,10 +36,10 @@ use risingwave_storage::compaction_catalog_manager::CompactionCatalogAgent;
 use risingwave_storage::hummock::iterator::test_utils::mock_sstable_store;
 use risingwave_storage::hummock::value::HummockValue;
 use risingwave_storage::hummock::{
-    BlockHolder, BlockIterator, BlockMeta, CachePolicy, CompressionAlgorithm, HummockResult,
-    NoneFilterBuilder, SstableBlockIndex, SstableBuilder, SstableBuilderOptions, SstableMeta,
-    SstableWriter, SstableWriterFactory, SstableWriterOptions, StreamingSstableWriterFactory,
-    StreamingUploadWriter,
+    BlockHolder, BlockIterator, BlockMeta, BuiltBlock, CachePolicy, CompressionAlgorithm,
+    HummockResult, NoneFilterBuilder, SstableBlockIndex, SstableBuilder, SstableBuilderOptions,
+    SstableMeta, SstableWriter, SstableWriterFactory, SstableWriterOptions,
+    StreamingSstableWriterFactory, StreamingUploadWriter,
 };
 use risingwave_storage::monitor::StoreLocalStatistic;
 
@@ -53,15 +54,12 @@ struct CacheWarmWriter {
 impl SstableWriter for CacheWarmWriter {
     type Output = <StreamingUploadWriter as SstableWriter>::Output;
 
-    async fn write_block(
-        &mut self,
-        block: &[u8],
-        meta: &BlockMeta,
-        uncompressed: Option<&[u8]>,
-    ) -> HummockResult<()> {
-        self.inner
-            .write_block(block, meta, uncompressed.filter(|_| self.reuse))
-            .await
+    async fn write_block(&mut self, block: BuiltBlock<'_>, meta: &BlockMeta) -> HummockResult<()> {
+        if self.reuse {
+            self.inner.write_block(block, meta).await
+        } else {
+            self.inner.write_block_bytes(block.into_bytes(), meta).await
+        }
     }
 
     async fn write_block_bytes(&mut self, block: Bytes, meta: &BlockMeta) -> HummockResult<()> {
@@ -94,7 +92,7 @@ fn cpu_ms(usage: &libc::rusage) -> f64 {
 fn main() {
     let mode = std::env::var("RW_FLUSH_CACHE_MODE").unwrap_or_else(|_| "reuse".into());
     assert!(matches!(mode.as_str(), "reuse" | "decode" | "not-fill"));
-    let compression = std::env::var("RW_FLUSH_CACHE_COMPRESSION").unwrap_or_else(|_| "lz4".into());
+    let compression = std::env::var("RW_FLUSH_CACHE_COMPRESSION").unwrap_or_else(|_| "none".into());
     let compression_algorithm = match compression.as_str() {
         "none" => CompressionAlgorithm::None,
         "lz4" => CompressionAlgorithm::Lz4,

@@ -23,11 +23,11 @@ use tokio::task::JoinHandle;
 use zstd::zstd_safe::WriteBuf;
 
 use super::multi_builder::UploadJoinHandle;
-use super::{Block, BlockMeta};
+use super::{Block, BlockMeta, BuiltBlock};
 use crate::hummock::utils::MemoryTracker;
 use crate::hummock::{
-    CachePolicy, CompressionAlgorithm, HummockResult, RecentFilterTrait, SstableBlockIndex,
-    SstableBuilderOptions, SstableMeta, SstableStore, SstableStoreRef,
+    CachePolicy, HummockResult, RecentFilterTrait, SstableBlockIndex, SstableBuilderOptions,
+    SstableMeta, SstableStore, SstableStoreRef,
 };
 
 /// A consumer of SST data.
@@ -35,16 +35,11 @@ use crate::hummock::{
 pub trait SstableWriter: Send {
     type Output;
 
-    /// Write an encoded SST block. A freshly built block may also provide its uncompressed
-    /// payload for cache filling, avoiding checksum verification and decompression. This
-    /// payload must correspond to `block` and exclude its compression marker and checksum.
-    async fn write_block(
-        &mut self,
-        block: &[u8],
-        meta: &BlockMeta,
-        uncompressed: Option<&[u8]>,
-    ) -> HummockResult<()>;
+    /// Write a freshly built SST block. Cache preparation is handled by the block module.
+    async fn write_block(&mut self, block: BuiltBlock<'_>, meta: &BlockMeta) -> HummockResult<()>;
 
+    /// Write an encoded block without a builder origin guarantee. Cache filling uses checked
+    /// decoding, including checksum verification.
     async fn write_block_bytes(&mut self, block: Bytes, meta: &BlockMeta) -> HummockResult<()>;
 
     /// Finish writing the SST.
@@ -77,13 +72,8 @@ impl From<&SstableBuilderOptions> for InMemWriter {
 impl SstableWriter for InMemWriter {
     type Output = (Bytes, SstableMeta);
 
-    async fn write_block(
-        &mut self,
-        block: &[u8],
-        _meta: &BlockMeta,
-        _uncompressed: Option<&[u8]>,
-    ) -> HummockResult<()> {
-        self.buf.extend_from_slice(block);
+    async fn write_block(&mut self, block: BuiltBlock<'_>, _meta: &BlockMeta) -> HummockResult<()> {
+        self.buf.extend_from_slice(block.as_bytes());
         Ok(())
     }
 
@@ -188,21 +178,10 @@ impl BatchUploadWriter {
 impl SstableWriter for BatchUploadWriter {
     type Output = JoinHandle<HummockResult<()>>;
 
-    async fn write_block(
-        &mut self,
-        block: &[u8],
-        meta: &BlockMeta,
-        uncompressed: Option<&[u8]>,
-    ) -> HummockResult<()> {
-        self.buf.extend_from_slice(block);
+    async fn write_block(&mut self, block: BuiltBlock<'_>, _meta: &BlockMeta) -> HummockResult<()> {
+        self.buf.extend_from_slice(block.as_bytes());
         if let CachePolicy::Fill(_) = self.policy {
-            let block = match uncompressed {
-                Some(payload) => Block::decode_from_raw(Bytes::copy_from_slice(payload)),
-                None => Block::decode(
-                    Bytes::copy_from_slice(block),
-                    meta.uncompressed_size as usize,
-                )?,
-            };
+            let (_, block) = block.into_upload_and_decoded()?;
             self.block_info.push(block);
         }
         Ok(())
@@ -302,30 +281,15 @@ impl StreamingUploadWriter {
 impl SstableWriter for StreamingUploadWriter {
     type Output = JoinHandle<HummockResult<()>>;
 
-    async fn write_block(
-        &mut self,
-        block_data: &[u8],
-        meta: &BlockMeta,
-        uncompressed: Option<&[u8]>,
-    ) -> HummockResult<()> {
-        self.data_len += block_data.len();
-        let block_data = Bytes::from(block_data.to_vec());
-        if let CachePolicy::Fill(_) = self.policy {
-            let block = match uncompressed {
-                Some(payload) => {
-                    // Uncompressed blocks can still share the upload buffer, as in decode().
-                    let payload =
-                        if Block::get_algorithm(&block_data)? == CompressionAlgorithm::None {
-                            block_data.slice(..payload.len())
-                        } else {
-                            Bytes::copy_from_slice(payload)
-                        };
-                    Block::decode_from_raw(payload)
-                }
-                None => Block::decode(block_data.clone(), meta.uncompressed_size as usize)?,
-            };
+    async fn write_block(&mut self, block: BuiltBlock<'_>, _meta: &BlockMeta) -> HummockResult<()> {
+        self.data_len += block.as_bytes().len();
+        let block_data = if let CachePolicy::Fill(_) = self.policy {
+            let (encoded, block) = block.into_upload_and_decoded()?;
             self.blocks.push(block);
-        }
+            encoded
+        } else {
+            block.into_bytes()
+        };
         self.object_uploader
             .write_bytes(block_data)
             .await
@@ -459,7 +423,8 @@ mod tests {
                 &vec![block_index as u8; 4096],
             );
             let uncompressed_size = builder.uncompressed_block_size();
-            let (encoded, uncompressed) = builder.build_with_uncompressed();
+            let block = builder.build();
+            let encoded = block.as_bytes();
             let meta = BlockMeta {
                 offset: expected_data.len() as u32,
                 len: encoded.len() as u32,
@@ -467,17 +432,18 @@ mod tests {
                 ..Default::default()
             };
             expected_data.extend_from_slice(encoded);
-            expected_blocks.push(Bytes::copy_from_slice(uncompressed));
+            expected_blocks.push(Bytes::copy_from_slice(
+                Block::decode(Bytes::copy_from_slice(encoded), uncompressed_size)
+                    .unwrap()
+                    .raw(),
+            ));
             match block_index {
-                0 => writer
-                    .write_block(encoded, &meta, Some(uncompressed))
-                    .await
-                    .unwrap(),
+                0 => writer.write_block(block, &meta).await.unwrap(),
                 1 => writer
                     .write_block_bytes(Bytes::copy_from_slice(encoded), &meta)
                     .await
                     .unwrap(),
-                _ => writer.write_block(encoded, &meta, None).await.unwrap(),
+                _ => writer.write_block(block, &meta).await.unwrap(),
             }
             block_metas.push(meta);
             builder.clear();
@@ -572,6 +538,59 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_raw_cache_fill_verifies_checksum() {
+        async fn rejects_corrupt_block(
+            mut writer: impl SstableWriter,
+            store: SstableStoreRef,
+            encoded: Bytes,
+            meta: &BlockMeta,
+        ) {
+            assert!(writer.write_block_bytes(encoded, meta).await.is_err());
+            assert!(!store.block_cache().contains(&SstableBlockIndex {
+                sst_id: 1.into(),
+                block_idx: 0,
+            }));
+        }
+
+        for compression_algorithm in [
+            CompressionAlgorithm::None,
+            CompressionAlgorithm::Lz4,
+            CompressionAlgorithm::Zstd,
+        ] {
+            let mut builder = BlockBuilder::new(BlockBuilderOptions {
+                compression_algorithm,
+                ..Default::default()
+            });
+            builder.add_for_test(
+                FullKey::for_test(TableId::new(1), b"key".as_slice(), test_epoch(1)),
+                b"value",
+            );
+            let uncompressed_size = builder.uncompressed_block_size() as u32;
+            let mut encoded = builder.build().as_bytes().to_vec();
+            *encoded.last_mut().unwrap() ^= 1;
+            let encoded = Bytes::from(encoded);
+            let meta = BlockMeta {
+                len: encoded.len() as u32,
+                uncompressed_size,
+                ..Default::default()
+            };
+            let options = || SstableWriterOptions {
+                policy: CachePolicy::Fill(foyer::Hint::Normal),
+                ..Default::default()
+            };
+            let store = mock_sstable_store().await;
+            let writer = BatchUploadWriter::new(1, store.clone(), options());
+            rejects_corrupt_block(writer, store, encoded.clone(), &meta).await;
+            let store = mock_sstable_store().await;
+            let writer = StreamingSstableWriterFactory::new(store.clone())
+                .create_sst_writer(1, options())
+                .await
+                .unwrap();
+            rejects_corrupt_block(writer, store, encoded, &meta).await;
+        }
+    }
+
     fn get_sst() -> (Bytes, Vec<Bytes>, SstableMeta) {
         let mut rng = rand::rngs::StdRng::seed_from_u64(0);
         let mut buffer: Vec<u8> = vec![0; 5000];
@@ -611,7 +630,7 @@ mod tests {
         let (data, blocks, meta) = get_sst();
         let mut writer = Box::new(InMemWriter::new(0));
         for (block, meta) in blocks.iter().zip_eq_fast(meta.block_metas.iter()) {
-            writer.write_block(&block[..], meta, None).await.unwrap();
+            writer.write_block_bytes(block.clone(), meta).await.unwrap();
         }
 
         let meta_offset = meta.meta_offset as usize;

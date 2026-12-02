@@ -214,12 +214,17 @@ impl Block {
         uncompressed_capacity: usize,
         copy: bool,
     ) -> HummockResult<Self> {
-        // Verify checksum.
+        Self::verify_checksum(&buf)?;
+        Self::decode_payload(buf, uncompressed_capacity, copy)
+    }
 
+    fn verify_checksum(buf: &[u8]) -> HummockResult<()> {
         let xxhash64_checksum = (&buf[buf.len() - 8..]).get_u64_le();
-        xxhash64_verify(&buf[..buf.len() - 8], xxhash64_checksum)?;
+        xxhash64_verify(&buf[..buf.len() - 8], xxhash64_checksum)
+    }
 
-        // Decompress.
+    // The caller must verify the checksum, or own a freshly built uncompressed block.
+    fn decode_payload(buf: Bytes, uncompressed_capacity: usize, copy: bool) -> HummockResult<Self> {
         let compression = CompressionAlgorithm::decode(&mut &buf[buf.len() - 9..buf.len() - 8])?;
         let compressed_data = &buf[..buf.len() - 9];
 
@@ -513,7 +518,38 @@ impl Default for BlockBuilderOptions {
     }
 }
 
-/// [`BlockBuilder`] encodes and appends block to a buffer.
+/// Encoded bytes produced by a block builder. Private fields prevent arbitrary SST bytes
+/// from acquiring the fresh-block guarantee used by cache preparation.
+pub struct BuiltBlock<'a> {
+    encoded: &'a [u8],
+    uncompressed_capacity: usize,
+}
+
+impl<'a> BuiltBlock<'a> {
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.encoded
+    }
+
+    pub fn into_bytes(self) -> Bytes {
+        Bytes::copy_from_slice(self.encoded)
+    }
+
+    /// Copies the encoding once and prepares a cache block from those same owned bytes.
+    /// Fresh uncompressed blocks share the upload buffer and skip checksum verification.
+    /// Compressed blocks retain the normal checked decode path.
+    pub(crate) fn into_upload_and_decoded(self) -> HummockResult<(Bytes, Block)> {
+        let uncompressed_capacity = self.uncompressed_capacity;
+        let encoded = self.into_bytes();
+        let block = if Block::get_algorithm(&encoded)? == CompressionAlgorithm::None {
+            Block::decode_payload(encoded.clone(), uncompressed_capacity, false)?
+        } else {
+            Block::decode(encoded.clone(), uncompressed_capacity)?
+        };
+        Ok((encoded, block))
+    }
+}
+
+/// Encodes and appends a block to a reusable buffer.
 pub struct BlockBuilder {
     /// Write buffer.
     buf: BytesMut,
@@ -708,14 +744,7 @@ impl BlockBuilder {
     /// # Panics
     ///
     /// Panic if there is compression error.
-    pub fn build(&mut self) -> &[u8] {
-        self.build_with_uncompressed().0
-    }
-
-    /// Returns the encoded block and its uncompressed payload, excluding the compression
-    /// marker and checksum. The payload can be copied into the block cache without decoding
-    /// the just-built block. Both views remain valid until the builder is reused.
-    pub fn build_with_uncompressed(&mut self) -> (&[u8], &[u8]) {
+    pub fn build(&mut self) -> BuiltBlock<'_> {
         assert!(
             self.entry_count > 0,
             "buf_len {} entry_count {} table {:?}",
@@ -764,7 +793,7 @@ impl BlockBuilder {
         );
 
         self.buf.put_u32_le(self.table_id.unwrap().as_raw_id());
-        let uncompressed_len = self.buf.len();
+        let uncompressed_capacity = self.buf.len();
         let result_buf = if self.compression_algorithm != CompressionAlgorithm::None {
             self.compress_buf.clear();
             self.compress_buf = Self::compress(
@@ -794,7 +823,10 @@ impl BlockBuilder {
         } else {
             self.buf.as_ref()
         };
-        (encoded, &self.buf[..uncompressed_len])
+        BuiltBlock {
+            encoded,
+            uncompressed_capacity,
+        }
     }
 
     pub fn compress_block(
@@ -964,7 +996,7 @@ mod tests {
     use crate::hummock::{BlockHolder, BlockIterator};
 
     #[test]
-    fn test_build_with_uncompressed() {
+    fn test_built_block_cache_decode() {
         for compression_algorithm in [
             CompressionAlgorithm::None,
             CompressionAlgorithm::Lz4,
@@ -985,12 +1017,21 @@ mod tests {
                     );
                 }
                 let size = builder.uncompressed_block_size();
-                let (encoded, uncompressed) = builder.build_with_uncompressed();
-                assert_eq!(uncompressed.len(), size);
-                let decoded = Block::decode(Bytes::copy_from_slice(encoded), size).unwrap();
-                let cached = Block::decode_from_raw(Bytes::copy_from_slice(uncompressed));
+                let built = builder.build();
+                let encoded = Bytes::copy_from_slice(built.as_bytes());
+                let decoded = Block::decode(encoded.clone(), size).unwrap();
+                let (upload, cached) = built.into_upload_and_decoded().unwrap();
+                assert_eq!(upload, encoded);
+                assert_eq!(cached.raw().len(), size);
                 assert_eq!(cached.raw(), decoded.raw());
                 assert_eq!(cached.restart_point_len(), decoded.restart_point_len());
+                if compression_algorithm == CompressionAlgorithm::None {
+                    assert_eq!(cached.raw().as_ptr(), upload.as_ptr());
+                }
+                // Losing the builder guarantee requires the checked decode entry point.
+                let mut corrupted = encoded.to_vec();
+                *corrupted.last_mut().unwrap() ^= 1;
+                assert!(Block::decode(corrupted.into(), size).is_err());
                 blocks.push(cached);
                 builder.clear();
             }
@@ -1024,7 +1065,7 @@ mod tests {
         builder.add_for_test(construct_full_key_struct_for_test(0, b"k4", 4), b"v04");
         let capacity = builder.uncompressed_block_size();
         assert_eq!(capacity, builder.approximate_len() - 9);
-        let buf = builder.build().to_vec();
+        let buf = builder.build().as_bytes().to_vec();
         let block = Box::new(Block::decode(buf.into(), capacity).unwrap());
         let mut bi = BlockIterator::new(BlockHolder::from_owned_block(block));
 
@@ -1070,7 +1111,7 @@ mod tests {
         builder.add_for_test(construct_full_key_struct_for_test(0, b"k4", 4), b"v04");
         let capacity = builder.uncompressed_block_size();
         assert_eq!(capacity, builder.approximate_len() - 9);
-        let buf = builder.build().to_vec();
+        let buf = builder.build().as_bytes().to_vec();
         let block = Box::new(Block::decode(buf.into(), capacity).unwrap());
         let mut bi = BlockIterator::new(BlockHolder::from_owned_block(block));
 
@@ -1119,7 +1160,7 @@ mod tests {
         builder.add_for_test(construct_full_key_struct_for_test(0, &xlarge_key, 3), b"v3");
         let capacity = builder.uncompressed_block_size();
         assert_eq!(capacity, builder.approximate_len() - 9);
-        let buf = builder.build().to_vec();
+        let buf = builder.build().as_bytes().to_vec();
         let block = Box::new(Block::decode(buf.into(), capacity).unwrap());
         let mut bi = BlockIterator::new(BlockHolder::from_owned_block(block));
 
@@ -1181,7 +1222,7 @@ mod tests {
 
             let capacity = builder.uncompressed_block_size();
             assert_eq!(capacity, builder.approximate_len() - 9);
-            let buf = builder.build().to_vec();
+            let buf = builder.build().as_bytes().to_vec();
             let block = Box::new(Block::decode(buf.into(), capacity).unwrap());
             let mut bi = BlockIterator::new(BlockHolder::from_owned_block(block));
             bi.seek_to_first();
@@ -1236,7 +1277,7 @@ mod tests {
 
         let capacity = builder.uncompressed_block_size();
         assert_eq!(capacity, builder.approximate_len() - 9);
-        let buf = builder.build().to_vec();
+        let buf = builder.build().as_bytes().to_vec();
 
         let block = Box::new(Block::decode(buf.into(), capacity).unwrap());
 

@@ -200,7 +200,7 @@ mod tests {
                 let mut builder = BlockBuilder::new(BlockBuilderOptions::default());
                 builder.add_for_test(test_key_of(idx).to_ref(), b"value");
                 let capacity = builder.uncompressed_block_size();
-                Arc::new(Block::decode(Bytes::copy_from_slice(builder.build()), capacity).unwrap())
+                Arc::new(Block::decode(builder.build().into_bytes(), capacity).unwrap())
             })
             .collect()
     }
