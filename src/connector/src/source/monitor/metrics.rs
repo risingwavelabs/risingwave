@@ -313,7 +313,7 @@ impl SourceMetrics {
 
         let parquet_source_null_filled_value_count = register_guarded_int_counter_vec_with_registry!(
             "parquet_source_null_filled_value_count",
-            "Total number of values set to null in parquet source because a declared column is missing from, or type-incompatible with, the parquet file",
+            "Total number of values set to null in parquet source because a declared column is missing from, type-incompatible with, or ambiguously matched in the parquet file",
             &["actor_id", "source_id", "source_name", "fragment_id"],
             registry
         )

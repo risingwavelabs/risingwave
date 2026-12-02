@@ -92,7 +92,7 @@ def _(outer_panels: Panels):
                 ),
                 panels.timeseries_count(
                     "Parquet Source NULL-Filled Values (per second)",
-                    "Number of values per second set to NULL because a declared column is missing from, or type-incompatible with, the Parquet file. "
+                    "Number of values per second set to NULL because a declared column is missing from, type-incompatible with, or ambiguously matched in the Parquet file. "
                     "See the compute node warning logs for the affected file, column and reason.",
                     [
                         panels.target(

@@ -149,7 +149,7 @@ mariadb_cdc_binlog_file_seq_max	gauge	source_id,hostname,port	MariaDB CDC upstre
 mariadb_cdc_binlog_file_seq_min	gauge	source_id,hostname,port	MariaDB CDC upstream binlog file sequence number (minimum/oldest)		src/connector/src/source/monitor/metrics.rs
 mysql_cdc_binlog_file_seq_max	gauge	source_id,hostname,port	MySQL CDC upstream binlog file sequence number (maximum/newest)		src/connector/src/source/monitor/metrics.rs
 mysql_cdc_binlog_file_seq_min	gauge	source_id,hostname,port	MySQL CDC upstream binlog file sequence number (minimum/oldest)		src/connector/src/source/monitor/metrics.rs
-parquet_source_null_filled_value_count	counter	actor_id,source_id,source_name,fragment_id	Total number of values set to null in parquet source because a declared column is missing from, or type-incompatible with, the parquet file		src/connector/src/source/monitor/metrics.rs
+parquet_source_null_filled_value_count	counter	actor_id,source_id,source_name,fragment_id	Total number of values set to null in parquet source because a declared column is missing from, type-incompatible with, or ambiguously matched in the parquet file		src/connector/src/source/monitor/metrics.rs
 pg_cdc_confirmed_flush_lsn	gauge	source_id,slot_name	PostgreSQL CDC confirmed flush LSN		src/connector/src/source/monitor/metrics.rs
 pg_cdc_upstream_max_lsn	gauge	source_id,slot_name	PostgreSQL CDC upstream max LSN (pg_current_wal_lsn)		src/connector/src/source/monitor/metrics.rs
 source_cdc_event_lag_duration_milliseconds	histogram	table_name	source_cdc_lag_latency		src/connector/src/source/monitor/metrics.rs
