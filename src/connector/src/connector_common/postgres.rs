@@ -37,7 +37,7 @@ use crate::error::ConnectorResult;
 
 /// The SELECT list follows sea-schema's positional `ColumnQueryResult` decoder.
 /// Resolve the array type by its catalog identity to avoid a type name lookup
-/// through the connection's search_path.
+/// through the connection's `search_path`.
 const DISCOVER_COLUMNS_QUERY: &str = r#"
     SELECT c.column_name, c.data_type, c.column_default, c.generation_expression,
            c.is_nullable, c.is_identity, c.numeric_precision, c.numeric_precision_radix,
