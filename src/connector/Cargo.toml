@@ -231,6 +231,7 @@ lance = { workspace = true }
 lance-table = { workspace = true }
 lancedb = { workspace = true }
 mysql_async = { workspace = true, features = ["binlog"] }
+mysql_common = { version = "0.37", default-features = false }
 paste = "1"
 pretty_assertions = "1"
 proc-macro2 = "1.0"
