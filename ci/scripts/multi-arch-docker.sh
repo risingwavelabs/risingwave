@@ -17,7 +17,6 @@ export PATH=$PATH:/var/lib/buildkite-agent/.local/bin
 date="$(date +%Y%m%d)"
 ghcraddr="ghcr.io/risingwavelabs/risingwave"
 dockerhubaddr="risingwavelabs/risingwave"
-PUSH_DOCKERHUB=${PUSH_DOCKERHUB:-true}
 
 
 arches=()
@@ -67,8 +66,8 @@ function pushGchr() {
 
 # push images to dockerhub
 function pushDockerhub() {
-  if [[ "${PUSH_DOCKERHUB}" != "true" ]]; then
-    echo "skip dockerhub image because PUSH_DOCKERHUB=${PUSH_DOCKERHUB}"
+  if [[ "${PUSH_DOCKERHUB:-true}" != "true" ]]; then
+    echo "skip dockerhub image because PUSH_DOCKERHUB=${PUSH_DOCKERHUB:-true}"
     return
   fi
 
@@ -107,7 +106,7 @@ function isLatestVersion() {
 echo "--- ghcr login"
 echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
 
-if [[ "${PUSH_DOCKERHUB}" == "true" ]]; then
+if [[ "${PUSH_DOCKERHUB:-true}" == "true" ]]; then
   echo "--- dockerhub login"
   echo "$DOCKER_TOKEN" | docker login -u "risingwavelabs" --password-stdin
 fi
@@ -152,14 +151,18 @@ if [ "$BUILDKITE_BRANCH" != "main" ] && [[ ! "$BUILDKITE_BRANCH" =~ "^release-.*
   pip install toml-cli
   TAG="v$(toml get --toml-path Cargo.toml workspace.package.version)-${postfix}"
   pushGchr "${TAG}"
-  pushDockerhub "${TAG}"
+  if [[ "${PUSH_DOCKERHUB:-false}" == "true" ]]; then
+    pushDockerhub "${TAG}"
+  fi
 fi
 
 if [[ -n "${IMAGE_TAG+x}" ]]; then
   # Tag the image with the $IMAGE_TAG.
   TAG="${IMAGE_TAG}"
   pushGchr "${TAG}"
-  pushDockerhub "${TAG}"
+  if [[ "${PUSH_DOCKERHUB:-false}" == "true" ]]; then
+    pushDockerhub "${TAG}"
+  fi
 fi
 
 if [[ -n "${BUILDKITE_TAG}" ]]; then
@@ -176,7 +179,7 @@ if [[ -n "${BUILDKITE_TAG}" ]]; then
   fi
 fi
 
-if [[ "${PUSH_DOCKERHUB}" == "true" ]]; then
+if [[ "${PUSH_DOCKERHUB:-true}" == "true" ]]; then
   echo "--- delete the manifest images from dockerhub"
   args=()
   for arch in "${arches[@]}"
@@ -186,5 +189,5 @@ if [[ "${PUSH_DOCKERHUB}" == "true" ]]; then
   docker run --rm lumir/remove-dockerhub-tag \
     --user "risingwavelabs" --password "$DOCKER_TOKEN" "${args[@]}"
 else
-  echo "--- skip dockerhub manifest cleanup because PUSH_DOCKERHUB=${PUSH_DOCKERHUB}"
+  echo "--- skip dockerhub manifest cleanup because PUSH_DOCKERHUB=${PUSH_DOCKERHUB:-true}"
 fi
