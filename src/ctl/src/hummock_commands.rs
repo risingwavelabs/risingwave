@@ -16,6 +16,7 @@ use clap::Subcommand;
 use risingwave_hummock_sdk::{HummockEpoch, HummockVersionId};
 use risingwave_pb::id::{CompactionGroupId, HummockSstableId, TableId};
 
+use crate::RefillCommands;
 use crate::cmd_impl::hummock::SstDumpArgs;
 
 #[expect(clippy::large_enum_variant)]
@@ -278,18 +279,4 @@ pub(super) enum HummockCommands {
     /// Table cache refill tools.
     #[clap(subcommand)]
     Refill(RefillCommands),
-}
-
-#[derive(Subcommand)]
-pub(super) enum RefillCommands {
-    /// Collect table cache refill stats from compute nodes.
-    Stats,
-    /// Warm up a Hummock-backed table in the streaming compute node caches.
-    WarmUp {
-        #[clap(long)]
-        table_id: TableId,
-        /// Maximum number of vnodes scanned concurrently on each compute node.
-        #[clap(long, default_value_t = 16)]
-        concurrency: u32,
-    },
 }
