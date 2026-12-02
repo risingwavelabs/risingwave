@@ -709,6 +709,13 @@ impl BlockBuilder {
     ///
     /// Panic if there is compression error.
     pub fn build(&mut self) -> &[u8] {
+        self.build_with_uncompressed().0
+    }
+
+    /// Returns the encoded block and its uncompressed payload, excluding the compression
+    /// marker and checksum. The payload can be copied into the block cache without decoding
+    /// the just-built block. Both views remain valid until the builder is reused.
+    pub fn build_with_uncompressed(&mut self) -> (&[u8], &[u8]) {
         assert!(
             self.entry_count > 0,
             "buf_len {} entry_count {} table {:?}",
@@ -757,6 +764,7 @@ impl BlockBuilder {
         );
 
         self.buf.put_u32_le(self.table_id.unwrap().as_raw_id());
+        let uncompressed_len = self.buf.len();
         let result_buf = if self.compression_algorithm != CompressionAlgorithm::None {
             self.compress_buf.clear();
             self.compress_buf = Self::compress(
@@ -781,11 +789,12 @@ impl BlockBuilder {
             self.table_id
         );
 
-        if self.compression_algorithm != CompressionAlgorithm::None {
+        let encoded = if self.compression_algorithm != CompressionAlgorithm::None {
             self.compress_buf.as_ref()
         } else {
             self.buf.as_ref()
-        }
+        };
+        (encoded, &self.buf[..uncompressed_len])
     }
 
     pub fn compress_block(
@@ -953,6 +962,57 @@ mod tests {
 
     use super::*;
     use crate::hummock::{BlockHolder, BlockIterator};
+
+    #[test]
+    fn test_build_with_uncompressed() {
+        for compression_algorithm in [
+            CompressionAlgorithm::None,
+            CompressionAlgorithm::Lz4,
+            CompressionAlgorithm::Zstd,
+        ] {
+            let mut builder = BlockBuilder::new(BlockBuilderOptions {
+                compression_algorithm,
+                ..Default::default()
+            });
+            let mut blocks = Vec::new();
+            for round in 0..2 {
+                for i in 0..128 {
+                    let key = format!("{i:04}{}", "k".repeat(i % 64));
+                    let value = vec![round; 32 + i * 4];
+                    builder.add_for_test(
+                        construct_full_key_struct_for_test(1, key.as_bytes(), 1),
+                        &value,
+                    );
+                }
+                let size = builder.uncompressed_block_size();
+                let (encoded, uncompressed) = builder.build_with_uncompressed();
+                assert_eq!(uncompressed.len(), size);
+                let decoded = Block::decode(Bytes::copy_from_slice(encoded), size).unwrap();
+                let cached = Block::decode_from_raw(Bytes::copy_from_slice(uncompressed));
+                assert_eq!(cached.raw(), decoded.raw());
+                assert_eq!(cached.restart_point_len(), decoded.restart_point_len());
+                blocks.push(cached);
+                builder.clear();
+            }
+            // Cached blocks own their bytes across builder reuse, including the no-compression
+            // case where the encoded view and uncompressed view share the same buffer.
+            for (round, block) in blocks.into_iter().enumerate() {
+                let mut iter = BlockIterator::new(BlockHolder::from_owned_block(Box::new(block)));
+                iter.seek_to_first();
+                for i in 0..128 {
+                    assert!(iter.is_valid());
+                    let key = format!("{i:04}{}", "k".repeat(i % 64));
+                    assert_eq!(
+                        iter.key(),
+                        construct_full_key_struct_for_test(1, key.as_bytes(), 1)
+                    );
+                    assert_eq!(iter.value(), vec![round as u8; 32 + i * 4]);
+                    iter.next();
+                }
+                assert!(!iter.is_valid());
+            }
+        }
+    }
 
     #[test]
     fn test_block_enc_dec() {

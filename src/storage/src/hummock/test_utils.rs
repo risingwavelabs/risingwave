@@ -203,7 +203,7 @@ pub async fn put_sst(
         let offset = block_meta.offset as usize;
         let end_offset = offset + block_meta.len as usize;
         writer
-            .write_block(&data[offset..end_offset], block_meta)
+            .write_block(&data[offset..end_offset], block_meta, None)
             .await?;
     }
 

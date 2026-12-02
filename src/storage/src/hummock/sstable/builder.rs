@@ -744,9 +744,9 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
                     self.block_builder.table_id(),
                 )
             });
-        let block = self.block_builder.build();
+        let (block, uncompressed) = self.block_builder.build_with_uncompressed();
         self.writer
-            .write_block(block, block_meta)
+            .write_block(block, block_meta, Some(uncompressed))
             .instrument_await("sstable_write_block".verbose())
             .await?;
         self.block_size_vec.push(block.len());
