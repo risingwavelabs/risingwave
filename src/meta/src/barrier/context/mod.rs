@@ -26,13 +26,12 @@ use risingwave_common::util::epoch::EpochPair;
 use risingwave_meta_model::SinkId;
 use risingwave_pb::common::WorkerNode;
 use risingwave_pb::hummock::HummockVersionStats;
-use risingwave_pb::stream_service::barrier_complete_response::PbRefreshFinishedActor;
 use risingwave_rpc_client::StreamingControlHandle;
 
 use crate::MetaResult;
 use crate::barrier::checkpoint::independent_job::BatchRefreshJobTriggerContext;
 use crate::barrier::command::{PostCollectCommand, SinceTimestampResolvedEpoch};
-use crate::barrier::load_progress::LoadReport;
+use crate::barrier::load_tracker::LoadAction;
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::schedule::{MarkReadyOptions, ScheduledBarriers};
 use crate::barrier::{
@@ -149,14 +148,9 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
         database_id: DatabaseId,
     ) -> MetaResult<DatabaseRuntimeInfoSnapshot>;
 
-    fn handle_refresh_load_progress(
+    fn apply_load_action(
         &self,
-        refresh_load_progress: Vec<LoadReport>,
-    ) -> impl Future<Output = MetaResult<()>> + Send + '_;
-
-    fn handle_refresh_finished_actors(
-        &self,
-        refresh_finished_actors: Vec<PbRefreshFinishedActor>,
+        action: LoadAction,
     ) -> impl Future<Output = MetaResult<()>> + Send + '_;
 
     /// Load the trigger context for a batch refresh job: fragment metadata, job model,

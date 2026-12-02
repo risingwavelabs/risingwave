@@ -72,8 +72,8 @@ use crate::model::{
 };
 use crate::stream::{
     AutoRefreshSchemaSinkContext, ConnectorPropsChange, ExtendedFragmentBackfillOrder,
-    RefreshCycleActors, ReplaceJobSplitPlan, SourceSplitAssignment, SplitAssignment, SplitState,
-    UpstreamSinkInfo, build_actor_connector_splits,
+    ReplaceJobSplitPlan, SourceSplitAssignment, SplitAssignment, SplitState, UpstreamSinkInfo,
+    build_actor_connector_splits,
 };
 use crate::{MetaError, MetaResult};
 
@@ -773,15 +773,12 @@ pub enum PostCollectCommand {
     ResumeBackfill {
         target: ResumeBackfillTarget,
     },
-    /// The actors the `RefreshStart` barrier reached, so the cycle is tracked against the actor
-    /// set it actually runs on.
+    /// Moves the job to `Refreshing` once the barrier that started the cycle commits.
     RefreshStarted {
         table_id: TableId,
         database_id: DatabaseId,
-        associated_source_id: SourceId,
         staging_table_id: TableId,
         trigger_time: NaiveDateTime,
-        actors: RefreshCycleActors,
     },
     FinishRefresh {
         table_id: TableId,
