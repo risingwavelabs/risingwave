@@ -416,7 +416,7 @@ impl IndexSelectionRule {
             // it must be OR clause!
             let mut index_to_be_merged = vec![];
 
-            let disjunctions = to_disjunctions(expr.clone());
+            let disjunctions = to_disjunctions(expr);
 
             let extended_disjunctions = disjunctions
                 .into_iter()
@@ -577,8 +577,8 @@ impl IndexSelectionRule {
                 if let Some(index_access) = self.build_index_access(
                     index.clone(),
                     condition,
-                    logical_scan.ctx().clone(),
-                    logical_scan.as_of().clone(),
+                    logical_scan.ctx(),
+                    logical_scan.as_of(),
                 ) {
                     result.push(index_access);
                 }

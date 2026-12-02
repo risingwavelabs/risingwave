@@ -3197,7 +3197,7 @@ async fn test_pk_index_blocked_is_not_failure_or_drained() {
             .insert(sink_id, pk_index_track(Instant::now(), true));
         let mut report = pk_index_report(status);
         report.pk_index_result = None;
-        manager.handle_report_task(report.clone());
+        manager.handle_report_task(report);
         let mut guard = manager.inner.write();
         let track = guard.sink_schedules.get_mut(&sink_id).unwrap();
         assert_eq!(track.round_boundary(), Some(10));

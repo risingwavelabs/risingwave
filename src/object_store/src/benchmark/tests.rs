@@ -212,7 +212,7 @@ async fn competitor_failures_invalidate_the_paired_fast_comparison() {
     let baseline = &phases[0];
     assert_eq!(baseline.status, "completed");
     assert!(baseline.interference.as_ref().unwrap().comparison_valid);
-    for pair in phases[1..].chunks_exact(2) {
+    for pair in phases[1..].as_chunks::<2>().0 {
         let fast = &pair[0];
         let competitor = &pair[1];
         assert_eq!(fast.status, "completed"); // Preserve the actual fast I/O outcome.

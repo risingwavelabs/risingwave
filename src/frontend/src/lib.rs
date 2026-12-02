@@ -24,7 +24,6 @@
 #![feature(iterator_try_collect)]
 #![feature(used_with_arg)]
 #![feature(try_trait_v2)]
-#![feature(never_type)]
 #![recursion_limit = "256"]
 
 #[cfg(test)]
