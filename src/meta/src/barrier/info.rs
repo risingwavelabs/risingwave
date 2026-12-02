@@ -1379,12 +1379,12 @@ impl InflightDatabaseInfo {
         Some(job)
     }
 
-    pub(super) fn start_refresh(&mut self, spec: LoadSpec) -> MetaResult<()> {
+    pub(super) fn track_refresh(&mut self, spec: LoadSpec) -> MetaResult<()> {
         let fragments = self.job_fragment_infos(spec.job_id);
         let actors = LoadActors::from_fragments(&spec, fragments)?;
         let tracker = LoadTracker::new(spec, actors);
 
-        self.loads.start(tracker)
+        self.loads.track(tracker)
     }
 }
 
