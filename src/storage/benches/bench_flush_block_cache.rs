@@ -21,6 +21,7 @@
 //! lz4 (default), zstd. `RW_FLUSH_CACHE_ITERATIONS` defaults to 10. The first iteration is warmup.
 //! CPU includes all process threads; peak RSS includes input, cache and the in-memory object
 //! store. This measures SST construction/upload/cache warming, not S3 or the full flush scheduler.
+//! Use the same jemalloc selection as the production binaries.
 
 use std::time::Instant;
 
@@ -40,6 +41,8 @@ use risingwave_storage::hummock::{
     StreamingUploadWriter,
 };
 use risingwave_storage::monitor::StoreLocalStatistic;
+
+risingwave_common::enable_jemalloc!();
 
 struct CacheWarmWriter {
     inner: StreamingUploadWriter,
