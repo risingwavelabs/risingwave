@@ -21,9 +21,9 @@ use postgres_openssl::MakeTlsConnector;
 use risingwave_common::bail;
 use risingwave_common::catalog::{ColumnDesc, ColumnId};
 use risingwave_common::types::{DataType, ScalarImpl, StructType};
-use sea_schema::postgres::def::{ColumnType as SeaType, TableDef, TableInfo};
+use sea_schema::postgres::def::{ColumnInfo, ColumnType as SeaType, TableDef, TableInfo};
 use sea_schema::postgres::discovery::SchemaDiscovery;
-use sea_schema::sea_query::{Alias, IntoIden};
+use sea_schema::postgres::query::ColumnQueryResult;
 use serde::Deserialize;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{PgPool, Row};
@@ -35,6 +35,24 @@ use super::TcpKeepaliveConfig;
 #[cfg(not(madsim))]
 use super::maybe_tls_connector::MaybeMakeTlsConnector;
 use crate::error::ConnectorResult;
+
+/// The SELECT list follows sea-schema's positional `ColumnQueryResult` decoder.
+/// Resolve the array type by its catalog identity to avoid a type name lookup
+/// through the connection's search_path.
+const DISCOVER_COLUMNS_QUERY: &str = r#"
+    SELECT c.column_name, c.data_type, c.column_default, c.generation_expression,
+           c.is_nullable, c.is_identity, c.numeric_precision, c.numeric_precision_radix,
+           c.numeric_scale, c.character_maximum_length, c.character_octet_length,
+           c.datetime_precision, c.interval_type, c.interval_precision, c.udt_name,
+           t.oid::pg_catalog.regtype::text
+    FROM information_schema.columns c
+    LEFT JOIN pg_catalog.pg_namespace n
+      ON c.data_type = 'ARRAY' AND n.nspname = c.udt_schema
+    LEFT JOIN pg_catalog.pg_type t
+      ON t.typnamespace = n.oid AND t.typname = c.udt_name
+    WHERE c.table_schema = $1 AND c.table_name = $2
+    ORDER BY c.ordinal_position
+"#;
 
 /// SQL query to discover primary key columns directly from PostgreSQL system tables.
 /// This bypasses querying `information_schema.table_constraints` to avoid permission issues.
@@ -263,20 +281,21 @@ impl PostgresExternalTable {
         schema: &str,
         table: &str,
         required_table_privilege: Option<&str>,
-    ) -> ConnectorResult<(Vec<sea_schema::postgres::def::ColumnInfo>, Vec<String>)> {
+    ) -> ConnectorResult<(Vec<ColumnInfo>, Vec<String>)> {
         let options = config.to_sqlx_connect_options();
         let connection = PgPool::connect_with(options).await?;
 
-        // Keep using sea-schema for column discovery, then run targeted access diagnostics below.
-        let schema_discovery = SchemaDiscovery::new(connection.clone(), schema);
-        let empty_map: HashMap<String, Vec<String>> = HashMap::new();
-        let columns = schema_discovery
-            .discover_columns(
-                Alias::new(schema).into_iden(),
-                Alias::new(table).into_iden(),
-                &empty_map,
-            )
-            .await?;
+        let rows = sqlx::query(DISCOVER_COLUMNS_QUERY)
+            .bind(schema)
+            .bind(table)
+            .fetch_all(&connection)
+            .await
+            .context("Failed to discover PostgreSQL columns")?;
+        let enums = HashMap::new();
+        let mut columns: Vec<_> = rows
+            .iter()
+            .map(|row| ColumnQueryResult::from(row).parse(&enums))
+            .collect();
 
         let pgvector_columns = sqlx::query(DISCOVER_PGVECTOR_COLUMNS_QUERY)
             .bind(schema)
@@ -294,13 +313,12 @@ impl PostgresExternalTable {
             })
             .collect();
 
-        // sea-schema reports pgvector as `Unknown("vector")` and drops the dimension.
-        // Patch it with PostgreSQL's formatted type text so we can derive vector(n).
-        let mut columns = columns;
         if let Some(privilege) = required_table_privilege {
             Self::ensure_table_privilege(&connection, schema, table, privilege).await?;
         }
 
+        // sea-schema reports pgvector as `Unknown("vector")` and drops the dimension.
+        // Patch it with PostgreSQL's formatted type text so we can derive vector(n).
         for col in &mut columns {
             if let SeaType::Unknown(name) = &col.col_type
                 && name.eq_ignore_ascii_case("vector")
