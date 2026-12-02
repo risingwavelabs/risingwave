@@ -212,7 +212,7 @@ pub struct SourceMetrics {
 
     pub direct_cdc_event_lag_latency: LabelGuardedHistogramVec,
 
-    pub parquet_source_skip_row_count: RelabeledGuardedIntCounterVec,
+    pub parquet_source_null_filled_value_count: RelabeledGuardedIntCounterVec,
     pub file_source_input_row_count: RelabeledGuardedIntCounterVec,
     pub file_source_dirty_split_count: RelabeledAggregatedIntGaugeVec,
     pub file_source_failed_split_count: RelabeledGuardedIntCounterVec,
@@ -311,9 +311,9 @@ impl SourceMetrics {
             exponential_buckets(1.0, 2.0, 21).unwrap(), // max 1048s
         );
 
-        let parquet_source_skip_row_count = register_guarded_int_counter_vec_with_registry!(
-            "parquet_source_skip_row_count",
-            "Total number of rows that have been set to null in parquet source",
+        let parquet_source_null_filled_value_count = register_guarded_int_counter_vec_with_registry!(
+            "parquet_source_null_filled_value_count",
+            "Total number of values set to null in parquet source because a declared column is missing from, or type-incompatible with, the parquet file",
             &["actor_id", "source_id", "source_name", "fragment_id"],
             registry
         )
@@ -413,7 +413,7 @@ impl SourceMetrics {
             partition_eof_offset,
             rdkafka_native_metric,
             direct_cdc_event_lag_latency,
-            parquet_source_skip_row_count,
+            parquet_source_null_filled_value_count,
             file_source_input_row_count,
             file_source_dirty_split_count,
             file_source_failed_split_count,
