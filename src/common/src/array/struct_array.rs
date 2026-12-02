@@ -829,10 +829,8 @@ mod tests {
             };
             assert_eq!(lhs_serialized.cmp(&rhs_serialized), order);
 
-            let mut builder = StructArrayBuilder::with_type(
-                0,
-                DataType::Struct(StructType::unnamed(fields.clone())),
-            );
+            let mut builder =
+                StructArrayBuilder::with_type(0, DataType::Struct(StructType::unnamed(fields)));
             builder.append(Some(StructRef::ValueRef { val: &lhs }));
             builder.append(Some(StructRef::ValueRef { val: &rhs }));
             let array = builder.finish();

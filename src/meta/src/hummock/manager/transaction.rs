@@ -316,7 +316,7 @@ impl InMemValTransaction for HummockVersionTransaction<'_> {
             }
 
             for delta in deltas {
-                assert!(self.orig_deltas.insert(delta.id, delta.clone()).is_none());
+                assert!(self.orig_deltas.insert(delta.id, delta).is_none());
             }
 
             trigger_delta_log_stats(self.meta_metrics, self.orig_deltas.len());

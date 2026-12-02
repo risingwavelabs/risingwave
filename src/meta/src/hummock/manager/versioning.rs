@@ -366,13 +366,9 @@ impl HummockManager {
                         let filtered_change_logs = change_log
                             .filter_epoch((start_epoch, end_epoch))
                             .filter(|change_log| {
-                                if exclude_empty
+                                !(exclude_empty
                                     && change_log.new_value.is_empty()
-                                    && change_log.old_value.is_empty()
-                                {
-                                    return false;
-                                }
-                                true
+                                    && change_log.old_value.is_empty())
                             })
                             .take(limit.map(|l| l as usize).unwrap_or(usize::MAX))
                             .map(|change_log| {

@@ -15168,8 +15168,7 @@ dependencies = [
 [[package]]
 name = "rquickjs-core"
 version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e9129d69b7b8f7ee8ad1da5b12c7f4a8a8acd45f2e6dd9cb2ee1bc5a1f2fa3d"
+source = "git+https://github.com/DelSkayn/rquickjs.git?rev=526317e574e1b4ac5dd0b0eb17def3e9f9011381#526317e574e1b4ac5dd0b0eb17def3e9f9011381"
 dependencies = [
  "async-lock",
  "relative-path",
@@ -15197,8 +15196,7 @@ dependencies = [
 [[package]]
 name = "rquickjs-sys"
 version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf6f2288d8e7fbb5130f62cf720451641e99d55f6fde9db86aa2914ecb553fd2"
+source = "git+https://github.com/DelSkayn/rquickjs.git?rev=526317e574e1b4ac5dd0b0eb17def3e9f9011381#526317e574e1b4ac5dd0b0eb17def3e9f9011381"
 dependencies = [
  "cc",
 ]

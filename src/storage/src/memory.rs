@@ -666,9 +666,9 @@ impl<R: RangeKv> RangeKvStateStore<R> {
             }
             if Some(&key.user_key) != last_user_key.as_ref() {
                 if let Some(value) = value {
-                    data.push((Bytes::from(key.encode()), value.clone()));
+                    data.push((Bytes::from(key.encode()), value));
                 }
-                last_user_key = Some(key.user_key.clone());
+                last_user_key = Some(key.user_key);
             }
             if let Some(limit) = limit
                 && data.len() >= limit

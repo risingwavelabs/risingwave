@@ -14,7 +14,6 @@
 
 #![feature(iterator_try_collect)]
 #![feature(coroutines)]
-#![feature(never_type)]
 #![feature(error_generic_member_access)]
 #![feature(used_with_arg)]
 #![feature(ascii_char)]

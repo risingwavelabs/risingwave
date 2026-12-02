@@ -3704,7 +3704,7 @@ impl CatalogController {
 
                 validate_sink_props(&sink, &alter_props, &prop_keys)?;
 
-                let mut new_sink_props = sink.properties.0.clone();
+                let mut new_sink_props = sink.properties.0;
                 new_sink_props.extend(alter_props.clone());
 
                 // Prepare sink update

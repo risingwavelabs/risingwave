@@ -440,8 +440,8 @@ impl SourceStreamChunkRowWriter<'_> {
                 Ok(())
             }
             Err(e) => {
-                for i in 0..applied_columns {
-                    A::rollback(&mut self.builder.builders[i]);
+                for builder in &mut self.builder.builders[..applied_columns] {
+                    A::rollback(builder);
                 }
                 Err(e)
             }

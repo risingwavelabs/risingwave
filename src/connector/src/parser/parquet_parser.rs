@@ -210,7 +210,7 @@ impl ParquetParser {
                 }
                 crate::source::SourceColumnType::RowId => {
                     let mut array_builder =
-                        ArrayBuilderImpl::with_type(column_size, source_column.data_type.clone());
+                        ArrayBuilderImpl::with_type(column_size, source_column.data_type);
                     let datum: Datum = None;
                     array_builder.append_n(record_batch.num_rows(), datum);
                     let res = array_builder.finish();

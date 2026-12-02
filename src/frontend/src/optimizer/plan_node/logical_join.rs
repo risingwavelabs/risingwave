@@ -1167,7 +1167,7 @@ impl LogicalJoin {
                 // Use index table
                 if let Some(index_scan) = logical_scan.to_index_scan_if_index_covered(index) {
                     let index_scan: PlanRef = index_scan.into();
-                    let that = self.clone_with_left_right(self.left(), index_scan.clone());
+                    let that = self.clone_with_left_right(self.left(), index_scan);
                     if let Ok(temporal_join) = that.to_stream_temporal_join(
                         that.temporal_join_on().expect(
                             "index scan created from temporal join scan must also be temporal join",

@@ -1034,7 +1034,7 @@ impl LogicalOptimizer {
                 let Ok(plan_root) = planner.plan_query(bound_query) else {
                     continue;
                 };
-                context.add_batch_mview_candidate(mv.clone(), plan_root.plan.clone());
+                context.add_batch_mview_candidate(mv.clone(), plan_root.plan);
             }
         }
     }

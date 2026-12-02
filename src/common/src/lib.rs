@@ -19,7 +19,6 @@
 #![feature(trait_alias)]
 #![cfg_attr(test, feature(test))]
 #![feature(trusted_len)]
-#![feature(allocator_api)]
 #![feature(coroutines)]
 #![feature(error_generic_member_access)]
 #![feature(portable_simd)]

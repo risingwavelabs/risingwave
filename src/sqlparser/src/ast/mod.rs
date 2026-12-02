@@ -828,7 +828,6 @@ impl fmt::Display for Expr {
                     .iter()
                     .map(|v| v.to_string())
                     .collect::<Vec<String>>()
-                    .as_slice()
                     .join(", ")
             ),
             Expr::Index { obj, index } => {
@@ -3093,7 +3092,6 @@ impl fmt::Display for FunctionArgExpr {
                         .iter()
                         .map(|v| v.to_string())
                         .collect::<Vec<String>>()
-                        .as_slice()
                         .join(", ")
                 ),
                 None => write!(f, "{}.*", prefix),
@@ -3108,7 +3106,6 @@ impl fmt::Display for FunctionArgExpr {
                         .iter()
                         .map(|v| v.to_string())
                         .collect::<Vec<String>>()
-                        .as_slice()
                         .join(", ")
                 ),
                 None => f.write_str("*"),
