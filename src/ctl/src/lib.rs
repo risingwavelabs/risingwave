@@ -36,13 +36,13 @@ use crate::cmd_impl::profile::ProfileWorkerType;
 use crate::cmd_impl::scale::set_cdc_table_backfill_parallelism;
 use crate::cmd_impl::throttle::apply_throttle;
 use crate::common::CtlContext;
-use crate::hummock_commands::{HummockCommands, RefillCommands};
+use crate::hummock_commands::HummockCommands;
 
 pub mod cmd_impl;
 pub mod common;
 #[allow(
     clippy::large_unopt_stack_frames,
-    reason = "Clap generates the parser for these CLI command enums, which is constructed once at startup"
+    reason = "Clap generates the parser for this CLI command enum, which is constructed once at startup"
 )]
 mod hummock_commands;
 
@@ -99,6 +99,12 @@ enum Commands {
 enum ComputeCommands {
     /// Show all the configuration parameters on compute node
     ShowConfig { host: String },
+}
+
+#[derive(Subcommand)]
+enum RefillCommands {
+    /// Collect table cache refill stats from compute nodes.
+    Stats,
 }
 
 #[derive(Subcommand)]
