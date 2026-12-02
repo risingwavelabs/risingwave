@@ -1636,7 +1636,7 @@ impl DatabaseCheckpointControl {
                     trigger_time,
                 );
 
-                self.database_info.start_refresh(spec)?;
+                self.database_info.track_refresh(spec)?;
 
                 let (table_ids, node_actors) = self.collect_base_info();
                 (

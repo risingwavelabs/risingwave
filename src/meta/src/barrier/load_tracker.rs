@@ -74,12 +74,12 @@ enum Role {
 }
 
 #[derive(Debug)]
-struct RoleProgress {
+struct RoleActors {
     expected: HashSet<ActorId>,
     finished: HashSet<ActorId>,
 }
 
-impl RoleProgress {
+impl RoleActors {
     fn new(expected: HashSet<ActorId>) -> Self {
         Self {
             expected,
@@ -94,9 +94,9 @@ impl RoleProgress {
 
 #[derive(Debug)]
 pub(crate) struct LoadActors {
-    listers: RoleProgress,
-    readers: RoleProgress,
-    mergers: Option<RoleProgress>,
+    listers: RoleActors,
+    readers: RoleActors,
+    mergers: Option<RoleActors>,
 }
 
 impl LoadActors {
@@ -138,17 +138,6 @@ impl LoadActors {
             });
         }
 
-        Self::new(spec, listers, readers, mergers)
-    }
-
-    fn new(
-        spec: &LoadSpec,
-        listers: HashSet<ActorId>,
-        readers: HashSet<ActorId>,
-        mergers: HashSet<ActorId>,
-    ) -> MetaResult<Self> {
-        let source_id = spec.source_id;
-
         if listers.is_empty() {
             return Err(anyhow!("load of source {source_id} has no lister actors").into());
         }
@@ -157,6 +146,8 @@ impl LoadActors {
             return Err(anyhow!("load of source {source_id} has no reader actors").into());
         }
 
+        let listers = RoleActors::new(listers);
+        let readers = RoleActors::new(readers);
         let mergers = match spec.owner {
             LoadOwner::Refresh(_) => {
                 if mergers.is_empty() {
@@ -167,18 +158,18 @@ impl LoadActors {
                     .into());
                 }
 
-                Some(RoleProgress::new(mergers))
+                Some(RoleActors::new(mergers))
             }
         };
 
         Ok(Self {
-            listers: RoleProgress::new(listers),
-            readers: RoleProgress::new(readers),
+            listers,
+            readers,
             mergers,
         })
     }
 
-    fn get(&self, role: Role) -> Option<&RoleProgress> {
+    fn get(&self, role: Role) -> Option<&RoleActors> {
         match role {
             Role::Lister => Some(&self.listers),
             Role::Reader => Some(&self.readers),
@@ -186,7 +177,7 @@ impl LoadActors {
         }
     }
 
-    fn get_mut(&mut self, role: Role) -> Option<&mut RoleProgress> {
+    fn get_mut(&mut self, role: Role) -> Option<&mut RoleActors> {
         match role {
             Role::Lister => Some(&mut self.listers),
             Role::Reader => Some(&mut self.readers),
@@ -238,64 +229,60 @@ impl LoadTracker {
         }
     }
 
-    pub fn apply_barrier<'a>(&mut self, reports: impl IntoIterator<Item = &'a LoadReport>) {
+    /// Based on actor reports on the progress of the load, update the reported counts in the tracker and transition it's state accordingly
+    pub fn apply_reports<'a>(&mut self, reports: impl IntoIterator<Item = &'a LoadReport>) {
         if self.is_terminal() {
             return;
         }
 
-        let mut counted = vec![];
-        let mut failure = None;
-
         for report in reports {
             match self.classify(report) {
-                Ok(Some(role)) => counted.push((role, report.actor_id)),
+                Ok(Some(role)) => {
+                    if let Some(progress) = self.actors.get_mut(role) {
+                        progress.finished.insert(report.actor_id);
+                    }
+                }
                 Ok(None) => {}
                 Err(err) => {
-                    failure.get_or_insert(err);
+                    tracing::warn!(spec = ?self.spec, error = %err.as_report(), "load failed");
+
+                    self.phase = Phase::Failed;
+                    self.step = Some(LoadStep::Fail);
+
+                    return;
                 }
             }
         }
 
-        if let Some(err) = failure {
-            tracing::warn!(spec = ?self.spec, error = %err.as_report(), "load failed");
-
-            self.phase = Phase::Failed;
-            self.set_step(LoadStep::Fail);
-
-            return;
-        }
-
-        for (role, actor_id) in counted {
-            if let Some(progress) = self.actors.get_mut(role) {
-                progress.finished.insert(actor_id);
-            }
-        }
-
-        match self.phase {
+        let (phase, step) = match self.phase {
             Phase::Listing if self.actors.listers.is_done() => {
-                self.phase = Phase::Reading;
-                self.set_step(LoadStep::ListFinish);
+                (Phase::Reading, LoadStep::ListFinish)
             }
-            Phase::Reading if self.actors.readers.is_done() => {
-                if self.actors.mergers.is_some() {
-                    self.phase = Phase::Merging;
-                    self.set_step(LoadStep::ReadFinish);
-                } else {
-                    self.phase = Phase::Completed;
-                    self.set_step(LoadStep::Complete);
-                }
-            }
+            Phase::Reading if self.actors.readers.is_done() => match self.actors.mergers {
+                Some(_) => (Phase::Merging, LoadStep::ReadFinish),
+                None => (Phase::Completed, LoadStep::Complete),
+            },
             Phase::Merging
                 if self
                     .actors
-                    .get(Role::Merger)
-                    .is_some_and(|mergers| mergers.is_done()) =>
+                    .mergers
+                    .as_ref()
+                    .is_some_and(RoleActors::is_done) =>
             {
-                self.phase = Phase::Completed;
-                self.set_step(LoadStep::Complete);
+                (Phase::Completed, LoadStep::Complete)
             }
-            _ => {}
-        }
+            _ => return,
+        };
+
+        debug_assert!(
+            self.step.is_none() || step == LoadStep::Fail,
+            "load {:?} queued {step:?} while {:?} is pending",
+            self.spec,
+            self.step
+        );
+
+        self.step = Some(step);
+        self.phase = phase;
     }
 
     // identifies which role of actors (listers, readers, mergers) does this report come from
@@ -327,17 +314,6 @@ impl LoadTracker {
         Ok(Some(expected_role))
     }
 
-    fn set_step(&mut self, step: LoadStep) {
-        debug_assert!(
-            self.step.is_none() || step == LoadStep::Fail,
-            "load {:?} queued {step:?} while {:?} is pending",
-            self.spec,
-            self.step
-        );
-
-        self.step = Some(step);
-    }
-
     pub fn take_action(&mut self) -> Option<LoadAction> {
         let spec = self.spec;
 
@@ -356,7 +332,7 @@ pub(crate) struct Loads {
 }
 
 impl Loads {
-    pub fn start(&mut self, tracker: LoadTracker) -> MetaResult<()> {
+    pub fn track(&mut self, tracker: LoadTracker) -> MetaResult<()> {
         let source_id = tracker.spec.source_id;
 
         if self.trackers.contains_key(&source_id) {
@@ -375,7 +351,7 @@ impl Loads {
             .into_group_map_by(|report| report.source_id)
         {
             match self.trackers.get_mut(&source_id) {
-                Some(tracker) => tracker.apply_barrier(&reports),
+                Some(tracker) => tracker.apply_reports(&reports),
                 None => {
                     tracing::warn!(%source_id, ?reports, "ignore load reports without a running load")
                 }
