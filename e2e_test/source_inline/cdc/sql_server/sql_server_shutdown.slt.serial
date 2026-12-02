@@ -20,8 +20,8 @@ CREATE SOURCE mssql_shutdown_streaming WITH (
     password = '${SQLCMDPASSWORD}',
     database.name = 'rw_shutdown_test',
     database.encrypt = 'true',
-    'debezium.driver.applicationName' = 'rw_shutdown_streaming',
-    'debezium.executor.shutdown.timeout.ms' = '1000'
+    "debezium.driver.applicationName" = 'rw_shutdown_streaming',
+    debezium.executor.shutdown.timeout.ms = '1000'
 );
 
 statement ok

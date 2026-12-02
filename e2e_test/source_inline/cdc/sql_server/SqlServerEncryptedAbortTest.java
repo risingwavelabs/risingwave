@@ -17,6 +17,7 @@
 package io.debezium.connector.sqlserver;
 
 import io.debezium.embedded.Connect;
+import io.debezium.embedded.async.AsyncEmbeddedEngine;
 import io.debezium.engine.DebeziumEngine;
 
 import java.nio.file.Files;
@@ -167,6 +168,8 @@ public final class SqlServerEncryptedAbortTest {
                         });
         try (Connection control = DriverManager.getConnection(url, user, password);
                 Connection blocker = DriverManager.getConnection(url, user, password)) {
+            checkValidationCleanup(props, executor, control, blocker, true);
+            checkValidationCleanup(props, executor, control, blocker, false);
             executor.submit(engine);
             if (!taskStarted.await(30, TimeUnit.SECONDS)) {
                 throw new AssertionError("engine task did not start", failure.get());
@@ -208,6 +211,58 @@ public final class SqlServerEncryptedAbortTest {
                 statement.execute(
                         "ALTER DATABASE " + database + " SET SINGLE_USER WITH ROLLBACK IMMEDIATE");
                 statement.execute("DROP DATABASE " + database);
+            }
+        }
+    }
+
+    private static void checkValidationCleanup(
+            Properties props,
+            ExecutorService executor,
+            Connection control,
+            Connection blocker,
+            boolean requestStop)
+            throws Exception {
+        String applicationName = props.getProperty("driver.applicationName");
+        Properties validationProps = new Properties();
+        validationProps.putAll(props);
+        // Make the explicit shutdown test finish well before validation could time out.
+        validationProps.setProperty(
+                "connection.validation.timeout.ms", requestStop ? "120000" : "5000");
+        validationProps.setProperty("internal.task.management.timeout.ms", "1000");
+        var failure = new AtomicReference<Throwable>();
+        var engine =
+                (AsyncEmbeddedEngine<?>)
+                        DebeziumEngine.create(Connect.class)
+                                .using(validationProps)
+                                .using((success, message, error) -> failure.set(error))
+                                .notifying(record -> {})
+                                .build();
+
+        int blockerId = sessionIdAndAssertEncrypted(blocker);
+        blocker.setAutoCommit(false);
+        try (Statement statement = blocker.createStatement()) {
+            statement.execute("USE " + props.getProperty("database.names"));
+            // Validation reads this table before the CDC task is created.
+            statement.execute("SELECT * FROM cdc.change_tables WITH (TABLOCKX, HOLDLOCK)");
+            var run = executor.submit(engine);
+            int sessionId = waitForEngineRequest(control, applicationName, blockerId);
+            if (requestStop) {
+                engine.close();
+            }
+            engine.cleanupCompletion().toCompletableFuture().get(15, TimeUnit.SECONDS);
+            run.get(5, TimeUnit.SECONDS);
+            if (!requestStop
+                    && !String.valueOf(failure.get()).contains("Connection validation timed out")) {
+                throw new AssertionError("expected validation timeout", failure.get());
+            }
+            // Keep the lock held until SQL Server confirms the validation session is gone.
+            waitForSessionClosed(control, sessionId);
+            waitForEngineSessionsClosed(control, applicationName);
+        } finally {
+            blocker.rollback();
+            blocker.setAutoCommit(true);
+            if (!engine.isShutdownRequested()) {
+                engine.close();
             }
         }
     }
