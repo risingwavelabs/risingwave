@@ -21,8 +21,7 @@ use postgres_openssl::MakeTlsConnector;
 use risingwave_common::bail;
 use risingwave_common::catalog::{ColumnDesc, ColumnId};
 use risingwave_common::types::{DataType, ScalarImpl, StructType};
-use sea_schema::postgres::def::{ColumnInfo, ColumnType as SeaType, TableDef, TableInfo};
-use sea_schema::postgres::discovery::SchemaDiscovery;
+use sea_schema::postgres::def::{ColumnInfo, ColumnType as SeaType};
 use sea_schema::postgres::query::ColumnQueryResult;
 use serde::Deserialize;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
@@ -251,6 +250,24 @@ struct PostgresTablePrivilege {
 }
 
 impl PostgresExternalTable {
+    async fn discover_columns(
+        connection: &PgPool,
+        schema: &str,
+        table: &str,
+    ) -> ConnectorResult<Vec<ColumnInfo>> {
+        let rows = sqlx::query(DISCOVER_COLUMNS_QUERY)
+            .bind(schema)
+            .bind(table)
+            .fetch_all(connection)
+            .await
+            .context("Failed to discover PostgreSQL columns")?;
+        let enums = HashMap::new();
+        Ok(rows
+            .iter()
+            .map(|row| ColumnQueryResult::from(row).parse(&enums))
+            .collect())
+    }
+
     /// Discover primary key columns directly from PostgreSQL system tables.
     /// This bypasses querying `information_schema.table_constraints` to avoid requiring table owner permissions.
     async fn discover_primary_key(
@@ -285,17 +302,7 @@ impl PostgresExternalTable {
         let options = config.to_sqlx_connect_options();
         let connection = PgPool::connect_with(options).await?;
 
-        let rows = sqlx::query(DISCOVER_COLUMNS_QUERY)
-            .bind(schema)
-            .bind(table)
-            .fetch_all(&connection)
-            .await
-            .context("Failed to discover PostgreSQL columns")?;
-        let enums = HashMap::new();
-        let mut columns: Vec<_> = rows
-            .iter()
-            .map(|row| ColumnQueryResult::from(row).parse(&enums))
-            .collect();
+        let mut columns = Self::discover_columns(&connection, schema, table).await?;
 
         let pgvector_columns = sqlx::query(DISCOVER_PGVECTOR_COLUMNS_QUERY)
             .bind(schema)
@@ -401,28 +408,6 @@ impl PostgresExternalTable {
         Ok(())
     }
 
-    async fn discover_schema(
-        config: &PgConnectionConfig,
-        schema: &str,
-        table: &str,
-    ) -> ConnectorResult<TableDef> {
-        let options = config.to_sqlx_connect_options();
-        let connection = PgPool::connect_with(options).await?;
-        let schema_discovery = SchemaDiscovery::new(connection, schema);
-        // fetch column schema and primary key
-        let empty_map = HashMap::new();
-        let table_schema = schema_discovery
-            .discover_table(
-                TableInfo {
-                    name: table.to_owned(),
-                    of_type: None,
-                },
-                &empty_map,
-            )
-            .await?;
-        Ok(table_schema)
-    }
-
     pub async fn connect(
         config: &PgConnectionConfig,
         schema: &str,
@@ -492,13 +477,18 @@ impl PostgresExternalTable {
         is_append_only: bool,
     ) -> ConnectorResult<HashMap<String, tokio_postgres::types::Type>> {
         tracing::debug!("connect to postgres external table to get type mapping");
-        let table_schema = Self::discover_schema(config, schema, table).await?;
+        let connection = PgPool::connect_with(config.to_sqlx_connect_options()).await?;
+        let columns = Self::discover_columns(&connection, schema, table).await?;
         let mut column_name_to_pg_type = HashMap::new();
-        for col in &table_schema.columns {
+        for col in columns {
             let pg_type = sea_type_to_pg_type(&col.col_type)?;
-            column_name_to_pg_type.insert(col.name.clone(), pg_type);
+            column_name_to_pg_type.insert(col.name, pg_type);
         }
-        if !is_append_only && table_schema.primary_key_constraints.is_empty() {
+        if !is_append_only
+            && Self::discover_primary_key(&connection, schema, table)
+                .await?
+                .is_empty()
+        {
             return Err(anyhow!(
                 "Postgres table should define the primary key for non-append-only tables"
             )
