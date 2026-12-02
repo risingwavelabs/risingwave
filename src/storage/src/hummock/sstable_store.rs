@@ -316,9 +316,11 @@ impl SstableStore {
         let meta_cache = HybridCacheBuilder::new()
             .memory(meta_cache_capacity)
             .with_shards(1)
-            .with_weighter(|_: &HummockSstableObjectId, value: &SstableMetaCacheValue| {
-                u64::BITS as usize / 8 + value.estimate_size()
-            })
+            .with_weighter(
+                |_: &HummockSstableObjectId, value: &SstableMetaCacheValue| {
+                    u64::BITS as usize / 8 + value.estimate_size()
+                },
+            )
             .storage()
             .build()
             .await

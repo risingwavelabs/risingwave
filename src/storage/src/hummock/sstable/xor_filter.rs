@@ -611,7 +611,10 @@ mod tests {
     #[tokio::test]
     async fn test_xor_filter_builder_and_reader() {
         let empty_reader = XorFilterReader::new(&[], &[]);
-        assert_eq!(empty_reader.serialized_len(), empty_reader.encode_to_bytes().len());
+        assert_eq!(
+            empty_reader.serialized_len(),
+            empty_reader.encode_to_bytes().len()
+        );
         assert_meta_cache_codec(&empty_reader);
 
         // Test Xor8 filter
