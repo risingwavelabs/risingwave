@@ -745,11 +745,12 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
                 )
             });
         let block = self.block_builder.build();
+        let block_len = block.as_bytes().len();
         self.writer
             .write_block(block, block_meta)
             .instrument_await("sstable_write_block".verbose())
             .await?;
-        self.block_size_vec.push(block.len());
+        self.block_size_vec.push(block_len);
         let data_len = utils::checked_into_u32(self.writer.data_len()).unwrap_or_else(|_| {
             panic!(
                 "WARN overflow can't convert writer_data_len {} into u32 table {:?}",

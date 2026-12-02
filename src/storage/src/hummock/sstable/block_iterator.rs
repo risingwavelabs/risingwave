@@ -343,7 +343,7 @@ mod tests {
         builder.add_for_test(construct_full_key_struct_for_test(0, b"k04", 4), b"v04");
         builder.add_for_test(construct_full_key_struct_for_test(0, b"k05", 5), b"v05");
         let capacity = builder.uncompressed_block_size();
-        let buf = builder.build().to_vec();
+        let buf = builder.build().as_bytes().to_vec();
         BlockIterator::new(BlockHolder::from_owned_block(Box::new(
             Block::decode(buf.into(), capacity).unwrap(),
         )))

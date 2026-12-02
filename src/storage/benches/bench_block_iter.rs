@@ -157,7 +157,7 @@ fn build_block_data(t: u32, i: u64) -> Bytes {
             );
         }
     }
-    Bytes::from(builder.build().to_vec())
+    Bytes::from(builder.build().as_bytes().to_vec())
 }
 
 fn key(t: u32, i: u64, ext: &[u8]) -> Bytes {
