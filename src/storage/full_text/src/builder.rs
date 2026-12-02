@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use parking_lot::Mutex;
 use tantivy::directory::RamDirectory;
 use tantivy::indexer::DocIdMapping;
+use tantivy::tokenizer::{MAX_TOKEN_LEN, PreTokenizedString, Token};
 use tantivy::{BitSet, Index, SingleSegmentIndexWriter, TantivyDocument};
 
 use crate::bundle::{SegmentBundle, collect_segment_files, encode_segment_meta};
@@ -32,9 +33,6 @@ const WRITER_MEMORY_BUDGET: usize = 16 << 20;
 
 /// Tantivy doc ids must stay below `TERMINATED` (`i32::MAX`).
 const MAX_DOCS_PER_SEGMENT: usize = i32::MAX as usize - 1;
-
-/// Tantivy's postings arena caps the key at `u16::MAX` bytes, including the field ID.
-const MAX_TOKEN_BYTES: usize = u16::MAX as usize - size_of::<u32>();
 
 /// Builds one segment in memory.
 pub struct SegmentBuilder {
@@ -68,26 +66,41 @@ impl SegmentBuilder {
 
     /// Adds a document. Returns a temporary doc ID for use with [`Self::delete`].
     ///
-    /// `tokens` are indexed verbatim, without any further analysis. A token longer than
-    /// 65,531 bytes rejects the entire document.
+    /// `tokens` are indexed verbatim, without any further analysis. An oversized token
+    /// rejects the entire document rather than being silently dropped by Tantivy.
     pub fn add(&mut self, key: &[u8], tokens: &mut FullTextTokenSource<'_>) -> FullTextResult<u32> {
         if self.num_docs() >= MAX_DOCS_PER_SEGMENT {
             return Err(FullTextError::other("full-text segment is full"));
         }
         let schema = full_text_schema();
-        let mut doc = TantivyDocument::new();
+        let mut analyzed = Vec::new();
         let mut oversized_token = false;
         tokens(&mut |token| {
-            if token.len() > MAX_TOKEN_BYTES {
+            if token.len() > MAX_TOKEN_LEN {
                 oversized_token = true;
             } else if !oversized_token {
-                doc.add_bytes(schema.tokens, token.as_bytes());
+                // Byte offsets are unused; the full-text index does not store the source text.
+                analyzed.push(Token {
+                    position: analyzed.len(),
+                    text: token.to_owned(),
+                    ..Default::default()
+                });
             }
         });
         if oversized_token {
             return Err(FullTextError::other(format!(
-                "full-text token exceeds {MAX_TOKEN_BYTES} bytes"
+                "full-text token exceeds {MAX_TOKEN_LEN} bytes"
             )));
+        }
+        let mut doc = TantivyDocument::new();
+        if !analyzed.is_empty() {
+            doc.add_pre_tokenized_text(
+                schema.tokens,
+                PreTokenizedString {
+                    text: String::new(),
+                    tokens: analyzed,
+                },
+            );
         }
         self.writer
             .get_mut()

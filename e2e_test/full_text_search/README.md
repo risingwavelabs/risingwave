@@ -1,7 +1,7 @@
 # Full-Text Search E2E Tests
 
 Tests in this directory cover full-text indexes created with `USING fulltext`
-and queries using `keyword_match`.
+and queries using `keyword_match`, `phrase_match`, and substring `LIKE`.
 
 ## Running Tests
 
@@ -21,6 +21,8 @@ Run from the repository root:
 - `distributed.slt` runs queries in distributed batch mode.
 - `full_text_index.slt.part` contains the shared test cases included by both files.
 - `analyzer_queries.slt.part` is run with and without index selection.
+- `retrieval.slt.part` and `retrieval_queries.slt.part` exercise benchmark-style
+  expression indexes and compare them with scalar evaluation.
 
 The shared fixture sets streaming parallelism to four and checks the actual
 full-text writer fragment parallelism. It also rescales the body index from four
@@ -31,6 +33,11 @@ mode and streaming writer parallelism are tested separately.
 
 - Index creation on text, JSONB, JSONB expressions and materialized views.
 - Case-insensitive token matching and AND semantics for multiple query tokens.
+- Consecutive phrase positions, including repetitions and normalized Unicode.
+- OR within one index and across indexes, without duplicate rows.
+- Literal `LIKE '%substring%'` using a trigram index on the exact predicate
+  expression, including `lower(...)` for case-insensitive retrieval. Short
+  patterns, embedded wildcards, and explicit escapes use scalar evaluation.
 - JSONB string-value matching, excluding object keys and numeric values.
 - Inserts, updates, deletes, reinsertion and NULL transitions.
 - Non-indexed column updates preserve search results.
@@ -39,4 +46,4 @@ mode and streaming writer parallelism are tested separately.
 - SQL predicates, ordered queries, unordered LIMIT and comparison with table scans.
 - Multiple checkpoint epochs, segment maintenance and writer rescaling.
 
-These tests cover boolean keyword matching, not BM25 scoring or ranked search.
+These tests cover boolean retrieval, not BM25 scoring or ranked search.

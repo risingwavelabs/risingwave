@@ -510,8 +510,6 @@ mod tests {
         let table_id = TableId::new(1);
         let info = PbFullTextIndexInfo {
             analyzer: "simple".to_owned(),
-            analyzer_version: 1,
-            is_jsonb: false,
         };
         let mut indexes = HashMap::new();
         let init = FullTextIndexDelta::Init(info.clone());

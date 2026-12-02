@@ -2,3 +2,4 @@ statement ok
 set query_mode = local;
 
 include full_text_index.slt.part
+include retrieval.slt.part

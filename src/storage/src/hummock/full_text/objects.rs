@@ -20,7 +20,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 use risingwave_full_text::{
-    BuiltSegment, FullTextResult, OpenedSegment, decode_delete_file, encode_delete_file,
+    BuiltSegment, FullTextClause, FullTextResult, OpenedSegment, decode_delete_file,
+    encode_delete_file,
 };
 use risingwave_hummock_sdk::full_text_index::{
     FullTextDeleteFileInfo, FullTextDeletionVectorInfo, FullTextIndex, FullTextSegmentInfo,
@@ -92,20 +93,19 @@ pub async fn open_segment(
     Ok(entry.value().clone())
 }
 
-/// Returns the de-duplicated keys of alive documents that contain all `tokens`, at most `limit`
-/// of them.
+/// Returns the de-duplicated keys of alive documents matching any clause, at most `limit` of them.
 ///
 /// Delete files that have not been resolved into deletion vectors are applied here, so the
 /// result is exact at the version of `index`.
 pub async fn search(
     sstable_store: &SstableStoreRef,
     index: &FullTextIndex,
-    tokens: Vec<String>,
+    clauses: Vec<FullTextClause>,
     limit: Option<usize>,
 ) -> HummockResult<Vec<Bytes>> {
-    if tokens.is_empty() {
+    if clauses.is_empty() || clauses.iter().any(|clause| clause.tokens().is_empty()) {
         return Err(HummockError::other(
-            "full-text search requires at least one token",
+            "full-text search requires at least one non-empty clause",
         ));
     }
     if limit == Some(0) {
@@ -120,7 +120,7 @@ pub async fn search(
         .buffered(READ_CONCURRENCY)
         .try_collect()
         .await?;
-    let tokens = Arc::new(tokens);
+    let clauses = Arc::new(clauses);
     let futures = index
         .segments
         .iter()
@@ -136,18 +136,16 @@ pub async fn search(
                 })
                 .map(|(_, file)| file.clone())
                 .collect();
-            let tokens = tokens.clone();
+            let clauses = clauses.clone();
             async move {
                 let segment = open_segment(sstable_store, segment).await?;
                 spawn_blocking(move || {
                     if delete_files.is_empty() {
-                        return segment.segment.search_filtered(&tokens, None, limit);
+                        return segment.segment.search(&clauses, None, limit);
                     }
                     let is_deleted =
                         |key: &[u8]| delete_files.iter().any(|file| file.contains(key));
-                    segment
-                        .segment
-                        .search_filtered(&tokens, Some(&is_deleted), limit)
+                    segment.segment.search(&clauses, Some(&is_deleted), limit)
                 })
                 .await
             }
@@ -406,7 +404,10 @@ pub(super) mod tests {
         );
         let segment = open_segment(&store, &info).await.unwrap();
         assert_eq!(
-            segment.segment.search(&["term".to_owned()]).unwrap(),
+            segment
+                .segment
+                .search(&[FullTextClause::All(vec!["term".to_owned()])], None, None)
+                .unwrap(),
             std::slice::from_ref(&large_key)
         );
 

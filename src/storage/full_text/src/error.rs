@@ -19,8 +19,6 @@ use std::error::Error;
 pub enum FullTextError {
     #[error("Magic number mismatch: expected {expected}, found: {found}")]
     MagicMismatch { expected: u32, found: u32 },
-    #[error("Invalid format version: {0}")]
-    InvalidFormatVersion(u32),
     #[error("Checksum mismatch: expected {expected}, found: {found}")]
     ChecksumMismatch { expected: u64, found: u64 },
     #[error("Decode error: {0}")]

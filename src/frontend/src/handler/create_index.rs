@@ -638,9 +638,15 @@ fn gen_create_full_text_index_plan(
     let expr = const_eval.rewrite_expr(expr);
     let expr = context.session_timezone().rewrite_expr(expr);
     IndexColumnExprValidator::validate(&expr, false)?;
-    let is_jsonb = match expr.return_type() {
-        DataType::Varchar => false,
-        DataType::Jsonb => true,
+    match expr.return_type() {
+        DataType::Varchar => {}
+        DataType::Jsonb if analyzer != Analyzer::Trigram => {}
+        DataType::Jsonb => {
+            return Err(ErrorCode::InvalidInputSyntax(
+                "the trigram analyzer requires a varchar expression".to_owned(),
+            )
+            .into());
+        }
         other => {
             return Err(ErrorCode::InvalidInputSyntax(format!(
                 "full-text index must be defined on a column or expression of type varchar or jsonb, but got {}",
@@ -704,8 +710,6 @@ fn gen_create_full_text_index_plan(
         definition,
         PbFullTextIndexInfo {
             analyzer: analyzer.name().to_owned(),
-            analyzer_version: analyzer.version(),
-            is_jsonb,
         },
     )?;
     let mut index_table = index_write.table().clone();

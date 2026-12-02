@@ -4506,8 +4506,6 @@ async fn test_time_travel_full_text_index_commit_and_replay() {
 
     let info = PbFullTextIndexInfo {
         analyzer: "simple".to_owned(),
-        analyzer_version: 1,
-        is_jsonb: false,
     };
     let epoch1 = test_epoch(10);
     let epoch2 = test_epoch(20);

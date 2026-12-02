@@ -12,11 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Text analysis shared by the `keyword_match` function and full-text indexes.
-//!
-//! The behavior of an analyzer is part of the on-disk index format: an index built with one
-//! analyzer version can only be searched with exactly the same tokenization. Any behavior change
-//! must therefore bump [`Analyzer::version`].
+//! Text analysis shared by SQL predicates and full-text indexes.
 
 use std::ops::ControlFlow;
 
@@ -41,13 +37,16 @@ pub enum Analyzer {
     /// Normalizes to Unicode NFKC, splits on characters that are neither alphanumeric nor
     /// combining marks, lowercases, and truncates tokens to [`MAX_TOKEN_BYTES`] bytes.
     Simple,
+    /// Emits one overlapping, case-sensitive trigram per Unicode character, without normalization.
+    Trigram,
 }
 
 impl Analyzer {
-    /// Exact, case-sensitive name lookup ("simple"). Returns None for unknown names.
+    /// Exact, case-sensitive name lookup. Returns None for unknown names.
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "simple" => Some(Self::Simple),
+            "trigram" => Some(Self::Trigram),
             _ => None,
         }
     }
@@ -55,13 +54,7 @@ impl Analyzer {
     pub fn name(self) -> &'static str {
         match self {
             Self::Simple => "simple",
-        }
-    }
-
-    /// Version of the analyzer behavior. Bump when behavior changes. Simple = 1.
-    pub fn version(self) -> u32 {
-        match self {
-            Self::Simple => 1,
+            Self::Trigram => "trigram",
         }
     }
 
@@ -91,6 +84,12 @@ impl Analyzer {
         f: &mut impl FnMut(&str) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         match self {
+            Self::Trigram => {
+                for gram in fixed_ngrams::<3>(text) {
+                    f(gram)?;
+                }
+                ControlFlow::Continue(())
+            }
             Self::Simple => {
                 let normalized;
                 let text = if text.is_ascii() || is_nfkc_quick(text.chars()) == IsNormalized::Yes {
@@ -126,6 +125,14 @@ impl Analyzer {
             }
         }
     }
+}
+
+/// Yields overlapping slices of exactly `N` Unicode scalar values without normalizing the text.
+fn fixed_ngrams<const N: usize>(text: &str) -> impl Iterator<Item = &str> {
+    const { assert!(N > 0) };
+    text.char_indices()
+        .zip(text.char_indices().skip(N - 1))
+        .map(|((start, _), (end, last))| &text[start..end + last.len_utf8()])
 }
 
 /// Calls `f` with every string value inside a JSONB value (nested objects and arrays, depth-first,
@@ -181,10 +188,16 @@ pub fn document_key_serde(key_types: Vec<DataType>) -> OrderedRowSerde {
     OrderedRowSerde::new(key_types, order_types)
 }
 
-/// Analyzes a keyword query into sorted, de-duplicated tokens. May return an empty Vec.
-pub fn analyze_query(analyzer: Analyzer, query: &str) -> Vec<String> {
+/// Analyzes a phrase, preserving token order and repetitions.
+pub fn analyze_phrase(analyzer: Analyzer, query: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     analyzer.tokenize(query, |token| tokens.push(token.to_owned()));
+    tokens
+}
+
+/// Analyzes a keyword query into sorted, de-duplicated tokens. May return an empty Vec.
+pub fn analyze_query(analyzer: Analyzer, query: &str) -> Vec<String> {
+    let mut tokens = analyze_phrase(analyzer, query);
     tokens.sort_unstable();
     tokens.dedup();
     tokens
@@ -219,6 +232,42 @@ pub fn document_matches(
         ControlFlow::Continue(())
     });
     remaining == 0
+}
+
+/// Whether the analyzed document contains the whole phrase at consecutive token positions.
+/// For JSONB the token stream is the same flattened string-value stream as for keyword matching.
+pub fn document_phrase_matches(
+    analyzer: Analyzer,
+    doc: ScalarRefImpl<'_>,
+    tokens: &[String],
+) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    // Remember the longest proper prefix that is also a suffix, so that a mismatch
+    // does not skip overlapping starts or require buffering the document's tokens.
+    let mut prefix = vec![0; tokens.len()];
+    for i in 1..tokens.len() {
+        let mut n = prefix[i - 1];
+        while n > 0 && tokens[i] != tokens[n] {
+            n = prefix[n - 1];
+        }
+        prefix[i] = n + usize::from(tokens[i] == tokens[n]);
+    }
+
+    let mut n = 0;
+    try_tokenize_document(analyzer, doc, &mut |token| {
+        while n > 0 && token != tokens[n] {
+            n = prefix[n - 1];
+        }
+        n += usize::from(token == tokens[n]);
+        if n == tokens.len() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
 }
 
 #[cfg(test)]
@@ -260,7 +309,43 @@ mod tests {
         assert_eq!(Analyzer::from_name("english"), None);
         assert_eq!(Analyzer::from_name(""), None);
         assert_eq!(Analyzer::Simple.name(), "simple");
-        assert_eq!(Analyzer::Simple.version(), 1);
+        assert_eq!(Analyzer::from_name("trigram"), Some(Analyzer::Trigram));
+        assert_eq!(Analyzer::Trigram.name(), "trigram");
+        assert_eq!(Analyzer::from_name("ngram"), None);
+        assert_eq!(Analyzer::from_name("edge_ngram"), None);
+    }
+
+    #[test]
+    fn test_fixed_ngrams() {
+        let text = "Aé中🙂";
+        assert_eq!(
+            fixed_ngrams::<1>(text).collect::<Vec<_>>(),
+            ["A", "é", "中", "🙂"]
+        );
+        assert_eq!(
+            fixed_ngrams::<2>(text).collect::<Vec<_>>(),
+            ["Aé", "é中", "中🙂"]
+        );
+        assert_eq!(fixed_ngrams::<4>(text).collect::<Vec<_>>(), [text]);
+        assert!(fixed_ngrams::<4>("Aé中").next().is_none());
+        assert!(fixed_ngrams::<1>("").next().is_none());
+    }
+
+    #[test]
+    fn test_trigram_preset() {
+        let analyzer = Analyzer::Trigram;
+        assert_eq!(
+            analyze_phrase(analyzer, "Ａe\u{301}🙂"),
+            ["Ａe\u{301}", "e\u{301}🙂"]
+        );
+        assert_eq!(analyze_phrase(analyzer, "aaaa"), ["aaa", "aaa"]);
+        assert!(analyze_phrase(analyzer, "é🙂").is_empty());
+
+        let result = analyzer.try_tokenize("abcd", &mut |gram| {
+            assert_eq!(gram, "abc");
+            ControlFlow::Break(())
+        });
+        assert!(result.is_break());
     }
 
     #[test]

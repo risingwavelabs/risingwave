@@ -48,22 +48,15 @@ impl ExecutorBuilder for FullTextIndexWriteExecutorBuilder {
         let Some(analyzer) = Analyzer::from_name(&info.analyzer) else {
             bail!("unknown full-text analyzer: {}", info.analyzer)
         };
-        if analyzer.version() != info.analyzer_version {
-            bail!(
-                "full-text analyzer {} version mismatch: index {}, binary {}",
-                info.analyzer,
-                info.analyzer_version,
-                analyzer.version()
-            )
-        }
         let doc_type = &input.schema().fields[0].data_type;
-        match (doc_type, info.is_jsonb) {
-            (DataType::Varchar, false) | (DataType::Jsonb, true) => {}
+        match doc_type {
+            DataType::Varchar => {}
+            DataType::Jsonb if analyzer != Analyzer::Trigram => {}
             _ => bail!(
-                "full-text index table {} expects a {} document, but the input document is {}",
+                "full-text index table {} cannot index {} with the {} analyzer",
                 table.id,
-                if info.is_jsonb { "jsonb" } else { "varchar" },
-                doc_type
+                doc_type,
+                analyzer.name()
             ),
         }
         let executor = FullTextIndexWriteExecutor::new(

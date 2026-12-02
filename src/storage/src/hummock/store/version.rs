@@ -1398,13 +1398,13 @@ impl HummockVersionReader {
         &self,
         version: PinnedVersion,
         table_id: TableId,
-        tokens: Vec<String>,
+        clauses: Vec<crate::store::FullTextClause>,
         limit: Option<usize>,
     ) -> HummockResult<Vec<Bytes>> {
         let Some(index) = version.full_text_indexes.get(&table_id) else {
             return Ok(vec![]);
         };
-        crate::hummock::full_text::objects::search(&self.sstable_store, index, tokens, limit).await
+        crate::hummock::full_text::objects::search(&self.sstable_store, index, clauses, limit).await
     }
 }
 

@@ -383,10 +383,10 @@ impl<S: StateStoreReadVector> StateStoreReadVector for TracedStateStore<S, Table
 impl<S: StateStoreReadFullText> StateStoreReadFullText for TracedStateStore<S, TableSnapshot> {
     fn full_text_search(
         &self,
-        tokens: Vec<String>,
+        clauses: Vec<crate::store::FullTextClause>,
         limit: Option<usize>,
     ) -> impl StorageFuture<'_, Vec<Bytes>> {
-        self.inner.full_text_search(tokens, limit)
+        self.inner.full_text_search(clauses, limit)
     }
 }
 

@@ -407,9 +407,6 @@ message VectorIndexInfo {
 message FullTextIndexInfo {
   // Name of the analyzer used to tokenize documents and queries.
   string analyzer = 1;
-  uint32 analyzer_version = 2;
-  // Whether the indexed expression is JSONB. Otherwise it is TEXT.
-  bool is_jsonb = 3;
 }
 
 // Includes full information about a table.

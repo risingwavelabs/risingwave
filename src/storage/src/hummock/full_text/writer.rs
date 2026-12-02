@@ -577,9 +577,16 @@ mod tests {
         index: &FullTextIndex,
         token: &str,
     ) -> Vec<Bytes> {
-        search(store, index, vec![token.to_owned()], None)
-            .await
-            .unwrap()
+        search(
+            store,
+            index,
+            vec![risingwave_full_text::FullTextClause::All(vec![
+                token.to_owned(),
+            ])],
+            None,
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]

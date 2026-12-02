@@ -1,0 +1,66 @@
+# Use the same expression indexes as the benchmark: one analyzed document and raw trigrams on
+# the individual lowercased input and output expressions.
+statement ok
+create table ft_retrieval (id int primary key, tenant varchar, input varchar, output varchar);
+
+statement ok
+insert into ft_retrieval values
+    (1, 'a', E'UNABLE,\nTO', 'OPEN'),
+    (2, 'a', 'open unable to', 'safely open'),
+    (3, 'a', 'ＵＮＡＢＬＥ TO', 'ＯＰＥＮ'),
+    (4, 'a', 'retry retry retry budget', 'TIMEOUT'),
+    (5, 'a', 'retry budget almost depleted', 'dep epl plo loy oym yme men ent'),
+    (6, 'a', null, 'PREDEPLOYMENT'),
+    (7, 'a', 'predeployment', 'deployment'),
+    (8, 'b', 'unable to open', 'deployment'),
+    (9, 'a', '漢🙂é', 'É漢🙂s'),
+    (10, 'a', 'transient', null),
+    (11, 'a', null, 'xTRANSIENTx'),
+    (12, 'a', 'aaaa bbb', null);
+
+statement ok
+create index ft_retrieval_doc on ft_retrieval using fulltext ((coalesce(input, '') || ' ' || coalesce(output, '')));
+
+statement ok
+create index ft_retrieval_input on ft_retrieval using fulltext ((lower(coalesce(input, '')))) with (analyzer = 'trigram');
+
+statement ok
+create index ft_retrieval_output on ft_retrieval using fulltext ((lower(coalesce(output, '')))) with (analyzer = 'trigram');
+
+statement ok
+flush;
+
+include retrieval_queries.slt.part
+
+statement ok
+set enable_index_selection = false;
+
+include retrieval_queries.slt.part
+
+statement ok
+set enable_index_selection = default;
+
+statement ok
+update ft_retrieval set input = 'not found', output = 'retry retry budget' where id = 7;
+
+statement ok
+delete from ft_retrieval where id = 4;
+
+statement ok
+flush;
+
+query I
+select id from ft_retrieval
+where phrase_match(coalesce(input, '') || ' ' || coalesce(output, ''), 'retry retry budget');
+----
+7
+
+query I rowsort
+select id from ft_retrieval
+where lower(coalesce(input, '')) like '%deployment%' or lower(coalesce(output, '')) like '%deployment%';
+----
+6
+8
+
+statement ok
+drop table ft_retrieval;

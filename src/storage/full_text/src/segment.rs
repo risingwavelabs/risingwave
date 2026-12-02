@@ -21,6 +21,7 @@ use rw_loser_tree::LoserTree;
 use tantivy::directory::{Directory, RamDirectory};
 use tantivy::index::{Segment, SegmentComponent};
 use tantivy::indexer::{merge_filtered_segments, merge_filtered_segments_with_doc_id_order};
+use tantivy::query::{BooleanQuery, EnableScoring, PhraseQuery, Query, TermQuery};
 use tantivy::schema::{IndexRecordOption, Term};
 use tantivy::{BitSet, DocAddress, DocSet, Index, SegmentReader, TERMINATED};
 
@@ -33,7 +34,8 @@ use crate::deletion_vector::{
 };
 use crate::keys::{KeyArray, KeyCursor, SortedKeyWriter};
 use crate::{
-    BuiltSegment, FullTextError, FullTextResult, full_text_error, full_text_schema, index_settings,
+    BuiltSegment, FullTextClause, FullTextError, FullTextResult, full_text_error, full_text_schema,
+    index_settings,
 };
 
 /// Tells whether a key is deleted by a pending marker newer than this segment.
@@ -124,88 +126,61 @@ impl OpenedSegment {
         self.deletion_vector_size
     }
 
-    /// Keys of alive documents that contain ALL tokens. `tokens` is non-empty.
-    ///
-    /// Keys are returned sorted and de-duplicated.
-    pub fn search(&self, tokens: &[String]) -> FullTextResult<Vec<Bytes>> {
-        self.search_filtered(tokens, None, None)
-    }
-
-    /// Like [`Self::search`], but also drops a matched doc when `is_deleted(key)`
-    /// returns true, and returns at most `limit` keys.
-    pub fn search_filtered(
+    /// Keys of alive documents that match any clause, sorted and de-duplicated.
+    pub fn search(
         &self,
-        tokens: &[String],
+        clauses: &[FullTextClause],
         is_deleted: Option<IsDeletedFn<'_>>,
         limit: Option<usize>,
     ) -> FullTextResult<Vec<Bytes>> {
-        if tokens.is_empty() {
+        if clauses.is_empty() || clauses.iter().any(|clause| clause.tokens().is_empty()) {
             return Err(FullTextError::other(
-                "full-text search requires at least one token",
+                "full-text search requires at least one non-empty clause",
             ));
         }
         if limit == Some(0) {
             return Ok(vec![]);
         }
         let schema = full_text_schema();
-        let inverted_index = self
-            .reader
-            .inverted_index(schema.tokens)
-            .map_err(full_text_error)?;
-
-        let mut unique_tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
-        unique_tokens.sort_unstable();
-        unique_tokens.dedup();
-        let mut term_infos = Vec::with_capacity(unique_tokens.len());
-        for token in unique_tokens {
-            let term = Term::from_field_bytes(schema.tokens, token.as_bytes());
-            match inverted_index
-                .get_term_info(&term)
-                .map_err(full_text_error)?
-            {
-                Some(term_info) => term_infos.push(term_info),
-                None => return Ok(vec![]),
+        let clause_queries = clauses.iter().map(|clause| -> Box<dyn Query> {
+            let tokens = clause.tokens();
+            let term = |token| Term::from_field_text(schema.tokens, token);
+            let term_query = |token| {
+                Box::new(TermQuery::new(term(token), IndexRecordOption::Basic)) as Box<dyn Query>
+            };
+            if let [token] = tokens {
+                return term_query(token);
             }
-        }
-        // Drive the intersection with the rarest token.
-        term_infos.sort_by_key(|term_info| term_info.doc_freq);
-        let mut postings = term_infos
-            .iter()
-            .map(|term_info| {
-                inverted_index.read_postings_from_terminfo(term_info, IndexRecordOption::Basic)
-            })
-            .collect::<Result<Vec<_>, _>>()
+            match clause {
+                FullTextClause::All(tokens) => Box::new(BooleanQuery::intersection(
+                    tokens.iter().map(|token| term_query(token)).collect(),
+                )),
+                FullTextClause::Phrase(tokens) => Box::new(PhraseQuery::new(
+                    tokens.iter().map(|token| term(token)).collect(),
+                )),
+            }
+        });
+        let query = BooleanQuery::union(clause_queries.collect());
+        let weight = query
+            .weight(EnableScoring::disabled_from_schema(&schema.schema))
             .map_err(full_text_error)?;
+        let mut documents = weight.scorer(&self.reader, 1.0).map_err(full_text_error)?;
 
-        let (lead, others) = postings.split_first_mut().expect("tokens are non-empty");
         let mut keys = BTreeSet::new();
         let mut pk_reader = self.keys.reader();
-        let mut candidate = lead.doc();
-        'outer: while candidate != TERMINATED {
-            for other in others.iter_mut() {
-                // `seek` requires a target no smaller than the current doc, but another
-                // posting list may already be past the candidate, e.g. at its first doc.
-                let doc = if other.doc() < candidate {
-                    other.seek(candidate)
-                } else {
-                    other.doc()
-                };
-                if doc > candidate {
-                    candidate = lead.seek(doc);
-                    continue 'outer;
-                }
-            }
-            if !self.reader.is_deleted(candidate) {
-                let key = pk_reader.get(candidate)?;
+        while documents.doc() != TERMINATED {
+            let doc = documents.doc();
+            if !self.reader.is_deleted(doc) {
+                let key = pk_reader.get(doc)?;
                 if !is_deleted.is_some_and(|is_deleted| is_deleted(key)) {
                     // Do not return slices that keep the whole bundle alive past cache eviction.
                     keys.insert(Bytes::copy_from_slice(key));
-                }
-                if limit.is_some_and(|limit| keys.len() >= limit) {
-                    break;
+                    if limit.is_some_and(|limit| keys.len() >= limit) {
+                        break;
+                    }
                 }
             }
-            candidate = lead.advance();
+            documents.advance();
         }
         Ok(keys.into_iter().collect())
     }
