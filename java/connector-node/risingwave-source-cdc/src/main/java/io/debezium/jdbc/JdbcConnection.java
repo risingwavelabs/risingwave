@@ -30,12 +30,6 @@ import io.debezium.util.Collect;
 import io.debezium.util.ColumnUtils;
 import io.debezium.util.Strings;
 import io.debezium.util.Threads;
-
-import org.apache.kafka.connect.data.Struct;
-import org.apache.kafka.connect.errors.ConnectException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -73,6 +67,10 @@ import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.stream.Collectors;
+import org.apache.kafka.connect.data.Struct;
+import org.apache.kafka.connect.errors.ConnectException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * A utility that simplifies using a JDBC connection and executing transactions composed of multiple
@@ -1006,8 +1004,17 @@ public class JdbcConnection implements AutoCloseable {
         return conn;
     }
 
+    /** Returns the published handle without acquiring the monitor or opening a connection. */
+    protected Connection currentConnection() {
+        return conn;
+    }
+
+    /** Called after publication and before running any connection initialization SQL. */
+    protected void connectionCreated() throws SQLException {}
+
     private void establishConnection() throws SQLException {
         conn = factory.connect(JdbcConfiguration.adapt(config));
+        connectionCreated();
         if (!isConnected()) {
             throw new SQLException("Unable to obtain a JDBC connection");
         }

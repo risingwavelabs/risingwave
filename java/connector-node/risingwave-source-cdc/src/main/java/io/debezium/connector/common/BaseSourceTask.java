@@ -548,8 +548,11 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
             LOGGER.warn("Error while performing commit.", e);
         } finally {
             stop(false);
-            DebeziumOpenLineageEmitter.cleanup(
-                    DebeziumOpenLineageEmitter.connectorContext(config.asMap(), connectorName()));
+            if (config != null) {
+                DebeziumOpenLineageEmitter.cleanup(
+                        DebeziumOpenLineageEmitter.connectorContext(
+                                config.asMap(), connectorName()));
+            }
         }
     }
 
@@ -603,10 +606,12 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
                 }
             } else {
                 setTaskState(DebeziumTaskState.STOPPED);
-                DebeziumOpenLineageEmitter.emit(
-                        DebeziumOpenLineageEmitter.connectorContext(
-                                config.asMap(), connectorName()),
-                        DebeziumTaskState.STOPPED);
+                if (config != null) {
+                    DebeziumOpenLineageEmitter.emit(
+                            DebeziumOpenLineageEmitter.connectorContext(
+                                    config.asMap(), connectorName()),
+                            DebeziumTaskState.STOPPED);
+                }
             }
         } finally {
             stateLock.unlock();

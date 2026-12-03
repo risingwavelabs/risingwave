@@ -7,7 +7,6 @@
 package io.debezium.connector.sqlserver;
 
 import com.microsoft.sqlserver.jdbc.SQLServerDriver;
-
 import io.debezium.DebeziumException;
 import io.debezium.annotation.VisibleForTesting;
 import io.debezium.config.CommonConnectorConfig;
@@ -21,10 +20,6 @@ import io.debezium.pipeline.spi.Partition;
 import io.debezium.relational.Column;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
-
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import java.io.Reader;
 import java.io.StringReader;
 import java.sql.Connection;
@@ -50,6 +45,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * {@link JdbcConnection} extension to be used with Microsoft SQL Server
@@ -73,18 +70,15 @@ public class SqlServerConnection extends JdbcConnection {
     private static final String GET_MAX_TRANSACTION_LSN =
             "SELECT MAX(start_lsn) FROM #db.cdc.lsn_time_mapping WHERE tran_id <> 0x00";
     private static final String GET_NTH_TRANSACTION_LSN_FROM_BEGINNING =
-            "SELECT MAX(start_lsn) FROM (SELECT TOP (?) start_lsn FROM #db.cdc.lsn_time_mapping"
-                + " WHERE tran_id <> 0x00 ORDER BY start_lsn) as next_lsns";
+            "SELECT MAX(start_lsn) FROM (SELECT TOP (?) start_lsn FROM #db.cdc.lsn_time_mapping WHERE tran_id <> 0x00 ORDER BY start_lsn) as next_lsns";
     private static final String GET_NTH_TRANSACTION_LSN_FROM_LAST =
-            "SELECT MAX(start_lsn) FROM (SELECT TOP (? + 1) start_lsn FROM #db.cdc.lsn_time_mapping"
-                + " WHERE start_lsn >= ? AND tran_id <> 0x00 ORDER BY start_lsn) as next_lsns";
+            "SELECT MAX(start_lsn) FROM (SELECT TOP (? + 1) start_lsn FROM #db.cdc.lsn_time_mapping WHERE start_lsn >= ? AND tran_id <> 0x00 ORDER BY start_lsn) as next_lsns";
 
     private static final String GET_MIN_LSN = "SELECT #db.sys.fn_cdc_get_min_lsn(?)";
     private static final String LOCK_TABLE = "SELECT * FROM #table WITH (TABLOCKX)";
     private static final String INCREMENT_LSN = "SELECT #db.sys.fn_cdc_increment_lsn(?)";
     protected static final String LSN_TIMESTAMP_SELECT_STATEMENT =
-            "TODATETIMEOFFSET(#db.sys.fn_cdc_map_lsn_to_time([__$start_lsn]), DATEPART(TZOFFSET,"
-                + " SYSDATETIMEOFFSET()))";
+            "TODATETIMEOFFSET(#db.sys.fn_cdc_map_lsn_to_time([__$start_lsn]), DATEPART(TZOFFSET, SYSDATETIMEOFFSET()))";
     private static final String GET_ALL_CHANGES_FOR_TABLE_SELECT =
             "SELECT [__$start_lsn], [__$seqval], [__$operation], [__$update_mask], #, "
                     + LSN_TIMESTAMP_SELECT_STATEMENT;
@@ -116,12 +110,16 @@ public class SqlServerConnection extends JdbcConnection {
      * to use the result returned by a stored procedure in a query.
      */
     private static final String GET_CHANGE_TABLES =
-            "WITH ordered_change_tables AS (SELECT ROW_NUMBER() OVER (PARTITION BY"
-                + " ct.source_object_id, ct.start_lsn ORDER BY ct.create_date DESC) AS ct_sequence,"
-                + " ct.* FROM #db.cdc.change_tables AS ct#) SELECT"
-                + " OBJECT_SCHEMA_NAME(source_object_id, DB_ID(?)), OBJECT_NAME(source_object_id,"
-                + " DB_ID(?)), capture_instance, object_id, start_lsn FROM ordered_change_tables"
-                + " WHERE ct_sequence = 1";
+            "WITH ordered_change_tables"
+                    + " AS (SELECT ROW_NUMBER() OVER (PARTITION BY ct.source_object_id, ct.start_lsn ORDER BY ct.create_date DESC) AS ct_sequence,"
+                    + " ct.*"
+                    + " FROM #db.cdc.change_tables AS ct#)"
+                    + " SELECT OBJECT_SCHEMA_NAME(source_object_id, DB_ID(?)),"
+                    + " OBJECT_NAME(source_object_id, DB_ID(?)),"
+                    + " capture_instance,"
+                    + " object_id,"
+                    + " start_lsn"
+                    + " FROM ordered_change_tables WHERE ct_sequence = 1";
 
     private static final String GET_NEW_CHANGE_TABLES =
             "SELECT * FROM #db.cdc.change_tables WHERE start_lsn BETWEEN ? AND ?";
@@ -141,14 +139,13 @@ public class SqlServerConnection extends JdbcConnection {
     private final SqlServerDefaultValueConverter defaultValueConverter;
 
     private boolean optionRecompile;
+    private volatile boolean forceClosed;
 
     private static final Field AGENT_STATUS_QUERY =
             Field.create("sqlserver.agent.status.query")
                     .withDescription("Query to get the running status of the SQL Server Agent")
                     .withDefault(
-                            "SELECT CASE WHEN dss.[status]=4 THEN 1 ELSE 0 END AS isRunning FROM"
-                                + " #db.sys.dm_server_services dss WHERE dss.[servicename] LIKE"
-                                + " N'SQL Server Agent (%';");
+                            "SELECT CASE WHEN dss.[status]=4 THEN 1 ELSE 0 END AS isRunning FROM #db.sys.dm_server_services dss WHERE dss.[servicename] LIKE N'SQL Server Agent (%';");
 
     /**
      * Creates a new connection using the supplied configuration.
@@ -326,6 +323,7 @@ public class SqlServerConnection extends JdbcConnection {
 
     @Override
     public synchronized Connection connection(boolean executeOnConnect) throws SQLException {
+        checkNotForceClosed();
         boolean connected = isConnected();
         Connection connection = super.connection(executeOnConnect);
 
@@ -333,7 +331,33 @@ public class SqlServerConnection extends JdbcConnection {
             connection.setAutoCommit(false);
         }
 
+        checkNotForceClosed();
         return connection;
+    }
+
+    private void checkNotForceClosed() throws SQLException {
+        if (forceClosed) {
+            throw new SQLException("SQL Server connection has been stopped");
+        }
+    }
+
+    @Override
+    protected void connectionCreated() throws SQLException {
+        // An in-flight login can publish a handle after shutdown has requested an abort.
+        if (forceClosed) {
+            SqlServerStreamingChangeEventSource.abortConnection(currentConnection(), "late");
+            checkNotForceClosed();
+        }
+    }
+
+    /** Abort the transport even if an operation is holding this connection's monitor. */
+    void forceClose(String connectionName) {
+        forceClosed = true;
+        SqlServerStreamingChangeEventSource.abortConnection(currentConnection(), connectionName);
+    }
+
+    boolean isForceClosed() {
+        return forceClosed;
     }
 
     /**

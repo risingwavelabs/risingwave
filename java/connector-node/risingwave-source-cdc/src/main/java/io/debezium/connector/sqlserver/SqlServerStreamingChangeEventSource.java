@@ -110,12 +110,6 @@ public class SqlServerStreamingChangeEventSource
     private final SqlServerConnection dataConnection;
 
     /**
-     * Cached and refreshed by the source thread so emergency shutdown never needs to acquire the
-     * synchronized {@link SqlServerConnection} monitor.
-     */
-    private volatile Connection rawDataConnection;
-
-    /**
      * A separate connection for retrieving details of the schema changes; without it, adaptive
      * buffering will not work.
      *
@@ -123,9 +117,6 @@ public class SqlServerStreamingChangeEventSource
      *     https://docs.microsoft.com/en-us/sql/connect/jdbc/using-adaptive-buffering?view=sql-server-2017#guidelines-for-using-adaptive-buffering
      */
     private final SqlServerConnection metadataConnection;
-
-    /** See {@link #rawDataConnection}. */
-    private volatile Connection rawMetadataConnection;
 
     private final EventDispatcher<SqlServerPartition, TableId> dispatcher;
     private final ErrorHandler errorHandler;
@@ -162,9 +153,10 @@ public class SqlServerStreamingChangeEventSource
         this.dataConnection = dataConnection;
         this.metadataConnection = metadataConnection;
         try {
-            refreshRawConnections();
+            dataConnection.connect();
+            metadataConnection.connect();
         } catch (SQLException e) {
-            throw new DebeziumException("Failed to cache initial SQL Server JDBC connections", e);
+            throw new DebeziumException("Failed to open SQL Server JDBC connections", e);
         }
         this.dispatcher = dispatcher;
         this.errorHandler = errorHandler;
@@ -200,14 +192,13 @@ public class SqlServerStreamingChangeEventSource
      * for the same lock held by an encrypted socket read. This method therefore closes the
      * underlying TCP socket directly before scheduling normal driver cleanup asynchronously.
      * Closing a {@link Socket} is thread-safe and unblocks its current read without acquiring the
-     * driver's SSL or input-stream locks. The source thread refreshes the raw handles before each
-     * iteration so this method does not acquire the {@link SqlServerConnection} monitor, which may
-     * itself be held by a wedged synchronized JDBC operation.
+     * driver's SSL or input-stream locks. The connection wrappers publish the current handles for
+     * emergency shutdown without acquiring their JDBC monitors.
      */
     public void forceCloseConnection() {
         LOGGER.warn("Force-aborting SQL Server connections to unblock wedged native I/O");
-        abortConnection(rawDataConnection, "data");
-        abortConnection(rawMetadataConnection, "metadata");
+        dataConnection.forceClose("data");
+        metadataConnection.forceClose("metadata");
     }
 
     static void abortConnection(Connection connection, String connectionName) {
@@ -250,11 +241,6 @@ public class SqlServerStreamingChangeEventSource
             throw new IllegalAccessException("Cannot access " + owner.getName() + "." + fieldName);
         }
         return field.get(target);
-    }
-
-    private void refreshRawConnections() throws SQLException {
-        rawDataConnection = dataConnection.connection();
-        rawMetadataConnection = metadataConnection.connection();
     }
 
     @Override
@@ -332,12 +318,6 @@ public class SqlServerStreamingChangeEventSource
                     streamingExecutionContext.getLastProcessedPosition();
 
             if (context.isRunning()) {
-                // JdbcConnection may transparently replace a closed connection. Refresh the raw
-                // handles from the source thread so emergency shutdown always aborts the
-                // connections used by this iteration without acquiring the JdbcConnection
-                // monitor.
-                refreshRawConnections();
-
                 commitTransaction();
                 final Lsn toLsn =
                         getToLsn(

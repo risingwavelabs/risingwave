@@ -31,16 +31,18 @@ import io.debezium.schema.SchemaNameAdjuster;
 import io.debezium.snapshot.SnapshotterService;
 import io.debezium.spi.topic.TopicNamingStrategy;
 import io.debezium.util.Clock;
-
-import org.apache.kafka.connect.source.SourceRecord;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
+import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
+import org.apache.kafka.connect.errors.ConnectException;
+import org.apache.kafka.connect.source.SourceRecord;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * The main task executing streaming from SQL Server. Responsible for lifecycle management the
@@ -54,6 +56,11 @@ public class SqlServerConnectorTask
     private static final Logger LOGGER = LoggerFactory.getLogger(SqlServerConnectorTask.class);
     private static final String CONTEXT_NAME = "sql-server-connector-task";
 
+    private final Object startupLock = new Object();
+    // Both flags are guarded by startupLock, which is never held during JDBC I/O.
+    private boolean startupCancelled;
+    private boolean startupInProgress;
+    private TaskConnections connections;
     private volatile SqlServerTaskContext taskContext;
     private volatile ChangeEventQueue<DataChangeEvent> queue;
     private volatile SqlServerConnection dataConnection;
@@ -68,6 +75,17 @@ public class SqlServerConnectorTask
 
     @Override
     public ChangeEventSourceCoordinator<SqlServerPartition, SqlServerOffsetContext> start(
+            Configuration config) {
+        try {
+            return startTask(config);
+        } finally {
+            synchronized (startupLock) {
+                startupInProgress = false;
+            }
+        }
+    }
+
+    private ChangeEventSourceCoordinator<SqlServerPartition, SqlServerOffsetContext> startTask(
             Configuration config) {
         final Clock clock = Clock.system();
 
@@ -92,23 +110,20 @@ public class SqlServerConnectorTask
                         connectorConfig.getTemporalPrecisionMode(),
                         connectorConfig.binaryHandlingMode());
 
+        final TaskConnections taskConnections =
+                new TaskConnections(connectorConfig, valueConverters);
         MainConnectionProvidingConnectionFactory<SqlServerConnection> connectionFactory =
                 new DefaultMainConnectionProvidingConnectionFactory<>(
-                        () ->
-                                new SqlServerConnection(
-                                        connectorConfig,
-                                        valueConverters,
-                                        connectorConfig.getSkippedOperations(),
-                                        connectorConfig.useSingleDatabase(),
-                                        connectorConfig.getOptionRecompile()));
-        dataConnection = connectionFactory.mainConnection();
-        metadataConnection =
-                new SqlServerConnection(
-                        connectorConfig,
-                        valueConverters,
-                        connectorConfig.getSkippedOperations(),
-                        connectorConfig.useSingleDatabase());
-
+                        () -> taskConnections.create(connectorConfig.getOptionRecompile()));
+        synchronized (startupLock) {
+            if (startupCancelled) {
+                throw new ConnectException("SQL Server task startup was cancelled");
+            }
+            connections = taskConnections;
+            dataConnection = connectionFactory.mainConnection();
+            metadataConnection = taskConnections.create(false);
+            startupInProgress = true;
+        }
         this.schema =
                 new SqlServerDatabaseSchema(
                         connectorConfig,
@@ -231,7 +246,21 @@ public class SqlServerConnectorTask
                         clock,
                         signalProcessor,
                         notificationService,
-                        snapshotterService);
+                        snapshotterService) {
+                    @Override
+                    protected void onSnapshotExecutorInterrupted() {
+                        taskConnections.forceClose();
+                    }
+
+                    @Override
+                    public synchronized void stop() throws InterruptedException {
+                        super.stop();
+                        // Snapshot workers can exit independently of the coordinator.
+                        if (streamingSource == null) {
+                            taskConnections.forceClose();
+                        }
+                    }
+                };
 
         coordinator.start(taskContext, this.queue, metadataProvider);
 
@@ -266,10 +295,97 @@ public class SqlServerConnectorTask
         }
     }
 
+    /** Cancel JDBC work in start(), which can be holding the source task's lifecycle lock. */
+    public void cancelStartup() {
+        TaskConnections starting;
+        synchronized (startupLock) {
+            startupCancelled = true;
+            if (!startupInProgress) {
+                return;
+            }
+            starting = connections;
+        }
+        starting.forceClose();
+    }
+
+    /** Tracks JDBC handles used by the task, including parallel snapshot and heartbeat workers. */
+    private static final class TaskConnections {
+        private final SqlServerConnectorConfig config;
+        private final SqlServerValueConverters converters;
+        private final Set<SqlServerConnection> active = new HashSet<>();
+        private boolean stopped;
+
+        TaskConnections(SqlServerConnectorConfig config, SqlServerValueConverters converters) {
+            this.config = config;
+            this.converters = converters;
+        }
+
+        SqlServerConnection create(boolean optionRecompile) {
+            return new SqlServerConnection(
+                    config,
+                    converters,
+                    config.getSkippedOperations(),
+                    config.useSingleDatabase(),
+                    optionRecompile) {
+                @Override
+                public synchronized Connection connection(boolean executeOnConnect)
+                        throws SQLException {
+                    register(this);
+                    return super.connection(executeOnConnect);
+                }
+
+                @Override
+                public synchronized void reconnect() throws SQLException {
+                    register(this);
+                    super.reconnect();
+                }
+
+                @Override
+                public synchronized void close() throws SQLException {
+                    try {
+                        if (!isForceClosed()) {
+                            super.close();
+                        }
+                    } finally {
+                        unregister(this);
+                    }
+                }
+            };
+        }
+
+        private synchronized void register(SqlServerConnection connection) throws SQLException {
+            if (stopped) {
+                throw new SQLException("SQL Server task connections have been stopped");
+            }
+            active.add(connection);
+        }
+
+        private synchronized void unregister(SqlServerConnection connection) {
+            active.remove(connection);
+        }
+
+        void forceClose() {
+            List<SqlServerConnection> toAbort;
+            synchronized (this) {
+                stopped = true;
+                toAbort = List.copyOf(active);
+                active.clear();
+            }
+            for (SqlServerConnection connection : toAbort) {
+                connection.forceClose("task");
+            }
+        }
+    }
+
     @Override
     protected void doStop() {
+        // BaseSourceTask keeps the coordinator when its stop throws. The worker may still be
+        // holding a connection monitor in that case.
+        if (coordinator != null && connections != null) {
+            connections.forceClose();
+        }
         try {
-            if (dataConnection != null) {
+            if (dataConnection != null && !dataConnection.isForceClosed()) {
                 dataConnection.close();
             }
         } catch (SQLException e) {
@@ -277,7 +393,7 @@ public class SqlServerConnectorTask
         }
 
         try {
-            if (metadataConnection != null) {
+            if (metadataConnection != null && !metadataConnection.isForceClosed()) {
                 metadataConnection.close();
             }
         } catch (SQLException e) {

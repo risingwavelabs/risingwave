@@ -511,6 +511,9 @@ public class ChangeEventSourceCoordinator<P extends Partition, O extends OffsetC
         // MySQL (BinaryLogClient) and MongoDB (cursor) are not affected.
     }
 
+    /** Lets a connector unblock JDBC workers that can outlive an interrupted snapshot. */
+    protected void onSnapshotExecutorInterrupted() {}
+
     /** Stops this coordinator. */
     public synchronized void stop() throws InterruptedException {
         running = false;
@@ -535,6 +538,9 @@ public class ChangeEventSourceCoordinator<P extends Partition, O extends OffsetC
                 // Clear interrupt flag so the forced termination is always attempted
                 Thread.interrupted();
                 executor.shutdownNow();
+                if (streamingSource == null) {
+                    onSnapshotExecutorInterrupted();
+                }
                 boolean shutdownNowOk =
                         executor.awaitTermination(shutdownWaitTimeout, TimeUnit.MILLISECONDS);
                 if (!shutdownNowOk) {
@@ -562,6 +568,7 @@ public class ChangeEventSourceCoordinator<P extends Partition, O extends OffsetC
                 // Clear interrupt flag so the forced termination is always attempted
                 Thread.interrupted();
                 blockingSnapshotExecutor.shutdownNow();
+                onSnapshotExecutorInterrupted();
                 blockingSnapshotExecutor.awaitTermination(
                         shutdownWaitTimeout, TimeUnit.MILLISECONDS);
             }

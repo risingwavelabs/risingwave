@@ -27,6 +27,7 @@ import io.debezium.annotation.VisibleForTesting;
 import io.debezium.config.CommonConnectorConfig;
 import io.debezium.config.Configuration;
 import io.debezium.config.Instantiator;
+import io.debezium.connector.sqlserver.SqlServerConnectorTask;
 import io.debezium.embedded.ConverterBuilder;
 import io.debezium.embedded.DebeziumEngineCommon;
 import io.debezium.embedded.EmbeddedEngineChangeEvent;
@@ -280,10 +281,19 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
 
             LOGGER.debug("Starting source tasks.");
             setEngineState(State.CREATING_TASKS, State.STARTING_TASKS);
-            startSourceTasks(tasks);
+            try {
+                startSourceTasks(tasks);
+            } catch (Exception e) {
+                if (getEngineState() == State.STOPPING) {
+                    return;
+                }
+                throw e;
+            }
 
             LOGGER.debug("Starting tasks polling.");
-            setEngineState(State.STARTING_TASKS, State.POLLING_TASKS);
+            if (!trySetEngineState(State.STARTING_TASKS, State.POLLING_TASKS)) {
+                return;
+            }
             runTasksPolling(tasks);
 
             // Check the state first - if the polling was stopped by calling close() method (not by
@@ -305,42 +315,26 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     @Override
     public void close() throws IOException {
         LOGGER.debug("Engine shutdown called.");
-        // Actual engine state may change until we pass all the checks, but in such case we fail in
-        // setEngineState() method.
-        final State engineState = getEngineState();
-
-        // Stopping the engine is not allowed from State.STARING_TASKS as we typically open
-        // connections during this phase and shutdown in another thread
-        // may result in leaked connections and/or other unwanted side effects.
-        // If the state in `engineState` is State.STARTING_CONNECTOR and the state has changed to
-        // State.STARING_TASKS now, we fail in setEngineState() right after
-        // these checks, so we fail before calling actual engine shutdown.
-        // Vice versa, if the state is State.STARTING_CONNECTOR, and we succeeded with setting the
-        // state to State.STOPPING, we eventually fail to set state before
-        // calling startSourceTasks() as the state is not State.STARTING_CONNECTOR anymore.
-        // See https://issues.redhat.com/browse/DBZ-2534 for more details.
-        if (engineState == State.STARTING_TASKS) {
-            throw new IllegalStateException(
-                    "Cannot stop engine while tasks are starting, this may lead to leaked resource. Wait for the tasks to be fully started.");
-        }
-
-        // Stopping the tasks should be idempotent, but who knows, better to avoid situation when
-        // stop is called multiple times.
-        if (engineState == State.STOPPING) {
-            throw new IllegalStateException("Engine is already being shutting down.");
-        }
-
-        // Stopping already stopped engine very likely signals an error in the code using Debezium
-        // engine.
-        // Moreover, doing any operations with already stopped engine is forbidden.
-        if (engineState == State.STOPPED) {
-            throw new IllegalStateException("Engine has been already shut down.");
-        }
-
-        LOGGER.debug("Stopping " + AsyncEmbeddedEngine.class.getName());
-        // Engine state must not change during the checks above and has to be the same as the one
-        // stored in the `engineState`.
-        setEngineState(engineState, State.STOPPING);
+        State engineState;
+        do {
+            engineState = getEngineState();
+            // SQL Server tasks can abort pending startup I/O before stop() takes their lock.
+            if (engineState == State.STARTING_TASKS
+                    && tasks.stream()
+                            .anyMatch(
+                                    task ->
+                                            !(task.connectTask()
+                                                    instanceof SqlServerConnectorTask))) {
+                throw new IllegalStateException(
+                        "Cannot stop engine while tasks are starting. Wait for the tasks to be fully started.");
+            }
+            if (engineState == State.STOPPING) {
+                throw new IllegalStateException("Engine is already being shutting down.");
+            }
+            if (engineState == State.STOPPED) {
+                throw new IllegalStateException("Engine has been already shut down.");
+            }
+        } while (!trySetEngineState(engineState, State.STOPPING));
         close(engineState);
     }
 
@@ -519,7 +513,9 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
         for (EngineSourceTask task : tasks) {
             taskCompletionService.submit(
                     () -> {
-                        task.connectTask().start(task.context().config());
+                        if (getEngineState() == State.STARTING_TASKS) {
+                            task.connectTask().start(task.context().config());
+                        }
                         return null;
                     });
         }
@@ -551,6 +547,9 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
 
                 LOGGER.debug("Started task #{} out of {} tasks.", i + 1, nTasks);
             } catch (Exception e) {
+                if (getEngineState() != State.STARTING_TASKS) {
+                    return;
+                }
                 LOGGER.debug(
                         "Task #{} (out of {} tasks) failed to start. Failed with",
                         i + 1,
@@ -563,6 +562,9 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
                     error = e;
                 }
                 continue;
+            }
+            if (getEngineState() != State.STARTING_TASKS) {
+                return;
             }
             LOGGER.debug("Calling connector callback after task is started.");
             // TODO improve Debezium API and provide more info to the callback like id and config
@@ -899,6 +901,11 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
      */
     private void stopConnector(final List<EngineSourceTask> tasks, final State engineState) {
         if (State.shouldStopTasks(engineState)) {
+            for (EngineSourceTask task : tasks) {
+                if (task.connectTask() instanceof SqlServerConnectorTask sqlServerTask) {
+                    sqlServerTask.cancelStartup();
+                }
+            }
             LOGGER.debug("Tasks were already started, stopping record service and tasks.");
             stopRecordService();
             stopPollingIfNeeded();
@@ -953,13 +960,20 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
      *     match the actual engine state.
      */
     private void setEngineState(final State expectedState, final State requestedState) {
-        if (!state.compareAndSet(expectedState, requestedState)) {
+        if (!trySetEngineState(expectedState, requestedState)) {
             throw new IllegalStateException(
                     String.format(
                             "Cannot change engine state to '%s' as the engine is not in expected state '%s', current engine state is '%s'",
                             requestedState, expectedState, state.get()));
         }
+    }
+
+    private boolean trySetEngineState(final State expectedState, final State requestedState) {
+        if (!state.compareAndSet(expectedState, requestedState)) {
+            return false;
+        }
         LOGGER.info("Engine state has changed from '{}' to '{}'", expectedState, requestedState);
+        return true;
     }
 
     /**
