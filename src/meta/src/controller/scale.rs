@@ -992,8 +992,13 @@ fn render_actors_with_allocator(
             mask.contains(FragmentTypeFlag::Source) && !mask.contains(FragmentTypeFlag::Dml)
         });
 
+        // Automatic parallelism control and replacement share the reschedule write lock.
+        // Replacement holds it through catalog completion, which transfers the fragments
+        // back to the original job ID and removes the temporary job. Thus control uses the
+        // stable catalog job ID here; replacement rendering passes the original ID separately.
         let actor_template = EnsembleActorTemplate::render_new(
             job,
+            job.job_id,
             worker_map,
             entry_fragment_parallelism,
             database_resource_group,
@@ -1095,8 +1100,11 @@ pub(crate) struct EnsembleActorTemplate {
 }
 
 impl EnsembleActorTemplate {
+    /// Use the stable logical job ID for placement, even if `job` is a temporary
+    /// catalog model used to stage a replacement.
     pub(crate) fn render_new(
         job: &streaming_job::Model,
+        assignment_job_id: JobId,
         worker_map: &HashMap<WorkerId, WorkerNode>,
         entry_fragment_parallelism: Option<StreamingParallelism>,
         database_resource_group: String,
@@ -1200,7 +1208,7 @@ impl EnsembleActorTemplate {
             entry_fragment_parallelism
         );
 
-        let assigner = AssignerBuilder::new(job_id).build();
+        let assigner = AssignerBuilder::new(assignment_job_id).build();
 
         let actors = (0..(actual_parallelism as u32)).collect_vec();
         let vnodes = (0..vnode_count).collect_vec();
