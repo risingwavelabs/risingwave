@@ -44,7 +44,7 @@ source_cdc_classpath="${source_cdc_jars[0]}:./connector-node/libs/*"
 javac -cp "${source_cdc_classpath}" \
   -d "${sqlserver_abort_test_classes}" \
   e2e_test/source_inline/cdc/sql_server/SqlServerEncryptedAbortTest.java
-java -cp "${sqlserver_abort_test_classes}:${source_cdc_classpath}" \
+timeout --kill-after=5s 3m java -cp "${sqlserver_abort_test_classes}:${source_cdc_classpath}" \
   io.debezium.connector.sqlserver.SqlServerEncryptedAbortTest
 rm -rf "${sqlserver_abort_test_classes}"
 

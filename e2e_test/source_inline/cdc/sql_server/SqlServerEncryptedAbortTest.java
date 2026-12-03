@@ -29,6 +29,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.Properties;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -42,6 +43,7 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class SqlServerEncryptedAbortTest {
     private static final Duration REQUEST_START_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration ABORT_RETURN_TIMEOUT = Duration.ofSeconds(2);
+    private static final Duration CLEANUP_TIMEOUT = Duration.ofSeconds(15);
     private static final Duration READ_UNBLOCK_TIMEOUT = Duration.ofSeconds(10);
 
     private SqlServerEncryptedAbortTest() {}
@@ -126,6 +128,7 @@ public final class SqlServerEncryptedAbortTest {
         props.setProperty("snapshot.delay.ms", "5000");
         props.setProperty("snapshot.lock.timeout.ms", "600000");
         props.setProperty("executor.shutdown.timeout.ms", "1000");
+        props.setProperty("internal.task.management.timeout.ms", "5000");
         props.setProperty(
                 "offset.storage", "org.apache.kafka.connect.storage.FileOffsetBackingStore");
         props.setProperty("offset.storage.file.filename", directory.resolve("offsets").toString());
@@ -173,6 +176,7 @@ public final class SqlServerEncryptedAbortTest {
                 Connection blocker = DriverManager.getConnection(url, user, password)) {
             checkValidationCleanup(props, executor, control, blocker, true);
             checkValidationCleanup(props, executor, control, blocker, false);
+            checkTaskConfigCleanup(props, executor, control, blocker);
             executor.submit(engine);
             if (!taskStarted.await(30, TimeUnit.SECONDS)) {
                 throw new AssertionError("engine task did not start", failure.get());
@@ -219,6 +223,7 @@ public final class SqlServerEncryptedAbortTest {
     }
 
     private static void stopEngineAndAwaitCleanup(AsyncEmbeddedEngine<?> engine) throws Exception {
+        long deadline = System.nanoTime() + CLEANUP_TIMEOUT.toNanos();
         if (!engine.isShutdownRequested()) {
             try {
                 engine.close();
@@ -229,7 +234,8 @@ public final class SqlServerEncryptedAbortTest {
                 }
             }
         }
-        engine.cleanupCompletion().toCompletableFuture().get(15, TimeUnit.SECONDS);
+        engine.cleanupCompletion().toCompletableFuture()
+                .get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
     }
 
     private static void checkValidationCleanup(
@@ -281,6 +287,57 @@ public final class SqlServerEncryptedAbortTest {
             if (!engine.isShutdownRequested()) {
                 engine.close();
             }
+        }
+    }
+
+    private static void checkTaskConfigCleanup(
+            Properties props, ExecutorService executor, Connection control, Connection blocker)
+            throws Exception {
+        String database = props.getProperty("database.names");
+        Properties config = new Properties();
+        config.putAll(props);
+        config.setProperty(
+                "database.initial.statements", "SELECT COUNT(*) FROM [" + database + "].dbo.items");
+        int blockerId = sessionIdAndAssertEncrypted(blocker);
+        blocker.setAutoCommit(false);
+        var validationComplete = new CountDownLatch(1);
+        var lockHeld = new CompletableFuture<Void>();
+        var engine =
+                (AsyncEmbeddedEngine<?>)
+                        DebeziumEngine.create(Connect.class)
+                                .using(config)
+                                .using(
+                                        new DebeziumEngine.ConnectorCallback() {
+                                            @Override
+                                            public void connectorStarted() {
+                                                validationComplete.countDown();
+                                                lockHeld.join();
+                                            }
+                                        })
+                                .notifying(record -> {})
+                                .build();
+        try {
+            var run = executor.submit(engine);
+            if (!validationComplete.await(15, TimeUnit.SECONDS)) {
+                throw new AssertionError("engine did not finish validation");
+            }
+            // Take the lock after validation, so the task configuration connection blocks.
+            try (Statement statement = blocker.createStatement()) {
+                statement.execute(
+                        "SELECT * FROM [" + database + "].dbo.items WITH (TABLOCKX, HOLDLOCK)");
+            }
+            lockHeld.complete(null);
+            int sessionId =
+                    waitForEngineRequest(
+                            control, props.getProperty("driver.applicationName"), blockerId);
+            stopEngineAndAwaitCleanup(engine);
+            run.get(5, TimeUnit.SECONDS);
+            waitForSessionClosed(control, sessionId);
+        } finally {
+            lockHeld.complete(null);
+            blocker.rollback();
+            blocker.setAutoCommit(true);
+            stopEngineAndAwaitCleanup(engine);
         }
     }
 
