@@ -738,6 +738,18 @@ impl Binder {
                     }
                 })),
                 ("pg_stat_get_numscans", raw_literal(ExprImpl::literal_bigint(0))),
+                ("age", guard_by_len(|_binder, [input]| {
+                    if input.is_null() {
+                        return Ok(ExprImpl::literal_null(DataType::Int32));
+                    }
+                    if input.return_type() != DataType::Int32 {
+                        return Err(ErrorCode::ExprError(
+                            "age(xid) expects an xid argument".into(),
+                        )
+                        .into());
+                    }
+                    Ok(ExprImpl::literal_int(0))
+                })),
                 ("pg_backend_pid", raw(|binder, _inputs| {
                     // FIXME: the session id is not global unique in multi-frontend env.
                     Ok(ExprImpl::literal_int(binder.session_id.0))

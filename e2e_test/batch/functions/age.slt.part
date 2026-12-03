@@ -1,0 +1,33 @@
+query I
+select age(123);
+----
+0
+
+query I
+select age(123::xid);
+----
+0
+
+query I
+select age('123'::xid);
+----
+0
+
+query I
+select pg_catalog.age(123::xid);
+----
+0
+
+query I
+select age(null::xid);
+----
+NULL
+
+statement error
+select age(now());
+
+statement error
+select age(123::bigint);
+
+statement error
+select age(123, 456);
