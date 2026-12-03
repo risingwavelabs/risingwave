@@ -114,11 +114,6 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
 
     private static final Logger LOGGER = LoggerFactory.getLogger(AsyncEmbeddedEngine.class);
 
-    // Debezium 3.2.4.Final applies an extra milliseconds conversion to the legacy default.
-    // Use the timeout from the version that introduced the polling wait as its default.
-    private static final long DEFAULT_POLLING_SHUTDOWN_TIMEOUT_MS =
-            10 * CommonConnectorConfig.DEFAULT_EXECUTOR_SHUTDOWN_TIMEOUT.toMillis();
-
     private final Configuration config;
     private final io.debezium.util.Clock clock;
     private final ClassLoader classLoader;
@@ -756,9 +751,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
         taskService.shutdown();
         try {
             if (!taskService.awaitTermination(
-                    config.getLong(
-                            AsyncEngineConfig.TASK_MANAGEMENT_TIMEOUT_MS,
-                            DEFAULT_POLLING_SHUTDOWN_TIMEOUT_MS),
+                    config.getLong(AsyncEngineConfig.TASK_MANAGEMENT_TIMEOUT_MS),
                     TimeUnit.MILLISECONDS)) {
                 LOGGER.warn(
                         "Polling of the tasks hasn't finished within the task management timeout, stopping the tasks anyway.");
