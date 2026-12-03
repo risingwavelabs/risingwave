@@ -131,9 +131,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     private final Function<SourceRecord, R> recordConverter;
     private final Function<R, SourceRecord> sourceConverter;
 
-    private final AtomicReference<State> state =
-            new AtomicReference<>(
-                    State.CREATING); // state must be changed only via setEngineState() method
+    private final AtomicReference<State> state = new AtomicReference<>(State.CREATING);
     private final List<EngineSourceTask> tasks = new ArrayList<>();
     // Synchronized on itself, so that stopping the engine cannot miss a polling task that is just
     // being submitted.
@@ -277,16 +275,17 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
             setEngineState(State.CREATING_TASKS, State.STARTING_TASKS);
             startSourceTasks(tasks);
 
+            if (!trySetEngineState(State.STARTING_TASKS, State.POLLING_TASKS)) {
+                setEngineState(State.STARTING_TASKS_STOP_REQUESTED, State.STOPPING);
+                close(State.STARTING_TASKS_STOP_REQUESTED);
+                return;
+            }
+
             LOGGER.debug("Starting tasks polling.");
-            setEngineState(State.STARTING_TASKS, State.POLLING_TASKS);
             runTasksPolling(tasks);
 
-            // Check the state first - if the polling was stopped by calling close() method (not by
-            // throwing StopEngineException),
-            // engine is already in STOPPING state.
-            if (State.canBeStopped(getEngineState())) {
+            if (trySetEngineState(State.POLLING_TASKS, State.STOPPING)) {
                 LOGGER.debug("Stopping " + AsyncEmbeddedEngine.class.getName());
-                setEngineState(State.POLLING_TASKS, State.STOPPING);
                 close(State.POLLING_TASKS);
             }
         } catch (Throwable t) {
@@ -300,42 +299,29 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     @Override
     public void close() throws IOException {
         LOGGER.debug("Engine shutdown called.");
-        // Actual engine state may change until we pass all the checks, but in such case we fail in
-        // setEngineState() method.
-        final State engineState = getEngineState();
+        State engineState;
+        State requestedState;
+        do {
+            engineState = getEngineState();
+            // Let task startup finish opening connections before run() shuts them down.
+            requestedState =
+                    switch (engineState) {
+                        case STARTING_TASKS, STARTING_TASKS_STOP_REQUESTED ->
+                                State.STARTING_TASKS_STOP_REQUESTED;
+                        case STOPPING ->
+                                throw new IllegalStateException(
+                                        "Engine is already being shutting down.");
+                        case STOPPED ->
+                                throw new IllegalStateException(
+                                        "Engine has been already shut down.");
+                        default -> State.STOPPING;
+                    };
+        } while (engineState != requestedState && !trySetEngineState(engineState, requestedState));
 
-        // Stopping the engine is not allowed from State.STARING_TASKS as we typically open
-        // connections during this phase and shutdown in another thread
-        // may result in leaked connections and/or other unwanted side effects.
-        // If the state in `engineState` is State.STARTING_CONNECTOR and the state has changed to
-        // State.STARING_TASKS now, we fail in setEngineState() right after
-        // these checks, so we fail before calling actual engine shutdown.
-        // Vice versa, if the state is State.STARTING_CONNECTOR, and we succeeded with setting the
-        // state to State.STOPPING, we eventually fail to set state before
-        // calling startSourceTasks() as the state is not State.STARTING_CONNECTOR anymore.
-        // See https://issues.redhat.com/browse/DBZ-2534 for more details.
-        if (engineState == State.STARTING_TASKS) {
+        if (requestedState == State.STARTING_TASKS_STOP_REQUESTED) {
             throw new IllegalStateException(
-                    "Cannot stop engine while tasks are starting, this may lead to leaked resource. Wait for the tasks to be fully started.");
+                    "Engine shutdown deferred until task startup finishes.");
         }
-
-        // Stopping the tasks should be idempotent, but who knows, better to avoid situation when
-        // stop is called multiple times.
-        if (engineState == State.STOPPING) {
-            throw new IllegalStateException("Engine is already being shutting down.");
-        }
-
-        // Stopping already stopped engine very likely signals an error in the code using Debezium
-        // engine.
-        // Moreover, doing any operations with already stopped engine is forbidden.
-        if (engineState == State.STOPPED) {
-            throw new IllegalStateException("Engine has been already shut down.");
-        }
-
-        LOGGER.debug("Stopping " + AsyncEmbeddedEngine.class.getName());
-        // Engine state must not change during the checks above and has to be the same as the one
-        // stored in the `engineState`.
-        setEngineState(engineState, State.STOPPING);
         close(engineState);
     }
 
@@ -392,16 +378,19 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     private void closeEngineWithException(Throwable exitError) {
         LOGGER.error("Engine has failed with ", exitError);
 
-        final State stateBeforeStop = getEngineState();
-        // Skip shutting down the engine if it's already being stopped.
-        if (State.canBeStopped(stateBeforeStop)) {
-            LOGGER.debug("Stopping " + AsyncEmbeddedEngine.class.getName());
-            setEngineState(stateBeforeStop, State.STOPPING);
-            try {
-                close(stateBeforeStop);
-            } catch (Throwable ct) {
-                LOGGER.error("Failed to close the engine: ", ct);
+        State stateBeforeStop;
+        do {
+            stateBeforeStop = getEngineState();
+            if (!State.canBeStopped(stateBeforeStop)) {
+                return;
             }
+        } while (!trySetEngineState(stateBeforeStop, State.STOPPING));
+
+        LOGGER.debug("Stopping " + AsyncEmbeddedEngine.class.getName());
+        try {
+            close(stateBeforeStop);
+        } catch (Throwable ct) {
+            LOGGER.error("Failed to close the engine: ", ct);
         }
     }
 
@@ -946,13 +935,20 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
      *     match the actual engine state.
      */
     private void setEngineState(final State expectedState, final State requestedState) {
-        if (!state.compareAndSet(expectedState, requestedState)) {
+        if (!trySetEngineState(expectedState, requestedState)) {
             throw new IllegalStateException(
                     String.format(
                             "Cannot change engine state to '%s' as the engine is not in expected state '%s', current engine state is '%s'",
                             requestedState, expectedState, state.get()));
         }
+    }
+
+    private boolean trySetEngineState(final State expectedState, final State requestedState) {
+        if (!state.compareAndSet(expectedState, requestedState)) {
+            return false;
+        }
         LOGGER.info("Engine state has changed from '{}' to '{}'", expectedState, requestedState);
+        return true;
     }
 
     /**
@@ -1394,10 +1390,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
         }
     }
 
-    /**
-     * Possible engine states. Engine state must be changed only via {@link
-     * AsyncEmbeddedEngine#setEngineState(State, State)} method.
-     */
+    /** Possible engine states. */
     private enum State {
         // Order of the possible states is important, enum ordinal is used for state comparison.
         CREATING, // the engine is being started, which mostly means engine object is being created
@@ -1405,6 +1398,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
         INITIALIZING, // initializing the connector
         CREATING_TASKS, // creating connector tasks
         STARTING_TASKS, // starting connector tasks
+        STARTING_TASKS_STOP_REQUESTED, // finish startup before stopping the tasks
         POLLING_TASKS, // running tasks polling, this is the main phase when the data are produced
         STOPPING, // the engine is being stopped
         STOPPED; // engine has been stopped, final state, cannot move any further from this state
