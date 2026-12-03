@@ -678,14 +678,26 @@ pub fn push_down_join_condition(
     ty: JoinType,
     push_temporal_predicate: bool,
 ) -> (Condition, Condition) {
-    push_down_to_inputs(
+    let (left, right) = push_down_to_inputs(
         on_condition,
         left_col_num,
         right_col_num,
         can_push_left_from_on(ty),
         can_push_right_from_on(ty),
         push_temporal_predicate,
-    )
+    );
+
+    let fold_null_equality = |condition: Condition| {
+        if condition.conjunctions.iter().any(|expr| {
+            expr.as_eq_const()
+                .is_some_and(|(_, constant)| constant.is_null())
+        }) {
+            Condition::false_cond()
+        } else {
+            condition
+        }
+    };
+    (fold_null_equality(left), fold_null_equality(right))
 }
 
 /// Try to split and pushdown `predicate` into a join's left/right child.

@@ -12,6 +12,14 @@
     └─LogicalFilter { predicate: Not((t1.c1 > 1:Int32)) AND (t1.c1 > 1:Int32) }
       └─LogicalScan { table: t1, columns: [t1.c1, t1.c2, t1.c3, t1._row_id, t1._rw_timestamp] }
   batch_plan: 'BatchValues { rows: [] }'
+- name: Simplify a child filter before removing its true parent
+  sql: |
+    select b from (
+      select b from (values (true), (false)) as v(b) where b and not b
+    ) as s where true;
+  optimized_logical_plan_for_stream: |-
+    LogicalFilter { predicate: false:Boolean }
+    └─LogicalValues { rows: [[true:Boolean], [false:Boolean]], schema: Schema { fields: [*VALUES*_0.column_0:Boolean] } }
 - id: non_trivial_optimizable_case
   before:
   - create_table
