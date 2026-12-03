@@ -73,9 +73,6 @@ INSERT INTO sanitized_name."t中1" VALUES (41, 'stream');
 INSERT INTO sanitized_name."t_1" VALUES (11, 'stream');
 EOF
 
-# `non_ascii 41 stream` is missing because Debezium 3.2.4 decodes pgoutput relation names byte by byte
-# instead of as UTF-8, so `t中1` arrives garbled and matches no table. Add the row back once Debezium
-# includes https://github.com/debezium/dbz/issues/2710.
 query TIT retry 30 backoff 1s
 select 'underscore', * from rw_underscore
 union all select 'dollar', * from rw_dollar
@@ -90,6 +87,7 @@ dollar 21 stream
 hash 30 snapshot
 hash 31 stream
 non_ascii 40 snapshot
+non_ascii 41 stream
 
 statement ok
 drop source pg_sanitized_name_source cascade;
