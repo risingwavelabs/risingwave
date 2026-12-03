@@ -1142,14 +1142,17 @@ impl std::fmt::Debug for ExprDisplay<'_> {
                     input_schema: self.input_schema
                 }
             ),
-            ExprImpl::FunctionCallWithLambda(x) => write!(
-                f,
-                "{:?}",
-                FunctionCallDisplay {
-                    function_call: &x.to_full_function_call(),
-                    input_schema: self.input_schema
+            ExprImpl::FunctionCallWithLambda(x) => {
+                let mut builder = f.debug_tuple(&format!("{:?}", x.func_type()));
+                for input in x.inputs() {
+                    builder.field(&ExprDisplay {
+                        expr: input,
+                        input_schema: self.input_schema,
+                    });
                 }
-            ),
+                // Lambda input references belong to the lambda's scope, not the outer schema.
+                builder.field(x.lambda_body()).finish()
+            }
             ExprImpl::AggCall(x) => write!(f, "{:?}", x),
             ExprImpl::Subquery(x) => write!(f, "{:?}", x),
             ExprImpl::CorrelatedInputRef(x) => write!(f, "{:?}", x),
@@ -1208,6 +1211,37 @@ mod tests {
     use risingwave_pb::secret::secret_ref::RefAsType;
 
     use super::*;
+
+    #[test]
+    fn test_lambda_correlated_argument_assignment_preserves_body() {
+        let scope = ScopeId(7);
+        let body: ExprImpl = FunctionCall::new(
+            ExprType::Add,
+            vec![
+                InputRef::new(0, DataType::Int32).into(),
+                ExprImpl::literal_int(1),
+            ],
+        )
+        .unwrap()
+        .into();
+        let mut expr: ExprImpl = FunctionCallWithLambda::new_unchecked(
+            ExprType::ArrayTransform,
+            vec![CorrelatedInputRef::new(2, DataType::Int32.list(), scope).into()],
+            body.clone(),
+            DataType::Int32.list(),
+        )
+        .into();
+
+        assert_eq!(
+            expr.collect_correlated_indices_by_scope_and_assign_id(scope, 42),
+            vec![2]
+        );
+        let call = expr.as_function_call_with_lambda().unwrap();
+        let argument = call.inputs()[0].as_correlated_input_ref().unwrap();
+        assert_eq!(argument.correlated_id(), 42);
+        assert_eq!(argument.index(), 2);
+        assert_eq!(call.lambda_body(), &body);
+    }
 
     #[test]
     fn test_expr_debug_alternate() {
