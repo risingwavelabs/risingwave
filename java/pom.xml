@@ -67,7 +67,7 @@
         <grpc.version>1.75.0</grpc.version>
         <log4j.version>2.25.5</log4j.version>
         <slf4j.version>2.0.17</slf4j.version>
-        <debezium.version>3.2.4.Final-rw-SNAPSHOT</debezium.version>
+        <debezium.version>3.7.1.Final-rw-SNAPSHOT</debezium.version>
         <oracle.jdbc.version>21.15.0.0</oracle.jdbc.version>
         <bouncycastle.version>1.84</bouncycastle.version>
         <jackson.version>2.22.4</jackson.version>
@@ -195,6 +195,28 @@
                 <groupId>io.debezium</groupId>
                 <artifactId>debezium-connector-oracle</artifactId>
                 <version>${debezium.version}</version>
+                <exclusions>
+                    <exclusion>
+                        <groupId>com.oracle.database.xml</groupId>
+                        <artifactId>xdb</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>com.oracle.database.xml</groupId>
+                        <artifactId>xmlparserv2</artifactId>
+                    </exclusion>
+                </exclusions>
+            </dependency>
+            <dependency>
+                <groupId>com.oracle.database.nls</groupId>
+                <artifactId>orai18n</artifactId>
+                <version>${oracle.jdbc.version}</version>
+            </dependency>
+            <dependency>
+                <!-- ehcache 3.11, pulled in by debezium-connector-oracle, asks for the range [2.2,3),
+                     which makes Maven read versions that cannot be resolved from Maven Central -->
+                <groupId>org.glassfish.jaxb</groupId>
+                <artifactId>jaxb-runtime</artifactId>
+                <version>2.3.1</version>
             </dependency>
             <dependency>
                 <groupId>com.oracle.database.jdbc</groupId>
