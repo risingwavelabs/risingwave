@@ -558,7 +558,7 @@ static LOGICAL_FILTER_EXPRESSION_SIMPLIFY: LazyLock<OptimizationStage> = LazyLoc
     OptimizationStage::new(
         "Logical Filter Expression Simplify",
         vec![LogicalFilterExpressionSimplifyRule::create()],
-        ApplyOrder::TopDown,
+        ApplyOrder::BottomUp,
     )
 });
 

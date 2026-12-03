@@ -12,6 +12,14 @@
   - logical_plan
   - batch_plan
 
+- name: Simplify a child filter before removing its true parent
+  sql: |
+    select b from (
+      select b from (values (true), (false)) as v(b) where b and not b
+    ) as s where true;
+  expected_outputs:
+  - optimized_logical_plan_for_stream
+
 # Since condition will be decomposed, this is something
 # we could take advantages of.
 - id: non_trivial_optimizable_case
