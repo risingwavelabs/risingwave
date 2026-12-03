@@ -190,6 +190,32 @@ public class DbzCdcEngineRunnerTest {
     }
 
     @Test(timeout = 10000)
+    public void stopInterruptsConnectorInitializationBeforeCleanupTimesOut() throws Exception {
+        InterruptibleStartConnector.entered = new CountDownLatch(1);
+        InterruptibleStartConnector.release = new CountDownLatch(1);
+        InterruptibleStartConnector.interrupted.set(false);
+        var source = source();
+        var config = source.getConfig();
+        var props = config.getResolvedDebeziumProps();
+        props.setProperty("connector.class", InterruptibleStartConnector.class.getName());
+        props.setProperty("offset.storage", MemoryOffsetBackingStore.class.getName());
+        props.setProperty(AsyncEngineConfig.TASK_MANAGEMENT_TIMEOUT_MS.name(), "3000");
+        var engine = new DbzCdcEngine(source, config, (success, message, error) -> {});
+        var runner = new DbzCdcEngineRunner(config, engine);
+        try {
+            runner.start(() -> false);
+            assertTrue(InterruptibleStartConnector.entered.await(5, TimeUnit.SECONDS));
+            runner.stop();
+            assertTrue(InterruptibleStartConnector.interrupted.get());
+            assertFalse(runner.hasPendingCleanup());
+            assertNull(runner.getStopFailure());
+        } finally {
+            InterruptibleStartConnector.release.countDown();
+            runner.stop();
+        }
+    }
+
+    @Test(timeout = 10000)
     public void stopFailureStillInterruptsEngineThread() throws Exception {
         var source = source();
         var config = source.getConfig();
@@ -674,6 +700,23 @@ public class DbzCdcEngineRunnerTest {
         @Override
         public void start(Map<String, String> props) {
             throw new IllegalStateException("upstream permission denied");
+        }
+    }
+
+    public static class InterruptibleStartConnector extends FailStopConnector {
+        private static CountDownLatch entered;
+        private static CountDownLatch release;
+        private static final AtomicBoolean interrupted = new AtomicBoolean();
+
+        @Override
+        public void start(Map<String, String> props) {
+            super.start(props);
+            entered.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                interrupted.set(true);
+            }
         }
     }
 
