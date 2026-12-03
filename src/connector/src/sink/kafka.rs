@@ -450,7 +450,7 @@ impl KafkaSinkWriter {
             let mut c = ClientConfig::new();
 
             // KafkaConfig configuration
-            config.connection.set_security_properties(&mut c);
+            config.connection.set_client_properties(&mut c);
             config.set_client(&mut c);
 
             // ClientConfig configuration

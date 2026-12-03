@@ -155,6 +155,7 @@ pub static SOURCE_ALLOW_ALTER_ON_FLY_FIELDS: LazyLock<HashMap<String, HashSet<St
         [
             "group.id.prefix".to_owned(),
             "properties.sync.call.timeout".to_owned(),
+            "properties.enable.metrics.push".to_owned(),
             "properties.security.protocol".to_owned(),
             "properties.ssl.endpoint.identification.algorithm".to_owned(),
             "properties.ssl.ca.location".to_owned(),
@@ -273,6 +274,7 @@ pub static SINK_ALLOW_ALTER_ON_FLY_FIELDS: LazyLock<HashMap<String, HashSet<Stri
         std::any::type_name::<KafkaConfig>().to_owned(),
         [
             "properties.sync.call.timeout".to_owned(),
+            "properties.enable.metrics.push".to_owned(),
             "properties.security.protocol".to_owned(),
             "properties.ssl.endpoint.identification.algorithm".to_owned(),
             "properties.ssl.ca.location".to_owned(),
@@ -374,6 +376,7 @@ pub static CONNECTION_ALLOW_ALTER_ON_FLY_FIELDS: LazyLock<HashMap<String, HashSe
     map.try_insert(
         std::any::type_name::<KafkaConnection>().to_owned(),
         [
+            "properties.enable.metrics.push".to_owned(),
             "properties.security.protocol".to_owned(),
             "properties.ssl.endpoint.identification.algorithm".to_owned(),
             "properties.ssl.ca.location".to_owned(),

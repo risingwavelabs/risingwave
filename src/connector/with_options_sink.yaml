@@ -841,6 +841,13 @@ KafkaConfig:
     required: true
     alias:
     - kafka.brokers
+  - name: properties.enable.metrics.push
+    field_type: bool
+    comments: |-
+      Whether librdkafka pushes client metrics to Kafka brokers.
+      If unset, uses librdkafka's default (`true`).
+    required: false
+    allow_alter_on_fly: true
   - name: properties.security.protocol
     field_type: String
     comments: |-

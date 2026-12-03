@@ -79,7 +79,7 @@ impl SplitReader for KafkaSplitReader {
         config.set("isolation.level", KAFKA_ISOLATION_LEVEL);
         config.set("bootstrap.servers", bootstrap_servers);
 
-        properties.connection.set_security_properties(&mut config);
+        properties.connection.set_client_properties(&mut config);
         properties.set_client(&mut config);
 
         config.set("group.id", properties.group_id(source_ctx.fragment_id));
