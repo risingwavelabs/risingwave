@@ -137,27 +137,28 @@ public final class SqlServerEncryptedAbortTest {
         CountDownLatch completed = new CountDownLatch(1);
         AtomicReference<Throwable> failure = new AtomicReference<>();
         var engine =
-                DebeziumEngine.create(Connect.class)
-                        .using(props)
-                        .using(
-                                new DebeziumEngine.ConnectorCallback() {
-                                    @Override
-                                    public void taskStarted() {
-                                        taskStarted.countDown();
-                                    }
-                                })
-                        .using(
-                                (success, message, error) -> {
-                                    if (!success) {
-                                        failure.set(
-                                                error == null
-                                                        ? new AssertionError(message)
-                                                        : error);
-                                    }
-                                    completed.countDown();
-                                })
-                        .notifying(record -> {})
-                        .build();
+                (AsyncEmbeddedEngine<?>)
+                        DebeziumEngine.create(Connect.class)
+                                .using(props)
+                                .using(
+                                        new DebeziumEngine.ConnectorCallback() {
+                                            @Override
+                                            public void taskStarted() {
+                                                taskStarted.countDown();
+                                            }
+                                        })
+                                .using(
+                                        (success, message, error) -> {
+                                            if (!success) {
+                                                failure.set(
+                                                        error == null
+                                                                ? new AssertionError(message)
+                                                                : error);
+                                            }
+                                            completed.countDown();
+                                        })
+                                .notifying(record -> {})
+                                .build();
         ExecutorService executor =
                 Executors.newFixedThreadPool(
                         2,
@@ -166,7 +167,9 @@ public final class SqlServerEncryptedAbortTest {
                             thread.setDaemon(true);
                             return thread;
                         });
-        try (Connection control = DriverManager.getConnection(url, user, password);
+        // Release the blocker before stopping the engine when a precondition fails.
+        try (AutoCloseable engineCleanup = () -> stopEngineAndAwaitCleanup(engine);
+                Connection control = DriverManager.getConnection(url, user, password);
                 Connection blocker = DriverManager.getConnection(url, user, password)) {
             checkValidationCleanup(props, executor, control, blocker, true);
             checkValidationCleanup(props, executor, control, blocker, false);
@@ -213,6 +216,20 @@ public final class SqlServerEncryptedAbortTest {
                 statement.execute("DROP DATABASE " + database);
             }
         }
+    }
+
+    private static void stopEngineAndAwaitCleanup(AsyncEmbeddedEngine<?> engine) throws Exception {
+        if (!engine.isShutdownRequested()) {
+            try {
+                engine.close();
+            } catch (IllegalStateException e) {
+                // The engine may have started shutting down concurrently.
+                if (!engine.isShutdownRequested()) {
+                    throw e;
+                }
+            }
+        }
+        engine.cleanupCompletion().toCompletableFuture().get(15, TimeUnit.SECONDS);
     }
 
     private static void checkValidationCleanup(
