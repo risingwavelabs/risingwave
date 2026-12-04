@@ -46,6 +46,7 @@ use crate::meta_client::FrontendMetaClient;
 use crate::session::AuthContext;
 use crate::user::UserId;
 use crate::user::user_catalog::UserCatalog;
+use crate::user::user_manager::UserInfoManager;
 use crate::user::user_privilege::available_prost_privilege;
 use crate::user::user_service::UserInfoReader;
 
@@ -134,7 +135,24 @@ pub struct BuiltinTable {
     schema: &'static str,
     columns: Vec<SystemCatalogColumnsDef<'static>>,
     pk: &'static [usize],
-    function: for<'a> fn(&'a SysCatalogReaderImpl) -> BoxStream<'a, Result<DataChunk, BoxedError>>,
+    function: for<'a> fn(
+        &'a SysCatalogReaderImpl,
+        SystemCatalogProjection<'a>,
+    ) -> BoxStream<'a, Result<DataChunk, BoxedError>>,
+}
+
+/// Columns consumed by a system table scan, including those used by downstream predicates.
+pub(super) struct SystemCatalogProjection<'a> {
+    columns: &'a [SystemCatalogColumnsDef<'static>],
+    indices: &'a [usize],
+}
+
+impl SystemCatalogProjection<'_> {
+    fn includes(&self, column: &str) -> bool {
+        self.indices
+            .iter()
+            .any(|&idx| self.columns[idx].0 == column)
+    }
 }
 
 pub struct BuiltinView {
@@ -253,11 +271,34 @@ fn format_adaptive_parallelism_strategy(strategy: &str) -> Option<String> {
         })
 }
 
-/// get acl items of `object` in string, ignore public.
+/// Prepare ACL data once per reader, and only for scans that need the ACL column.
+struct CatalogAcl<'a> {
+    users: Option<Vec<UserCatalog>>,
+    username_map: &'a HashMap<UserId, String>,
+}
+
+impl<'a> CatalogAcl<'a> {
+    fn new(projection: SystemCatalogProjection<'_>, user_reader: &'a UserInfoManager) -> Self {
+        Self {
+            users: projection
+                .includes("acl")
+                .then(|| user_reader.get_all_users()),
+            username_map: user_reader.get_user_name_map(),
+        }
+    }
+
+    fn for_object(&self, object: impl Into<GrantObject>, for_dml_table: bool) -> Vec<String> {
+        self.users.as_deref().map_or_else(Vec::new, |users| {
+            get_acl_items(object, for_dml_table, users, self.username_map)
+        })
+    }
+}
+
+/// Get ACL items of `object` as strings, excluding PUBLIC.
 fn get_acl_items(
     object: impl Into<GrantObject>,
     for_dml_table: bool,
-    users: &Vec<UserCatalog>,
+    users: &[UserCatalog],
     username_map: &HashMap<UserId, String>,
 ) -> Vec<String> {
     let object = object.into();
@@ -357,13 +398,23 @@ pub static SYS_CATALOGS: LazyLock<SystemCatalog> = LazyLock::new(|| {
 pub static SYS_CATALOGS_SLICE: [fn() -> BuiltinCatalog];
 
 impl SysCatalogReader for SysCatalogReaderImpl {
-    fn read_table(&self, table_id: TableId) -> BoxStream<'_, Result<DataChunk, BoxedError>> {
+    fn read_table<'a>(
+        &'a self,
+        table_id: TableId,
+        column_indices: &'a [usize],
+    ) -> BoxStream<'a, Result<DataChunk, BoxedError>> {
         let table_name = SYS_CATALOGS
             .catalogs
             .get((table_id.as_raw_id() - SYS_CATALOG_START_ID as u32) as usize)
             .unwrap();
         match table_name {
-            BuiltinCatalog::Table(t) => (t.function)(self),
+            BuiltinCatalog::Table(t) => (t.function)(
+                self,
+                SystemCatalogProjection {
+                    columns: &t.columns,
+                    indices: column_indices,
+                },
+            ),
             BuiltinCatalog::View(_) => panic!("read_table should not be called on a view"),
         }
     }
@@ -391,6 +442,24 @@ mod tests {
         for sql in sqls {
             frontend.query_formatted_result(sql).await;
         }
+    }
+
+    #[tokio::test]
+    async fn test_catalog_scan_preserves_acl_used_by_filter() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        frontend
+            .run_sql("CREATE TABLE catalog_acl_test (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        let query = "SELECT name FROM rw_catalog.rw_relations WHERE name = 'catalog_acl_test'";
+        let names = frontend.query_formatted_result(query).await;
+        assert_eq!(names.len(), 1);
+        assert_eq!(
+            frontend
+                .query_formatted_result(format!("{query} AND cardinality(acl) > 0"))
+                .await,
+            names,
+        );
     }
 
     #[test]
