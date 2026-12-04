@@ -19,3 +19,8 @@ ALTER TABLE table_in_postgres ADD COLUMN age INT;
 INSERT INTO table_in_postgres VALUES (5,'55',50);
 UPDATE table_in_postgres SET name='zzz' WHERE id=4;
 EOF
+
+# sqlserver
+
+system ok
+sqlcmd -C -d rwcdc -Q "INSERT INTO table_in_sqlserver VALUES (4,'44'); UPDATE table_in_sqlserver SET name='yyy' WHERE id=2; INSERT INTO table_in_sqlserver VALUES (5,'55'); UPDATE table_in_sqlserver SET name='zzz' WHERE id=4;" -b
