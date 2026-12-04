@@ -7,6 +7,7 @@ SELECT * FROM mysql_table_in_rw;
 2 yyy
 4 zzz
 5 55
+7 77
 
 system ok
 mysql --host=mysql --port=3306 -u root -p123456 -D rwcdc << EOF
@@ -15,7 +16,7 @@ DELETE FROM table_in_mysql WHERE id=2;
 UPDATE table_in_mysql SET name='nnn' WHERE id=1;
 ALTER TABLE table_in_mysql DROP COLUMN age;
 ALTER TABLE table_in_mysql ADD COLUMN note VARCHAR(20) FIRST;
-INSERT INTO table_in_mysql VALUES ('n6',6,'66');
+INSERT INTO table_in_mysql VALUES ('n6',6,'t6','66');
 UPDATE table_in_mysql SET name='mmm' WHERE id=5;
 EOF
 
@@ -27,6 +28,7 @@ SELECT * FROM mysql_table_in_rw;
 4 zzz
 5 mmm
 6 66
+7 77
 
 # postgres
 
@@ -37,6 +39,7 @@ SELECT * FROM postgres_table_in_rw;
 2 yyy
 4 zzz
 5 55
+7 77
 
 system ok
 PGHOST=db PGPORT=5432 PGUSER=postgres PGPASSWORD='post\tgres' PGDATABASE=rwcdc psql << EOF
@@ -45,7 +48,7 @@ DELETE FROM table_in_postgres WHERE id=2;
 UPDATE table_in_postgres SET name='nnn' WHERE id=1;
 ALTER TABLE table_in_postgres DROP COLUMN age;
 ALTER TABLE table_in_postgres ADD COLUMN note VARCHAR(20);
-INSERT INTO table_in_postgres VALUES (6,'66','n6');
+INSERT INTO table_in_postgres VALUES (6,'66','t6','n6');
 UPDATE table_in_postgres SET name='mmm' WHERE id=5;
 EOF
 
@@ -57,6 +60,7 @@ SELECT * FROM postgres_table_in_rw;
 4 zzz
 5 mmm
 6 66
+7 77
 
 # sqlserver
 
