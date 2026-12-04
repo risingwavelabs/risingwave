@@ -69,37 +69,48 @@ pub fn ignored_cdc_table_with_options(
     engine: Engine,
 ) -> Vec<String> {
     let support_backfill_v2 = supports_backfill_v2(cdc_source_type);
+    let is_ignored = |key: &str, plaintext: bool| {
+        if plaintext && engine == Engine::Iceberg && is_iceberg_engine_option(key) {
+            return false;
+        }
+        if matches!(
+            key,
+            CDC_BACKFILL_PARALLELISM
+                | CDC_BACKFILL_NUM_ROWS_PER_SPLIT
+                | CDC_BACKFILL_AS_EVEN_SPLITS
+                | CDC_BACKFILL_SPLIT_PK_COLUMN_INDEX
+        ) {
+            return !support_backfill_v2;
+        }
+        !matches!(
+            key,
+            CDC_BACKFILL_ENABLE_KEY
+                | CDC_BACKFILL_SNAPSHOT_INTERVAL_KEY
+                | CDC_BACKFILL_SNAPSHOT_BATCH_SIZE_KEY
+                | CDC_COLUMN_EXCLUDE_LIST
+                | CDC_BYPASS_PK_ORDER_VALIDATION
+                | CDC_TRANSACTIONAL_KEY
+                | RETENTION_SECONDS
+        )
+    };
+
     with_options
         .keys()
-        .chain(with_options.secret_ref().keys())
-        .chain(with_options.connection_ref().keys())
+        .filter(|key| is_ignored(key.as_str(), true))
+        .chain(
+            with_options
+                .secret_ref()
+                .keys()
+                .filter(|key| is_ignored(key.as_str(), false)),
+        )
+        .chain(
+            with_options
+                .connection_ref()
+                .keys()
+                .filter(|key| is_ignored(key.as_str(), false)),
+        )
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .filter(|key| {
-            let key = key.as_str();
-            if engine == Engine::Iceberg && is_iceberg_engine_option(key) {
-                return false;
-            }
-            if matches!(
-                key,
-                CDC_BACKFILL_PARALLELISM
-                    | CDC_BACKFILL_NUM_ROWS_PER_SPLIT
-                    | CDC_BACKFILL_AS_EVEN_SPLITS
-                    | CDC_BACKFILL_SPLIT_PK_COLUMN_INDEX
-            ) {
-                return !support_backfill_v2;
-            }
-            !matches!(
-                key,
-                CDC_BACKFILL_ENABLE_KEY
-                    | CDC_BACKFILL_SNAPSHOT_INTERVAL_KEY
-                    | CDC_BACKFILL_SNAPSHOT_BATCH_SIZE_KEY
-                    | CDC_COLUMN_EXCLUDE_LIST
-                    | CDC_BYPASS_PK_ORDER_VALIDATION
-                    | CDC_TRANSACTIONAL_KEY
-                    | RETENTION_SECONDS
-            )
-        })
         .map(ToOwned::to_owned)
         .collect()
 }
@@ -317,6 +328,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use risingwave_connector::sink::iceberg::ENABLE_PK_INDEX;
+    use risingwave_sqlparser::ast::{Ident, ObjectName, SecretRefAsType, SecretRefValue};
 
     use super::*;
 
@@ -363,6 +375,26 @@ mod tests {
         );
         assert_eq!(
             ignored_cdc_table_with_options(&options, CdcSourceType::Postgres, Engine::Hummock),
+            vec![ENABLE_PK_INDEX]
+        );
+    }
+
+    #[test]
+    fn ignored_cdc_table_options_include_secret_ref_iceberg_engine_options() {
+        let options = WithOptions::new(
+            BTreeMap::new(),
+            BTreeMap::from([(
+                ENABLE_PK_INDEX.to_owned(),
+                SecretRefValue {
+                    secret_name: ObjectName(vec![Ident::new_unchecked("secret")]),
+                    ref_as: SecretRefAsType::Text,
+                },
+            )]),
+            BTreeMap::new(),
+        );
+
+        assert_eq!(
+            ignored_cdc_table_with_options(&options, CdcSourceType::Postgres, Engine::Iceberg),
             vec![ENABLE_PK_INDEX]
         );
     }
