@@ -22,6 +22,11 @@ def record_type(version):
     return type("SchemaTestRecord", (Record,), fields)
 
 
+# The Python client does not expose `SchemaType.PROTOBUF_NATIVE` (checked up to 3.10.0), so use
+# its value from the C++ client's `pulsar::SchemaType` enum.
+PROTOBUF_NATIVE_SCHEMA_TYPE = _pulsar.SchemaType(20)
+
+
 class ProtobufNativeSchema(Schema):
     def __init__(self, version):
         file = descriptor_pb2.FileDescriptorProto(
@@ -41,7 +46,7 @@ class ProtobufNativeSchema(Schema):
         file_descriptor_set = descriptor_pb2.FileDescriptorSet(file=[file])
         super().__init__(
             self._message_cls,
-            _pulsar.SchemaType.PROTOBUF_NATIVE,
+            PROTOBUF_NATIVE_SCHEMA_TYPE,
             {
                 "fileDescriptorSet": base64.b64encode(
                     file_descriptor_set.SerializeToString()
