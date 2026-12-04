@@ -11,6 +11,10 @@ The backwards compatibility tests run in the following manner:
 8. Start the new-cluster.
 9. Verify results of step 4.
 
+The old version is one of at most the two newest releases of the two newest release lines
+at or below the version in `Cargo.toml`, picked by `VERSION_OFFSET` (1 to 4) in
+`get_old_version` (`scripts/utils.sh`).
+
 We currently cover the following:
 1. Basic mv
 2. Hash join with watermark / EOWC
