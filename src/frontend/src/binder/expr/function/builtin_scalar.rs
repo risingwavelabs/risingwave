@@ -748,7 +748,18 @@ impl Binder {
                         )
                         .into());
                     }
-                    Ok(ExprImpl::literal_int(0))
+                    if let ExprImpl::Literal(_) = &input {
+                        return Ok(ExprImpl::literal_int(0));
+                    }
+                    FunctionCall::new(
+                        ExprType::Case,
+                        vec![
+                            FunctionCall::new(ExprType::IsNull, vec![input])?.into(),
+                            ExprImpl::literal_null(DataType::Int32),
+                            ExprImpl::literal_int(0),
+                        ],
+                    )
+                    .map(Into::into)
                 })),
                 ("pg_backend_pid", raw(|binder, _inputs| {
                     // FIXME: the session id is not global unique in multi-frontend env.

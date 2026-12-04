@@ -23,6 +23,12 @@ select age(null::xid);
 ----
 NULL
 
+query I
+select age(x) from (values (null::integer), (123)) as t(x);
+----
+NULL
+0
+
 statement error
 select age(now());
 
