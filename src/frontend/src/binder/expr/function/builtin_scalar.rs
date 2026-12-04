@@ -739,14 +739,16 @@ impl Binder {
                 })),
                 ("pg_stat_get_numscans", raw_literal(ExprImpl::literal_bigint(0))),
                 ("age", guard_by_len(|_binder, [input]| {
-                    if input.is_null() {
-                        return Ok(ExprImpl::literal_null(DataType::Int32));
-                    }
-                    if input.return_type() != DataType::Int32 {
+                    if input.return_type() != DataType::Int32
+                        && !(input.is_null() && input.is_untyped())
+                    {
                         return Err(ErrorCode::ExprError(
                             "age(xid) expects an xid argument".into(),
                         )
                         .into());
+                    }
+                    if input.is_null() {
+                        return Ok(ExprImpl::literal_null(DataType::Int32));
                     }
                     if let ExprImpl::Literal(_) = &input {
                         return Ok(ExprImpl::literal_int(0));
