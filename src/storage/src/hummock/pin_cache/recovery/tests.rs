@@ -55,7 +55,7 @@ async fn test_recovery_ignores_legacy_paths_across_shards() {
         total_size: 4,
     });
     let stats = cache
-        .recover_local_files(Ok(stream::iter(files.into_iter().map(Ok)).boxed()))
+        .recover_local_files(stream::iter(files.into_iter().map(Ok)).boxed())
         .await
         .unwrap();
     assert_eq!(stats.objects, 2);
@@ -101,7 +101,7 @@ async fn test_incomplete_recovery_preserves_files() {
         if cancel {
             let objects = prefix.chain(stream::pending()).boxed();
             tokio::task::yield_now().await;
-            let mut recovery = Box::pin(cache.recover_local_files(Ok(objects)));
+            let mut recovery = Box::pin(cache.recover_local_files(objects));
             assert!(futures::poll!(&mut recovery).is_pending());
             drop(recovery);
         } else {
@@ -110,7 +110,7 @@ async fn test_incomplete_recovery_preserves_files() {
                     Err(ObjectError::internal("injected scan error"))
                 }))
                 .boxed();
-            let error = cache.recover_local_files(Ok(objects)).await.unwrap_err();
+            let error = cache.recover_local_files(objects).await.unwrap_err();
             assert!(error.to_string().contains("injected scan error"));
         }
         for path in paths {
