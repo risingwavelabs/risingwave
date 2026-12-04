@@ -1,0 +1,63 @@
+control substitution on
+
+system ok
+sqlcmd -C -d master -Q "IF DB_ID('text_pk_order_db') IS NOT NULL BEGIN ALTER DATABASE text_pk_order_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE text_pk_order_db; END; CREATE DATABASE text_pk_order_db;" -b
+
+system ok
+sqlcmd -C -d text_pk_order_db -i e2e_test/source_inline/cdc/sql_server/sql_server_text_pk_order_prepare.sql -b
+
+statement ok
+CREATE SOURCE text_pk_source WITH (
+    connector = 'sqlserver-cdc',
+    hostname = '${SQLCMDSERVER:sqlserver-server}',
+    port = '${SQLCMDPORT:1433}',
+    username = '${SQLCMDUSER:SA}',
+    password = '${SQLCMDPASSWORD}',
+    database.name = 'text_pk_order_db'
+);
+
+# Permanent reader errors must reach CREATE, rather than retrying in the executor.
+statement error Unicode text ordering
+CREATE TABLE utf16_keys (id VARCHAR PRIMARY KEY)
+FROM text_pk_source TABLE 'text_pk_order_db.dbo.utf16_keys';
+
+# A source without a snapshot does not compare keys and must remain usable.
+statement ok
+CREATE SOURCE utf16_events (id VARCHAR PRIMARY KEY) WITH (snapshot = 'false')
+FROM text_pk_source TABLE 'text_pk_order_db.dbo.utf16_keys';
+
+# Keep the explicit escape hatch for applications that constrain their key domain.
+statement ok
+CREATE TABLE utf16_bypass (id VARCHAR PRIMARY KEY)
+WITH (bypass_pk_order_validation = 'true')
+FROM text_pk_source TABLE 'text_pk_order_db.dbo.utf16_keys';
+
+# A one-row snapshot page forces continuation across the UTF-8/UTF-16 boundary.
+statement ok
+CREATE TABLE utf8_keys (id VARCHAR, seq INT, v INT, PRIMARY KEY (id, seq))
+WITH (snapshot.batch_size = '1')
+FROM text_pk_source TABLE 'text_pk_order_db.dbo.utf8_keys';
+
+query III retry 10 backoff 1s
+SELECT length(id), seq, v FROM utf8_keys ORDER BY v;
+----
+80 1 1
+80 2 2
+1 1 3
+1 2 4
+1 1 5
+1 2 6
+
+system ok
+sqlcmd -C -d text_pk_order_db -Q "UPDATE utf8_keys SET v = v + 10;" -b
+
+query II retry 10 backoff 1s
+SELECT count(*), sum(v) FROM utf8_keys;
+----
+6 81
+
+statement ok
+DROP SOURCE text_pk_source CASCADE;
+
+system ok
+sqlcmd -C -d master -Q "ALTER DATABASE text_pk_order_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE text_pk_order_db;" -b

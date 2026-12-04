@@ -233,6 +233,7 @@ pub struct SqlServerExternalTableReader {
     rw_schema: Schema,
     pk_indices: Vec<usize>,
     field_names: String,
+    pk_column_types: HashMap<String, SqlServerCatalogColumn>,
     client: tokio::sync::Mutex<SqlServerClient>,
 }
 
@@ -346,10 +347,14 @@ impl SqlServerExternalTableReader {
             .iter()
             .map(|index| rw_schema.fields[*index].name.clone())
             .collect_vec();
-        if !config.bypass_pk_order_validation {
-            Self::validate_pk_ordering(&mut client, &config.schema, &config.table, &primary_keys)
-                .await?;
-        }
+        let pk_column_types = Self::discover_pk_columns(
+            &mut client,
+            &config.schema,
+            &config.table,
+            &primary_keys,
+            config.bypass_pk_order_validation,
+        )
+        .await?;
 
         let field_names = rw_schema
             .fields
@@ -361,16 +366,18 @@ impl SqlServerExternalTableReader {
             rw_schema,
             pk_indices,
             field_names,
+            pk_column_types,
             client: tokio::sync::Mutex::new(client),
         })
     }
 
-    async fn validate_pk_ordering(
+    async fn discover_pk_columns(
         client: &mut SqlServerClient,
         schema: &str,
         table: &str,
         primary_keys: &[String],
-    ) -> ConnectorResult<()> {
+        bypass_pk_order_validation: bool,
+    ) -> ConnectorResult<HashMap<String, SqlServerCatalogColumn>> {
         let mut column_types = HashMap::new();
         for primary_key in primary_keys {
             let mut query = Query::new(
@@ -406,6 +413,16 @@ impl SqlServerExternalTableReader {
                         .context("SQL Server system catalog returned a type without a name")?;
                     let is_assembly_type: bool = row.try_get(3)?.unwrap_or(false);
                     let collation_name: Option<&str> = row.try_get(4)?;
+                    // COLLATE requires an unquoted collation name in SQL Server. Only
+                    // interpolate the identifier characters used by its built-in collations.
+                    if let Some(name) = collation_name
+                        && (name.is_empty()
+                            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                    {
+                        return Err(
+                            anyhow!("Invalid SQL Server catalog collation name: {name}").into()
+                        );
+                    }
                     if column_types
                         .insert(
                             primary_key.to_owned(),
@@ -424,7 +441,10 @@ impl SqlServerExternalTableReader {
             }
         }
 
-        Self::validate_pk_ordering_catalog(&column_types, schema, table, primary_keys)
+        if !bypass_pk_order_validation {
+            Self::validate_pk_ordering_catalog(&column_types, schema, table, primary_keys)?;
+        }
+        Ok(column_types)
     }
 
     fn validate_pk_ordering_catalog(
@@ -469,11 +489,6 @@ impl SqlServerExternalTableReader {
         // Accept the space-padding corner case for variable-length keys containing
         // characters below U+0020. Other collation/code-page mismatches remain rejected.
         match type_name.to_ascii_lowercase().as_str() {
-            "nchar" | "nvarchar" | "ntext"
-                if Self::sql_server_unicode_text_order_matches_rw(collation_name) =>
-            {
-                None
-            }
             "char" | "varchar" | "text"
                 if Self::sql_server_utf8_text_order_matches_rw(collation_name) =>
             {
@@ -483,10 +498,12 @@ impl SqlServerExternalTableReader {
                 "its collation `{}` is not a UTF-8 BIN2 collation; use a `*_BIN2_UTF8` collation",
                 collation_name.unwrap_or("unknown"),
             )),
-            "nchar" | "nvarchar" | "ntext" => Some(format!(
-                "its collation `{}` is not a BIN2 collation; use a `*_BIN2` collation",
-                collation_name.unwrap_or("unknown"),
-            )),
+            "nchar" | "nvarchar" | "ntext" => Some(
+                "SQL Server Unicode text ordering, including BIN2 UTF-16 ordering, does not \
+                 match RisingWave UTF-8 ordering for supplementary characters; use VARCHAR \
+                 with a `*_BIN2_UTF8` collation instead"
+                    .to_owned(),
+            ),
             "xml" => Some("SQL Server XML ordering is not canonical".to_owned()),
             "uniqueidentifier" => Some(
                 "SQL Server uniqueidentifier ordering does not match the canonical string \
@@ -495,15 +512,6 @@ impl SqlServerExternalTableReader {
             ),
             _ => None,
         }
-    }
-
-    /// Require BIN2 Unicode ordering, accepting the space-padding corner case noted above.
-    fn sql_server_unicode_text_order_matches_rw(collation_name: Option<&str>) -> bool {
-        let Some(collation_name) = collation_name else {
-            return false;
-        };
-        let collation_name = collation_name.to_ascii_uppercase();
-        collation_name.ends_with("_BIN2") || collation_name.ends_with("_BIN2_UTF8")
     }
 
     /// Non-Unicode text additionally requires UTF8 to avoid code-page ordering differences.
@@ -539,7 +547,7 @@ impl SqlServerExternalTableReader {
                 order_key,
             )
         } else {
-            let filter_expr = Self::filter_expression(&primary_keys);
+            let filter_expr = Self::filter_expression(&primary_keys, &self.pk_column_types);
             format!(
                 "SELECT {} FROM {} WHERE {} ORDER BY {} OFFSET 0 ROWS FETCH NEXT {limit} ROWS ONLY",
                 self.field_names,
@@ -602,29 +610,57 @@ impl SqlServerExternalTableReader {
     // sql server cannot leverage the given key to narrow down the range of scan,
     // we need to rewrite the comparison conditions by our own.
     // (a, b) > (x, y) => ("a" > @P1) OR (("a" = @P1) AND ("b" > @P2))
-    fn filter_expression(columns: &[String]) -> String {
+    fn filter_expression(
+        columns: &[String],
+        column_types: &HashMap<String, SqlServerCatalogColumn>,
+    ) -> String {
+        let parameters = columns
+            .iter()
+            .enumerate()
+            .map(|(i, column)| {
+                let parameter = format!("@P{}", i + 1);
+                if let Some((_, type_name, false, Some(collation))) = column_types.get(column)
+                    && matches!(type_name.as_str(), "char" | "varchar" | "text")
+                {
+                    // Tiberius binds strings as NVARCHAR. Without this conversion, type
+                    // precedence converts the column to UTF-16 and changes the range order.
+                    // Apply the column's code page BEFORE converting, and do not truncate.
+                    format!("CAST({parameter} COLLATE {collation} AS VARCHAR(MAX))")
+                } else {
+                    parameter
+                }
+            })
+            .collect_vec();
         let mut conditions = vec![];
         // push the first condition
-        conditions.push(format!("({} > @P{})", Self::quote_column(&columns[0]), 1));
+        conditions.push(format!(
+            "({} > {})",
+            Self::quote_column(&columns[0]),
+            parameters[0]
+        ));
         for i in 2..=columns.len() {
             // '=' condition
             let mut condition = String::new();
             for (j, col) in columns.iter().enumerate().take(i - 1) {
                 if j == 0 {
-                    condition.push_str(&format!("({} = @P{})", Self::quote_column(col), j + 1));
+                    condition.push_str(&format!(
+                        "({} = {})",
+                        Self::quote_column(col),
+                        parameters[j]
+                    ));
                 } else {
                     condition.push_str(&format!(
-                        " AND ({} = @P{})",
+                        " AND ({} = {})",
                         Self::quote_column(col),
-                        j + 1
+                        parameters[j]
                     ));
                 }
             }
             // '>' condition
             condition.push_str(&format!(
-                " AND ({} > @P{})",
+                " AND ({} > {})",
                 Self::quote_column(&columns[i - 1]),
-                i
+                parameters[i - 1]
             ));
             conditions.push(format!("({})", condition));
         }
@@ -650,8 +686,14 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires SQLSERVER_TEST_CONNECTION_STRING and permission to create schemas/types"]
     async fn test_sql_server_pk_catalog_aliases_and_identifiers() -> anyhow::Result<()> {
+        use futures::TryStreamExt;
+        use risingwave_common::catalog::{Field, Schema};
+        use risingwave_common::row::OwnedRow;
+        use risingwave_common::types::{DataType, ScalarImpl};
+
         use crate::connector_common::sql_server::MssqlTimeouts;
         use crate::sink::sqlserver::SqlServerClient;
+        use crate::source::cdc::external::{ExternalTableReader, SchemaTableName};
 
         let config =
             tiberius::Config::from_ado_string(&std::env::var("SQLSERVER_TEST_CONNECTION_STRING")?)?;
@@ -669,17 +711,16 @@ mod tests {
             .into_results()
             .await?;
         // Create each type in a separate batch before compiling statements that use it.
+        // SQL Server does not allow COLLATE on alias-typed columns; use an NVARCHAR
+        // alias for rejection and a base VARCHAR column for the explicit UTF-8 collation.
         for ddl in [
             format!("CREATE TYPE [{schema}].[text_key] FROM nvarchar(40) NOT NULL"),
             format!("CREATE TYPE [{schema}].[integer_key] FROM int NOT NULL"),
             format!("CREATE TABLE [{schema}].[names] ([Id] int PRIMARY KEY)"),
+            format!("CREATE TABLE [{schema}].[bad_alias] ([Id] [{schema}].[text_key] PRIMARY KEY)"),
             format!(
-                "CREATE TABLE [{schema}].[bad_alias] ([Id] [{schema}].[text_key]
-                COLLATE Latin1_General_100_CI_AS PRIMARY KEY)"
-            ),
-            format!(
-                "CREATE TABLE [{schema}].[good_alias] ([Id] [{schema}].[text_key]
-                COLLATE Latin1_General_100_BIN2 PRIMARY KEY)"
+                "CREATE TABLE [{schema}].[utf8_text] ([Id] varchar(200)
+                COLLATE Latin1_General_100_BIN2_UTF8 PRIMARY KEY)"
             ),
             format!(
                 "CREATE TABLE [{schema}].[numeric_alias] ([Id] [{schema}].[integer_key] PRIMARY KEY)"
@@ -702,54 +743,111 @@ mod tests {
             Ok(stream) => stream.into_results().await.is_ok(),
             Err(_) => false,
         };
-        let lowercase = SqlServerExternalTableReader::validate_pk_ordering(
+        let lowercase = SqlServerExternalTableReader::discover_pk_columns(
             &mut client,
             &schema,
             "names",
             &["id".into()],
+            false,
         )
         .await;
-        let exact = SqlServerExternalTableReader::validate_pk_ordering(
+        let exact = SqlServerExternalTableReader::discover_pk_columns(
             &mut client,
             &schema,
             "names",
             &["Id".into()],
+            false,
         )
         .await;
-        let missing = SqlServerExternalTableReader::validate_pk_ordering(
+        let missing = SqlServerExternalTableReader::discover_pk_columns(
             &mut client,
             &schema,
             "names",
             &["missing".into()],
+            false,
         )
         .await;
-        let bad_alias = SqlServerExternalTableReader::validate_pk_ordering(
+        let bad_alias = SqlServerExternalTableReader::discover_pk_columns(
             &mut client,
             &schema,
             "bad_alias",
             &["Id".into()],
+            false,
         )
         .await;
-        let good_alias = SqlServerExternalTableReader::validate_pk_ordering(
+        let utf8_text = SqlServerExternalTableReader::discover_pk_columns(
             &mut client,
             &schema,
-            "good_alias",
+            "utf8_text",
             &["Id".into()],
+            false,
         )
         .await;
-        let numeric_alias = SqlServerExternalTableReader::validate_pk_ordering(
+        let numeric_alias = SqlServerExternalTableReader::discover_pk_columns(
             &mut client,
             &schema,
             "numeric_alias",
             &["Id".into()],
+            false,
         )
         .await;
+
+        // Exercise actual NVARCHAR parameter binding against a VARCHAR column, regardless
+        // of the database code page. The long key catches accidental CAST length truncation.
+        client
+            .inner_client
+            .simple_query(format!(
+                "INSERT INTO [{schema}].[utf8_text] VALUES (REPLICATE('a', 80)),
+             (NCHAR(57344)), (CONVERT(NVARCHAR(2), 0x00D800DC))",
+            ))
+            .await?
+            .into_results()
+            .await?;
+        let reader = SqlServerExternalTableReader {
+            rw_schema: Schema {
+                fields: vec![Field::with_name(DataType::Varchar, "Id")],
+            },
+            pk_indices: vec![0],
+            field_names: "\"Id\"".into(),
+            pk_column_types: utf8_text?,
+            client: tokio::sync::Mutex::new(client),
+        };
+        let expected = [
+            "a".repeat(80),
+            "\u{e000}".to_owned(),
+            "\u{10000}".to_owned(),
+        ]
+        .into_iter()
+        .map(|s| OwnedRow::new(vec![Some(ScalarImpl::from(s))]))
+        .collect::<Vec<_>>();
+        let mut actual = vec![];
+        let mut cursor = None;
+        for _ in 0..=expected.len() {
+            let page = reader
+                .snapshot_read(
+                    SchemaTableName {
+                        schema_name: schema.clone(),
+                        table_name: "utf8_text".into(),
+                    },
+                    cursor,
+                    vec!["Id".into()],
+                    1,
+                )
+                .try_collect::<Vec<_>>()
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            cursor = page.last().cloned();
+            actual.extend(page);
+        }
+        client = reader.client.into_inner();
 
         client
             .inner_client
             .simple_query(format!(
                 "DROP TABLE [{schema}].[names], [{schema}].[bad_alias],
-                 [{schema}].[good_alias], [{schema}].[numeric_alias];
+                 [{schema}].[utf8_text], [{schema}].[numeric_alias];
              DROP TYPE [{schema}].[text_key]; DROP TYPE [{schema}].[integer_key];
              DROP SCHEMA [{schema}];"
             ))
@@ -763,9 +861,9 @@ mod tests {
             bad_alias
                 .unwrap_err()
                 .to_string()
-                .contains("not a BIN2 collation")
+                .contains("Unicode text ordering")
         );
-        good_alias?;
+        assert_eq!(actual, expected);
         numeric_alias?;
         Ok(())
     }
@@ -773,11 +871,11 @@ mod tests {
     #[test]
     fn test_sql_server_filter_expr() {
         let cols = vec!["id".to_owned()];
-        let expr = SqlServerExternalTableReader::filter_expression(&cols);
+        let expr = SqlServerExternalTableReader::filter_expression(&cols, &HashMap::new());
         assert_eq!(expr, "(\"id\" > @P1)");
 
         let cols = vec!["aa".to_owned(), "bb".to_owned(), "cc".to_owned()];
-        let expr = SqlServerExternalTableReader::filter_expression(&cols);
+        let expr = SqlServerExternalTableReader::filter_expression(&cols, &HashMap::new());
         assert_eq!(
             expr,
             "(\"aa\" > @P1) OR ((\"aa\" = @P1) AND (\"bb\" > @P2)) OR ((\"aa\" = @P1) AND (\"bb\" = @P2) AND (\"cc\" > @P3))"
@@ -789,8 +887,8 @@ mod tests {
         for type_name in ["char", "varchar", "text", "nchar", "nvarchar", "ntext"] {
             let unicode = type_name.starts_with('n');
             for (collation_name, accepted) in [
-                (Some("Latin1_General_100_BIN2_UTF8"), true),
-                (Some("Latin1_General_100_BIN2"), unicode),
+                (Some("Latin1_General_100_BIN2_UTF8"), !unicode),
+                (Some("Latin1_General_100_BIN2"), false),
                 (Some("Latin1_General_100_CI_AS_SC_UTF8"), false),
                 (Some("Latin1_General_100_CI_AS_SC"), false),
                 (None, false),
@@ -832,16 +930,16 @@ mod tests {
                 "A".to_owned(),
                 (
                     "sys".to_owned(),
-                    "nvarchar".to_owned(),
+                    "varchar".to_owned(),
                     false,
-                    Some("Latin1_General_100_BIN2".to_owned()),
+                    Some("Latin1_General_100_BIN2_UTF8".to_owned()),
                 ),
             ),
             (
                 "a".to_owned(),
                 (
                     "sys".to_owned(),
-                    "nvarchar".to_owned(),
+                    "varchar".to_owned(),
                     false,
                     Some("Latin1_General_100_CI_AS_SC".to_owned()),
                 ),

@@ -28,7 +28,7 @@ use risingwave_common::util::iter_util::ZipEqDebug;
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_cont;
 use risingwave_connector::source::cdc::external::{
     CdcTableSnapshotSplitOption, ExternalCdcTableType, ExternalTableConfig, ExternalTableReader,
-    SchemaTableName,
+    ExternalTableReaderImpl, SchemaTableName,
 };
 use risingwave_connector::source::cdc::{CdcScanOptions, build_cdc_table_snapshot_split};
 use risingwave_connector::source::{CdcTableSnapshotSplit, CdcTableSnapshotSplitRaw};
@@ -49,22 +49,12 @@ use crate::MetaResult;
 use crate::controller::SqlMetaStore;
 use crate::model::Fragment;
 
-/// A CDC table snapshot splits can only be successfully initialized once.
-/// Subsequent attempts to write to the metastore with the same primary key will be rejected.
-pub(crate) async fn try_init_parallel_cdc_table_snapshot_splits(
+/// Build a snapshot reader for DDL validation and parallel split generation.
+/// Reader initialization validates the upstream key ordering and required indexes.
+pub(crate) async fn create_cdc_table_reader(
     table_id: TableId,
     table_desc: &ExternalTableDesc,
-    meta_store: &SqlMetaStore,
-    per_table_options: &StreamCdcScanOptions,
-    insert_batch_size: u64,
-    sleep_split_interval: u64,
-    sleep_duration_millis: u64,
-) -> MetaResult<Vec<CdcTableSnapshotSplitRaw>> {
-    let split_options = CdcTableSnapshotSplitOption {
-        backfill_num_rows_per_split: per_table_options.backfill_num_rows_per_split,
-        backfill_as_even_splits: per_table_options.backfill_as_even_splits,
-        backfill_split_pk_column_index: per_table_options.backfill_split_pk_column_index,
-    };
+) -> MetaResult<ExternalTableReaderImpl> {
     let table_type = ExternalCdcTableType::from_properties(&table_desc.connect_properties);
     // Filter out additional columns to construct the external table schema
     let table_schema: Schema = table_desc
@@ -95,7 +85,7 @@ pub(crate) async fn try_init_parallel_cdc_table_snapshot_splits(
     )
     .context("failed to parse external table config")?;
     let schema_table_name = SchemaTableName::from_properties(&table_desc.connect_properties);
-    let reader = table_type
+    Ok(table_type
         .create_table_reader(
             table_config,
             table_schema,
@@ -103,7 +93,26 @@ pub(crate) async fn try_init_parallel_cdc_table_snapshot_splits(
             schema_table_name,
             table_id.as_raw_id(),
         )
-        .await?;
+        .await?)
+}
+
+/// A CDC table snapshot splits can only be successfully initialized once.
+/// Subsequent attempts to write to the metastore with the same primary key will be rejected.
+pub(crate) async fn try_init_parallel_cdc_table_snapshot_splits(
+    table_id: TableId,
+    table_desc: &ExternalTableDesc,
+    meta_store: &SqlMetaStore,
+    per_table_options: &StreamCdcScanOptions,
+    insert_batch_size: u64,
+    sleep_split_interval: u64,
+    sleep_duration_millis: u64,
+) -> MetaResult<Vec<CdcTableSnapshotSplitRaw>> {
+    let split_options = CdcTableSnapshotSplitOption {
+        backfill_num_rows_per_split: per_table_options.backfill_num_rows_per_split,
+        backfill_as_even_splits: per_table_options.backfill_as_even_splits,
+        backfill_split_pk_column_index: per_table_options.backfill_split_pk_column_index,
+    };
+    let reader = create_cdc_table_reader(table_id, table_desc).await?;
     let stream = reader.get_parallel_cdc_splits(split_options);
     let mut insert_batch = vec![];
     let mut splits_num = 0;
