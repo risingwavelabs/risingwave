@@ -753,6 +753,9 @@ seed_old_cluster() {
 }
 
 validate_new_cluster() {
+  echo "--- CDC TEST: Writing upstream changes while the cluster is down"
+  sqllogictest -d dev -h localhost -p 4566 "$TEST_DIR/cdc/write_while_down.slt"
+
   echo "--- Start cluster on latest"
   ENABLE_UDF=1 ./risedev d full-without-monitoring
 

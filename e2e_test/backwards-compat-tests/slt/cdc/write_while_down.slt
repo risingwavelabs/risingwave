@@ -1,0 +1,21 @@
+# mysql
+
+system ok
+mysql --host=mysql --port=3306 -u root -p123456 -D rwcdc << EOF
+INSERT INTO table_in_mysql VALUES (4,'44');
+UPDATE table_in_mysql SET name='yyy' WHERE id=2;
+ALTER TABLE table_in_mysql ADD COLUMN age INT AFTER id;
+INSERT INTO table_in_mysql VALUES (5,50,'55');
+UPDATE table_in_mysql SET name='zzz' WHERE id=4;
+EOF
+
+# postgres
+
+system ok
+PGHOST=db PGPORT=5432 PGUSER=postgres PGPASSWORD='post\tgres' PGDATABASE=rwcdc psql << EOF
+INSERT INTO table_in_postgres VALUES (4,'44');
+UPDATE table_in_postgres SET name='yyy' WHERE id=2;
+ALTER TABLE table_in_postgres ADD COLUMN age INT;
+INSERT INTO table_in_postgres VALUES (5,'55',50);
+UPDATE table_in_postgres SET name='zzz' WHERE id=4;
+EOF
