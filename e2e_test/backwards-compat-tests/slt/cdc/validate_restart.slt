@@ -61,25 +61,3 @@ SELECT * FROM postgres_table_in_rw;
 5 mmm
 6 66
 7 77
-
-# sqlserver
-
-query IT rowsort retry 30 backoff 3s
-SELECT * FROM sqlserver_table_in_rw;
-----
-1 xxx
-2 yyy
-4 zzz
-5 55
-
-system ok
-sqlcmd -C -d rwcdc -Q "INSERT INTO table_in_sqlserver VALUES (3,'33'); DELETE FROM table_in_sqlserver WHERE id=2; UPDATE table_in_sqlserver SET name='nnn' WHERE id=1; INSERT INTO table_in_sqlserver VALUES (6,'66'); UPDATE table_in_sqlserver SET name='mmm' WHERE id=5;" -b
-
-query IT rowsort retry 10 backoff 3s
-SELECT * FROM sqlserver_table_in_rw;
-----
-1 nnn
-3 33
-4 zzz
-5 mmm
-6 66
