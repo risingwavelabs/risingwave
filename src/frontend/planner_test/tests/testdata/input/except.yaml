@@ -23,6 +23,25 @@
   - optimized_logical_plan_for_batch
   - batch_plan
 - sql: |
+    create table t1 (a int, b int, c int, primary key(a, b));
+    create table t2 (a int, b int, c int);
+    select c, b, a from t1 where c > 0 except select c, b, a from t2;
+  expected_outputs:
+  - stream_plan
+- sql: |
+    create table t1 (a int, b int, c int, primary key(a, b));
+    create table t2 (a int, b int, c int);
+    select a, c from t1 except select a, c from t2;
+  expected_outputs:
+  - stream_plan
+- sql: |
+    create table t1 (a int primary key, b int);
+    create table t2 (a int primary key, b int);
+    create table t3 (a int primary key, b int);
+    (select * from t1 union all select * from t2) except select * from t3;
+  expected_outputs:
+  - stream_plan
+- sql: |
     create table t1 (a int, b numeric, c bigint);
     create table t2 (a int, b numeric, c bigint);
     (select * from t1 limit 1) except (select * from t2 limit 1);
