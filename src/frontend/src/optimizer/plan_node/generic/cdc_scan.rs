@@ -80,7 +80,7 @@ pub fn ignored_cdc_table_with_options(
                 | CDC_BACKFILL_AS_EVEN_SPLITS
                 | CDC_BACKFILL_SPLIT_PK_COLUMN_INDEX
         ) {
-            return !support_backfill_v2;
+            return !plaintext || !support_backfill_v2;
         }
         !matches!(
             key,
@@ -340,6 +340,20 @@ mod tests {
         )
     }
 
+    fn secret_options(key: &str) -> WithOptions {
+        WithOptions::new(
+            BTreeMap::new(),
+            BTreeMap::from([(
+                key.to_owned(),
+                SecretRefValue {
+                    secret_name: ObjectName(vec![Ident::new_unchecked("secret")]),
+                    ref_as: SecretRefAsType::Text,
+                },
+            )]),
+            BTreeMap::new(),
+        )
+    }
+
     #[test]
     fn ignored_cdc_table_options_include_unknown_keys() {
         // Split the intentional misspelling so the repository typo checker does not rewrite it.
@@ -381,21 +395,21 @@ mod tests {
 
     #[test]
     fn ignored_cdc_table_options_include_secret_ref_iceberg_engine_options() {
-        let options = WithOptions::new(
-            BTreeMap::new(),
-            BTreeMap::from([(
-                ENABLE_PK_INDEX.to_owned(),
-                SecretRefValue {
-                    secret_name: ObjectName(vec![Ident::new_unchecked("secret")]),
-                    ref_as: SecretRefAsType::Text,
-                },
-            )]),
-            BTreeMap::new(),
-        );
+        let options = secret_options(ENABLE_PK_INDEX);
 
         assert_eq!(
             ignored_cdc_table_with_options(&options, CdcSourceType::Postgres, Engine::Iceberg),
             vec![ENABLE_PK_INDEX]
+        );
+    }
+
+    #[test]
+    fn ignored_cdc_table_options_include_secret_ref_parallel_backfill() {
+        let options = secret_options(CDC_BACKFILL_PARALLELISM);
+
+        assert_eq!(
+            ignored_cdc_table_with_options(&options, CdcSourceType::Postgres, Engine::Hummock),
+            vec![CDC_BACKFILL_PARALLELISM]
         );
     }
 
