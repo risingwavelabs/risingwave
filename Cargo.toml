@@ -494,7 +494,7 @@ chrono-tz = { git = "https://github.com/risingwavelabs/chrono-tz.git", tag = "v0
 
 # Keep the relaxed zstd-sys requirement for older Parquet dependencies.
 # The fork bundles librdkafka 2.10.1 and preserves our termination busy-loop fix.
-rdkafka-sys = { git = "https://github.com/risingwavelabs/rust-rdkafka", package = "rdkafka-sys", rev = "93eb7bbb52acd823b70cb723b43fc5c520fd1c0c" }
+rdkafka-sys = { git = "https://github.com/risingwavelabs/rust-rdkafka", package = "rdkafka-sys", rev = "03314eb4ddb5b9757320123439593ddd20685317" }
 
 # Keep prost aligned with tonic-build 0.14.x used by madsim-tonic-build.
 prost = { git = "https://github.com/risingwavelabs/prost.git", package = "prost", rev = "040a192409e45069158300baec4f402ad1fe101a" }

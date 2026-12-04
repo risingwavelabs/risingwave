@@ -12379,7 +12379,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.9.0+2.10.1"
-source = "git+https://github.com/risingwavelabs/rust-rdkafka?rev=93eb7bbb52acd823b70cb723b43fc5c520fd1c0c#93eb7bbb52acd823b70cb723b43fc5c520fd1c0c"
+source = "git+https://github.com/risingwavelabs/rust-rdkafka?rev=03314eb4ddb5b9757320123439593ddd20685317#03314eb4ddb5b9757320123439593ddd20685317"
 dependencies = [
  "cmake",
  "curl-sys",
