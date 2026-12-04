@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::str::FromStr;
 
@@ -26,7 +27,8 @@ use risingwave_connector::source::cdc::{
     CDC_BACKFILL_AS_EVEN_SPLITS, CDC_BACKFILL_ENABLE_KEY, CDC_BACKFILL_MAX_PARALLELISM,
     CDC_BACKFILL_NUM_ROWS_PER_SPLIT, CDC_BACKFILL_PARALLELISM,
     CDC_BACKFILL_SNAPSHOT_BATCH_SIZE_KEY, CDC_BACKFILL_SNAPSHOT_INTERVAL_KEY,
-    CDC_BACKFILL_SPLIT_PK_COLUMN_INDEX, CdcScanOptions, CdcSourceRuntimeFlags, CdcSourceType,
+    CDC_BACKFILL_SPLIT_PK_COLUMN_INDEX, CDC_BYPASS_PK_ORDER_VALIDATION, CDC_COLUMN_EXCLUDE_LIST,
+    CDC_TRANSACTIONAL_KEY, CdcScanOptions, CdcSourceRuntimeFlags, CdcSourceType,
 };
 
 use super::GenericPlanNode;
@@ -36,6 +38,7 @@ use crate::error::Result;
 use crate::expr::{ExprRewriter, ExprVisitor};
 use crate::optimizer::optimizer_context::OptimizerContextRef;
 use crate::optimizer::property::{FunctionalDependencySet, MonotonicityMap, WatermarkColumns};
+use crate::utils::options::RETENTION_SECONDS;
 
 /// [`CdcScan`] reads rows of a table from an external upstream database
 #[derive(Debug, Clone, Educe)]
@@ -53,12 +56,54 @@ pub struct CdcScan {
     pub options: CdcScanOptions,
 }
 
+fn supports_backfill_v2(cdc_source_type: CdcSourceType) -> bool {
+    dispatch_cdc_source_type!(cdc_source_type, T, T::CAN_BACKFILL_IN_PARALLEL, false)
+}
+
+/// Returns CDC table `WITH` options that are neither recognized table options nor consumed by the
+/// scan for this CDC connector.
+pub fn ignored_cdc_table_with_options(
+    with_options: &WithOptions,
+    cdc_source_type: CdcSourceType,
+) -> Vec<String> {
+    let support_backfill_v2 = supports_backfill_v2(cdc_source_type);
+    with_options
+        .keys()
+        .chain(with_options.secret_ref().keys())
+        .chain(with_options.connection_ref().keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|key| {
+            let key = key.as_str();
+            if matches!(
+                key,
+                CDC_BACKFILL_PARALLELISM
+                    | CDC_BACKFILL_NUM_ROWS_PER_SPLIT
+                    | CDC_BACKFILL_AS_EVEN_SPLITS
+                    | CDC_BACKFILL_SPLIT_PK_COLUMN_INDEX
+            ) {
+                return !support_backfill_v2;
+            }
+            !matches!(
+                key,
+                CDC_BACKFILL_ENABLE_KEY
+                    | CDC_BACKFILL_SNAPSHOT_INTERVAL_KEY
+                    | CDC_BACKFILL_SNAPSHOT_BATCH_SIZE_KEY
+                    | CDC_COLUMN_EXCLUDE_LIST
+                    | CDC_BYPASS_PK_ORDER_VALIDATION
+                    | CDC_TRANSACTIONAL_KEY
+                    | RETENTION_SECONDS
+            )
+        })
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 pub fn build_cdc_scan_options_with_options(
     with_options: &WithOptions,
     cdc_source_type: CdcSourceType,
 ) -> Result<CdcScanOptions> {
-    let support_backfill_v2 =
-        dispatch_cdc_source_type!(cdc_source_type, T, T::CAN_BACKFILL_IN_PARALLEL, false);
+    let support_backfill_v2 = supports_backfill_v2(cdc_source_type);
 
     // unspecified option will use default values
     let mut scan_options = CdcScanOptions::default();
@@ -259,5 +304,75 @@ impl CdcScan {
             .iter()
             .map(|&i| self.get_table_columns()[i].clone())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn with_options(keys: &[&str]) -> WithOptions {
+        WithOptions::new_with_options(
+            keys.iter()
+                .map(|key| ((*key).to_owned(), "1".to_owned()))
+                .collect::<BTreeMap<_, _>>(),
+        )
+    }
+
+    #[test]
+    fn ignored_cdc_table_options_include_unknown_keys() {
+        // Split the intentional misspelling so the repository typo checker does not rewrite it.
+        let misspelled_parallelism = concat!("backfill.parale", "lism");
+        let options = with_options(&[
+            CDC_BACKFILL_PARALLELISM,
+            CDC_BACKFILL_NUM_ROWS_PER_SPLIT,
+            CDC_BACKFILL_AS_EVEN_SPLITS,
+            CDC_BACKFILL_SPLIT_PK_COLUMN_INDEX,
+            CDC_BACKFILL_ENABLE_KEY,
+            CDC_BACKFILL_SNAPSHOT_INTERVAL_KEY,
+            CDC_BACKFILL_SNAPSHOT_BATCH_SIZE_KEY,
+            CDC_COLUMN_EXCLUDE_LIST,
+            CDC_BYPASS_PK_ORDER_VALIDATION,
+            CDC_TRANSACTIONAL_KEY,
+            RETENTION_SECONDS,
+            misspelled_parallelism,
+        ]);
+
+        assert_eq!(
+            ignored_cdc_table_with_options(&options, CdcSourceType::Postgres),
+            vec![misspelled_parallelism]
+        );
+    }
+
+    #[test]
+    fn ignored_cdc_table_options_include_parallel_backfill_when_unsupported() {
+        let options = with_options(&[
+            CDC_BACKFILL_PARALLELISM,
+            CDC_BACKFILL_NUM_ROWS_PER_SPLIT,
+            CDC_BACKFILL_AS_EVEN_SPLITS,
+            CDC_BACKFILL_SPLIT_PK_COLUMN_INDEX,
+            CDC_BACKFILL_ENABLE_KEY,
+            CDC_COLUMN_EXCLUDE_LIST,
+            CDC_BYPASS_PK_ORDER_VALIDATION,
+            CDC_TRANSACTIONAL_KEY,
+        ]);
+
+        for source_type in [
+            CdcSourceType::Mysql,
+            CdcSourceType::Mariadb,
+            CdcSourceType::SqlServer,
+        ] {
+            assert_eq!(
+                ignored_cdc_table_with_options(&options, source_type),
+                vec![
+                    CDC_BACKFILL_AS_EVEN_SPLITS,
+                    CDC_BACKFILL_NUM_ROWS_PER_SPLIT,
+                    CDC_BACKFILL_PARALLELISM,
+                    CDC_BACKFILL_SPLIT_PK_COLUMN_INDEX,
+                ]
+            );
+        }
     }
 }
