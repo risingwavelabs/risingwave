@@ -944,6 +944,7 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
     let ignored_with_options = ignored_cdc_table_with_options(
         context.with_options(),
         cdc_table_desc.connect_properties.cdc_source_type(),
+        engine,
     );
 
     let logical_scan = LogicalCdcScan::create(

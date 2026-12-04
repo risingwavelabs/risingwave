@@ -19,10 +19,11 @@ use std::str::FromStr;
 use anyhow::anyhow;
 use educe::Educe;
 use pretty_xmlish::Pretty;
-use risingwave_common::catalog::{CdcTableDesc, ColumnDesc, Field, Schema};
+use risingwave_common::catalog::{CdcTableDesc, ColumnDesc, Engine, Field, Schema};
 use risingwave_common::util::column_index_mapping::ColIndexMapping;
 use risingwave_common::util::sort_util::ColumnOrder;
 use risingwave_connector::dispatch_cdc_source_type;
+use risingwave_connector::sink::iceberg::is_iceberg_engine_option;
 use risingwave_connector::source::cdc::{
     CDC_BACKFILL_AS_EVEN_SPLITS, CDC_BACKFILL_ENABLE_KEY, CDC_BACKFILL_MAX_PARALLELISM,
     CDC_BACKFILL_NUM_ROWS_PER_SPLIT, CDC_BACKFILL_PARALLELISM,
@@ -65,6 +66,7 @@ fn supports_backfill_v2(cdc_source_type: CdcSourceType) -> bool {
 pub fn ignored_cdc_table_with_options(
     with_options: &WithOptions,
     cdc_source_type: CdcSourceType,
+    engine: Engine,
 ) -> Vec<String> {
     let support_backfill_v2 = supports_backfill_v2(cdc_source_type);
     with_options
@@ -75,6 +77,9 @@ pub fn ignored_cdc_table_with_options(
         .into_iter()
         .filter(|key| {
             let key = key.as_str();
+            if engine == Engine::Iceberg && is_iceberg_engine_option(key) {
+                return false;
+            }
             if matches!(
                 key,
                 CDC_BACKFILL_PARALLELISM
@@ -311,6 +316,8 @@ impl CdcScan {
 mod tests {
     use std::collections::BTreeMap;
 
+    use risingwave_connector::sink::iceberg::ENABLE_PK_INDEX;
+
     use super::*;
 
     fn with_options(keys: &[&str]) -> WithOptions {
@@ -341,8 +348,22 @@ mod tests {
         ]);
 
         assert_eq!(
-            ignored_cdc_table_with_options(&options, CdcSourceType::Postgres),
+            ignored_cdc_table_with_options(&options, CdcSourceType::Postgres, Engine::Hummock),
             vec![misspelled_parallelism]
+        );
+    }
+
+    #[test]
+    fn ignored_cdc_table_options_exclude_iceberg_engine_options() {
+        let options = with_options(&[ENABLE_PK_INDEX]);
+
+        assert!(
+            ignored_cdc_table_with_options(&options, CdcSourceType::Postgres, Engine::Iceberg)
+                .is_empty()
+        );
+        assert_eq!(
+            ignored_cdc_table_with_options(&options, CdcSourceType::Postgres, Engine::Hummock),
+            vec![ENABLE_PK_INDEX]
         );
     }
 
@@ -365,7 +386,7 @@ mod tests {
             CdcSourceType::SqlServer,
         ] {
             assert_eq!(
-                ignored_cdc_table_with_options(&options, source_type),
+                ignored_cdc_table_with_options(&options, source_type, Engine::Hummock),
                 vec![
                     CDC_BACKFILL_AS_EVEN_SPLITS,
                     CDC_BACKFILL_NUM_ROWS_PER_SPLIT,
