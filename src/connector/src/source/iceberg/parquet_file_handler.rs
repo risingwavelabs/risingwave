@@ -26,16 +26,17 @@ use iceberg::io::{
     FileIOBuilder, FileMetadata, FileRead, S3_ACCESS_KEY_ID, S3_REGION, S3_SECRET_ACCESS_KEY,
 };
 use iceberg_storage_opendal::OpenDalStorageFactory;
-use itertools::Itertools;
 use opendal::Operator;
 use opendal::layers::{LoggingLayer, RetryLayer};
 use opendal::services::{Azblob, Gcs, S3};
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask, parquet_to_arrow_schema};
-use parquet::file::metadata::{FileMetaData, ParquetMetaData, ParquetMetaDataReader};
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
+use parquet::schema::types::SchemaDescriptor;
 use prometheus::core::GenericCounter;
 use risingwave_common::array::StreamChunk;
-use risingwave_common::array::arrow::{IcebergArrowConvert, is_parquet_field_match_source_schema};
+use risingwave_common::array::arrow::IcebergArrowConvert;
+use risingwave_common::array::arrow::arrow_schema_iceberg::Fields;
 use risingwave_common::catalog::{ColumnDesc, ColumnId};
 use risingwave_common::metrics::LabelGuardedMetric;
 use risingwave_common::util::tokio_util::compat::FuturesAsyncReadCompatExt;
@@ -43,7 +44,10 @@ use url::Url;
 
 use crate::error::ConnectorResult;
 use crate::parser::ParquetParser;
-use crate::source::{Column, SourceColumnDesc};
+use crate::parser::parquet_parser::{
+    ParquetColumnMatch, ParquetMatchOutcome, match_parquet_columns,
+};
+use crate::source::{SourceColumnDesc, SourceColumnType, SourceContext};
 
 pub struct ParquetFileReader {
     meta: FileMetadata,
@@ -204,95 +208,85 @@ pub async fn list_data_directory(
     }
 }
 
-/// Extracts a suitable `ProjectionMask` from a Parquet file schema based on the user's requested schema.
+/// Decides which columns of a Parquet file to read for the declared `columns`.
 ///
-/// This function is utilized for column pruning of Parquet files. It checks the user's requested schema
-/// against the schema of the currently read Parquet file. If the provided `columns` are `None`
-/// or if the Parquet file contains nested data types, it returns `ProjectionMask::all()`. Otherwise,
-/// it returns only the columns where both the data type and column name match the requested schema,
-/// facilitating efficient reading of the `RecordBatch`.
+/// Every declared column is matched against the file's top-level columns with
+/// [`match_parquet_columns`], which the parser also uses on each record batch. The returned mask
+/// selects the file columns that matched. A declared column that did not match is left out of the
+/// mask and is NULL-filled by the parser. The matches are returned as well, so that the caller can
+/// report the columns that will be NULL-filled.
 ///
-/// # Parameters
-/// - `columns`: An optional vector of `Column` representing the user's requested schema.
-/// - `metadata`: A reference to `FileMetaData` containing the schema and metadata of the Parquet file.
-///
-/// # Returns
-/// - A `ConnectorResult<ProjectionMask>`, which represents the valid columns in the Parquet file schema
-///   that correspond to the requested schema. If an error occurs during processing, it returns an
-///   appropriate error.
-pub fn get_project_mask(
-    columns: Option<Vec<Column>>,
-    metadata: &FileMetaData,
+/// Without declared `columns`, the mask selects every column and no matches are returned.
+pub(crate) fn get_project_mask<'a>(
+    columns: Option<&'a [SourceColumnDesc]>,
+    schema_descr: &SchemaDescriptor,
+    file_columns: &'a Fields,
     case_insensitive: bool,
-) -> ConnectorResult<ProjectionMask> {
-    match columns {
-        Some(rw_columns) => {
-            let root_column_names = metadata
-                .schema_descr()
-                .root_schema()
-                .get_fields()
-                .iter()
-                .map(|field| field.name())
-                .collect_vec();
+) -> (ProjectionMask, Vec<ParquetColumnMatch<'a>>) {
+    let Some(columns) = columns else {
+        return (ProjectionMask::all(), vec![]);
+    };
+    let column_matches = match_parquet_columns(columns, file_columns, case_insensitive);
+    let matched_indices =
+        column_matches
+            .iter()
+            .filter_map(|column_match| match column_match.outcome {
+                ParquetMatchOutcome::Matched(index) => Some(index),
+                _ => None,
+            });
+    (
+        ProjectionMask::roots(schema_descr, matched_indices),
+        column_matches,
+    )
+}
 
-            let converted_arrow_schema =
-                parquet_to_arrow_schema(metadata.schema_descr(), metadata.key_value_metadata())
-                    .map_err(anyhow::Error::from)?;
-            let mut lowercase_name_to_index: HashMap<String, Option<usize>> = HashMap::new();
-            if case_insensitive {
-                for (index, name) in root_column_names.iter().enumerate() {
-                    let key = name.to_ascii_lowercase();
-                    match lowercase_name_to_index.get(&key) {
-                        Some(Some(_)) => {
-                            lowercase_name_to_index.insert(key, None);
-                        }
-                        Some(None) => {}
-                        None => {
-                            lowercase_name_to_index.insert(key, Some(index));
-                        }
-                    }
-                }
-            }
-
-            let valid_column_indices: Vec<usize> = rw_columns
-                .iter()
-                .filter_map(|column| {
-                    let exact_pos = root_column_names
-                        .iter()
-                        .position(|&name| name == column.name);
-                    let pos = match (case_insensitive, exact_pos) {
-                        (_, Some(pos)) => Some(pos),
-                        (true, None) => lowercase_name_to_index
-                            .get(&column.name.to_ascii_lowercase())
-                            .copied()
-                            .flatten(),
-                        _ => None,
-                    }?;
-                    let arrow_field = converted_arrow_schema.fields.get(pos)?;
-                    let rw_data_type: &risingwave_common::types::DataType = &column.data_type;
-                    if is_parquet_field_match_source_schema(arrow_field, rw_data_type) {
-                        Some(pos)
-                    } else {
-                        // The parquet column exists but its type does not match the declared
-                        // schema; it is NULL-filled rather than decoded to a diverging type.
-                        tracing::warn!(
-                            column = %column.name,
-                            declared_type = %rw_data_type,
-                            parquet_type = %arrow_field.data_type(),
-                            parquet_extension = ?arrow_field.extension_type_name(),
-                            "parquet column does not match the declared source schema; it will be NULL-filled",
-                        );
-                        None
-                    }
-                })
-                .collect();
-
-            Ok(ProjectionMask::roots(
-                metadata.schema_descr(),
-                valid_column_indices,
-            ))
+fn warn_null_filled_columns(
+    column_matches: &[ParquetColumnMatch<'_>],
+    file_name: &str,
+    source_ctx: Option<&SourceContext>,
+) {
+    let source_id = source_ctx.map(|ctx| ctx.source_id.to_string());
+    let source_name = source_ctx.map(|ctx| ctx.source_name.as_str());
+    let fragment_id = source_ctx.map(|ctx| ctx.fragment_id.to_string());
+    for column_match in column_matches {
+        let column = column_match.column;
+        if column.column_type != SourceColumnType::Normal
+            || column.additional_column.column_type.is_some()
+        {
+            continue;
         }
-        None => Ok(ProjectionMask::all()),
+        match column_match.outcome {
+            ParquetMatchOutcome::Matched(_) => {}
+            ParquetMatchOutcome::Missing => tracing::warn!(
+                file = file_name,
+                source_id = source_id.as_deref(),
+                source_name,
+                fragment_id = fragment_id.as_deref(),
+                column = %column.name,
+                declared_type = %column.data_type,
+                "parquet column is missing from the file; it will be NULL-filled",
+            ),
+            ParquetMatchOutcome::TypeMismatch(file_column) => tracing::warn!(
+                file = file_name,
+                source_id = source_id.as_deref(),
+                source_name,
+                fragment_id = fragment_id.as_deref(),
+                column = %column.name,
+                declared_type = %column.data_type,
+                parquet_type = %file_column.data_type(),
+                parquet_extension = ?file_column.extension_type_name(),
+                "parquet column does not match the declared source schema; it will be NULL-filled",
+            ),
+            ParquetMatchOutcome::Ambiguous => tracing::warn!(
+                file = file_name,
+                source_id = source_id.as_deref(),
+                source_name,
+                fragment_id = fragment_id.as_deref(),
+                column = %column.name,
+                declared_type = %column.data_type,
+                "parquet column name matches more than one column in the file when compared case-insensitively; it will be NULL-filled",
+            ),
+        }
     }
 }
 
@@ -300,7 +294,6 @@ pub fn get_project_mask(
 pub async fn read_parquet_file(
     op: Operator,
     file_name: String,
-    rw_columns: Option<Vec<Column>>,
     parser_columns: Option<Vec<SourceColumnDesc>>,
     case_insensitive: bool,
     batch_size: usize,
@@ -308,9 +301,10 @@ pub async fn read_parquet_file(
     file_source_input_row_count_metrics: Option<
         LabelGuardedMetric<GenericCounter<prometheus::core::AtomicU64>>,
     >,
-    parquet_source_skip_row_count_metrics: Option<
+    null_filled_value_count_metrics: Option<
         LabelGuardedMetric<GenericCounter<prometheus::core::AtomicU64>>,
     >,
+    source_ctx: Option<&SourceContext>,
 ) -> ConnectorResult<
     Pin<Box<dyn Stream<Item = Result<StreamChunk, crate::error::ConnectorError>> + Send>>,
 > {
@@ -358,7 +352,17 @@ pub async fn read_parquet_file(
             );
         }
     }
-    let projection_mask = get_project_mask(rw_columns, file_metadata, case_insensitive)?;
+    let converted_arrow_schema = parquet_to_arrow_schema(
+        file_metadata.schema_descr(),
+        file_metadata.key_value_metadata(),
+    )?;
+    let (projection_mask, column_matches) = get_project_mask(
+        parser_columns.as_deref(),
+        file_metadata.schema_descr(),
+        &converted_arrow_schema.fields,
+        case_insensitive,
+    );
+    warn_null_filled_columns(&column_matches, &file_name, source_ctx);
 
     // For the Parquet format, we directly convert from a record batch to a stream chunk.
     // Therefore, the offset of the Parquet file represents the current position in terms of the number of rows read from the file.
@@ -368,10 +372,6 @@ pub async fn read_parquet_file(
         .with_projection(projection_mask)
         .with_offset(offset)
         .build()?;
-    let converted_arrow_schema = parquet_to_arrow_schema(
-        file_metadata.schema_descr(),
-        file_metadata.key_value_metadata(),
-    )?;
     let columns = match parser_columns {
         Some(columns) => columns,
         None => converted_arrow_schema
@@ -403,7 +403,7 @@ pub async fn read_parquet_file(
     > = parquet_parser.into_stream(
         record_batch_stream,
         file_source_input_row_count_metrics,
-        parquet_source_skip_row_count_metrics,
+        null_filled_value_count_metrics,
     );
     Ok(msg_stream)
 }

@@ -91,12 +91,13 @@ def _(outer_panels: Panels):
                     ],
                 ),
                 panels.timeseries_count(
-                    "Parquet Source Skip Count",
-                    "Errors that happened during source data ingestion. Check the logs for detailed error message.",
+                    "Parquet Source NULL-Filled Values (per second)",
+                    "Number of values per second set to NULL because a declared column is missing from, type-incompatible with, or ambiguously matched in the Parquet file. "
+                    "See the compute node warning logs for the affected file, column and reason.",
                     [
                         panels.target(
-                            f"{metric('parquet_source_skip_row_count')}",
-                            "source_id={{source_id}} @ source_name =  {{source_name}}",
+                            f"sum(rate({metric('parquet_source_null_filled_value_count')}[$__rate_interval])) by (source_id, source_name, fragment_id)",
+                            "{{source_name}} (source_id={{source_id}} fragment_id={{fragment_id}})",
                         )
                     ],
                 ),
