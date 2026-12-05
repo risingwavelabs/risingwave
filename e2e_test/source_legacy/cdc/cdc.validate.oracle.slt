@@ -1,16 +1,62 @@
 # CDC Oracle source validate test
 
 ############################################################
-# Oracle: connector configuration errors fire at `CREATE TABLE`.
+# Oracle: connector configuration errors fire at `CREATE SOURCE`.
 ############################################################
 
-# TODO: Replace both direct Oracle CDC tables below with `CREATE SOURCE` once Oracle
-# shared-source support is ready in a later PR. Use implicit `FORMAT PLAIN ENCODE JSON`
-# like the MySQL cases, removing the explicit columns and table.name.
-# Both errors must be reported by Java validation before connecting to Oracle.
-
+# invalid user-provided heartbeat action query
 statement error 'debezium.heartbeat.action.query' is generated internally; configure 'heartbeat.table.name' instead
-create table oracle_user_provided_heartbeat_action (
+create source oracle_user_provided_heartbeat_action with (
+ connector = 'oracle-cdc',
+ hostname = 'oracle',
+ port = '1521',
+ username = 'C##RW_VALIDATOR',
+ password = 'secret',
+ database.name = 'FREE',
+ database.pdb.name = 'FREEPDB1',
+ schema.name = 'APP',
+ heartbeat.table.name = 'APP.RW_HEARTBEAT',
+ debezium.heartbeat.action.query = 'UPDATE APP.RW_HEARTBEAT SET HEARTBEAT = 1 WHERE ID = 1'
+);
+
+# unsafe PDB name
+statement error
+create source oracle_unsafe_pdb_name with (
+ connector = 'oracle-cdc',
+ hostname = 'oracle',
+ port = '1521',
+ username = 'C##RW_VALIDATOR',
+ password = 'secret',
+ database.name = 'FREE',
+ database.pdb.name = 'FREEPDB1; DROP TABLE APP.CUSTOMERS',
+ schema.name = 'APP',
+ heartbeat.table.name = 'APP.RW_HEARTBEAT'
+);
+
+
+# invalid auto schema change option
+statement error auto schema change for connector oracle-cdc
+create source oracle_invalid_schema_change with (
+ connector = 'oracle-cdc',
+ hostname = 'oracle',
+ port = '1521',
+ username = 'C##RW_VALIDATOR',
+ password = 'secret',
+ database.name = 'FREE',
+ database.pdb.name = 'FREEPDB1',
+ schema.name = 'APP',
+ auto.schema.change = 'true'
+) FORMAT PLAIN ENCODE JSON;
+
+query I
+select count(*) from rw_catalog.rw_relations
+where name = 'oracle_invalid_schema_change';
+----
+0
+
+# a CDC table that is not created from a shared source
+statement error connector oracle-cdc does not support `CREATE TABLE`, please use `CREATE SOURCE` instead
+create table oracle_direct_cdc_table (
  id INT PRIMARY KEY
 ) with (
  connector = 'oracle-cdc',
@@ -20,23 +66,6 @@ create table oracle_user_provided_heartbeat_action (
  password = 'secret',
  database.name = 'FREE',
  database.pdb.name = 'FREEPDB1',
- schema.name = 'APP',
- table.name = 'CUSTOMERS',
- heartbeat.table.name = 'APP.RW_HEARTBEAT',
- debezium.heartbeat.action.query = 'UPDATE APP.RW_HEARTBEAT SET HEARTBEAT = 1 WHERE ID = 1'
-) FORMAT DEBEZIUM ENCODE JSON;
-
-statement error
-create table oracle_unsafe_pdb_name (
- id INT PRIMARY KEY
-) with (
- connector = 'oracle-cdc',
- hostname = 'oracle',
- port = '1521',
- username = 'C##RW_VALIDATOR',
- password = 'secret',
- database.name = 'FREE',
- database.pdb.name = 'FREEPDB1; DROP TABLE APP.CUSTOMERS',
  schema.name = 'APP',
  table.name = 'CUSTOMERS',
  heartbeat.table.name = 'APP.RW_HEARTBEAT'
