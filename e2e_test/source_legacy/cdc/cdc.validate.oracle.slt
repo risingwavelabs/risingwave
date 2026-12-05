@@ -1,0 +1,43 @@
+# CDC Oracle source validate test
+
+############################################################
+# Oracle: connector configuration errors fire at `CREATE TABLE`.
+############################################################
+
+# TODO: Replace both direct Oracle CDC tables below with `CREATE SOURCE` once Oracle
+# shared-source support is ready in a later PR. Use implicit `FORMAT PLAIN ENCODE JSON`
+# like the MySQL cases, removing the explicit columns and table.name.
+# Both errors must be reported by Java validation before connecting to Oracle.
+
+statement error 'debezium.heartbeat.action.query' is generated internally; configure 'heartbeat.table.name' instead
+create table oracle_user_provided_heartbeat_action (
+ id INT PRIMARY KEY
+) with (
+ connector = 'oracle-cdc',
+ hostname = 'oracle',
+ port = '1521',
+ username = 'C##RW_VALIDATOR',
+ password = 'secret',
+ database.name = 'FREE',
+ database.pdb.name = 'FREEPDB1',
+ schema.name = 'APP',
+ table.name = 'CUSTOMERS',
+ heartbeat.table.name = 'APP.RW_HEARTBEAT',
+ debezium.heartbeat.action.query = 'UPDATE APP.RW_HEARTBEAT SET HEARTBEAT = 1 WHERE ID = 1'
+) FORMAT DEBEZIUM ENCODE JSON;
+
+statement error 'database.pdb.name' must be an unquoted Oracle identifier
+create table oracle_invalid_pdb_identifier (
+ id INT PRIMARY KEY
+) with (
+ connector = 'oracle-cdc',
+ hostname = 'oracle',
+ port = '1521',
+ username = 'C##RW_VALIDATOR',
+ password = 'secret',
+ database.name = 'FREE',
+ database.pdb.name = 'FREEPDB1; DROP TABLE APP.CUSTOMERS',
+ schema.name = 'APP',
+ table.name = 'CUSTOMERS',
+ heartbeat.table.name = 'APP.RW_HEARTBEAT'
+) FORMAT DEBEZIUM ENCODE JSON;
