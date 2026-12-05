@@ -36,3 +36,30 @@ select 42 having 2 > 1;
 query I
 select 42 having 2 < 1;
 ----
+
+query I
+select 42 where null::int = null::int;
+----
+
+query II rowsort
+select l.a, r.b from (values (1)) as l(a)
+full join (values (2)) as r(b) on null::int = null::int;
+----
+1 NULL
+NULL 2
+
+query I
+select count(*) filter (where null::int = null::int) from (values (1)) as t(a);
+----
+0
+
+query I
+select a from (values (1), (null::int)) as t(a) where a = a;
+----
+1
+
+query I rowsort
+select a from (values (1), (null::int)) as t(a) where coalesce(a, 0) = coalesce(a, 0);
+----
+1
+NULL
