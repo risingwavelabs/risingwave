@@ -211,6 +211,15 @@ impl Connection for IcebergConnection {
             }
         };
 
+        if is_rest_catalog
+            && common.vended_credentials.unwrap_or(false)
+            && (common.s3_access_key.is_some() || common.s3_secret_key.is_some())
+        {
+            bail!(
+                "Cannot specify `s3.access.key` or `s3.secret.key` when Iceberg `vended_credentials` is enabled"
+            );
+        }
+
         // Test warehouse
         if let Some((scheme, bucket, root)) = info {
             match scheme.as_str() {
