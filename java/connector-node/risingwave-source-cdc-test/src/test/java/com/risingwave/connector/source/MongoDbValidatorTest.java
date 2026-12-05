@@ -16,7 +16,11 @@
 
 package com.risingwave.connector.source;
 
+import com.risingwave.connector.source.common.CdcSourceFactory;
 import com.risingwave.connector.source.common.MongoDbValidator;
+import com.risingwave.connector.source.common.MongodbDbzConnectorConfig;
+import com.risingwave.proto.ConnectorServiceProto.GetEventStreamRequest;
+import com.risingwave.proto.ConnectorServiceProto.SourceType;
 import java.util.HashMap;
 import org.junit.Ignore;
 import org.junit.Test;
@@ -28,7 +32,17 @@ public class MongoDbValidatorTest {
     public void testValidate() {
         var userProps = new HashMap<String, String>();
         userProps.put("mongodb.url", "mongodb://rwcdc:123456@localhost:27017/?authSource=admin");
-        MongoDbValidator validator = new MongoDbValidator(userProps);
+        userProps.put("collection.name", "test.users");
+        var config =
+                (MongodbDbzConnectorConfig)
+                        CdcSourceFactory.createSource(
+                                        GetEventStreamRequest.newBuilder()
+                                                .setSourceId(1)
+                                                .setSourceType(SourceType.MONGODB)
+                                                .putAllProperties(userProps)
+                                                .build())
+                                .getConfig();
+        MongoDbValidator validator = new MongoDbValidator(config);
         validator.validateAll();
     }
 }
