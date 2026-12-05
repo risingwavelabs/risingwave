@@ -136,6 +136,13 @@ impl TryToBatchPb for BatchLogSeqScan {
                 .map(ColumnId::get_id)
                 .collect(),
             vnode_bitmap: None,
+            emit_resume_metadata: self.core.emit_resume_metadata,
+            resume_pk: self.core.resume_after.as_ref().map(|(pk, _)| pk.clone()),
+            resume_after_op: self
+                .core
+                .resume_after
+                .as_ref()
+                .map_or(0, |(_, op)| (*op).into()),
             old_epoch: Some(BatchQueryEpoch {
                 epoch: Some(risingwave_pb::common::batch_query_epoch::Epoch::Committed(
                     BatchQueryCommittedEpoch {

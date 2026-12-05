@@ -240,12 +240,17 @@ pub async fn handle_execute(
                 )
                 .await
             }
-            risingwave_sqlparser::ast::DeclareCursor::Subscription(sub_name, rw_timestamp) => {
+            risingwave_sqlparser::ast::DeclareCursor::Subscription(
+                sub_name,
+                rw_timestamp,
+                resume_metadata,
+            ) => {
                 declare_cursor::handle_declare_subscription_cursor(
                     handler_args,
                     sub_name,
                     stmt.cursor_name,
                     rw_timestamp,
+                    resume_metadata,
                 )
                 .await
             }

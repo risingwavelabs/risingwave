@@ -138,6 +138,7 @@ use crate::{FrontendOpts, PgResponseStream, TableCatalog};
 
 pub(crate) mod current;
 pub(crate) mod cursor_manager;
+mod subscription_resume;
 pub(crate) mod transaction;
 
 /// The global environment for the frontend server.
@@ -1237,6 +1238,18 @@ impl SessionImpl {
         )])?;
 
         Ok(connection.clone())
+    }
+
+    pub(crate) fn check_subscription_read_privilege(
+        &self,
+        subscription: &SubscriptionCatalog,
+    ) -> Result<()> {
+        self.check_privileges(&[ObjectCheckItem::new(
+            subscription.owner,
+            AclMode::Select,
+            subscription.name.clone(),
+            subscription.id,
+        )])
     }
 
     pub fn get_subscription_by_schema_id_name(
