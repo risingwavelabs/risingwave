@@ -24,6 +24,7 @@ import static org.junit.Assert.assertTrue;
 import com.risingwave.connector.cdc.debezium.internal.OpendalSchemaHistory;
 import com.risingwave.proto.ConnectorServiceProto.GetEventStreamRequest;
 import com.risingwave.proto.ConnectorServiceProto.SourceType;
+import io.debezium.connector.binlog.BinlogConnectorConfig;
 import io.debezium.connector.mariadb.MariaDbStreamingChangeEventSource;
 import java.lang.management.ManagementFactory;
 import java.util.HashMap;
@@ -195,6 +196,35 @@ public class DbzConnectorConfigTest {
                 "/etc/mariadb/ca.pem",
                 config.getResolvedDebeziumProps()
                         .getProperty(MariaDbStreamingChangeEventSource.SSL_ROOT_CERT_CONFIG));
+    }
+
+    @Test
+    public void binlogConnectorsDisconnectStaleConnectionsNonGracefullyByDefault() {
+        var key = BinlogConnectorConfig.USE_NONGRACEFUL_DISCONNECT.name();
+        for (var sourceType : new SourceType[] {SourceType.MYSQL, SourceType.MARIADB}) {
+            var userProps = new HashMap<String, String>();
+            userProps.put("hostname", "localhost");
+            userProps.put("port", "3306");
+            userProps.put("username", "root");
+            userProps.put("password", "secret");
+            userProps.put("database.name", "test");
+            userProps.put("table.name", "orders");
+            userProps.put("server.id", "4102");
+            assertEquals(
+                    sourceType.name(),
+                    "true",
+                    createConfig(sourceType, 47, userProps)
+                            .getResolvedDebeziumProps()
+                            .getProperty(key));
+
+            userProps.put("debezium." + key, "false");
+            assertEquals(
+                    sourceType.name(),
+                    "false",
+                    createConfig(sourceType, 47, userProps)
+                            .getResolvedDebeziumProps()
+                            .getProperty(key));
+        }
     }
 
     @Test
