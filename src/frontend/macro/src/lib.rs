@@ -99,6 +99,17 @@ fn gen_sys_table(attr: Attr, item_fn: ItemFn) -> Result<TokenStream2> {
     let table_name = &attr.table_name;
     let gen_fn_name = format_ident!("{}_{}", attr.schema_name, attr.table_name);
     let user_fn_name = item_fn.sig.ident;
+    // A reader can opt in to receiving the scan projection as a second parameter.
+    let (projection_arg, forward_projection) = match item_fn.sig.inputs.len() {
+        1 => (quote!(_projection), quote!()),
+        2 => (quote!(projection), quote!(, projection)),
+        _ => {
+            return Err(syn::Error::new_spanned(
+                &item_fn.sig.inputs,
+                "expected a catalog reader and an optional scan projection",
+            ));
+        }
+    };
 
     let return_type_error =
         || syn::Error::new_spanned(&item_fn.sig.output, "expect `-> Result<Vec<T>>`");
@@ -123,8 +134,11 @@ fn gen_sys_table(attr: Attr, item_fn: ItemFn) -> Result<TokenStream2> {
             };
 
             #[futures_async_stream::try_stream(boxed, ok = risingwave_common::array::DataChunk, error = risingwave_common::error::BoxedError)]
-            async fn function(reader: &crate::catalog::system_catalog::SysCatalogReaderImpl) {
-                let rows = #user_fn_name(reader) #_await #handle_error;
+            async fn function<'a>(
+                reader: &'a crate::catalog::system_catalog::SysCatalogReaderImpl,
+                #projection_arg: crate::catalog::system_catalog::SystemCatalogProjection<'a>,
+            ) {
+                let rows = #user_fn_name(reader #forward_projection) #_await #handle_error;
                 let mut builder = #struct_type::data_chunk_builder(#chunk_size);
                 for row in rows {
                     if let Some(chunk) = builder.append_one_row(row.into_owned_row()) {
