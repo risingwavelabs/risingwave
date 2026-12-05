@@ -697,6 +697,14 @@ impl IcebergCommon {
             iceberg_configs.insert("gcp.auth.scopes".to_owned(), scopes.clone());
         }
 
+        if self.vended_credentials.unwrap_or(false)
+            && (self.s3_access_key.is_some() || self.s3_secret_key.is_some())
+        {
+            bail!(
+                "Cannot specify `s3.access.key` or `s3.secret.key` when Iceberg `vended_credentials` is enabled"
+            );
+        }
+
         // check gcs credential or s3 access key and secret key
         if let Some(gcs_credential) = &self.gcs_credential {
             iceberg_configs.insert(GCS_CREDENTIALS_JSON.to_owned(), gcs_credential.clone());
@@ -1344,6 +1352,22 @@ mod tests {
             common.resolve_catalog_kind().unwrap(),
             IcebergCatalogKind::Rest(IcebergCatalogRuntime::JavaJni)
         );
+    }
+
+    #[test]
+    fn test_vended_rest_rejects_static_s3_credentials() {
+        let common = IcebergCommon {
+            vended_credentials: Some(true),
+            s3_access_key: Some("access_key".to_owned()),
+            s3_secret_key: Some("secret_key".to_owned()),
+            ..test_common("rest")
+        };
+
+        let err = match common.build_native_rest_catalog_props() {
+            Ok(_) => panic!("expected error when static S3 keys are used with vended_credentials"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("Cannot specify `s3.access.key` or `s3.secret.key`"));
     }
 
     #[test]
