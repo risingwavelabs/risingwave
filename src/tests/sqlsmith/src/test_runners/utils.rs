@@ -19,6 +19,7 @@ use rand::rngs::ChaCha20Rng;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use risingwave_sqlparser::ast::Statement;
+use thiserror_ext::AsReport;
 use tokio::time::{Duration, sleep, timeout};
 use tokio_postgres::error::Error as PgError;
 use tokio_postgres::{Client, SimpleQueryMessage};
@@ -352,7 +353,7 @@ pub(super) fn validate_response(
             }
             // consolidate error reason for deterministic test
             tracing::info!("[UNEXPECTED ERROR]: {:#?}", e);
-            Err(anyhow!("Encountered unexpected error: {e}"))
+            Err(anyhow!("Encountered unexpected error: {}", e.as_report()))
         }
     }
 }
