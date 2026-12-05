@@ -235,6 +235,7 @@ mysql_common = { version = "0.37", default-features = false }
 paste = "1"
 pretty_assertions = "1"
 proc-macro2 = "1.0"
+proptest = { workspace = true }
 quote = "1"
 rand = { workspace = true }
 serde = { workspace = true }
