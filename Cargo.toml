@@ -192,7 +192,7 @@ indexmap = { version = "2.12.0", features = ["serde"] }
 itertools = "0.14.0"
 jni = { version = "0.21.1", features = ["invocation"] }
 jsonbb = { version = "0.2.3", features = ["float_roundtrip"] }
-jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
 # Keep the direct Lance dependencies aligned with the version pinned by LanceDB.
 lance = { version = "=9.0.0", default-features = false }
 lance-table = { version = "=9.0.0", default-features = false }
