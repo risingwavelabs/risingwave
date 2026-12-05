@@ -364,8 +364,7 @@ pub struct SinkCatalog {
     /// Only for the sink whose target is a table. Columns of the target table when the sink is created. At this point all the default columns of the target table are all handled by the project operator in the sink plan.
     pub original_target_columns: Vec<ColumnCatalog>,
 
-    /// Only for the sink whose target is a table. Ids of the target table columns this sink writes,
-    /// in the order of the sink's visible columns. Empty for sinks persisted before this field existed.
+    /// Only for the sink whose target is a table. Ids of the target table columns this sink writes.
     pub target_column_ids: Vec<ColumnId>,
 }
 

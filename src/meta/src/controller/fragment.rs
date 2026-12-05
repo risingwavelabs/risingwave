@@ -2053,6 +2053,11 @@ impl CatalogController {
                     ))?;
             let upstream_info = build_upstream_sink_info(
                 sink.sink_id,
+                sink.name.clone(),
+                sink.target_column_ids
+                    .as_ref()
+                    .map(|ids| ids.inner_ref().as_slice())
+                    .unwrap_or_default(),
                 sink.original_target_columns
                     .as_ref()
                     .map(|cols| cols.to_protobuf())

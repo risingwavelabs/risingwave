@@ -12,25 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A sink into a table persists the ids of the target table columns it writes, so that dropping a
-//! column of the target table can be rejected exactly when some sink writes it. This migration adds
-//! the column and backfills the sinks that have no list yet with the rule the frontend applies at
-//! creation: the column list of `CREATE SINK ... INTO t(cols)` when there is one, otherwise the
-//! sink's visible columns matched by position to the DML columns of the target table as recorded
-//! when the sink was created (`original_target_columns`, falling back to the table's current
-//! columns). Columns the table has lost since then are left out, so that a table whose
-//! sink-written column was already dropped by an auto schema change keeps accepting changes.
+//! A sink into a table persists the ids of the target table columns it writes, so that a change of
+//! the target table can be rejected exactly when it affects such a column. This migration adds the
+//! column and backfills it from the sink's definition: the column list of
+//! `CREATE SINK ... INTO t(cols)` when there is one, otherwise the first DML columns of the target
+//! table, as many as the sink has visible columns. Columns the table has lost since then are left
+//! out, so that a table whose sink-written column was already dropped by an auto schema change keeps
+//! accepting changes.
 //!
-//! A sink whose definition cannot be parsed, or that writes none of the table's remaining columns,
-//! keeps a NULL list. Until such a sink is recreated, every schema change of its target table is
-//! rejected.
+//! It also fills in `original_target_columns` for sinks created before that field existed. Their
+//! target tables have not been altered since, so these are the table's current columns.
 
 use std::collections::HashSet;
 
 use prost::Message;
-use risingwave_common::catalog::{
-    ColumnCatalog, ColumnId, target_columns_to_visible_positions, written_target_column_ids,
-};
+use risingwave_common::catalog::{ColumnCatalog, ColumnId};
 use risingwave_pb::plan_common::PbColumnCatalog;
 use risingwave_sqlparser::ast::Statement as SqlStatement;
 use risingwave_sqlparser::parser::Parser;
@@ -85,10 +81,15 @@ impl MigrationTrait for Migration {
             ))
             .await?;
         for row in rows {
-            let sink = SinkRow::from_query_result(&row, "")?;
-            let Some(target_column_ids) = sink.target_column_ids()? else {
-                continue;
-            };
+            let mut sink = SinkRow::from_query_result(&row, "")?;
+            if sink
+                .original_target_columns
+                .as_ref()
+                .is_none_or(|c| c.is_empty())
+            {
+                sink.original_target_columns = sink.table_columns.clone();
+            }
+            let target_column_ids = sink.target_column_ids()?;
             manager
                 .exec_stmt(
                     Query::update()
@@ -97,6 +98,7 @@ impl MigrationTrait for Migration {
                             Sink::TargetColumnIds,
                             serde_json::to_value(target_column_ids).unwrap(),
                         )
+                        .value(Sink::OriginalTargetColumns, sink.original_target_columns)
                         .and_where(Expr::col(Sink::SinkId).eq(sink.sink_id))
                         .to_owned(),
                 )
@@ -145,49 +147,42 @@ struct SinkRow {
 }
 
 impl SinkRow {
-    fn target_column_ids(&self) -> Result<Option<Vec<i32>>, DbErr> {
-        let Ok(SqlStatement::CreateSink { stmt }) = Parser::parse_exactly_one(&self.definition)
-        else {
-            return Ok(None);
-        };
-        let column_list = (!stmt.columns.is_empty()).then(|| {
-            stmt.columns
-                .iter()
-                .map(|c| c.real_value())
-                .collect::<Vec<_>>()
-        });
-
-        let Some(table_columns) = &self.table_columns else {
-            return Ok(None);
-        };
-        let table_columns = decode_columns(self.sink_id, table_columns)?;
-        let mut target_columns = match &self.original_target_columns {
+    /// The list may contain a column the sink does not write, but never misses one it writes:
+    /// - if the definition cannot be parsed, all columns are taken as written;
+    /// - sinks created before generated columns were skipped when matching by position write a
+    ///   subset of the columns listed here.
+    fn target_column_ids(&self) -> Result<Vec<i32>, DbErr> {
+        let table_columns = match &self.table_columns {
             Some(bytes) => decode_columns(self.sink_id, bytes)?,
             None => vec![],
         };
-        if target_columns.is_empty() {
-            target_columns = table_columns.clone();
-        }
-        target_columns.retain(|c| !c.is_rw_timestamp_column());
+        let target_columns = match &self.original_target_columns {
+            Some(bytes) => decode_columns(self.sink_id, bytes)?,
+            None => vec![],
+        };
 
         let visible_column_count = decode_columns(self.sink_id, &self.columns)?
             .iter()
             .filter(|c| !c.is_hidden())
             .count();
+        let (column_list, written_count) = match Parser::parse_exactly_one(&self.definition) {
+            Ok(SqlStatement::CreateSink { stmt }) if !stmt.columns.is_empty() => {
+                (stmt.columns.iter().map(|c| c.real_value()).collect(), 0)
+            }
+            Ok(SqlStatement::CreateSink { .. }) => (HashSet::new(), visible_column_count),
+            _ => (HashSet::new(), usize::MAX),
+        };
 
-        let positions = target_columns_to_visible_positions(
-            &target_columns,
-            column_list.as_deref(),
-            visible_column_count,
-        );
         let table_column_ids: HashSet<ColumnId> =
             table_columns.iter().map(|c| c.column_id()).collect();
-        let target_column_ids: Vec<i32> = written_target_column_ids(&target_columns, &positions)
-            .into_iter()
-            .filter(|id| table_column_ids.contains(id))
-            .map(|id| id.get_id())
-            .collect();
-        Ok((!target_column_ids.is_empty()).then_some(target_column_ids))
+        Ok(target_columns
+            .iter()
+            .filter(|c| c.can_dml())
+            .enumerate()
+            .filter(|(i, c)| *i < written_count || column_list.contains(c.name()))
+            .filter(|(_, c)| table_column_ids.contains(&c.column_id()))
+            .map(|(_, c)| c.column_id().get_id())
+            .collect())
     }
 }
 

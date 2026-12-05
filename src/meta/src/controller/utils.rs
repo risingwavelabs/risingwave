@@ -2578,65 +2578,45 @@ where
     Ok(dirty_iceberg_table_jobs)
 }
 
-pub fn build_select_node_list(
-    from: &[ColumnCatalog],
-    to: &[ColumnCatalog],
-) -> MetaResult<Vec<PbExprNode>> {
-    let mut exprs = Vec::with_capacity(to.len());
-    let idx_by_col_id = from
+/// Maps the columns `from` to the columns `to` by id. A column of `to` that `from` does not have with
+/// the same type takes its default.
+pub fn build_select_node_list(from: &[ColumnCatalog], to: &[ColumnCatalog]) -> Vec<PbExprNode> {
+    let from_by_id = from
         .iter()
         .enumerate()
-        .map(|(idx, col)| (col.column_desc.as_ref().unwrap().column_id, idx))
+        .map(|(idx, col)| {
+            let desc = col.column_desc.as_ref().unwrap();
+            (desc.column_id, (idx, desc))
+        })
         .collect::<HashMap<_, _>>();
 
-    for to_col in to {
-        let to_col = to_col.column_desc.as_ref().unwrap();
-        let to_col_type_ref = to_col.column_type.as_ref().unwrap();
-        let to_col_type = DataType::from(to_col_type_ref);
-        if let Some(from_idx) = idx_by_col_id.get(&to_col.column_id) {
-            let from_col_type = DataType::from(
-                from[*from_idx]
-                    .column_desc
-                    .as_ref()
-                    .unwrap()
-                    .column_type
-                    .as_ref()
-                    .unwrap(),
-            );
-            if !to_col_type.equals_datatype(&from_col_type) {
-                return Err(anyhow!(
-                    "Column type mismatch: {:?} != {:?}",
-                    from_col_type,
-                    to_col_type
-                )
-                .into());
-            }
-            exprs.push(PbExprNode {
-                function_type: expr_node::Type::Unspecified.into(),
-                return_type: Some(to_col_type_ref.clone()),
-                rex_node: Some(expr_node::RexNode::InputRef(*from_idx as _)),
-            });
-        } else {
-            let to_default_node =
-                if let Some(GeneratedOrDefaultColumn::DefaultColumn(DefaultColumnDesc {
-                    expr,
-                    ..
-                })) = &to_col.generated_or_default_column
-                {
-                    expr.clone().unwrap()
-                } else {
-                    let null = Datum::None.to_protobuf();
-                    PbExprNode {
-                        function_type: expr_node::Type::Unspecified.into(),
-                        return_type: Some(to_col_type_ref.clone()),
-                        rex_node: Some(expr_node::RexNode::Constant(null)),
-                    }
+    to.iter()
+        .map(|to_col| {
+            let to_col = to_col.column_desc.as_ref().unwrap();
+            let to_type = to_col.column_type.as_ref().unwrap();
+            if let Some((idx, from_col)) = from_by_id.get(&to_col.column_id)
+                && DataType::from(to_type)
+                    .equals_datatype(&DataType::from(from_col.column_type.as_ref().unwrap()))
+            {
+                return PbExprNode {
+                    function_type: expr_node::Type::Unspecified.into(),
+                    return_type: Some(to_type.clone()),
+                    rex_node: Some(expr_node::RexNode::InputRef(*idx as _)),
                 };
-            exprs.push(to_default_node);
-        }
-    }
-
-    Ok(exprs)
+            }
+            if let Some(GeneratedOrDefaultColumn::DefaultColumn(DefaultColumnDesc {
+                expr, ..
+            })) = &to_col.generated_or_default_column
+            {
+                return expr.clone().unwrap();
+            }
+            PbExprNode {
+                function_type: expr_node::Type::Unspecified.into(),
+                return_type: Some(to_type.clone()),
+                rex_node: Some(expr_node::RexNode::Constant(Datum::None.to_protobuf())),
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Default)]
