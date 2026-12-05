@@ -40,8 +40,8 @@ use risingwave_common::util::value_encoding::DatumToProtoExt;
 use risingwave_common::{bail, bail_not_implemented};
 use risingwave_connector::source::cdc::external::ExternalCdcTableType;
 use risingwave_connector::source::cdc::{
-    CDC_COLUMN_EXCLUDE_LIST, CdcSourceExternalTableIdentifier, build_cdc_table_id,
-    parse_cdc_column_exclude_list,
+    CDC_BYPASS_PK_ORDER_VALIDATION, CDC_COLUMN_EXCLUDE_LIST, CdcSourceExternalTableIdentifier,
+    build_cdc_table_id, parse_cdc_column_exclude_list,
 };
 use risingwave_connector::{
     AUTO_SCHEMA_CHANGE_KEY, WithOptionsSecResolved, WithPropertiesExt, dispatch_cdc_source_type,
@@ -89,7 +89,9 @@ use crate::handler::privilege::ObjectCheckItem;
 use crate::handler::util::{
     LongRunningNotificationAction, SourceSchemaCompatExt, execute_with_long_running_notification,
 };
-use crate::optimizer::plan_node::generic::{SourceNodeKind, build_cdc_scan_options_with_options};
+use crate::optimizer::plan_node::generic::{
+    SourceNodeKind, build_cdc_scan_options_with_options, ignored_cdc_table_with_options,
+};
 use crate::optimizer::plan_node::{
     LogicalCdcScan, LogicalPlanRef, LogicalSource, StreamPlanRef as PlanRef,
     ensure_sync_log_store_fragment_root,
@@ -942,6 +944,11 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
         context.with_options(),
         cdc_table_desc.connect_properties.cdc_source_type(),
     )?;
+    let ignored_with_options = ignored_cdc_table_with_options(
+        context.with_options(),
+        cdc_table_desc.connect_properties.cdc_source_type(),
+        engine,
+    );
 
     let logical_scan = LogicalCdcScan::create(
         external_table_name,
@@ -988,6 +995,12 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
     table.owner = session.user_id();
     table.cdc_table_id = Some(cdc_table_id);
     table.cdc_table_type = Some(cdc_table_type);
+    if !ignored_with_options.is_empty() {
+        session.notice_to_user(format!(
+            "Unknown or unsupported options in WITH clause of CDC table will be ignored: {}",
+            ignored_with_options.iter().join(", ")
+        ));
+    }
     Ok((
         ensure_sync_log_store_fragment_root(materialize.into()),
         table,
@@ -1001,12 +1014,11 @@ fn derive_with_options_for_cdc_table(
 ) -> Result<(WithOptionsSecResolved, String)> {
     let (mut properties, external_table_name) =
         derive_connect_properties_for_cdc_table(source_with_properties, external_table_name)?;
-    if let Some(value) = table_with_options.get("bypass_pk_order_validation") {
-        value
-            .to_ascii_lowercase()
-            .parse::<bool>()
-            .map_err(|_| anyhow::anyhow!("bypass_pk_order_validation must be true or false"))?;
-        properties.insert("bypass_pk_order_validation".into(), value.clone());
+    if let Some(value) = table_with_options.get(CDC_BYPASS_PK_ORDER_VALIDATION) {
+        value.to_ascii_lowercase().parse::<bool>().map_err(|_| {
+            anyhow::anyhow!("{CDC_BYPASS_PK_ORDER_VALIDATION} must be true or false")
+        })?;
+        properties.insert(CDC_BYPASS_PK_ORDER_VALIDATION.into(), value.clone());
     }
     Ok((properties, external_table_name))
 }
@@ -2366,6 +2378,55 @@ mod tests {
             }
             frontend.run_sql("DROP TABLE t").await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn test_cdc_table_notice_for_ignored_with_options() {
+        use futures::FutureExt;
+        use pgwire::pg_server::Session as _;
+
+        let frontend = LocalFrontend::new(Default::default()).await;
+        frontend
+            .run_sql(
+                r#"
+                CREATE SOURCE cdc_source_with_notice WITH (
+                    connector = 'postgres-cdc',
+                    hostname = 'localhost',
+                    port = '5432',
+                    username = 'postgres',
+                    password = '',
+                    database.name = 'db'
+                ) FORMAT PLAIN ENCODE JSON
+                "#,
+            )
+            .await
+            .unwrap();
+
+        // Split the intentional misspelling so the repository typo checker does not rewrite it.
+        let misspelled_parallelism = concat!("backfill.parale", "lism");
+        let session = frontend.session_ref();
+        frontend
+            .run_sql_with_session(
+                session.clone(),
+                format!(
+                    "CREATE TABLE cdc_table_unknown_option (id INT PRIMARY KEY) \
+                     WITH ({misspelled_parallelism} = '4') \
+                     FROM cdc_source_with_notice TABLE 'public.t'"
+                ),
+            )
+            .await
+            .unwrap();
+
+        let notice = session
+            .next_notice()
+            .now_or_never()
+            .expect("CREATE TABLE should report the ignored option");
+        assert_eq!(
+            notice,
+            format!(
+                "Unknown or unsupported options in WITH clause of CDC table will be ignored: {misspelled_parallelism}"
+            )
+        );
     }
 
     #[tokio::test]
