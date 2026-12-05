@@ -284,13 +284,13 @@ impl MysqlExternalTable {
                     });
 
                 ColumnDesc::named_with_default_value(
-                    col_name.clone(),
+                    col_name,
                     ColumnId::placeholder(),
-                    data_type.clone(),
+                    data_type,
                     snapshot_value,
                 )
             } else {
-                ColumnDesc::named(col_name.clone(), ColumnId::placeholder(), data_type)
+                ColumnDesc::named(col_name, ColumnId::placeholder(), data_type)
             };
 
             column_descs.push(column_desc);

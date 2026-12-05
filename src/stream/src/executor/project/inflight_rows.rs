@@ -48,7 +48,7 @@ impl InflightRows {
             if rows == 0
                 || self
                     .used
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                         (used < self.limit).then(|| {
                             used.checked_add(rows)
                                 .expect("in-flight row count overflow")

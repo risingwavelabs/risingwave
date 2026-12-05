@@ -1055,301 +1055,6 @@ pub(crate) fn build_reschedule_commands(
     Ok(commands)
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::{HashMap, HashSet};
-
-    use risingwave_common::bitmap::Bitmap;
-    use risingwave_common::catalog::FragmentTypeMask;
-    use risingwave_connector::source::SplitImpl;
-    use risingwave_connector::source::test_source::TestSourceSplit;
-
-    use super::*;
-
-    fn worker(id: u32, parallelism: u32, resource_group: Option<&str>) -> WorkerNode {
-        WorkerNode {
-            id: id.into(),
-            r#type: risingwave_pb::common::WorkerType::ComputeNode as i32,
-            property: Some(risingwave_pb::common::worker_node::Property {
-                is_streaming: true,
-                parallelism,
-                resource_group: resource_group.map(str::to_owned),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn worker_placement_detects_membership_and_capacity_changes() {
-        let worker1 = worker(1, 8, Some("rg-a"));
-        let worker2 = worker(2, 8, Some("rg-a"));
-        let recovered = HashMap::from([(worker1.id, worker1.clone())]);
-
-        assert!(worker_placement_changed(
-            &recovered,
-            &HashMap::from([(worker1.id, worker1), (worker2.id, worker2.clone())]),
-        ));
-        assert!(worker_placement_changed(&recovered, &HashMap::new()));
-        assert!(worker_placement_changed(
-            &recovered,
-            &HashMap::from([(worker2.id, worker2)]),
-        ));
-
-        for changed in [worker(1, 16, Some("rg-a")), worker(1, 8, Some("rg-b"))] {
-            assert!(worker_placement_changed(
-                &recovered,
-                &HashMap::from([(changed.id, changed)]),
-            ));
-        }
-    }
-
-    #[test]
-    fn worker_placement_ignores_metadata_and_normalizes_default_group() {
-        let worker = worker(1, 8, None);
-        let recovered = HashMap::from([(worker.id, worker.clone())]);
-        let mut current = recovered.clone();
-        let changed = current.get_mut(&worker.id).unwrap();
-        changed.started_at = Some(42);
-        changed.property.as_mut().unwrap().is_serving = true;
-        changed.property.as_mut().unwrap().resource_group = Some(DEFAULT_RESOURCE_GROUP.to_owned());
-
-        assert!(!worker_placement_changed(&recovered, &recovered));
-        assert!(!worker_placement_changed(&recovered, &current));
-        assert!(!worker_placement_changed(&HashMap::new(), &HashMap::new()));
-    }
-
-    fn actor(worker_id: impl Into<WorkerId>, vnode_bitmap: Option<Bitmap>) -> InflightActorInfo {
-        InflightActorInfo {
-            worker_id: worker_id.into(),
-            vnode_bitmap,
-            splits: vec![],
-        }
-    }
-
-    fn actor_with_splits(
-        worker_id: impl Into<WorkerId>,
-        vnode_bitmap: Option<Bitmap>,
-        splits: Vec<SplitImpl>,
-    ) -> InflightActorInfo {
-        InflightActorInfo {
-            worker_id: worker_id.into(),
-            vnode_bitmap,
-            splits,
-        }
-    }
-
-    fn test_split(id: &str, offset: &str) -> SplitImpl {
-        SplitImpl::Test(TestSourceSplit {
-            id: id.into(),
-            properties: HashMap::new(),
-            offset: offset.to_owned(),
-        })
-    }
-
-    fn fragment(
-        fragment_id: FragmentId,
-        actors: impl IntoIterator<Item = (ActorId, InflightActorInfo)>,
-    ) -> InflightFragmentInfo {
-        InflightFragmentInfo {
-            fragment_id,
-            distribution_type: DistributionType::Hash,
-            fragment_type_mask: FragmentTypeMask::empty(),
-            vnode_count: 8,
-            nodes: Default::default(),
-            actors: actors.into_iter().collect(),
-            state_table_ids: HashSet::new(),
-        }
-    }
-
-    fn render_result(fragments: Vec<(FragmentId, InflightFragmentInfo)>) -> FragmentRenderMap {
-        HashMap::from([(
-            DatabaseId::new(1),
-            HashMap::from([(
-                JobId::new(1),
-                fragments.into_iter().collect::<HashMap<_, _>>(),
-            )]),
-        )])
-    }
-
-    #[test]
-    fn rendered_layout_matches_current_ignores_actor_ids_across_fragments() {
-        let current_source = fragment(
-            FragmentId::new(1),
-            [
-                (
-                    ActorId::new(101),
-                    actor(1, Some(Bitmap::from_indices(8, [0, 1, 2, 3]))),
-                ),
-                (
-                    ActorId::new(102),
-                    actor(2, Some(Bitmap::from_indices(8, [4, 5, 6, 7]))),
-                ),
-            ],
-        );
-        let current_target = fragment(
-            FragmentId::new(2),
-            [
-                (
-                    ActorId::new(201),
-                    actor(3, Some(Bitmap::from_indices(8, [0, 1, 2, 3]))),
-                ),
-                (
-                    ActorId::new(202),
-                    actor(4, Some(Bitmap::from_indices(8, [4, 5, 6, 7]))),
-                ),
-            ],
-        );
-
-        let rendered = render_result(vec![
-            (
-                FragmentId::new(1),
-                fragment(
-                    FragmentId::new(1),
-                    [
-                        (
-                            ActorId::new(1001),
-                            actor(1, Some(Bitmap::from_indices(8, [0, 1, 2, 3]))),
-                        ),
-                        (
-                            ActorId::new(1002),
-                            actor(2, Some(Bitmap::from_indices(8, [4, 5, 6, 7]))),
-                        ),
-                    ],
-                ),
-            ),
-            (
-                FragmentId::new(2),
-                fragment(
-                    FragmentId::new(2),
-                    [
-                        (
-                            ActorId::new(2001),
-                            actor(3, Some(Bitmap::from_indices(8, [0, 1, 2, 3]))),
-                        ),
-                        (
-                            ActorId::new(2002),
-                            actor(4, Some(Bitmap::from_indices(8, [4, 5, 6, 7]))),
-                        ),
-                    ],
-                ),
-            ),
-        ]);
-
-        let prev = HashMap::from([
-            (FragmentId::new(1), &current_source),
-            (FragmentId::new(2), &current_target),
-        ]);
-
-        assert!(rendered_layout_matches_current(&rendered, &prev,).unwrap());
-    }
-
-    #[test]
-    fn rendered_layout_matches_current_detects_target_fragment_layout_changes() {
-        let current_source = fragment(
-            FragmentId::new(1),
-            [
-                (
-                    ActorId::new(101),
-                    actor(1, Some(Bitmap::from_indices(8, [0, 1, 2, 3]))),
-                ),
-                (
-                    ActorId::new(102),
-                    actor(2, Some(Bitmap::from_indices(8, [4, 5, 6, 7]))),
-                ),
-            ],
-        );
-        let current_target = fragment(
-            FragmentId::new(2),
-            [
-                (
-                    ActorId::new(201),
-                    actor(3, Some(Bitmap::from_indices(8, [0, 1, 2, 3]))),
-                ),
-                (
-                    ActorId::new(202),
-                    actor(4, Some(Bitmap::from_indices(8, [4, 5, 6, 7]))),
-                ),
-            ],
-        );
-
-        let rendered = render_result(vec![
-            (
-                FragmentId::new(1),
-                fragment(
-                    FragmentId::new(1),
-                    [
-                        (
-                            ActorId::new(1001),
-                            actor(1, Some(Bitmap::from_indices(8, [0, 1, 2, 3]))),
-                        ),
-                        (
-                            ActorId::new(1002),
-                            actor(2, Some(Bitmap::from_indices(8, [4, 5, 6, 7]))),
-                        ),
-                    ],
-                ),
-            ),
-            (
-                FragmentId::new(2),
-                fragment(
-                    FragmentId::new(2),
-                    [
-                        (
-                            ActorId::new(2001),
-                            actor(3, Some(Bitmap::from_indices(8, [0, 1, 2, 3, 4, 5]))),
-                        ),
-                        (
-                            ActorId::new(2002),
-                            actor(4, Some(Bitmap::from_indices(8, [6, 7]))),
-                        ),
-                    ],
-                ),
-            ),
-        ]);
-
-        let prev = HashMap::from([
-            (FragmentId::new(1), &current_source),
-            (FragmentId::new(2), &current_target),
-        ]);
-
-        assert!(!rendered_layout_matches_current(&rendered, &prev,).unwrap());
-    }
-
-    #[test]
-    fn rendered_layout_matches_current_ignores_split_offsets() {
-        let fragment_id = FragmentId::new(1);
-        let prev_fragment = fragment(
-            fragment_id,
-            [(
-                ActorId::new(101),
-                actor_with_splits(
-                    1,
-                    Some(Bitmap::from_indices(8, [0, 1, 2, 3])),
-                    vec![test_split("split-0", "100")],
-                ),
-            )],
-        );
-        let rendered = render_result(vec![(
-            fragment_id,
-            fragment(
-                fragment_id,
-                [(
-                    ActorId::new(1001),
-                    actor_with_splits(
-                        1,
-                        Some(Bitmap::from_indices(8, [0, 1, 2, 3])),
-                        vec![test_split("split-0", "200")],
-                    ),
-                )],
-            ),
-        )]);
-        let prev = HashMap::from([(fragment_id, &prev_fragment)]);
-
-        assert!(rendered_layout_matches_current(&rendered, &prev,).unwrap());
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParallelismPolicy {
     pub parallelism: StreamingParallelism,
@@ -1696,5 +1401,300 @@ impl GlobalStreamManager {
         });
 
         (join_handle, shutdown_tx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use risingwave_common::bitmap::Bitmap;
+    use risingwave_common::catalog::FragmentTypeMask;
+    use risingwave_connector::source::SplitImpl;
+    use risingwave_connector::source::test_source::TestSourceSplit;
+
+    use super::*;
+
+    fn worker(id: u32, parallelism: u32, resource_group: Option<&str>) -> WorkerNode {
+        WorkerNode {
+            id: id.into(),
+            r#type: risingwave_pb::common::WorkerType::ComputeNode as i32,
+            property: Some(risingwave_pb::common::worker_node::Property {
+                is_streaming: true,
+                parallelism,
+                resource_group: resource_group.map(str::to_owned),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn worker_placement_detects_membership_and_capacity_changes() {
+        let worker1 = worker(1, 8, Some("rg-a"));
+        let worker2 = worker(2, 8, Some("rg-a"));
+        let recovered = HashMap::from([(worker1.id, worker1.clone())]);
+
+        assert!(worker_placement_changed(
+            &recovered,
+            &HashMap::from([(worker1.id, worker1), (worker2.id, worker2.clone())]),
+        ));
+        assert!(worker_placement_changed(&recovered, &HashMap::new()));
+        assert!(worker_placement_changed(
+            &recovered,
+            &HashMap::from([(worker2.id, worker2)]),
+        ));
+
+        for changed in [worker(1, 16, Some("rg-a")), worker(1, 8, Some("rg-b"))] {
+            assert!(worker_placement_changed(
+                &recovered,
+                &HashMap::from([(changed.id, changed)]),
+            ));
+        }
+    }
+
+    #[test]
+    fn worker_placement_ignores_metadata_and_normalizes_default_group() {
+        let worker = worker(1, 8, None);
+        let recovered = HashMap::from([(worker.id, worker.clone())]);
+        let mut current = recovered.clone();
+        let changed = current.get_mut(&worker.id).unwrap();
+        changed.started_at = Some(42);
+        changed.property.as_mut().unwrap().is_serving = true;
+        changed.property.as_mut().unwrap().resource_group = Some(DEFAULT_RESOURCE_GROUP.to_owned());
+
+        assert!(!worker_placement_changed(&recovered, &recovered));
+        assert!(!worker_placement_changed(&recovered, &current));
+        assert!(!worker_placement_changed(&HashMap::new(), &HashMap::new()));
+    }
+
+    fn actor(worker_id: impl Into<WorkerId>, vnode_bitmap: Option<Bitmap>) -> InflightActorInfo {
+        InflightActorInfo {
+            worker_id: worker_id.into(),
+            vnode_bitmap,
+            splits: vec![],
+        }
+    }
+
+    fn actor_with_splits(
+        worker_id: impl Into<WorkerId>,
+        vnode_bitmap: Option<Bitmap>,
+        splits: Vec<SplitImpl>,
+    ) -> InflightActorInfo {
+        InflightActorInfo {
+            worker_id: worker_id.into(),
+            vnode_bitmap,
+            splits,
+        }
+    }
+
+    fn test_split(id: &str, offset: &str) -> SplitImpl {
+        SplitImpl::Test(TestSourceSplit {
+            id: id.into(),
+            properties: HashMap::new(),
+            offset: offset.to_owned(),
+        })
+    }
+
+    fn fragment(
+        fragment_id: FragmentId,
+        actors: impl IntoIterator<Item = (ActorId, InflightActorInfo)>,
+    ) -> InflightFragmentInfo {
+        InflightFragmentInfo {
+            fragment_id,
+            distribution_type: DistributionType::Hash,
+            fragment_type_mask: FragmentTypeMask::empty(),
+            vnode_count: 8,
+            nodes: Default::default(),
+            actors: actors.into_iter().collect(),
+            state_table_ids: HashSet::new(),
+        }
+    }
+
+    fn render_result(fragments: Vec<(FragmentId, InflightFragmentInfo)>) -> FragmentRenderMap {
+        HashMap::from([(
+            DatabaseId::new(1),
+            HashMap::from([(
+                JobId::new(1),
+                fragments.into_iter().collect::<HashMap<_, _>>(),
+            )]),
+        )])
+    }
+
+    #[test]
+    fn rendered_layout_matches_current_ignores_actor_ids_across_fragments() {
+        let current_source = fragment(
+            FragmentId::new(1),
+            [
+                (
+                    ActorId::new(101),
+                    actor(1, Some(Bitmap::from_indices(8, [0, 1, 2, 3]))),
+                ),
+                (
+                    ActorId::new(102),
+                    actor(2, Some(Bitmap::from_indices(8, [4, 5, 6, 7]))),
+                ),
+            ],
+        );
+        let current_target = fragment(
+            FragmentId::new(2),
+            [
+                (
+                    ActorId::new(201),
+                    actor(3, Some(Bitmap::from_indices(8, [0, 1, 2, 3]))),
+                ),
+                (
+                    ActorId::new(202),
+                    actor(4, Some(Bitmap::from_indices(8, [4, 5, 6, 7]))),
+                ),
+            ],
+        );
+
+        let rendered = render_result(vec![
+            (
+                FragmentId::new(1),
+                fragment(
+                    FragmentId::new(1),
+                    [
+                        (
+                            ActorId::new(1001),
+                            actor(1, Some(Bitmap::from_indices(8, [0, 1, 2, 3]))),
+                        ),
+                        (
+                            ActorId::new(1002),
+                            actor(2, Some(Bitmap::from_indices(8, [4, 5, 6, 7]))),
+                        ),
+                    ],
+                ),
+            ),
+            (
+                FragmentId::new(2),
+                fragment(
+                    FragmentId::new(2),
+                    [
+                        (
+                            ActorId::new(2001),
+                            actor(3, Some(Bitmap::from_indices(8, [0, 1, 2, 3]))),
+                        ),
+                        (
+                            ActorId::new(2002),
+                            actor(4, Some(Bitmap::from_indices(8, [4, 5, 6, 7]))),
+                        ),
+                    ],
+                ),
+            ),
+        ]);
+
+        let prev = HashMap::from([
+            (FragmentId::new(1), &current_source),
+            (FragmentId::new(2), &current_target),
+        ]);
+
+        assert!(rendered_layout_matches_current(&rendered, &prev,).unwrap());
+    }
+
+    #[test]
+    fn rendered_layout_matches_current_detects_target_fragment_layout_changes() {
+        let current_source = fragment(
+            FragmentId::new(1),
+            [
+                (
+                    ActorId::new(101),
+                    actor(1, Some(Bitmap::from_indices(8, [0, 1, 2, 3]))),
+                ),
+                (
+                    ActorId::new(102),
+                    actor(2, Some(Bitmap::from_indices(8, [4, 5, 6, 7]))),
+                ),
+            ],
+        );
+        let current_target = fragment(
+            FragmentId::new(2),
+            [
+                (
+                    ActorId::new(201),
+                    actor(3, Some(Bitmap::from_indices(8, [0, 1, 2, 3]))),
+                ),
+                (
+                    ActorId::new(202),
+                    actor(4, Some(Bitmap::from_indices(8, [4, 5, 6, 7]))),
+                ),
+            ],
+        );
+
+        let rendered = render_result(vec![
+            (
+                FragmentId::new(1),
+                fragment(
+                    FragmentId::new(1),
+                    [
+                        (
+                            ActorId::new(1001),
+                            actor(1, Some(Bitmap::from_indices(8, [0, 1, 2, 3]))),
+                        ),
+                        (
+                            ActorId::new(1002),
+                            actor(2, Some(Bitmap::from_indices(8, [4, 5, 6, 7]))),
+                        ),
+                    ],
+                ),
+            ),
+            (
+                FragmentId::new(2),
+                fragment(
+                    FragmentId::new(2),
+                    [
+                        (
+                            ActorId::new(2001),
+                            actor(3, Some(Bitmap::from_indices(8, [0, 1, 2, 3, 4, 5]))),
+                        ),
+                        (
+                            ActorId::new(2002),
+                            actor(4, Some(Bitmap::from_indices(8, [6, 7]))),
+                        ),
+                    ],
+                ),
+            ),
+        ]);
+
+        let prev = HashMap::from([
+            (FragmentId::new(1), &current_source),
+            (FragmentId::new(2), &current_target),
+        ]);
+
+        assert!(!rendered_layout_matches_current(&rendered, &prev,).unwrap());
+    }
+
+    #[test]
+    fn rendered_layout_matches_current_ignores_split_offsets() {
+        let fragment_id = FragmentId::new(1);
+        let prev_fragment = fragment(
+            fragment_id,
+            [(
+                ActorId::new(101),
+                actor_with_splits(
+                    1,
+                    Some(Bitmap::from_indices(8, [0, 1, 2, 3])),
+                    vec![test_split("split-0", "100")],
+                ),
+            )],
+        );
+        let rendered = render_result(vec![(
+            fragment_id,
+            fragment(
+                fragment_id,
+                [(
+                    ActorId::new(1001),
+                    actor_with_splits(
+                        1,
+                        Some(Bitmap::from_indices(8, [0, 1, 2, 3])),
+                        vec![test_split("split-0", "200")],
+                    ),
+                )],
+            ),
+        )]);
+        let prev = HashMap::from([(fragment_id, &prev_fragment)]);
+
+        assert!(rendered_layout_matches_current(&rendered, &prev,).unwrap());
     }
 }
