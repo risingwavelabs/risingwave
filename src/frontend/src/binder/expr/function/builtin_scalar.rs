@@ -738,6 +738,31 @@ impl Binder {
                     }
                 })),
                 ("pg_stat_get_numscans", raw_literal(ExprImpl::literal_bigint(0))),
+                ("age", guard_by_len(|_binder, [input]| {
+                    if input.return_type() != DataType::Int32
+                        && !(input.is_null() && input.is_untyped())
+                    {
+                        return Err(ErrorCode::ExprError(
+                            "age(xid) expects an xid argument".into(),
+                        )
+                        .into());
+                    }
+                    if input.is_null() {
+                        return Ok(ExprImpl::literal_null(DataType::Int32));
+                    }
+                    if let ExprImpl::Literal(_) = &input {
+                        return Ok(ExprImpl::literal_int(0));
+                    }
+                    FunctionCall::new(
+                        ExprType::Case,
+                        vec![
+                            FunctionCall::new(ExprType::IsNull, vec![input])?.into(),
+                            ExprImpl::literal_null(DataType::Int32),
+                            ExprImpl::literal_int(0),
+                        ],
+                    )
+                    .map(Into::into)
+                })),
                 ("pg_backend_pid", raw(|binder, _inputs| {
                     // FIXME: the session id is not global unique in multi-frontend env.
                     Ok(ExprImpl::literal_int(binder.session_id.0))
