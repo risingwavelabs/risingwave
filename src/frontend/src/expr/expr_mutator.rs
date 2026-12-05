@@ -44,7 +44,11 @@ pub trait ExprMutator {
     }
 
     fn visit_function_call_with_lambda(&mut self, func_call: &mut FunctionCallWithLambda) {
-        self.visit_function_call(func_call.base_mut())
+        // Only mutate outer arguments; the lambda body's input references have their own scope.
+        func_call
+            .inputs_mut()
+            .iter_mut()
+            .for_each(|expr| self.visit_expr(expr))
     }
 
     fn visit_agg_call(&mut self, agg_call: &mut AggCall) {

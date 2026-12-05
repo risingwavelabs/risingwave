@@ -300,13 +300,42 @@
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchProject { exprs: [ArrayAccess($expr1, 1:Int32) as $expr2, ArrayAccess($expr1, 2:Int32) as $expr3] }
-      └─BatchProject { exprs: [ArrayTransform(t.a, (t.a * 2:Int32)) as $expr1] }
+      └─BatchProject { exprs: [ArrayTransform(t.a, ($0 * 2:Int32)) as $expr1] }
         └─BatchScan { table: t, columns: [t.a], distribution: SomeShard }
   stream_plan: |-
     StreamMaterialize { columns: [x1, x2, t.id(hidden)], stream_key: [t.id], pk_columns: [t.id], pk_conflict: NoCheck }
     └─StreamProject { exprs: [ArrayAccess($expr1, 1:Int32) as $expr2, ArrayAccess($expr1, 2:Int32) as $expr3, t.id] }
-      └─StreamProject { exprs: [ArrayTransform(t.a, (t.a * 2:Int32)) as $expr1, t.id] }
+      └─StreamProject { exprs: [ArrayTransform(t.a, ($0 * 2:Int32)) as $expr1, t.id] }
         └─StreamTableScan { table: t, columns: [t.a, t.id], stream_scan_type: SnapshotBackfill, stream_key: [t.id], pk: [id], dist: UpstreamHashShard(t.id) }
+- name: lambda references with no outer columns use positional names
+  sql: |
+    select array_transform(array[1, 2], |v| v * 2);
+  logical_plan: |-
+    LogicalProject { exprs: [ArrayTransform(Array(1:Int32, 2:Int32), ($0 * 2:Int32)) as $expr1] }
+    └─LogicalValues { rows: [[]], schema: Schema { fields: [] } }
+- name: map lambda parameters are independent of the single outer column
+  sql: |
+    create table t (m map(int, int));
+    explain select map_filter(m, |k, v| k < v) from t;
+  explain_output: |
+    BatchExchange { order: [], dist: Single }
+    └─BatchProject { exprs: [MapFilter(t.m, ($0 < $1)) as $expr1] }
+      └─BatchScan { table: t, columns: [m] }
+- name: nested lambdas preserve their own input scopes
+  sql: |
+    create table t (m map(int, int[]));
+    select map_filter(m, |k, v| cardinality(array_transform(v, |x| x * 2)) > k) from t;
+  logical_plan: |-
+    LogicalProject { exprs: [MapFilter(t.m, (Cardinality(ArrayTransform($1, ($0 * 2:Int32))) > $0)) as $expr1] }
+    └─LogicalScan { table: t, columns: [t.m, t._row_id, t._rw_timestamp] }
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchProject { exprs: [MapFilter(t.m, (Cardinality(ArrayTransform($1, ($0 * 2:Int32))) > $0)) as $expr1] }
+      └─BatchScan { table: t, columns: [t.m], distribution: SomeShard }
+  stream_plan: |-
+    StreamMaterialize { columns: [map_filter, t._row_id(hidden)], stream_key: [t._row_id], pk_columns: [t._row_id], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [MapFilter(t.m, (Cardinality(ArrayTransform($1, ($0 * 2:Int32))) > $0)) as $expr1, t._row_id] }
+      └─StreamTableScan { table: t, columns: [t.m, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
 - name: async projection with literals does not need a separate synchronous layer
   before:
   - create_append_only_table
@@ -352,5 +381,5 @@
   stream_plan: |-
     StreamMaterialize { columns: [next_id, waited, t._row_id(hidden)], stream_key: [t._row_id], pk_columns: [t._row_id], pk_conflict: NoCheck }
     └─StreamProject { exprs: [(t.id + 1:Int32) as $expr10027, $expr1, t._row_id] }
-      └─StreamProject { exprs: [t.id, t._row_id, ArrayTransform(Array(t.id), Coalesce(PgSleep(t.id::Float64), t.id)) as $expr1] }
+      └─StreamProject { exprs: [t.id, t._row_id, ArrayTransform(Array(t.id), Coalesce(PgSleep($0::Float64), $0)) as $expr1] }
         └─StreamTableScan { table: t, columns: [t.id, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
