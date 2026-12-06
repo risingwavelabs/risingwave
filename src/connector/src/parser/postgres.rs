@@ -225,6 +225,7 @@ pub fn postgres_cell_to_scalar_impl_strict(
 
 #[cfg(test)]
 mod tests {
+    use thiserror_ext::AsReport;
     use tokio_postgres::NoTls;
 
     use crate::parser::postgres::PgVectorAdapter;
@@ -262,7 +263,7 @@ mod tests {
         // so spawn it off to run on its own.
         tokio::spawn(async move {
             if let Err(e) = connection.await {
-                eprintln!("connection error: {}", e);
+                eprintln!("connection error: {}", e.as_report());
             }
         });
 
