@@ -42,12 +42,17 @@ pub async fn handle_declare_cursor(
         risingwave_sqlparser::ast::DeclareCursor::Query(query) => {
             handle_declare_query_cursor(handler_args, stmt.cursor_name, query).await
         }
-        risingwave_sqlparser::ast::DeclareCursor::Subscription(sub_name, rw_timestamp) => {
+        risingwave_sqlparser::ast::DeclareCursor::Subscription(
+            sub_name,
+            rw_timestamp,
+            resume_metadata,
+        ) => {
             handle_declare_subscription_cursor(
                 handler_args,
                 sub_name,
                 stmt.cursor_name,
                 rw_timestamp,
+                resume_metadata,
             )
             .await
         }
@@ -58,6 +63,7 @@ pub async fn handle_declare_subscription_cursor(
     sub_name: ObjectName,
     cursor_name: Ident,
     rw_timestamp: Since,
+    resume_metadata: bool,
 ) -> Result<RwPgResponse> {
     let session = handler_args.session.clone();
     let subscription = {
@@ -85,6 +91,20 @@ pub async fn handle_declare_subscription_cursor(
         }
     };
     // Start the first query of cursor, which includes querying the table and querying the subscription's logstore
+    let resume_token = match &rw_timestamp {
+        Since::Token(token) => Some(token.clone()),
+        _ => None,
+    };
+    let resume_metadata = resume_metadata || resume_token.is_some();
+    if resume_metadata {
+        session.check_subscription_read_privilege(&subscription)?;
+    }
+    if resume_metadata && matches!(rw_timestamp, Since::Full) {
+        return Err(ErrorCode::InvalidInputSyntax(
+            "resume metadata requires an incremental subscription cursor".to_owned(),
+        )
+        .into());
+    }
     let start_rw_timestamp = match rw_timestamp {
         risingwave_sqlparser::ast::Since::TimestampMsNum(start_rw_timestamp) => {
             check_cursor_unix_millis(start_rw_timestamp, retention_seconds)?;
@@ -97,6 +117,7 @@ pub async fn handle_declare_subscription_cursor(
             let min_unix_millis = std::cmp::max(min_unix_millis, subscription_build_millis);
             Some(convert_unix_millis_to_logstore_u64(min_unix_millis))
         }
+        Since::Token(_) => None,
         risingwave_sqlparser::ast::Since::Full => None,
     };
     let subscription_schema_id = subscription.schema_id;
@@ -111,6 +132,7 @@ pub async fn handle_declare_subscription_cursor(
             retention_seconds,
             subscription_schema_id,
             subscription_name,
+            resume_metadata.then_some((subscription.id, resume_token)),
             &handler_args,
         )
         .await
