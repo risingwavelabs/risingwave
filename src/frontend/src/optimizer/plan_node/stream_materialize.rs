@@ -28,6 +28,7 @@ use risingwave_common::util::column_index_mapping::ColIndexMapping;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common::util::sort_util::{ColumnOrder, OrderType};
 use risingwave_pb::catalog::PbWebhookSourceInfo;
+use risingwave_pb::plan_common::JoinType;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 
 use super::derive::derive_columns;
@@ -265,8 +266,28 @@ impl StreamMaterialize {
                 TableType::MaterializedView => {
                     assert_matches!(user_distributed_by, RequiredDist::Any);
                     // ensure the same pk will not shuffle to different node
+                    let stream_key = input.expect_stream_key();
                     let required_dist =
-                        RequiredDist::shard_by_key(input.schema().len(), input.expect_stream_key());
+                        RequiredDist::shard_by_key(input.schema().len(), stream_key);
+
+                    // A left anti join can feed materialize directly, e.g. EXCEPT once the
+                    // redundant DISTINCT is removed. If its stream key covers every output
+                    // column and it is already sharded by exactly that key, resharding by the
+                    // stream key cannot reduce skew, so skip the extra exchange.
+                    if stream_key.len() == input.schema().len()
+                        && input
+                            .as_stream_hash_join()
+                            .is_some_and(|join| join.join_type() == JoinType::LeftAnti)
+                        && matches!(input.distribution(), Distribution::HashShard(_))
+                        && input
+                            .distribution()
+                            .satisfies(&RequiredDist::shard_by_exact_key(
+                                input.schema().len(),
+                                stream_key,
+                            ))
+                    {
+                        return Ok(input);
+                    }
 
                     // If the input is a stream join, enforce the stream key as the materialized
                     // view distribution key to avoid slow backfilling caused by
