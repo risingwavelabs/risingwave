@@ -31,7 +31,9 @@ use crate::hummock::compactor::task_progress::TaskProgress;
 use crate::hummock::iterator::{Forward, HummockIterator, ValueMeta};
 use crate::hummock::sstable_store::SstableStoreRef;
 use crate::hummock::value::HummockValue;
-use crate::hummock::{Block, BlockHolder, BlockIterator, BlockMeta, HummockResult, TableHolder};
+use crate::hummock::{
+    Block, BlockHolder, BlockIterator, BlockMeta, HummockResult, SstableMetaHandle, TableHolder,
+};
 use crate::monitor::StoreLocalStatistic;
 
 const PROGRESS_KEY_INTERVAL: usize = 100;
@@ -69,7 +71,8 @@ impl SstableStreamIterator {
         // Further filter the block_metas_range with sstable_info.key_range
         // This is necessary when the SST is split into multiple SstableInfo with different key ranges
         let block_metas_range = {
-            let block_metas = &sstable.meta.block_metas[block_metas_range.clone()];
+            let block_metas =
+                SstableMetaHandle::v2(&sstable).block_metas(block_metas_range.clone());
             let inner_range =
                 filter_block_metas(block_metas, &read_table_ids, sstable_info.key_range.clone());
             // Adjust the range to be relative to the original block_metas
@@ -373,8 +376,12 @@ impl ConcatSstableIterator {
                 None => self.key_range.clone(),
             };
 
-            let block_metas_range =
-                filter_block_metas(&sstable.meta.block_metas, &read_table_ids, filter_key_range);
+            let meta = SstableMetaHandle::v2(&sstable);
+            let block_metas_range = filter_block_metas(
+                meta.block_metas(0..meta.block_count()),
+                &read_table_ids,
+                filter_key_range,
+            );
 
             if !block_metas_range.is_empty() {
                 let mut sstable_iter = SstableStreamIterator::new(

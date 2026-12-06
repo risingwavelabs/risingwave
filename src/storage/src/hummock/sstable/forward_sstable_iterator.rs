@@ -24,7 +24,7 @@ use thiserror_ext::AsReport;
 use super::super::{HummockResult, HummockValue};
 use crate::hummock::block_stream::{PrefetchBlockStream, PrefetchLookup};
 use crate::hummock::iterator::{Forward, HummockIterator, ValueMeta};
-use crate::hummock::sstable::SstableIteratorReadOptions;
+use crate::hummock::sstable::{SstableIteratorReadOptions, SstableMetaHandle};
 use crate::hummock::{BlockIterator, SstableStoreRef, TableHolder};
 use crate::monitor::StoreLocalStatistic;
 
@@ -93,7 +93,8 @@ impl SstableIterator {
             read_table_id_range.0,
             read_table_id_range.1
         );
-        let block_metas = &sstable.meta.block_metas;
+        let meta = SstableMetaHandle::v2(&sstable);
+        let block_metas = meta.block_metas(0..meta.block_count());
         let block_meta_count = block_metas.len();
         assert!(block_meta_count > 0);
         let first_table_id = block_metas[0].table_id();
@@ -281,8 +282,8 @@ impl SstableIterator {
 
     fn calculate_block_idx_by_key(&self, key: FullKey<&[u8]>) -> usize {
         self.block_start_idx_inclusive
-            + self.sst.meta.block_metas
-                [self.block_start_idx_inclusive..self.block_end_idx_exclusive]
+            + SstableMetaHandle::v2(&self.sst)
+                .block_metas(self.block_start_idx_inclusive..self.block_end_idx_exclusive)
                 .partition_point(|block_meta| {
                     // compare by version comparator
                     // Note: we are comparing against the `smallest_key` of the `block`, thus the
