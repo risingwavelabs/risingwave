@@ -32,7 +32,7 @@ jobs:
               echo "::error::.gitmodules sets the java/debezium branch to ${branch}, but a pull request into ${base} must use ${expected}. Cherry-pick the Debezium change into ${expected} in the fork, then point the submodule at that commit."
               exit 1
             fi
-          elif [[ ! "${branch}" =~ ^v[0-9].*\.rw$ ]]; then
+          elif [[ ! "${branch}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.rw$ ]]; then
             echo "::error::.gitmodules sets the java/debezium branch to ${branch}, but a pull request into ${base} must use a vX.Y.Z.rw branch of the fork."
             exit 1
           fi

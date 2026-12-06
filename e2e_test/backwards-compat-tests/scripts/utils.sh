@@ -518,23 +518,36 @@ validate_cross_db_subscription_after_upgrade() {
 # Offsets 1 and 3 always find a release, since a line only exists because it has one.
 # Offsets 2 and 4 find none while their line has a single release, such as only vX.Y.0,
 # and the test is then skipped.
+#
+# The test fails instead when no release is found at all, or offset 1 or 3 finds none,
+# since the git tags are then missing or incomplete and nothing would be tested.
 get_old_version() {
   local offset=${VERSION_OFFSET:-1}
 
   get_new_version
   echo "--- NEW VERSION: $NEW_VERSION"
 
-  local releases=$(git tag | grep -E "^v[0-9]+\.[0-9]+\.[0-9]+$" | tr -d 'v' | sort -V | while read -r version; do
+  local tags
+  tags=$(git tag)
+  local releases=$(echo "$tags" | grep -E "^v[0-9]+\.[0-9]+\.[0-9]+$" | tr -d 'v' | sort -V | while read -r version; do
     if version_le "$version" "$NEW_VERSION"; then
       echo "$version"
     fi
   done)
   echo "--- RELEASES AT OR BELOW $NEW_VERSION"
   echo "$releases"
+  if [[ -z $releases ]]; then
+    echo "Error: no release at or below $NEW_VERSION in the git tags"
+    exit 1
+  fi
 
   local release_line=$(echo "$releases" | cut -d. -f1,2 | uniq | tail -n 2 | sort -rV | sed -n "$(( (offset - 1) / 2 + 1 ))p")
   OLD_VERSION=$(echo "$releases" | awk -F. -v line="$release_line" '$1 "." $2 == line' | sort -rV | sed -n "$(( (offset - 1) % 2 + 1 ))p")
   if [[ -z $OLD_VERSION ]]; then
+    if (( offset % 2 == 1 )); then
+      echo "Error: no release for VERSION_OFFSET=$offset"
+      exit 1
+    fi
     echo "--- No release to test for VERSION_OFFSET=$offset, skipping"
     exit 0
   fi

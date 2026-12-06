@@ -42,7 +42,7 @@ SELECT * FROM postgres_table_in_rw;
 7 77
 
 system ok
-PGHOST=db PGPORT=5432 PGUSER=postgres PGPASSWORD='post\tgres' PGDATABASE=rwcdc psql << EOF
+PGHOST=db PGPORT=5432 PGUSER=postgres PGPASSWORD='post\tgres' PGDATABASE=rwcdc psql -v ON_ERROR_STOP=1 << EOF
 INSERT INTO table_in_postgres (id, name) VALUES (3,'33');
 DELETE FROM table_in_postgres WHERE id=2;
 UPDATE table_in_postgres SET name='nnn' WHERE id=1;
