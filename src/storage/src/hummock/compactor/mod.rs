@@ -1210,7 +1210,7 @@ pub fn start_compactor(
                                     let (compact_task, table_stats, object_timestamps) =
                                         compact_done(
                                             compact_task,
-                                            context.clone(),
+                                            context,
                                             vec![],
                                             TaskStatus::NoAvailCpuResourceCanceled,
                                         );

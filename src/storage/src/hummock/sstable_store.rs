@@ -479,15 +479,19 @@ impl SstableStore {
         };
         let mut offset = 0;
         let mut blocks = VecDeque::default();
-        for idx in block_index..end_index {
-            let end = offset + sst.meta.block_metas[idx].len as usize;
+        for (relative_index, block_meta) in sst.meta.block_metas[block_index..end_index]
+            .iter()
+            .enumerate()
+        {
+            let idx = block_index + relative_index;
+            let end = offset + block_meta.len as usize;
             if end > buf.len() {
                 return Err(ObjectError::internal("read unexpected EOF").into());
             }
             // copy again to avoid holding a large data in memory.
             let block = Block::decode_with_copy(
                 buf.slice(offset..end),
-                sst.meta.block_metas[idx].uncompressed_size as usize,
+                block_meta.uncompressed_size as usize,
                 true,
             )?;
             let holder = if let CachePolicy::Fill(hint) = policy {
