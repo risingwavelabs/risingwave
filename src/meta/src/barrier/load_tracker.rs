@@ -169,14 +169,6 @@ impl LoadActors {
         })
     }
 
-    fn get(&self, role: Role) -> Option<&RoleActors> {
-        match role {
-            Role::Lister => Some(&self.listers),
-            Role::Reader => Some(&self.readers),
-            Role::Merger => self.mergers.as_ref(),
-        }
-    }
-
     fn get_mut(&mut self, role: Role) -> Option<&mut RoleActors> {
         match role {
             Role::Lister => Some(&mut self.listers),
@@ -235,21 +227,13 @@ impl LoadTracker {
         }
 
         for report in reports {
-            match self.classify(report) {
-                Ok(Some(role)) => {
-                    if let Some(progress) = self.actors.get_mut(role) {
-                        progress.finished.insert(report.actor_id);
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!(spec = ?self.spec, error = %err.as_report(), "load failed");
+            if let Err(err) = self.record(report) {
+                tracing::warn!(spec = ?self.spec, error = %err.as_report(), "load failed");
 
-                    self.phase = Phase::Failed;
-                    self.step = Some(LoadStep::Fail);
+                self.phase = Phase::Failed;
+                self.step = Some(LoadStep::Fail);
 
-                    return;
-                }
+                return;
             }
         }
 
@@ -284,33 +268,30 @@ impl LoadTracker {
         self.phase = phase;
     }
 
-    // identifies which role of actors (listers, readers, mergers) does this report come from
-    fn classify(&self, report: &LoadReport) -> anyhow::Result<Option<Role>> {
+    fn record(&mut self, report: &LoadReport) -> anyhow::Result<()> {
         let actor_id = report.actor_id;
 
-        let expected_role = match report.progress {
+        let role = match report.progress {
             LoadProgress::Failed => return Err(anyhow!("actor {actor_id} failed")),
             LoadProgress::ListFinished => Role::Lister,
             LoadProgress::ReaderDone => Role::Reader,
             LoadProgress::MergeDone => Role::Merger,
         };
 
-        let Some(progress) = self
+        let actors = self
             .actors
-            .get(expected_role)
-            .filter(|progress| progress.expected.contains(&actor_id))
-        else {
-            return Err(anyhow!(
-                "actor {actor_id} reported {:?} but is not a {expected_role:?}",
-                report.progress
-            ));
-        };
+            .get_mut(role)
+            .filter(|actors| actors.expected.contains(&actor_id))
+            .ok_or_else(|| {
+                anyhow!(
+                    "actor {actor_id} reported {:?} but is not a {role:?}",
+                    report.progress
+                )
+            })?;
 
-        if progress.finished.contains(&actor_id) {
-            return Ok(None);
-        }
+        actors.finished.insert(actor_id);
 
-        Ok(Some(expected_role))
+        Ok(())
     }
 
     pub fn take_action(&mut self) -> Option<LoadAction> {
