@@ -375,3 +375,93 @@ impl Loads {
         self.trackers.retain(|_, tracker| keep(tracker.spec.job_id));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE: u32 = 10;
+
+    #[test]
+    fn steps_through_each_phase_once() {
+        let mut t = tracker();
+
+        t.apply_reports(&[report(1, LoadProgress::ListFinished)]);
+        assert_eq!(step(&mut t), Some(LoadStep::ListFinish));
+        assert_eq!(step(&mut t), None);
+
+        t.apply_reports(&[report(2, LoadProgress::ReaderDone)]);
+        assert_eq!(step(&mut t), None);
+
+        t.apply_reports(&[report(3, LoadProgress::ReaderDone)]);
+        assert_eq!(step(&mut t), Some(LoadStep::ReadFinish));
+
+        t.apply_reports(&[report(4, LoadProgress::MergeDone)]);
+        assert_eq!(step(&mut t), Some(LoadStep::Complete));
+        assert!(t.is_terminal());
+    }
+
+    #[test]
+    fn ignores_a_duplicate_report() {
+        let mut t = tracker();
+        t.apply_reports(&[report(1, LoadProgress::ListFinished)]);
+        step(&mut t);
+
+        t.apply_reports(&[report(1, LoadProgress::ListFinished)]);
+        assert_eq!(step(&mut t), None);
+        assert!(!t.is_terminal());
+    }
+
+    #[test]
+    fn fails_on_an_unknown_or_wrong_role_actor() {
+        for bad in [
+            report(99, LoadProgress::ListFinished),
+            report(2, LoadProgress::ListFinished),
+        ] {
+            let mut t = tracker();
+            t.apply_reports(&[bad]);
+            assert_eq!(step(&mut t), Some(LoadStep::Fail));
+            assert!(t.is_terminal());
+        }
+    }
+
+    #[test]
+    fn fails_on_a_failed_report() {
+        let mut t = tracker();
+        t.apply_reports(&[report(2, LoadProgress::Failed)]);
+        assert_eq!(step(&mut t), Some(LoadStep::Fail));
+    }
+
+    fn tracker() -> LoadTracker {
+        LoadTracker::new(
+            LoadSpec::refresh(
+                1.into(),
+                2.into(),
+                SOURCE.into(),
+                3.into(),
+                NaiveDateTime::default(),
+            ),
+            LoadActors {
+                listers: role(&[1]),
+                readers: role(&[2, 3]),
+                mergers: Some(role(&[4])),
+            },
+        )
+    }
+
+    fn role(ids: &[u32]) -> RoleActors {
+        RoleActors::new(ids.iter().map(|&id| id.into()).collect())
+    }
+
+    fn report(actor: u32, progress: LoadProgress) -> LoadReport {
+        LoadReport {
+            actor_id: actor.into(),
+            source_id: SOURCE.into(),
+            progress,
+        }
+    }
+
+    fn step(tracker: &mut LoadTracker) -> Option<LoadStep> {
+        tracker.take_action().map(|action| action.step)
+    }
+}

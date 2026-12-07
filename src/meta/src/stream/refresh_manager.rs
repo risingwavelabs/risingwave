@@ -212,11 +212,7 @@ impl GlobalRefreshManager {
             .await?;
 
         let mut cycles = self.cycles.lock();
-        if !cycles
-            .running
-            .get(&table_id)
-            .is_some_and(|cycle| cycle.trigger_time == trigger_time)
-        {
+        if !cycles.is_running(table_id, trigger_time) {
             return Err(anyhow!(
                 "refresh of table {} is not running: the table was dropped or a recovery abandoned the cycle",
                 table_id
@@ -280,6 +276,11 @@ impl GlobalRefreshManager {
             trigger_time,
         }) = owner;
         let table_id = job_id.as_mv_table_id();
+
+        if !self.cycles.lock().is_running(table_id, trigger_time) {
+            tracing::warn!(%table_id, %trigger_time, ?step, "ignore a load step of a refresh cycle that is not running");
+            return Ok(());
+        }
 
         let command = match step {
             LoadStep::ListFinish => Command::ListFinish { source_id },
@@ -512,6 +513,12 @@ impl GlobalRefreshManager {
 }
 
 impl Cycles {
+    fn is_running(&self, table_id: TableId, trigger_time: NaiveDateTime) -> bool {
+        self.running
+            .get(&table_id)
+            .is_some_and(|cycle| cycle.trigger_time == trigger_time)
+    }
+
     fn record_finished(&mut self, table_id: TableId, status: &str, duration_secs: u64) {
         let finished = self
             .job_metrics(table_id)
