@@ -178,16 +178,6 @@ impl LoadActors {
     }
 }
 
-// refresh table: Listing -> Reading -> Merging -> Completed | Failed
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    Listing,
-    Reading,
-    Merging,
-    Completed,
-    Failed,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LoadStep {
     ListFinish,
@@ -206,8 +196,8 @@ pub(crate) struct LoadAction {
 pub(super) struct LoadTracker {
     spec: LoadSpec,
     actors: LoadActors,
-    phase: Phase,
-    step: Option<LoadStep>,
+    reached: Option<LoadStep>,
+    pending: bool,
 }
 
 impl LoadTracker {
@@ -215,8 +205,8 @@ impl LoadTracker {
         Self {
             spec,
             actors,
-            phase: Phase::Listing,
-            step: None,
+            reached: None,
+            pending: false,
         }
     }
 
@@ -230,42 +220,44 @@ impl LoadTracker {
             if let Err(err) = self.record(report) {
                 tracing::warn!(spec = ?self.spec, error = %err.as_report(), "load failed");
 
-                self.phase = Phase::Failed;
-                self.step = Some(LoadStep::Fail);
+                self.reach(LoadStep::Fail);
 
                 return;
             }
         }
 
-        let (phase, step) = match self.phase {
-            Phase::Listing if self.actors.listers.is_done() => {
-                (Phase::Reading, LoadStep::ListFinish)
+        let next = match self.reached {
+            None if self.actors.listers.is_done() => LoadStep::ListFinish,
+            Some(LoadStep::ListFinish) if self.actors.readers.is_done() => {
+                match self.actors.mergers {
+                    Some(_) => LoadStep::ReadFinish,
+                    None => LoadStep::Complete,
+                }
             }
-            Phase::Reading if self.actors.readers.is_done() => match self.actors.mergers {
-                Some(_) => (Phase::Merging, LoadStep::ReadFinish),
-                None => (Phase::Completed, LoadStep::Complete),
-            },
-            Phase::Merging
+            Some(LoadStep::ReadFinish)
                 if self
                     .actors
                     .mergers
                     .as_ref()
                     .is_some_and(RoleActors::is_done) =>
             {
-                (Phase::Completed, LoadStep::Complete)
+                LoadStep::Complete
             }
             _ => return,
         };
 
         debug_assert!(
-            self.step.is_none(),
-            "load {:?} queued {step:?} while {:?} is pending",
-            self.spec,
-            self.step
+            !self.pending,
+            "load {:?} reached {next:?} while {:?} is pending",
+            self.spec, self.reached
         );
 
-        self.step = Some(step);
-        self.phase = phase;
+        self.reach(next);
+    }
+
+    fn reach(&mut self, step: LoadStep) {
+        self.reached = Some(step);
+        self.pending = true;
     }
 
     fn record(&mut self, report: &LoadReport) -> anyhow::Result<()> {
@@ -295,13 +287,17 @@ impl LoadTracker {
     }
 
     pub fn take_action(&mut self) -> Option<LoadAction> {
+        if !std::mem::take(&mut self.pending) {
+            return None;
+        }
+
         let spec = self.spec;
 
-        self.step.take().map(|step| LoadAction { spec, step })
+        self.reached.map(|step| LoadAction { spec, step })
     }
 
     pub fn is_terminal(&self) -> bool {
-        matches!(self.phase, Phase::Completed | Phase::Failed)
+        matches!(self.reached, Some(LoadStep::Complete | LoadStep::Fail))
     }
 }
 
