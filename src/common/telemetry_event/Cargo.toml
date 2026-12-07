@@ -15,3 +15,6 @@ risingwave_pb = { workspace = true }
 thiserror-ext = { workspace = true }
 tokio = { workspace = true }
 tracing = "0.1"
+
+[lints]
+workspace = true
