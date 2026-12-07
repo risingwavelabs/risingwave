@@ -795,13 +795,13 @@ impl InflightDatabaseInfo {
 
         let jobs = &self.jobs;
         self.loads.retain(|job_id| jobs.contains_key(&job_id));
-        let load_actions = self.loads.take_actions();
+        let load_updates = self.loads.take_updates();
 
         StagingCommitInfo {
             finished_jobs,
             table_ids_to_truncate,
             finished_cdc_table_backfill,
-            load_actions,
+            load_updates,
         }
     }
 

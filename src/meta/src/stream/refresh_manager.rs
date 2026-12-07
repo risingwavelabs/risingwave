@@ -31,7 +31,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
 use super::ScaleControllerRef;
-use crate::barrier::load_tracker::{LoadAction, LoadOwner, LoadSpec, LoadStep, RefreshCycle};
+use crate::barrier::load_tracker::{LoadOwner, LoadSpec, LoadStep, LoadUpdate, RefreshCycle};
 use crate::barrier::{BarrierScheduler, Command};
 use crate::manager::MetadataManager;
 use crate::rpc::metrics::GLOBAL_META_METRICS;
@@ -263,8 +263,8 @@ impl GlobalRefreshManager {
         Ok(())
     }
 
-    pub(crate) fn apply_load_action(&self, action: LoadAction) -> MetaResult<()> {
-        let LoadAction { spec, step } = action;
+    pub(crate) fn apply_load_update(&self, update: LoadUpdate) -> MetaResult<()> {
+        let LoadUpdate { spec, step } = update;
         let LoadSpec {
             database_id,
             job_id,

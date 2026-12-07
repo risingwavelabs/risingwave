@@ -1163,7 +1163,7 @@ impl DatabaseCheckpointControl {
                 task.finished_jobs.extend(staging_commit_info.finished_jobs);
                 task.finished_cdc_table_backfill
                     .extend(staging_commit_info.finished_cdc_table_backfill);
-                task.load_actions.extend(staging_commit_info.load_actions);
+                task.load_updates.extend(staging_commit_info.load_updates);
                 task.epoch_infos
                     .try_insert(self.partial_graph_id, info)
                     .expect("non duplicate");

@@ -187,7 +187,7 @@ pub(crate) enum LoadStep {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LoadAction {
+pub(crate) struct LoadUpdate {
     pub spec: LoadSpec,
     pub step: LoadStep,
 }
@@ -286,14 +286,14 @@ impl LoadTracker {
         Ok(())
     }
 
-    pub fn take_action(&mut self) -> Option<LoadAction> {
+    pub fn take_update(&mut self) -> Option<LoadUpdate> {
         if !std::mem::take(&mut self.pending) {
             return None;
         }
 
         let spec = self.spec;
 
-        self.reached.map(|step| LoadAction { spec, step })
+        self.reached.map(|step| LoadUpdate { spec, step })
     }
 
     pub fn is_terminal(&self) -> bool {
@@ -331,11 +331,11 @@ impl Loads {
         }
     }
 
-    pub fn take_actions(&mut self) -> Vec<LoadAction> {
+    pub fn take_updates(&mut self) -> Vec<LoadUpdate> {
         let actions = self
             .trackers
             .values_mut()
-            .filter_map(|tracker| tracker.take_action())
+            .filter_map(|tracker| tracker.take_update())
             .collect_vec();
 
         self.trackers.retain(|_, tracker| !tracker.is_terminal());
@@ -434,6 +434,6 @@ mod tests {
     }
 
     fn step(tracker: &mut LoadTracker) -> Option<LoadStep> {
-        tracker.take_action().map(|action| action.step)
+        tracker.take_update().map(|update| update.step)
     }
 }

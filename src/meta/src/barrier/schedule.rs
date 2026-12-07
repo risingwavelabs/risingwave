@@ -911,9 +911,9 @@ mod tests {
             unimplemented!()
         }
 
-        async fn apply_load_action(
+        async fn apply_load_update(
             &self,
-            _action: crate::barrier::load_tracker::LoadAction,
+            _update: crate::barrier::load_tracker::LoadUpdate,
         ) -> MetaResult<()> {
             unimplemented!()
         }

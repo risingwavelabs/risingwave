@@ -36,7 +36,7 @@ use crate::barrier::command::{
     PostCollectCommand, ResumeBackfillTarget, SinceTimestampResolvedEpoch,
 };
 use crate::barrier::context::{GlobalBarrierWorkerContext, GlobalBarrierWorkerContextImpl};
-use crate::barrier::load_tracker::{LoadAction, LoadOwner};
+use crate::barrier::load_tracker::{LoadOwner, LoadUpdate};
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::schedule::MarkReadyOptions;
 use crate::barrier::{
@@ -345,9 +345,9 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         self.reload_database_runtime_info_impl(database_id).await
     }
 
-    async fn apply_load_action(&self, action: LoadAction) -> MetaResult<()> {
-        match action.spec.owner {
-            LoadOwner::Refresh(_) => self.refresh_manager.apply_load_action(action),
+    async fn apply_load_update(&self, update: LoadUpdate) -> MetaResult<()> {
+        match update.spec.owner {
+            LoadOwner::Refresh(_) => self.refresh_manager.apply_load_update(update),
         }
     }
 

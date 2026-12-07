@@ -31,7 +31,7 @@ use risingwave_rpc_client::StreamingControlHandle;
 use crate::MetaResult;
 use crate::barrier::checkpoint::independent_job::BatchRefreshJobTriggerContext;
 use crate::barrier::command::{PostCollectCommand, SinceTimestampResolvedEpoch};
-use crate::barrier::load_tracker::LoadAction;
+use crate::barrier::load_tracker::LoadUpdate;
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::schedule::{MarkReadyOptions, ScheduledBarriers};
 use crate::barrier::{
@@ -148,9 +148,9 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
         database_id: DatabaseId,
     ) -> MetaResult<DatabaseRuntimeInfoSnapshot>;
 
-    fn apply_load_action(
+    fn apply_load_update(
         &self,
-        action: LoadAction,
+        update: LoadUpdate,
     ) -> impl Future<Output = MetaResult<()>> + Send + '_;
 
     /// Load the trigger context for a batch refresh job: fragment metadata, job model,

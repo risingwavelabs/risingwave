@@ -29,7 +29,7 @@ use tokio::task::JoinHandle;
 use crate::barrier::checkpoint::CheckpointControl;
 use crate::barrier::context::GlobalBarrierWorkerContext;
 use crate::barrier::info::BarrierInfo;
-use crate::barrier::load_tracker::LoadAction;
+use crate::barrier::load_tracker::LoadUpdate;
 use crate::barrier::partial_graph::{PartialGraphBarrierInfo, PartialGraphManager};
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::rpc::from_partial_graph_id;
@@ -64,7 +64,7 @@ pub(super) struct CompleteBarrierTask {
     pub(super) finished_cdc_table_backfill: Vec<JobId>,
     /// `partial_graph_id` -> barrier info for post-collect processing
     pub(super) epoch_infos: HashMap<PartialGraphId, PartialGraphBarrierInfo>,
-    pub(super) load_actions: Vec<LoadAction>,
+    pub(super) load_updates: Vec<LoadUpdate>,
     /// Iceberg pk-index sink reports and optional compaction overwrite metadata collected during
     /// this barrier. They are grouped per sink into one pre-commit before Hummock commits.
     pub(super) iceberg_pk_index_pre_commit_metadata: Vec<IcebergPkIndexPreCommitMetadata>,
@@ -150,8 +150,8 @@ impl CompleteBarrierTask {
                 }
             }
 
-            for action in self.load_actions {
-                context.apply_load_action(action).await?;
+            for update in self.load_updates {
+                context.apply_load_update(update).await?;
             }
 
             wait_commit_timer.observe_duration();

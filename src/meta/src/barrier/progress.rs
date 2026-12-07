@@ -25,7 +25,7 @@ use risingwave_pb::stream_service::barrier_complete_response::CreateMviewProgres
 use crate::MetaResult;
 use crate::barrier::backfill_order_control::BackfillOrderState;
 use crate::barrier::info::InflightStreamingJobInfo;
-use crate::barrier::load_tracker::LoadAction;
+use crate::barrier::load_tracker::LoadUpdate;
 use crate::barrier::{CreateStreamingJobCommandInfo, FragmentBackfillProgress};
 use crate::controller::fragment::InflightFragmentInfo;
 use crate::manager::MetadataManager;
@@ -412,7 +412,7 @@ pub(super) struct StagingCommitInfo {
     /// Table IDs whose locality provider state tables need to be truncated
     pub table_ids_to_truncate: Vec<TableId>,
     pub finished_cdc_table_backfill: Vec<JobId>,
-    pub load_actions: Vec<LoadAction>,
+    pub load_updates: Vec<LoadUpdate>,
 }
 
 pub(super) enum UpdateProgressResult {
