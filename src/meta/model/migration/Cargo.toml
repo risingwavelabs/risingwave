@@ -17,3 +17,5 @@ serde_json = "1"
 thiserror-ext = { workspace = true }
 tokio = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
+
+[lints]

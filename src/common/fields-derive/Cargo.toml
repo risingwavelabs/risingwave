@@ -18,3 +18,6 @@ syn = { version = "2", features = ["full", "extra-traits"] }
 expect-test = "1"
 indoc = "2"
 prettyplease = { version = "0.2", features = ["verbatim"] }
+
+[lints]
+workspace = true

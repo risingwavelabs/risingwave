@@ -21,3 +21,5 @@ publish = false
 # To re-enable, run:
 #     cargo hakari generate
 ### END HAKARI SECTION
+
+[lints]
