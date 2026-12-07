@@ -51,7 +51,6 @@ use crate::barrier::info::{
     BarrierInfo, CreateStreamingJobStatus, InflightDatabaseInfo, InflightStreamingJobInfo,
     SubscriberType,
 };
-use crate::barrier::load_tracker::LoadSpec;
 use crate::barrier::partial_graph::{PartialGraphBarrierInfo, PartialGraphManager};
 use crate::barrier::rpc::to_partial_graph_id;
 use crate::barrier::schedule::PeriodicBarriers;
@@ -1614,16 +1613,6 @@ impl DatabaseCheckpointControl {
                 trigger_time,
             }) => {
                 let mutation = Some(Command::start_load_mutation(associated_source_id));
-                let spec = LoadSpec::refresh(
-                    self.database_info.database_id,
-                    table_id,
-                    associated_source_id,
-                    staging_table_id,
-                    trigger_time,
-                );
-
-                self.database_info.track_refresh(spec)?;
-
                 let (table_ids, node_actors) = self.collect_base_info();
                 (
                     mutation,

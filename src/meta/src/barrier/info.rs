@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem::replace;
 use std::sync::Arc;
 
+use anyhow::anyhow;
 use itertools::Itertools;
 use parking_lot::RawRwLock;
 use parking_lot::lock_api::RwLockReadGuard;
@@ -1379,12 +1380,20 @@ impl InflightDatabaseInfo {
         Some(job)
     }
 
-    pub(super) fn track_refresh(&mut self, spec: LoadSpec) -> MetaResult<()> {
+    pub(super) fn track_load(&mut self, spec: LoadSpec) -> MetaResult<()> {
+        if !self.contains_job(spec.job_id) {
+            return Err(anyhow!(
+                "job {} is not in the streaming graph, it was dropped",
+                spec.job_id
+            )
+            .into());
+        }
+
         let fragments = self.job_fragment_infos(spec.job_id);
         let actors = LoadActors::from_fragments(&spec, fragments)?;
-        let tracker = LoadTracker::new(spec, actors);
+        self.loads.track(LoadTracker::new(spec, actors));
 
-        self.loads.track(tracker)
+        Ok(())
     }
 }
 

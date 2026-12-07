@@ -50,6 +50,7 @@ use crate::barrier::checkpoint::recovery::{
 use crate::barrier::checkpoint::state::{ApplyCommandInfo, BarrierWorkerState};
 use crate::barrier::complete_task::{BarrierCompleteOutput, CompleteBarrierTask};
 use crate::barrier::info::{InflightDatabaseInfo, SharedActorInfos};
+use crate::barrier::load_tracker::LoadSpec;
 use crate::barrier::partial_graph::{CollectedBarrier, PartialGraphManager, PartialGraphStat};
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::rpc::{from_partial_graph_id, to_partial_graph_id};
@@ -1338,20 +1339,30 @@ impl DatabaseCheckpointControl {
             }
         }
 
-        // A table dropped while its refresh was queued has no actors to track.
-        if let Some(Command::Refresh { table_id, .. }) = &command
-            && !self.database_info.contains_job(table_id.as_job_id())
+        if let Some(Command::Refresh {
+            table_id,
+            associated_source_id,
+            staging_table_id,
+            trigger_time,
+        }) = &command
         {
-            let err: MetaError =
-                anyhow!("table {table_id} is not in the streaming graph, it was dropped").into();
+            let spec = LoadSpec::refresh(
+                self.database_info.database_id,
+                *table_id,
+                *associated_source_id,
+                *staging_table_id,
+                *trigger_time,
+            );
 
-            warn!(%table_id, error = %err.as_report(), "reject refresh before injecting its barrier");
+            if let Err(err) = self.database_info.track_load(spec) {
+                warn!(%table_id, error = %err.as_report(), "reject refresh before injecting its barrier");
 
-            if let Some(notifier) = notifier_start {
-                notifier.notify_start_failed(err);
+                if let Some(notifier) = notifier_start {
+                    notifier.notify_start_failed(err);
+                }
+
+                return Ok(());
             }
-
-            return Ok(());
         }
 
         if !matches!(&command, Some(Command::CreateStreamingJob { .. }))

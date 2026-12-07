@@ -332,16 +332,12 @@ pub(crate) struct Loads {
 }
 
 impl Loads {
-    pub fn track(&mut self, tracker: LoadTracker) -> MetaResult<()> {
+    pub fn track(&mut self, tracker: LoadTracker) {
         let source_id = tracker.spec.source_id;
 
-        if self.trackers.contains_key(&source_id) {
-            return Err(anyhow!("a load of source {source_id} is already running").into());
+        if let Some(stale) = self.trackers.insert(source_id, tracker) {
+            tracing::warn!(%source_id, spec = ?stale.spec, "replace a stale load tracker");
         }
-
-        self.trackers.insert(source_id, tracker);
-
-        Ok(())
     }
 
     /// Update the role progress of each trackers based on reports from compute actors
