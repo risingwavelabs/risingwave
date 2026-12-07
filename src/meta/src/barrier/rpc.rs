@@ -1126,7 +1126,7 @@ impl PartialGraphRecoverer<'_> {
                 fragment_relations,
                 hummock_version_stats,
                 new_actors,
-                mutation.clone(),
+                mutation,
                 &term_id,
                 self,
             )?;

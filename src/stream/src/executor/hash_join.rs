@@ -895,9 +895,9 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
 
                     // Mark which side needs state cleaning (only if the clean flag is set)
                     if left_is_larger && pair_info.clean_left_state {
-                        update_left_watermark = Some(selected_watermark.val.clone());
+                        update_left_watermark = Some(selected_watermark.val);
                     } else if !left_is_larger && pair_info.clean_right_state {
-                        update_right_watermark = Some(selected_watermark.val.clone());
+                        update_right_watermark = Some(selected_watermark.val);
                     }
                 }
             }

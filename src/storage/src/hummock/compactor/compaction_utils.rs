@@ -232,7 +232,7 @@ fn generate_splits_fast(
     for key in indexes {
         if last_split_key_count >= parallel_key_count {
             splits.last_mut().unwrap().right = Bytes::from(key.clone());
-            splits.push(KeyRange::new(Bytes::from(key.clone()), Bytes::default()));
+            splits.push(KeyRange::new(Bytes::from(key), Bytes::default()));
             last_split_key_count = 0;
         }
         last_split_key_count += 1;
