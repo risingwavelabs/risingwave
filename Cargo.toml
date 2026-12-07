@@ -387,8 +387,8 @@ result_large_err = "allow"
 
 large_futures = "warn"
 large_stack_arrays = "warn"
-large_stack_frames = "warn"
 large_types_passed_by_value = "warn"
+large_unopt_stack_frames = "warn"
 
 [workspace.lints.rustdoc]
 private_intra_doc_links = "allow"
@@ -458,6 +458,8 @@ debug = "line-tables-only"
 opt-level = 2
 
 [patch.crates-io]
+# The first upstream 0.6.2 revision with the never-type inference fix, before QuickJS drops BigDecimal.
+rquickjs-core = { git = "https://github.com/DelSkayn/rquickjs.git", rev = "526317e574e1b4ac5dd0b0eb17def3e9f9011381" }
 # Backport C23 string search fixes and use C17 for bundled Kerberos on modern GCC/glibc.
 krb5-src = { git = "https://github.com/risingwavelabs/krb5-src.git", rev = "a8ecc9a93a3e202a6c9993fb2fb0f901b3b59806" }
 # Use explicit prototypes and ANSI C definitions in bundled SASL for C23 compilers.

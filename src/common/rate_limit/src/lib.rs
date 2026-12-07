@@ -100,7 +100,7 @@ pub enum RateLimit {
 impl RateLimit {
     /// Return if the rate limit is set to pause policy.
     pub fn is_paused(&self) -> bool {
-        matches! { self, Self::Pause }
+        matches!(self, Self::Pause)
     }
 
     pub fn to_u64(self) -> u64 {
@@ -269,7 +269,7 @@ impl RateLimiterTrait for MonitoredRateLimiter {
 
     fn check(&self, quota: u64) -> Check {
         let check = self.inner.check(quota);
-        if matches! { check, Check::Ok} {
+        if matches!(check, Check::Ok) {
             self.report();
         }
         check
@@ -388,7 +388,7 @@ impl LeakBucket {
 
     /// calculate the weight scale per 1.0 unit quota in nanosecond.
     fn scale(rate: NonZeroU64) -> u64 {
-        std::cmp::max(Self::NANO / rate.get(), 1)
+        std::cmp::max(Self::NANO / rate, 1)
     }
 
     /// Create a new GCRA-like leak bucket visual scheduler with given rate.
