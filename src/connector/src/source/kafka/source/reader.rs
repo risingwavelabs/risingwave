@@ -34,7 +34,8 @@ use crate::error::ConnectorResult as Result;
 use crate::parser::ParserConfig;
 use crate::source::base::SourceMessage;
 use crate::source::kafka::{
-    KAFKA_ISOLATION_LEVEL, KafkaContextCommon, KafkaProperties, KafkaSplit, RwConsumerContext,
+    KAFKA_ISOLATION_LEVEL, KafkaClientOwner, KafkaContextCommon, KafkaProperties, KafkaSplit,
+    RwConsumerContext,
 };
 use crate::source::{
     BackfillInfo, BoxSourceChunkStream, BoxSourceReaderEventStream, Column, SourceContextRef,
@@ -98,7 +99,12 @@ impl SplitReader for KafkaSplitReader {
             properties.aws_auth_props,
             properties.connection.is_aws_msk_iam(),
         )
-        .await?;
+        .await?
+        .with_owner(KafkaClientOwner::Source {
+            source_id: source_ctx.source_id.to_string(),
+            source_name: source_ctx.source_name.clone(),
+            fragment_id: source_ctx.fragment_id.to_string(),
+        });
 
         let client_ctx = RwConsumerContext::new(ctx_common);
 

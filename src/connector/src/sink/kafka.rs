@@ -47,7 +47,7 @@ use crate::sink::writer::{
 };
 use crate::sink::{Result, SinkWriterParam};
 use crate::source::kafka::{
-    KafkaContextCommon, KafkaProperties, KafkaSplitEnumerator, RwProducerContext,
+    KafkaClientOwner, KafkaContextCommon, KafkaProperties, KafkaSplitEnumerator, RwProducerContext,
 };
 use crate::source::{SourceEnumeratorContext, SplitEnumerator};
 use crate::{
@@ -350,7 +350,7 @@ impl Sink for KafkaSink {
 
     crate::impl_validate_sink_unknown_fields!();
 
-    async fn new_log_sinker(&self, _writer_param: SinkWriterParam) -> Result<Self::LogSinker> {
+    async fn new_log_sinker(&self, writer_param: SinkWriterParam) -> Result<Self::LogSinker> {
         let formatter = SinkFormatterImpl::new(
             &self.format_desc,
             self.schema.clone(),
@@ -369,9 +369,16 @@ impl Sink for KafkaSink {
             .unwrap_or(KAFKA_WRITER_MAX_QUEUE_SIZE) as f32
             * KAFKA_WRITER_MAX_QUEUE_SIZE_RATIO) as usize;
 
-        Ok(KafkaSinkWriter::new(self.config.clone(), formatter)
-            .await?
-            .into_log_sinker(max_delivery_buffer_size))
+        let owner = KafkaClientOwner::Sink {
+            sink_id: writer_param.sink_id.to_string(),
+            sink_name: writer_param.sink_name,
+            fragment_id: writer_param.fragment_id.to_string(),
+        };
+        Ok(
+            KafkaSinkWriter::new(self.config.clone(), formatter, Some(owner))
+                .await?
+                .into_log_sinker(max_delivery_buffer_size),
+        )
     }
 
     async fn validate(&self) -> Result<()> {
@@ -453,7 +460,11 @@ pub struct KafkaSinkWriter {
 }
 
 impl KafkaSinkWriter {
-    async fn new(config: KafkaConfig, formatter: SinkFormatterImpl) -> Result<Self> {
+    async fn new(
+        config: KafkaConfig,
+        formatter: SinkFormatterImpl,
+        owner: Option<KafkaClientOwner>,
+    ) -> Result<Self> {
         let inner: FutureProducer<RwProducerContext> = {
             let mut c = ClientConfig::new();
 
@@ -466,7 +477,7 @@ impl KafkaSinkWriter {
 
             // Create the producer context, will be used to create the producer
             let broker_rewrite_map = config.privatelink_common.broker_rewrite_map.clone();
-            let ctx_common = KafkaContextCommon::new(
+            let mut ctx_common = KafkaContextCommon::new(
                 broker_rewrite_map,
                 None,
                 None,
@@ -474,6 +485,9 @@ impl KafkaSinkWriter {
                 config.connection.is_aws_msk_iam(),
             )
             .await?;
+            if let Some(owner) = owner {
+                ctx_common = ctx_common.with_owner(owner);
+            }
             let producer_ctx = RwProducerContext::new(ctx_common);
             // Generate the producer
 
@@ -862,6 +876,7 @@ mod test {
                     JsonbHandlingMode::String,
                 ),
             )),
+            None,
         )
         .await
         .unwrap();

@@ -20,9 +20,14 @@ use aws_config::Region;
 use aws_sdk_s3::config::SharedCredentialsProvider;
 use rdkafka::client::{BrokerAddr, OAuthToken};
 use rdkafka::consumer::ConsumerContext;
+use rdkafka::error::KafkaError;
 use rdkafka::message::DeliveryResult;
 use rdkafka::producer::ProducerContext;
+use rdkafka::types::RDKafkaErrorCode;
 use rdkafka::{ClientContext, Statistics};
+use risingwave_common::log::LogSuppressor;
+use risingwave_common::metrics::GLOBAL_ERROR_METRICS;
+use thiserror_ext::AsReport;
 use tokio::runtime::Runtime;
 
 use super::private_link::{BrokerAddrRewriter, PrivateLinkContextRole};
@@ -48,6 +53,52 @@ pub struct KafkaContextCommon {
 
     /// Credential and region for AWS MSK
     auth: Option<IamAuthEnv>,
+
+    /// Set for the clients of source readers and sink writers.
+    owner: Option<KafkaClientOwner>,
+
+    error_log_suppressor: LogSuppressor,
+}
+
+/// The source or sink a Kafka client works for.
+pub enum KafkaClientOwner {
+    Source {
+        source_id: String,
+        source_name: String,
+        fragment_id: String,
+    },
+    Sink {
+        sink_id: String,
+        sink_name: String,
+        fragment_id: String,
+    },
+}
+
+impl KafkaClientOwner {
+    fn report_user_error(&self, error_type: &str) {
+        match self {
+            Self::Source {
+                source_id,
+                source_name,
+                fragment_id,
+            } => GLOBAL_ERROR_METRICS.user_source_error.report([
+                error_type.to_owned(),
+                source_id.clone(),
+                source_name.clone(),
+                fragment_id.clone(),
+            ]),
+            Self::Sink {
+                sink_id,
+                sink_name,
+                fragment_id,
+            } => GLOBAL_ERROR_METRICS.user_sink_error.report([
+                error_type.to_owned(),
+                sink_id.clone(),
+                sink_name.clone(),
+                fragment_id.clone(),
+            ]),
+        }
+    }
 }
 
 impl KafkaContextCommon {
@@ -84,7 +135,14 @@ impl KafkaContextCommon {
             identifier,
             metrics,
             auth,
+            owner: None,
+            error_log_suppressor: LogSuppressor::per_minute(6),
         })
+    }
+
+    pub fn with_owner(mut self, owner: KafkaClientOwner) -> Self {
+        self.owner = Some(owner);
+        self
     }
 
     fn default_msk_signer_timeout_sec() -> u64 {
@@ -163,6 +221,32 @@ impl KafkaContextCommon {
     fn enable_refresh_oauth_token(&self) -> bool {
         self.auth.is_some()
     }
+
+    /// librdkafka keeps retrying after these errors, so a client that cannot authenticate or reach
+    /// any broker only stops making progress. Count those as user errors of its owner.
+    fn error(&self, error: KafkaError, reason: &str) {
+        let user_error_type = match &error {
+            KafkaError::Global(
+                RDKafkaErrorCode::Authentication | RDKafkaErrorCode::SaslAuthenticationFailed,
+            ) => Some("kafka_authentication"),
+            KafkaError::Global(RDKafkaErrorCode::AllBrokersDown) => Some("kafka_all_brokers_down"),
+            _ => None,
+        };
+        if let Some(error_type) = user_error_type
+            && let Some(owner) = &self.owner
+        {
+            owner.report_user_error(error_type);
+        }
+        if let Ok(suppressed_count) = self.error_log_suppressor.check() {
+            tracing::error!(
+                suppressed_count,
+                client = self.identifier.as_deref().unwrap_or_default(),
+                error = %error.as_report(),
+                reason,
+                "librdkafka client error"
+            );
+        }
+    }
 }
 
 pub type BoxConsumerContext = Box<dyn ConsumerContext>;
@@ -198,6 +282,10 @@ impl ClientContext for RwConsumerContext {
     fn enable_refresh_oauth_token(&self) -> bool {
         self.common.enable_refresh_oauth_token()
     }
+
+    fn error(&self, error: KafkaError, reason: &str) {
+        self.common.error(error, reason);
+    }
 }
 
 // required by the trait bound of BaseConsumer
@@ -232,6 +320,10 @@ impl ClientContext for RwProducerContext {
 
     fn enable_refresh_oauth_token(&self) -> bool {
         self.common.enable_refresh_oauth_token()
+    }
+
+    fn error(&self, error: KafkaError, reason: &str) {
+        self.common.error(error, reason);
     }
 }
 

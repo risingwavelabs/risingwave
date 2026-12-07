@@ -82,6 +82,7 @@ use risingwave_common::bitmap::Bitmap;
 use risingwave_common::catalog::{ColumnDesc, Field, Schema};
 use risingwave_common::config::{MetricLevel, StreamingConfig};
 use risingwave_common::hash::{ActorId, VnodeBitmapExt};
+use risingwave_common::id::FragmentId;
 use risingwave_common::metrics::{
     GaugeAggregation, IntGaugeVecRelabelExt, LabelGuardedHistogram, LabelGuardedIntCounter,
     LabelGuardedIntGaugeVec, MetricVecRelabelExt, RelabeledAggregatedIntGaugeVec,
@@ -701,6 +702,7 @@ pub struct SinkWriterParam {
     pub extra_partition_col_idx: Option<usize>,
 
     pub actor_id: ActorId,
+    pub fragment_id: FragmentId,
     pub sink_id: SinkId,
     pub sink_name: String,
     pub connector: String,
@@ -802,6 +804,7 @@ impl SinkWriterParam {
             extra_partition_col_idx: Default::default(),
 
             actor_id: 1.into(),
+            fragment_id: 1.into(),
             sink_id: SinkId::new(1),
             sink_name: "test_sink".to_owned(),
             connector: "test_connector".to_owned(),
