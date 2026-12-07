@@ -113,7 +113,7 @@ pub(crate) async fn cleanup_dropped_streaming_jobs(
     )
     .await;
     for job_id in streaming_job_ids {
-        refresh_manager.remove_progress_tracker(job_id.as_mv_table_id(), progress_status);
+        refresh_manager.remove_cycle(job_id.as_mv_table_id(), progress_status);
     }
 
     if state_table_ids.is_empty() {

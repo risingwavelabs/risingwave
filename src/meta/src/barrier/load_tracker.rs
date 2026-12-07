@@ -93,7 +93,7 @@ impl RoleActors {
 }
 
 #[derive(Debug)]
-pub(crate) struct LoadActors {
+pub(super) struct LoadActors {
     listers: RoleActors,
     readers: RoleActors,
     mergers: Option<RoleActors>,
@@ -186,7 +186,6 @@ impl LoadActors {
     }
 }
 
-// lifecycles
 // refresh table: Listing -> Reading -> Merging -> Completed | Failed
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -212,7 +211,7 @@ pub(crate) struct LoadAction {
 }
 
 #[derive(Debug)]
-pub(crate) struct LoadTracker {
+pub(super) struct LoadTracker {
     spec: LoadSpec,
     actors: LoadActors,
     phase: Phase,
@@ -229,7 +228,7 @@ impl LoadTracker {
         }
     }
 
-    /// Based on actor reports on the progress of the load, update the reported counts in the tracker and transition it's state accordingly
+    /// Based on actor reports on the progress of the load, update the reported counts in the tracker and transition its state accordingly
     pub fn apply_reports<'a>(&mut self, reports: impl IntoIterator<Item = &'a LoadReport>) {
         if self.is_terminal() {
             return;
@@ -275,7 +274,7 @@ impl LoadTracker {
         };
 
         debug_assert!(
-            self.step.is_none() || step == LoadStep::Fail,
+            self.step.is_none(),
             "load {:?} queued {step:?} while {:?} is pending",
             self.spec,
             self.step
@@ -325,9 +324,9 @@ impl LoadTracker {
     }
 }
 
-// maps a the source id of a refresh table / bounded ingestion job to it's tracker
+// maps the source id of a refresh table / bounded ingestion job to its tracker
 #[derive(Debug, Default)]
-pub(crate) struct Loads {
+pub(super) struct Loads {
     trackers: HashMap<SourceId, LoadTracker>,
 }
 

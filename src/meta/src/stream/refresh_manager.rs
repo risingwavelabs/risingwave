@@ -326,10 +326,8 @@ impl GlobalRefreshManager {
             .finish_refresh_job(table_id, trigger_time, true)
             .await?;
         let mut cycles = self.cycles.lock();
-        let tracker = cycles
-            .running
-            .get(&table_id)
-            .is_some_and(|cycle| cycle.trigger_time == trigger_time)
+        let cycle = cycles
+            .is_running(table_id, trigger_time)
             .then(|| cycles.running.remove(&table_id))
             .flatten();
         if !finished {
@@ -340,7 +338,7 @@ impl GlobalRefreshManager {
         cycles.record_finished(
             table_id,
             "success",
-            cycle_duration_secs(tracker.as_ref(), trigger_time),
+            cycle_duration_secs(cycle.as_ref(), trigger_time),
         );
         cycles.retry.remove(&table_id);
         Ok(())
@@ -396,7 +394,7 @@ impl GlobalRefreshManager {
     }
 
     /// Called when the table is dropped; `status` labels the metrics of an interrupted cycle.
-    pub fn remove_progress_tracker(&self, table_id: TableId, status: &str) {
+    pub fn remove_cycle(&self, table_id: TableId, status: &str) {
         let mut cycles = self.cycles.lock();
         if let Some(cycle) = cycles.running.remove(&table_id) {
             cycles.record_finished(table_id, status, cycle.start_time.elapsed().as_secs());
@@ -561,7 +559,7 @@ fn now_millis() -> NaiveDateTime {
     millis_to_datetime(Utc::now().timestamp_millis())
 }
 
-/// Wall-clock length of a cycle; falls back to the trigger time when the tracker did not survive a
+/// Wall-clock length of a cycle; falls back to the trigger time when the cycle did not survive a
 /// meta restart.
 fn cycle_duration_secs(cycle: Option<&RunningCycle>, trigger_time: NaiveDateTime) -> u64 {
     cycle.map_or_else(
