@@ -290,7 +290,10 @@ impl ExecutorBuilder for SinkExecutorBuilder {
             connector, sink_id, params.executor_id
         );
 
-        let sink = build_sink(sink_param.clone())
+        let sink = sink_param
+            .clone()
+            .project_primary_key(&columns)
+            .and_then(build_sink)
             .map_err(|e| StreamExecutorError::from((e, sink_param.sink_id)))?;
 
         let exec = match node.log_store_type() {
