@@ -306,7 +306,7 @@ pub struct SinkCatalog {
     pub definition: String,
 
     /// All columns of the sink. Note that this is NOT sorted by columnId in the vector.
-    columns: Vec<ColumnCatalog>,
+    pub(super) columns: Vec<ColumnCatalog>,
 
     /// Primary keys of the sink. Derived by the frontend.
     pub plan_pk: Vec<ColumnOrder>,

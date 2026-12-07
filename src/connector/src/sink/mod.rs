@@ -79,7 +79,7 @@ use opendal::Error as OpendalError;
 use prometheus::Registry;
 use risingwave_common::array::ArrayError;
 use risingwave_common::bitmap::Bitmap;
-use risingwave_common::catalog::{ColumnDesc, Field, Schema};
+use risingwave_common::catalog::{ColumnCatalog, ColumnDesc, Field, Schema};
 use risingwave_common::config::{MetricLevel, StreamingConfig};
 use risingwave_common::hash::{ActorId, VnodeBitmapExt};
 use risingwave_common::metrics::{
@@ -90,6 +90,7 @@ use risingwave_common::metrics::{
 use risingwave_common::monitor::GLOBAL_METRICS_REGISTRY;
 use risingwave_common::secret::{LocalSecretManager, SecretError};
 use risingwave_common::session_config::sink_decouple::SinkDecouple;
+use risingwave_common::util::column_index_mapping::ColIndexMapping;
 use risingwave_common::{
     register_guarded_histogram_vec_with_registry, register_guarded_int_counter_vec_with_registry,
     register_guarded_int_gauge_vec_with_registry,
@@ -438,6 +439,37 @@ impl SinkParam {
         self.downstream_pk.clone().unwrap_or_default()
     }
 
+    /// BigQuery resolves key columns against its visible output schema
+    pub fn project_primary_key(mut self, full_columns: &[ColumnCatalog]) -> Result<Self> {
+        if !self.sink_type.is_append_only()
+            && let Some(pk) = &mut self.downstream_pk
+            && self
+                .properties
+                .get(CONNECTOR_TYPE_KEY)
+                .is_some_and(|name| name.eq_ignore_ascii_case(big_query::BIGQUERY_SINK))
+        {
+            let visible_indices: Vec<_> = full_columns
+                .iter()
+                .enumerate()
+                .filter_map(|(i, col)| (!col.is_hidden).then_some(i))
+                .collect();
+            let projection =
+                ColIndexMapping::with_remaining_columns(&visible_indices, full_columns.len());
+            for index in pk {
+                *index = projection.try_map(*index).ok_or_else(|| {
+                    SinkError::Config(match full_columns.get(*index) {
+                        Some(col) => anyhow!(
+                            "BigQuery primary key column `{}` is hidden. Include it in the sink output.",
+                            col.name()
+                        ),
+                        None => anyhow!("Invalid BigQuery primary key column index {index}"),
+                    })
+                })?;
+            }
+        }
+        Ok(self)
+    }
+
     // `SinkParams` should only be used when there is a secret context.
     // FIXME: Use a new type for `SinkFormatDesc` with properties contain filled secrets.
     pub fn fill_secret_for_format_desc(
@@ -462,7 +494,7 @@ impl SinkParam {
         let properties_with_secret = LocalSecretManager::global()
             .fill_secrets(sink_catalog.properties, sink_catalog.secret_refs)?;
         let format_desc_with_secret = Self::fill_secret_for_format_desc(sink_catalog.format_desc)?;
-        Ok(Self {
+        Self {
             sink_id: sink_catalog.id,
             sink_name: sink_catalog.name,
             properties: properties_with_secret,
@@ -473,7 +505,8 @@ impl SinkParam {
             format_desc: format_desc_with_secret,
             db_name: sink_catalog.db_name,
             sink_from_name: sink_catalog.sink_from_name,
-        })
+        }
+        .project_primary_key(&sink_catalog.columns)
     }
 }
 
@@ -1362,6 +1395,41 @@ mod tests {
             .into_iter()
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn test_bigquery_primary_key_uses_visible_columns() {
+        use risingwave_common::catalog::ColumnId;
+        use risingwave_common::types::DataType;
+        use risingwave_pb::catalog::PbSink;
+
+        let desc = |name, id| ColumnDesc::named(name, ColumnId::new(id), DataType::Int64);
+        let catalog = |pk| {
+            SinkCatalog::from(PbSink {
+                columns: [
+                    ColumnCatalog::visible(desc("tenant", 1)),
+                    ColumnCatalog::hidden(desc("upstream_id", 2)),
+                    ColumnCatalog::visible(desc("event_id", 3)),
+                    ColumnCatalog::hidden(desc("row_id", 4)),
+                ]
+                .iter()
+                .map(ColumnCatalog::to_protobuf)
+                .collect(),
+                downstream_pk: pk,
+                properties: btreemap([(CONNECTOR_TYPE_KEY, "bigquery")]),
+                sink_type: PbSinkType::Upsert as i32,
+                ..Default::default()
+            })
+        };
+
+        let param = SinkParam::try_from_sink_catalog(catalog(vec![2, 0])).unwrap();
+        assert_eq!(param.downstream_pk, Some(vec![1, 0]));
+        assert_eq!(param.columns[1].name, "event_id");
+
+        // After projection, index 1 would name a different column and index 3 is out of bounds.
+        for index in [1, 3] {
+            assert!(SinkParam::try_from_sink_catalog(catalog(vec![0, index])).is_err());
+        }
     }
 
     #[test]
