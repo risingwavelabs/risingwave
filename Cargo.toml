@@ -81,7 +81,6 @@ resolver = "2"
 [workspace.package]
 version = "3.3.0-alpha"
 edition = "2024"
-homepage = "https://github.com/risingwavelabs/risingwave"
 keywords = ["sql", "database", "streaming"]
 license = "Apache-2.0"
 repository = "https://github.com/risingwavelabs/risingwave"
