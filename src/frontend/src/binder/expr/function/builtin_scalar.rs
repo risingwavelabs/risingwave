@@ -442,6 +442,7 @@ impl Binder {
                 ("map_length", raw_call(ExprType::MapLength)),
                 // full-text search
                 ("keyword_match", raw_call(ExprType::KeywordMatch)),
+                ("phrase_match", raw_call(ExprType::PhraseMatch)),
                 // vector
                 ("l2_distance", raw_call(ExprType::L2Distance)),
                 ("cosine_distance", raw_call(ExprType::CosineDistance)),

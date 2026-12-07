@@ -735,7 +735,7 @@ impl<R: RangeKv> StateStoreRead for RangeKvStateStoreReadSnapshot<R> {
 impl<R: RangeKv> StateStoreReadFullText for RangeKvStateStoreReadSnapshot<R> {
     async fn full_text_search(
         &self,
-        _tokens: Vec<String>,
+        _clauses: Vec<crate::store::FullTextClause>,
         _limit: Option<usize>,
     ) -> StorageResult<Vec<Bytes>> {
         Err(full_text_unsupported().into())

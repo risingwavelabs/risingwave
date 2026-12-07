@@ -246,11 +246,11 @@ impl<S: StateStoreReadVector> StateStoreReadVector for MonitoredTableStateStore<
 impl<S: StateStoreReadFullText> StateStoreReadFullText for MonitoredTableStateStore<S> {
     fn full_text_search(
         &self,
-        tokens: Vec<String>,
+        clauses: Vec<crate::store::FullTextClause>,
         limit: Option<usize>,
     ) -> impl StorageFuture<'_, Vec<Bytes>> {
         // TODO: monitor
-        self.inner.full_text_search(tokens, limit)
+        self.inner.full_text_search(clauses, limit)
     }
 }
 

@@ -29,7 +29,7 @@ use risingwave_common::hash::VirtualNode;
 use risingwave_common::id::FragmentId;
 use risingwave_common::util::epoch::{Epoch, EpochPair, MAX_EPOCH};
 use risingwave_common::vector::distance::DistanceMeasurement;
-pub use risingwave_full_text::FullTextTokenSource;
+pub use risingwave_full_text::{FullTextClause, FullTextTokenSource};
 use risingwave_hummock_sdk::HummockReadEpoch;
 use risingwave_hummock_sdk::key::{FullKey, TableKey, TableKeyRange};
 use risingwave_hummock_sdk::table_watermark::{
@@ -488,11 +488,11 @@ pub trait StateStoreReadVector: StaticSendSync {
 }
 
 pub trait StateStoreReadFullText: StaticSendSync {
-    /// Returns the de-duplicated stream keys of rows whose document contains all `tokens`, at
+    /// Returns the de-duplicated stream keys of rows whose document matches any clause, at
     /// most `limit` of them. The result is exact at the epoch of the snapshot.
     fn full_text_search(
         &self,
-        tokens: Vec<String>,
+        clauses: Vec<FullTextClause>,
         limit: Option<usize>,
     ) -> impl StorageFuture<'_, Vec<Bytes>>;
 }

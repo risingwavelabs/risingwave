@@ -57,8 +57,8 @@ fn open(segment: &BuiltSegment) -> OpenedSegment {
 
 #[test]
 fn test_token_length_limit() {
-    let token = "é".repeat(32_765) + "a";
-    assert_eq!(token.len(), 65_531);
+    let token = "é".repeat(32_765);
+    assert_eq!(token.len(), tantivy::tokenizer::MAX_TOKEN_LEN);
     let too_long = token.clone() + "a";
     let mut builder = SegmentBuilder::new().unwrap();
     assert!(
@@ -93,13 +93,17 @@ fn test_long_keys_search_delete_and_merge() {
     assert_eq!(search(&segment, &["common"]), expected);
     assert_eq!(
         segment
-            .search_filtered(&tokens(&["common"]), None, Some(3))
+            .search(&[FullTextClause::All(tokens(&["common"]))], None, Some(3))
             .unwrap(),
         expected
     );
     assert_eq!(
         segment
-            .search_filtered(&tokens(&["common"]), Some(&|key| key == first), None)
+            .search(
+                &[FullTextClause::All(tokens(&["common"]))],
+                Some(&|key| key == first),
+                None
+            )
             .unwrap(),
         vec![second.clone(), short.clone()]
     );
@@ -137,7 +141,45 @@ fn test_long_keys_search_delete_and_merge() {
 }
 
 fn search(segment: &OpenedSegment, words: &[&str]) -> Vec<Bytes> {
-    segment.search(&tokens(words)).unwrap()
+    segment
+        .search(&[FullTextClause::All(tokens(words))], None, None)
+        .unwrap()
+}
+
+#[test]
+fn test_phrase_disjunction_survives_delete_and_merge() {
+    let mut older = SegmentBuilder::new().unwrap();
+    add_doc(&mut older, b"both", &["fox", "fox", "jumps", "timeout"]);
+    add_doc(&mut older, b"gap", &["fox", "fox", "then", "jumps"]);
+    add_doc(&mut older, b"reverse", &["jumps", "fox", "fox"]);
+    let deleted = add_doc(&mut older, b"deleted", &["fox", "fox", "jumps"]);
+    older.delete(deleted);
+    let older = open(&older.finish().unwrap().unwrap());
+    let newer = open(&build(&[
+        ("phrase", &["fox", "fox", "fox", "jumps"]),
+        ("term", &["timeout"]),
+    ]));
+    let merged = open(&merge_segments(&[older, newer]).unwrap().unwrap());
+    let phrase = FullTextClause::Phrase(tokens(&["fox", "fox", "jumps"]));
+    let single_token = FullTextClause::Phrase(tokens(&["timeout"]));
+    assert_eq!(
+        merged
+            .search(std::slice::from_ref(&phrase), None, None)
+            .unwrap(),
+        keys(&["both", "phrase"])
+    );
+    assert_eq!(
+        merged
+            .search(&[phrase, single_token.clone()], None, Some(3))
+            .unwrap(),
+        keys(&["both", "phrase", "term"])
+    );
+    assert_eq!(
+        merged
+            .search(&[single_token], Some(&|key| key == b"both"), None)
+            .unwrap(),
+        keys(&["term"])
+    );
 }
 
 #[test]
@@ -177,7 +219,11 @@ fn test_limit_stops_after_live_distinct_keys() {
     };
     assert_eq!(
         segment
-            .search_filtered(&tokens(&["x"]), Some(&is_deleted), Some(2))
+            .search(
+                &[FullTextClause::All(tokens(&["x"]))],
+                Some(&is_deleted),
+                Some(2)
+            )
             .unwrap(),
         keys(&["a", "c"])
     );
@@ -185,7 +231,11 @@ fn test_limit_stops_after_live_distinct_keys() {
     checked.set(0);
     assert!(
         segment
-            .search_filtered(&tokens(&["x"]), Some(&is_deleted), Some(0))
+            .search(
+                &[FullTextClause::All(tokens(&["x"]))],
+                Some(&is_deleted),
+                Some(0)
+            )
             .unwrap()
             .is_empty()
     );
@@ -223,7 +273,7 @@ fn test_build_and_search() {
     assert_eq!(search(&segment, &["Hello"]), keys(&[]));
     assert_eq!(search(&segment, &["helloworld"]), keys(&["k4"]));
     assert_eq!(search(&segment, &["missing"]), keys(&[]));
-    assert!(segment.search(&[]).is_err());
+    assert!(segment.search(&[], None, None).is_err());
 
     assert_eq!(segment.alive_keys(), keys(&["k0", "k1", "k2", "k3", "k4"]));
 }
@@ -499,10 +549,10 @@ fn test_delete_file() {
 }
 
 #[test]
-fn test_version_one_object_layout() {
+fn test_object_layout() {
     use xxhash_rust::xxh64::xxh64;
 
-    let mut expected = b"DFWR\x01\0\0\0\x2a\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0k".to_vec();
+    let mut expected = b"DFWR\x2a\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0k".to_vec();
     expected.extend_from_slice(&xxh64(&expected, 0).to_le_bytes());
     let actual: Vec<_> = super::delete_file::encode_delete_file(42, &keys(&["k"]))
         .flatten()
@@ -511,7 +561,7 @@ fn test_version_one_object_layout() {
     assert_eq!(decode_delete_file(&expected).unwrap(), (42, keys(&["k"])));
 
     let mut expected = b"abc\x01\0\0\0\x01\0f\0\0\0\0\0\0\0\0\x03\0\0\0\0\0\0\0\
-        \x03\0\0\0\0\0\0\0\x01\0\0\0BFWR"
+        \x03\0\0\0\0\0\0\0BFWR"
         .to_vec();
     expected.extend_from_slice(&xxh64(&expected, 0).to_le_bytes());
     let bundle = super::bundle::SegmentBundle::new(vec![(
@@ -521,6 +571,23 @@ fn test_version_one_object_layout() {
     assert_eq!(bundle.to_bytes().as_ref(), &expected);
     let files = super::bundle::decode_bundle(Bytes::from(expected)).unwrap();
     assert_eq!(files["f"].read_bytes().unwrap().as_slice(), b"abc");
+}
+
+#[test]
+fn test_segment_meta_layout() {
+    use tantivy::index::SegmentId;
+
+    use crate::bundle::{decode_segment_meta, encode_segment_meta};
+
+    let id = "0123456789abcdef0123456789abcdef";
+    let expected = b"\x2a\0\0\x000123456789abcdef0123456789abcdef";
+    let encoded = encode_segment_meta(SegmentId::from_uuid_string(id).unwrap(), 42);
+    assert_eq!(encoded.as_ref(), expected);
+
+    let decoded = decode_segment_meta(expected).unwrap();
+    assert_eq!(decoded.max_doc, 42);
+    assert_eq!(decoded.segment_id.uuid_string(), id);
+    assert!(decode_segment_meta(&[expected.as_slice(), b"x"].concat()).is_err());
 }
 
 #[test]
@@ -556,6 +623,9 @@ fn test_corruption_detected() {
     let mut bad_meta = built.segment_meta.to_vec();
     bad_meta[0] ^= 0x01;
     assert!(open_with(&bad_meta, built.bundle.to_bytes(), None).is_err());
+    let mut bad_id = built.segment_meta.to_vec();
+    bad_id[4] = 0xff;
+    assert!(open_with(&bad_id, built.bundle.to_bytes(), None).is_err());
     // A segment meta pointing at another segment.
     let other = build(&[("z", &["x"])]);
     assert!(open_with(&other.segment_meta, built.bundle.to_bytes(), None).is_err());

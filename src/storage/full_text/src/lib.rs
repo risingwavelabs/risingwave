@@ -38,7 +38,7 @@ use std::sync::LazyLock;
 
 use bytes::Bytes;
 use tantivy::IndexSettings;
-use tantivy::schema::{BytesOptions, Field, Schema};
+use tantivy::schema::{Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions};
 use tantivy::store::Compressor;
 
 pub use self::builder::SegmentBuilder;
@@ -48,8 +48,22 @@ use self::error::full_text_error;
 pub use self::error::{FullTextError, FullTextResult};
 pub use self::segment::{IsDeletedFn, OpenedSegment, merge_segments};
 
-/// Version of the on-object formats and of the Tantivy schema and settings used to write segments.
-pub const FULL_TEXT_FORMAT_VERSION: u32 = 1;
+/// Analyzed alternatives for one index. A document matches if any clause matches.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FullTextClause {
+    /// All tokens must be present, in any order.
+    All(Vec<String>),
+    /// Tokens must occur at consecutive positions, in this order (including repetitions).
+    Phrase(Vec<String>),
+}
+
+impl FullTextClause {
+    pub fn tokens(&self) -> &[String] {
+        match self {
+            Self::All(tokens) | Self::Phrase(tokens) => tokens,
+        }
+    }
+}
 
 /// Produces a document's analyzed tokens synchronously. A token need only live until its
 /// call to the sink returns.
@@ -75,13 +89,18 @@ pub struct BuiltSegment {
 /// only be defined here.
 struct FullTextSchema {
     schema: Schema,
-    /// Pre-analyzed tokens, indexed for membership only.
+    /// Pre-analyzed tokens, indexed with their positions.
     tokens: Field,
 }
 
 static FULL_TEXT_SCHEMA: LazyLock<FullTextSchema> = LazyLock::new(|| {
     let mut builder = Schema::builder();
-    let tokens = builder.add_bytes_field("tokens", BytesOptions::default().set_indexed());
+    let indexing =
+        TextFieldIndexing::default().set_index_option(IndexRecordOption::WithFreqsAndPositions);
+    let tokens = builder.add_text_field(
+        "tokens",
+        TextOptions::default().set_indexing_options(indexing),
+    );
     FullTextSchema {
         schema: builder.build(),
         tokens,

@@ -832,13 +832,13 @@ impl StateStoreReadVector for HummockStorageReadSnapshot {
 impl StateStoreReadFullText for HummockStorageReadSnapshot {
     async fn full_text_search(
         &self,
-        tokens: Vec<String>,
+        clauses: Vec<crate::store::FullTextClause>,
         limit: Option<usize>,
     ) -> StorageResult<Vec<Bytes>> {
         let version = self.get_object_index_version("full-text search").await?;
         Ok(self
             .hummock_version_reader
-            .full_text_search(version, self.table_id, tokens, limit)
+            .full_text_search(version, self.table_id, clauses, limit)
             .await?)
     }
 }

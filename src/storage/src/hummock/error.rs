@@ -194,7 +194,6 @@ impl From<FullTextError> for HummockError {
             FullTextError::MagicMismatch { expected, found } => {
                 Self::magic_mismatch(expected, found)
             }
-            FullTextError::InvalidFormatVersion(version) => Self::invalid_format_version(version),
             FullTextError::ChecksumMismatch { expected, found } => {
                 Self::checksum_mismatch(expected, found)
             }

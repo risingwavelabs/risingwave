@@ -14,8 +14,9 @@
 
 use pretty_xmlish::{Pretty, XmlNode};
 use risingwave_common::catalog::{Field, Schema};
-use risingwave_pb::batch_plan::PbFullTextSearchNode;
 use risingwave_pb::batch_plan::plan_node::NodeBody;
+use risingwave_pb::batch_plan::{PbFullTextSearchNode, full_text_search_node};
+use risingwave_storage::store::FullTextClause;
 
 use super::batch::prelude::*;
 use super::utils::{Distill, childless_record};
@@ -32,7 +33,7 @@ use crate::optimizer::property::{Distribution, Order};
 use crate::scheduler::SchedulerResult;
 
 /// Searches a full-text index and outputs the distinct stream keys of the primary table whose
-/// indexed document contains all `tokens`. The output is exact as of the query epoch.
+/// indexed document matches any analyzed query clause. The output is exact as of the query epoch.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BatchFullTextSearch {
     pub base: PlanBase<Batch>,
@@ -40,9 +41,8 @@ pub struct BatchFullTextSearch {
     index_table_id: TableId,
     /// The table whose rows are indexed.
     primary_table_id: TableId,
-    /// The original query string, for explain only.
-    query: String,
-    tokens: Vec<String>,
+    /// The original query strings are retained for EXPLAIN.
+    queries: Vec<(String, FullTextClause)>,
     limit: Option<u64>,
 }
 
@@ -54,8 +54,7 @@ impl BatchFullTextSearch {
         ctx: OptimizerContextRef,
         index: &FullTextIndex,
         primary_table_id: TableId,
-        query: String,
-        tokens: Vec<String>,
+        queries: Vec<(String, FullTextClause)>,
     ) -> Self {
         // The index table may also contain system columns after the key columns.
         let schema = Schema::new(
@@ -70,8 +69,7 @@ impl BatchFullTextSearch {
             index_name: index.index_table.name.clone(),
             index_table_id: index.index_table.id,
             primary_table_id,
-            query,
-            tokens,
+            queries,
             limit: None,
         }
     }
@@ -100,17 +98,19 @@ impl Distill for BatchFullTextSearch {
             .iter()
             .map(|field| Pretty::from(field.name.clone()))
             .collect();
-        let tokens = self
-            .tokens
-            .iter()
-            .map(|token| Pretty::from(token.clone()))
-            .collect();
-        let mut fields = vec![
-            ("index", Pretty::from(self.index_name.clone())),
-            ("query", Pretty::debug(&self.query)),
-            ("tokens", Pretty::Array(tokens)),
-            ("output", Pretty::Array(output)),
-        ];
+        let mut fields = vec![("index", Pretty::from(self.index_name.clone()))];
+        if let [(query, clause)] = self.queries.as_slice() {
+            let label = match clause {
+                FullTextClause::All(_) => "tokens",
+                FullTextClause::Phrase(_) => "phrase",
+            };
+            let terms = clause.tokens().iter().cloned().map(Pretty::from).collect();
+            fields.push(("query", Pretty::debug(query)));
+            fields.push((label, Pretty::Array(terms)));
+        } else {
+            fields.push(("clauses", Pretty::debug(&self.queries)));
+        }
+        fields.push(("output", Pretty::Array(output)));
         if let Some(limit) = self.limit {
             fields.push(("limit", Pretty::display(&limit)));
         }
@@ -122,7 +122,14 @@ impl TryToBatchPb for BatchFullTextSearch {
     fn try_to_batch_prost_body(&self) -> SchedulerResult<NodeBody> {
         Ok(NodeBody::FullTextSearch(PbFullTextSearchNode {
             table_id: self.index_table_id,
-            tokens: self.tokens.clone(),
+            clauses: self
+                .queries
+                .iter()
+                .map(|(_, clause)| full_text_search_node::Clause {
+                    tokens: clause.tokens().to_vec(),
+                    phrase: matches!(clause, FullTextClause::Phrase(_)),
+                })
+                .collect(),
             key_types: self
                 .schema()
                 .fields()
