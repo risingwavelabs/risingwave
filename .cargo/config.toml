@@ -47,3 +47,12 @@ global-min-publish-age = "14 days"
 [unstable.git]
 shallow_index = true
 shallow_deps = true
+
+# The bundled libcurl (`curl-static` of rdkafka) waits with `select()` instead of `poll()`: curl-sys still
+# defines `HAVE_POLL_FINE`, which curl stopped reading in 8.11. `select()` cannot wait on a file descriptor
+# at or above `FD_SETSIZE` (1024), so the Kafka OIDC token request fails once the process has that many
+# files open. Define `HAVE_POLL` for the C code built on Linux until curl-sys does it itself
+# (https://github.com/sagebind/curl-rust/pull/707).
+[env]
+CFLAGS_x86_64_unknown_linux_gnu = "-DHAVE_POLL=1"
+CFLAGS_aarch64_unknown_linux_gnu = "-DHAVE_POLL=1"
