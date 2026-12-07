@@ -46,6 +46,7 @@ use gcp_bigquery_client::model::table::Table;
 use gcp_bigquery_client::model::table_constraint::{PrimaryKey, TableConstraints};
 use gcp_bigquery_client::model::table_field_schema::TableFieldSchema;
 use gcp_bigquery_client::model::table_schema::TableSchema;
+use itertools::Itertools;
 use parking_lot::Mutex;
 use phf::{Set, phf_set};
 use prost_reflect::{FieldDescriptor, MessageDescriptor};
@@ -518,6 +519,45 @@ impl BigQuerySink {
         Ok(tfs)
     }
 
+    fn check_primary_key(&self, table: &Table) -> Result<()> {
+        if self.is_append_only {
+            return Ok(());
+        }
+
+        let expected_columns = || {
+            self.pk_indices
+                .as_slice()
+                .iter()
+                .map(|&index| &self.schema.fields()[index].name)
+        };
+        let actual = table
+            .table_constraints
+            .as_ref()
+            .and_then(|constraints| constraints.primary_key.as_ref())
+            .map(|pk| pk.columns.as_slice())
+            .unwrap_or_default();
+        if !actual.is_empty()
+            && self.pk_indices.len() == actual.len()
+            && (expected_columns().eq(actual)
+                || expected_columns()
+                    .sorted_unstable()
+                    .eq(actual.iter().sorted_unstable()))
+        {
+            return Ok(());
+        }
+
+        Err(SinkError::Config(anyhow!(
+            "BigQuery table `{}.{}.{}` primary key does not match the upsert sink: expected {:?}, actual {:?}. \
+             Declare a PRIMARY KEY (...) NOT ENFORCED on the destination table matching the sink's `primary_key`, \
+             or set the sink's `primary_key` to match the existing table.",
+            self.config.common.project,
+            self.config.common.dataset,
+            self.config.common.table,
+            expected_columns().collect_vec(),
+            actual,
+        )))
+    }
+
     fn build_table(&self, dataset: &Dataset, table_id: &str) -> Result<Table> {
         let fields = self
             .schema
@@ -608,21 +648,22 @@ impl Sink for BigQuerySink {
             ..
         } = &self.config.common;
 
-        if self.config.common.auto_create {
+        if self.config.common.auto_create || !self.is_append_only {
             match client
                 .table()
                 .get(project_id, dataset_id, table_id, None)
                 .await
             {
-                Err(BQError::ResponseError { error }) if error.error.code == 404 => {
-                    // early return: no need to query schema to check column and type
-                    return self
+                Err(BQError::ResponseError { error })
+                    if error.error.code == 404 && self.config.common.auto_create =>
+                {
+                    let table = self
                         .create_table(&client, project_id, dataset_id, table_id)
-                        .await
-                        .map(|_| ());
+                        .await?;
+                    return self.check_primary_key(&table);
                 }
                 Err(e) => return Err(SinkError::BigQuery(e.into())),
-                _ => {}
+                Ok(table) => self.check_primary_key(&table)?,
             }
         }
 
@@ -1148,6 +1189,8 @@ mod test {
         ProtoData, Rows as AppendRowsRequestRows,
     };
     use gcp_bigquery_client::model::dataset::Dataset;
+    use gcp_bigquery_client::model::table::Table;
+    use gcp_bigquery_client::model::table_schema::TableSchema;
     use prost_reflect::{DynamicMessage, ReflectMessage};
     use risingwave_common::array::StreamChunk;
     use risingwave_common::array::stream_chunk::StreamChunkTestExt as _;
@@ -1392,6 +1435,95 @@ mod test {
                 assert_eq!(field["type"], "STRING");
             }
         }
+    }
+
+    #[test]
+    fn test_check_primary_key() {
+        let sink = BigQuerySink::new(
+            sink_config("upsert", &[]),
+            Schema {
+                fields: vec![
+                    Field::with_name(DataType::Varchar, "value"),
+                    Field::with_name(DataType::Int64, "renamed_id"),
+                    Field::with_name(DataType::Varchar, "tenant"),
+                ],
+            },
+            vec![2, 1],
+            false,
+        )
+        .unwrap();
+
+        for (constraints, valid) in [
+            (serde_json::Value::Null, false),
+            (serde_json::json!({}), false),
+            (serde_json::json!({"primaryKey": {"columns": []}}), false),
+            (
+                serde_json::json!({"primaryKey": {"columns": ["tenant", "renamed_id"]}}),
+                true,
+            ),
+            (
+                serde_json::json!({"primaryKey": {"columns": ["renamed_id", "tenant"]}}),
+                true,
+            ),
+            (
+                serde_json::json!({"primaryKey": {"columns": ["tenant"]}}),
+                false,
+            ),
+            (
+                serde_json::json!({"primaryKey": {"columns": ["tenant", "value"]}}),
+                false,
+            ),
+            (
+                serde_json::json!({"primaryKey": {"columns": ["tenant", "renamed_id", "value"]}}),
+                false,
+            ),
+        ] {
+            let mut table = Table::new("project", "dataset", "table", TableSchema::default());
+            table.table_constraints = serde_json::from_value(constraints.clone()).unwrap();
+            assert_eq!(
+                sink.check_primary_key(&table).is_ok(),
+                valid,
+                "{constraints}"
+            );
+
+            let mut append_only_sink = BigQuerySink::new(
+                sink_config("append-only", &[]),
+                sink.schema.clone(),
+                vec![],
+                true,
+            )
+            .unwrap();
+            append_only_sink.config.common.auto_create = true;
+            append_only_sink.check_primary_key(&table).unwrap();
+        }
+
+        let table = Table::new("project", "dataset", "table", TableSchema::default());
+        let error = sink.check_primary_key(&table).unwrap_err().to_string();
+        assert!(error.contains("project.dataset.table"), "{error}");
+        assert!(
+            error.contains("expected [\"tenant\", \"renamed_id\"], actual []"),
+            "{error}"
+        );
+        assert!(error.contains("PRIMARY KEY (...) NOT ENFORCED"), "{error}");
+    }
+
+    #[test]
+    fn test_check_created_table_primary_key() {
+        let sink = BigQuerySink::new(
+            sink_config("upsert", &[]),
+            Schema {
+                fields: vec![Field::with_name(DataType::Int64, "id")],
+            },
+            vec![0],
+            false,
+        )
+        .unwrap();
+        let mut table = sink
+            .build_table(&Dataset::new("project", "dataset"), "table")
+            .unwrap();
+        sink.check_primary_key(&table).unwrap();
+        table.table_constraints = None;
+        assert!(sink.check_primary_key(&table).is_err());
     }
 
     /// Writes `chunks` in order and decodes the rows of the sent requests.
