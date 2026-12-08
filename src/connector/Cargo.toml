@@ -223,11 +223,8 @@ workspace-hack = { path = "../workspace-hack" }
 assert_matches = "1"
 axum = { workspace = true }
 criterion = { workspace = true, features = ["async_tokio", "async"] }
-deltalake = { workspace = true }
 expect-test = "1"
 fs-err = "3"
-lance = { workspace = true }
-lancedb = { workspace = true }
 mysql_async = { workspace = true, features = ["binlog"] }
 paste = "1"
 pretty_assertions = "1"
