@@ -104,7 +104,7 @@ create_fork_ref() {
 
 configure_branch() {
     local fork_branch="${FORK_REF#heads/}" automation_branch="automation/debezium-$RELEASE_BRANCH"
-    local release_commit sha branch pr_url
+    local release_commit sha branch base_commit automation_head='' config pr_url
     git fetch --no-tags --depth=1 origin "refs/heads/$RELEASE_BRANCH"
     release_commit=$(git rev-parse FETCH_HEAD)
     sha=$(debezium_sha "$release_commit")
@@ -116,23 +116,36 @@ configure_branch() {
         return
     fi
 
-    pr_url=$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$RELEASE_BRANCH" --head "$automation_branch" \
-        --json url --jq '.[0].url // empty')
-    if [[ -n "$pr_url" ]]; then
-        echo "Configuration PR already open: $pr_url"
-        return
+    base_commit="$release_commit"
+    if git ls-remote --exit-code --heads origin "refs/heads/$automation_branch" >/dev/null; then
+        git fetch --no-tags --depth=1 origin "refs/heads/$automation_branch"
+        automation_head=$(git rev-parse FETCH_HEAD)
+        # Use the PR's merge base so release commits added since the first attempt can coexist.
+        base_commit=$(gh api "repos/$GITHUB_REPOSITORY/compare/$release_commit...$automation_head" \
+            --jq .merge_base_commit.sha)
+        git fetch --no-tags --depth=1 origin "$base_commit"
     fi
 
-    if git ls-remote --exit-code --heads origin "refs/heads/$automation_branch" >/dev/null; then
-        git fetch --no-tags --depth=2 origin "refs/heads/$automation_branch"
-        [[ "$(git diff --name-only FETCH_HEAD^ FETCH_HEAD)" == .gitmodules &&
-           "$(git config --blob FETCH_HEAD:.gitmodules --get "$branch_key")" == "$fork_branch" ]] ||
+    config=$(mktemp)
+    git show "$base_commit:.gitmodules" > "$config"
+    git config -f "$config" "$branch_key" "$fork_branch"
+    if [[ -n "$automation_head" ]]; then
+        local expected_blob automation_entry
+        expected_blob=$(git hash-object "$config")
+        rm "$config"
+        automation_entry=$(git ls-tree "$automation_head" -- .gitmodules)
+        [[ "$(git diff --name-only --no-renames --ignore-submodules=none "$base_commit" "$automation_head")" == .gitmodules &&
+           "$automation_entry" == "100644 blob $expected_blob"$'\t.gitmodules' ]] ||
             fail "Unexpected contents on $automation_branch"
+
+        pr_url=$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$RELEASE_BRANCH" --head "$automation_branch" \
+            --json url --jq '.[0].url // empty')
+        if [[ -n "$pr_url" ]]; then
+            echo "Configuration PR already open: $pr_url"
+            return
+        fi
     else
-        local config tree commit
-        config=$(mktemp)
-        git show "$release_commit:.gitmodules" > "$config"
-        git config -f "$config" "$branch_key" "$fork_branch"
+        local tree commit
         tree=$(jq -n --arg base_tree "$(git rev-parse "$release_commit^{tree}")" --rawfile content "$config" \
             '{base_tree: $base_tree, tree: [{path: ".gitmodules", mode: "100644", type: "blob", content: $content}]}' |
             gh api "repos/$GITHUB_REPOSITORY/git/trees" --input - --jq .sha)

@@ -71,9 +71,8 @@ jobs:
           # RisingWave uses squash merges. Inspect the same commit the action will cherry-pick.
           old_line=$(git config --blob "$pr_sha^:.gitmodules" --get submodule.java/debezium.branch 2>/dev/null || true)
           new_line=$(git config --blob "$pr_sha:.gitmodules" --get submodule.java/debezium.branch 2>/dev/null || true)
-          version_diff=$(git diff -U0 "$pr_sha^" "$pr_sha" -- java/pom.xml)
-          if [[ "$old_line" != "$new_line" && "$new_line" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.rw$ ]] ||
-             { [[ -n "$new_line" ]] && grep -Eq '^[+-][[:space:]]*<debezium\.version>' <<< "$version_diff"; }; then
+          upstream_line='^v[0-9]+\.[0-9]+\.[0-9]+\.rw$'
+          if [[ "$old_line" =~ $upstream_line && "$new_line" =~ $upstream_line && "$old_line" != "$new_line" ]]; then
             echo "debezium_change=upstream-bump" >> "$GITHUB_OUTPUT"
             echo "branches=[]" >> "$GITHUB_OUTPUT"
             exit 0
