@@ -420,7 +420,8 @@ pub async fn start(opts: CliOpts, shutdown: CancellationToken) {
 /// Start `risectl` with the given options.
 /// Return `Err` if any error occurs.
 pub async fn start_fallible(opts: CliOpts, context: &CtlContext) -> Result<()> {
-    let result = start_impl(opts, context).await;
+    // Keep the command dispatcher out of the native and simulation callers' future layouts.
+    let result = Box::pin(start_impl(opts, context)).await;
     context.try_close().await;
     result
 }

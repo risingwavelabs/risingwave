@@ -49,6 +49,13 @@ message VnodeStatistics {
   map<uint32, VnodeUserKeyRange> vnode_user_key_ranges = 1;
 }
 
+// Physical metadata costs for SSTs whose open offset does not identify the entire metadata tail.
+message SstableMetadataEstimate {
+  uint64 encoded_bytes = 1;
+  // Estimated peak while opening the root and resolving one active partition.
+  uint64 read_memory_bytes = 2;
+}
+
 message SstableInfo {
   uint64 object_id = 1;
   uint64 sst_id = 2;
@@ -80,6 +87,8 @@ message SstableInfo {
   // Canonical SST filter physical layout for newly written SSTs. This is set only when
   // `filter_type` is not SSTABLE_FILTER_NONE.
   optional SstableFilterLayout filter_layout = 17;
+  // Absent for legacy SSTs, whose metadata tail starts at meta_offset.
+  SstableMetadataEstimate metadata_estimate = 18;
 }
 
 enum LevelType {

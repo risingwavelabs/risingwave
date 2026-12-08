@@ -183,58 +183,165 @@ pub struct CompactTaskStatistics {
     pub total_uncompressed_file_size: u64,
 }
 
+#[derive(Default)]
+struct InputMetadataEstimate {
+    active_streams: u64,
+    active_read_bytes: u64,
+    max_encoded_ratio: u64,
+}
+
+fn estimate_input_metadata(task: &CompactTask) -> InputMetadataEstimate {
+    let mut estimate = InputMetadataEstimate::default();
+    for level in &task.input_ssts {
+        let mut inputs = 0;
+        let mut sum = 0_u64;
+        let mut largest = 0;
+        for sst in level.read_sstable_infos() {
+            let cost = sst.metadata_cost();
+            inputs += 1;
+            sum = sum.saturating_add(cost.read_memory_bytes);
+            largest = largest.max(cost.read_memory_bytes);
+            if sst.file_size != 0 {
+                let ratio = (u128::from(cost.encoded_bytes) * 100 / u128::from(sst.file_size))
+                    .min(100) as u64;
+                estimate.max_encoded_ratio = estimate.max_encoded_ratio.max(ratio);
+            }
+        }
+        if level.level_type == LevelType::Nonoverlapping {
+            // Each concat iterator drops its old SST before opening the next.
+            estimate.active_streams += u64::from(largest > 0);
+            estimate.active_read_bytes = estimate.active_read_bytes.saturating_add(largest);
+        } else {
+            estimate.active_streams += inputs;
+            estimate.active_read_bytes = estimate.active_read_bytes.saturating_add(sum);
+        }
+    }
+    estimate
+}
+
+/// Additional metadata memory needed before fast compaction pins every input.
+/// With no task admission reservation, the caller must cover all input metadata.
+pub fn estimate_additional_raw_copy_metadata(task: &CompactTask, admitted_splits: usize) -> u64 {
+    let all_read_bytes = task
+        .read_input_ssts()
+        .map(|sst| sst.raw_copy_metadata_memory())
+        .fold(0_u64, u64::saturating_add);
+    if admitted_splits == 0 {
+        return all_read_bytes;
+    }
+    let estimate = estimate_input_metadata(task);
+    all_read_bytes.saturating_sub(
+        estimate
+            .active_read_bytes
+            .saturating_mul(admitted_splits as u64),
+    )
+}
+
 pub fn estimate_memory_for_compact_task(
     task: &CompactTask,
     block_size: u64,
     recv_buffer_size: u64,
     sst_capacity: u64,
 ) -> u64 {
-    let mut result = 0;
-    // When building the SstableStreamIterator, sstable_syncable will fetch the SstableMeta and seek
-    // to the specified block and build the iterator. Since this operation is concurrent, the memory
-    // usage will need to take into account the size of the SstableMeta.
-    // The common size of SstableMeta in tests is no more than 1m (mainly from xor filters).
-    let mut task_max_sst_meta_ratio = 0;
+    let estimate = estimate_input_metadata(task);
+    let stream_bytes = block_size.saturating_add(recv_buffer_size);
 
-    // The memory usage of the SstableStreamIterator comes from SstableInfo with some state
-    // information (use ESTIMATED_META_SIZE to estimate it), the BlockStream being read (one block),
-    // and tcp recv_buffer_size.
-    let max_input_stream_estimated_memory = block_size.saturating_add(recv_buffer_size);
+    // Keep the output budget proportional to the total physical metadata, even
+    // when only one input partition is decoded at a time.
+    let output_metadata_bytes =
+        (u128::from(sst_capacity) * u128::from(estimate.max_encoded_ratio) / 100) as u64;
+    stream_bytes
+        .saturating_mul(estimate.active_streams)
+        .saturating_add(estimate.active_read_bytes)
+        .saturating_add(output_metadata_bytes)
+        .saturating_add(sst_capacity)
+}
 
-    // input
-    for level in &task.input_ssts {
-        if level.level_type == LevelType::Nonoverlapping {
-            let mut cur_level_max_sst_meta_size = 0;
-            for sst in level.read_sstable_infos() {
-                let meta_size = sst.file_size - sst.meta_offset;
-                task_max_sst_meta_ratio =
-                    std::cmp::max(task_max_sst_meta_ratio, meta_size * 100 / sst.file_size);
-                cur_level_max_sst_meta_size = std::cmp::max(meta_size, cur_level_max_sst_meta_size);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::level::InputLevel;
+    use crate::sstable_info::{SstableInfo, SstableInfoInner, SstableMetadataEstimate};
+
+    #[test]
+    fn test_metadata_budget_uses_active_streams_and_encoded_output_ratio() {
+        let sst = |encoded_bytes, read_memory_bytes| -> SstableInfo {
+            SstableInfoInner {
+                file_size: 1_000,
+                meta_offset: 990,
+                table_ids: vec![1.into()],
+                metadata_estimate: Some(SstableMetadataEstimate {
+                    encoded_bytes,
+                    read_memory_bytes,
+                }),
+                ..Default::default()
             }
-            if cur_level_max_sst_meta_size > 0 {
-                result = max_input_stream_estimated_memory
-                    .saturating_add(result)
-                    .saturating_add(cur_level_max_sst_meta_size);
-            }
-        } else {
-            for sst in level.read_sstable_infos() {
-                let meta_size = sst.file_size - sst.meta_offset;
-                result = max_input_stream_estimated_memory
-                    .saturating_add(result)
-                    .saturating_add(meta_size);
-                task_max_sst_meta_ratio =
-                    std::cmp::max(task_max_sst_meta_ratio, meta_size * 100 / sst.file_size);
-            }
-        }
+            .into()
+        };
+        let task = CompactTask {
+            input_ssts: vec![
+                InputLevel {
+                    level_type: LevelType::Nonoverlapping,
+                    table_infos: vec![sst(100, 1_800), sst(200, 2_400)],
+                    ..Default::default()
+                },
+                InputLevel {
+                    level_type: LevelType::Overlapping,
+                    table_infos: vec![sst(30, 100), sst(40, 200)],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            estimate_memory_for_compact_task(&task, 50, 150, 1_000),
+            4_500
+        );
+        assert_eq!(estimate_additional_raw_copy_metadata(&task, 0), 4_500);
+        assert_eq!(estimate_additional_raw_copy_metadata(&task, 1), 1_800);
+        assert_eq!(estimate_additional_raw_copy_metadata(&task, 2), 0);
     }
 
-    // output
-    // builder will maintain SstableInfo + block_builder(block) + writer (block to vec)
-    let estimated_meta_size = sst_capacity * task_max_sst_meta_ratio / 100;
-
-    // FIXME: sst_capacity is the upper bound of the memory usage of the streaming sstable uploader
-    // A more reasonable memory limit method needs to be adopted, this is just a temporary fix.
-    result
-        .saturating_add(estimated_meta_size)
-        .saturating_add(sst_capacity)
+    #[test]
+    fn test_legacy_admission_and_raw_preflight_use_different_costs() {
+        let sst = |tail_bytes: u64| -> SstableInfo {
+            SstableInfoInner {
+                file_size: 1_000,
+                meta_offset: 1_000 - tail_bytes,
+                table_ids: vec![1.into()],
+                ..Default::default()
+            }
+            .into()
+        };
+        let task = CompactTask {
+            input_ssts: vec![
+                InputLevel {
+                    level_type: LevelType::Nonoverlapping,
+                    table_infos: vec![sst(100), sst(200)],
+                    ..Default::default()
+                },
+                InputLevel {
+                    level_type: LevelType::Overlapping,
+                    table_infos: vec![sst(25), sst(50)],
+                    ..Default::default()
+                },
+                InputLevel {
+                    level_type: LevelType::Nonoverlapping,
+                    table_infos: vec![sst(0)],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        // Three stream buffers, 275 bytes of active tails, and 20% output metadata.
+        assert_eq!(
+            estimate_memory_for_compact_task(&task, 50, 150, 1_000),
+            2_075
+        );
+        // Raw preflight covers all four tails with decode headroom and credits
+        // only the actual ordinary metadata allowance for each admitted split.
+        assert_eq!(estimate_additional_raw_copy_metadata(&task, 0), 3_548);
+        assert_eq!(estimate_additional_raw_copy_metadata(&task, 1), 3_273);
+        assert_eq!(estimate_additional_raw_copy_metadata(&task, 2), 2_998);
+    }
 }

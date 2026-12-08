@@ -50,7 +50,9 @@ use crate::hummock::iterator::{
     BackwardUserIterator, HummockIterator, IteratorFactory, MergeIterator, UserIterator,
 };
 use crate::hummock::local_version::pinned_version::PinnedVersion;
-use crate::hummock::sstable::{SstableIteratorReadOptions, SstableIteratorType};
+use crate::hummock::sstable::{
+    FormatAwareSstableIterator, SstableIteratorReadOptions, create_sstable_iterator,
+};
 use crate::hummock::sstable_store::SstableStoreRef;
 use crate::hummock::table_change_log_manager::TableChangeLogManager;
 use crate::hummock::utils::{
@@ -62,8 +64,8 @@ use crate::hummock::vector::monitor::{VectorStoreCacheStats, report_hnsw_stat};
 use crate::hummock::{
     BackwardIteratorFactory, ForwardIteratorFactory, HummockError, HummockResult,
     HummockStorageIterator, HummockStorageIteratorInner, HummockStorageRevIteratorInner,
-    ReadVersionTuple, Sstable, SstableIterator, get_from_batch, get_from_sstable_info,
-    hit_sstable_filter,
+    ReadVersionTuple, Sstable, SstableIterator, SstableReadMeta, get_from_batch,
+    get_from_sstable_info,
 };
 use crate::mem_table::{
     ImmId, ImmutableMemtable, MemTableHummockIterator, MemTableHummockRevIterator,
@@ -1044,6 +1046,8 @@ impl HummockVersionReader {
             .map(|hint| Sstable::hash_for_filter(hint, table_id.as_raw_id()));
         let mut sst_read_options = SstableIteratorReadOptions::from_read_options(&read_options);
         sst_read_options.read_table_id = Some(table_id);
+        sst_read_options.prefix_filter_hash = filter_prefix_hash;
+        sst_read_options.scan_start_user_key = Some(user_key_range.0.map(|key| key.cloned()));
         sst_read_options.scan_end_user_key = Some(user_key_range.1.map(|key| key.cloned()));
         sst_read_options.prefetch = read_options.prefetch_options.prefetch;
         let sst_read_options = Arc::new(sst_read_options);
@@ -1054,17 +1058,18 @@ impl HummockVersionReader {
         }
         let add_sst_iter = |sstable_info: &SstableInfo,
                             kind: SstKind,
-                            sstable: crate::hummock::TableHolder,
+                            metadata: SstableReadMeta,
                             local_stats: &mut StoreLocalStatistic,
                             factory: &mut F| {
-            assert_eq!(sstable_info.object_id, sstable.id);
-            if let Some(prefix_hash) = filter_prefix_hash.as_ref()
-                && !hit_sstable_filter(&sstable, &user_key_range_ref, *prefix_hash, local_stats)
+            if let Some(prefix_hash) = filter_prefix_hash
+                && !metadata
+                    .format()
+                    .prefilter(&user_key_range_ref, prefix_hash, local_stats)
             {
                 return;
             }
-            let iter = F::SstableIteratorType::create(
-                sstable,
+            let iter = create_sstable_iterator::<F::SstableIteratorType>(
+                metadata,
                 self.sstable_store.clone(),
                 sst_read_options.clone(),
                 sstable_info,
@@ -1094,7 +1099,7 @@ impl HummockVersionReader {
             if sequential {
                 let sstable = self
                     .sstable_store
-                    .sstable(sstable_info, local_stats)
+                    .meta_index(sstable_info, local_stats)
                     .await?;
                 add_sst_iter(
                     sstable_info,
@@ -1123,7 +1128,7 @@ impl HummockVersionReader {
                         if sequential {
                             let sstable = self
                                 .sstable_store
-                                .sstable(sstable_info, local_stats)
+                                .meta_index(sstable_info, local_stats)
                                 .await?;
                             add_sst_iter(
                                 sstable_info,
@@ -1153,7 +1158,7 @@ impl HummockVersionReader {
                     if sequential {
                         let sstable = self
                             .sstable_store
-                            .sstable(sstable_info, local_stats)
+                            .meta_index(sstable_info, local_stats)
                             .await?;
                         add_sst_iter(
                             sstable_info,
@@ -1181,7 +1186,10 @@ impl HummockVersionReader {
                         StoreLocalStatistic::default(),
                         StoreLocalStatistic::discard,
                     );
-                    let result = self.sstable_store.sstable(sstable_info, &mut stats).await;
+                    let result = self
+                        .sstable_store
+                        .meta_index(sstable_info, &mut stats)
+                        .await;
                     (sstable_info, kind, result, stats)
                 },
             ))
@@ -1245,7 +1253,9 @@ impl HummockVersionReader {
         let read_options = Arc::new(SstableIteratorReadOptions {
             cache_policy: Default::default(),
             read_table_id: Some(options.table_id),
+            scan_start_user_key: None,
             scan_end_user_key: None,
+            prefix_filter_hash: None,
             prefetch: false,
         });
 
@@ -1254,15 +1264,17 @@ impl HummockVersionReader {
             sstable_store: &SstableStoreRef,
             read_options: Arc<SstableIteratorReadOptions>,
             local_stat: &mut StoreLocalStatistic,
-        ) -> HummockResult<MergeIterator<SstableIterator>> {
+        ) -> HummockResult<MergeIterator<FormatAwareSstableIterator<SstableIterator>>> {
             let iters = try_join_all(sstable_infos.map(|sstable_info| {
                 let sstable_store = sstable_store.clone();
                 let read_options = read_options.clone();
                 async move {
                     let mut local_stat = StoreLocalStatistic::default();
-                    let table_holder = sstable_store.sstable(sstable_info, &mut local_stat).await?;
+                    let table_holder = sstable_store
+                        .meta_index(sstable_info, &mut local_stat)
+                        .await?;
                     Ok::<_, HummockError>((
-                        SstableIterator::new(
+                        create_sstable_iterator::<SstableIterator>(
                             table_holder,
                             sstable_store,
                             read_options,
@@ -1768,6 +1780,7 @@ mod tests {
             filter_layout: PbSstableFilterLayout::Plain,
             sst_size: 1,
             vnode_statistics: Some(vnode_stats),
+            metadata_estimate: None,
         }
         .into();
         let pb_level = PbLevel {

@@ -40,7 +40,7 @@ use risingwave_storage::hummock::{
     BackwardSstableIterator, BatchSstableWriterFactory, CachePolicy, HummockResult, MemoryLimiter,
     SstableBuilder, SstableBuilderOptions, SstableIteratorReadOptions, SstableStore,
     SstableStoreConfig, SstableWriterFactory, SstableWriterOptions, StreamingSstableWriterFactory,
-    V2FormatBuilder, Xor16FilterBuilder,
+    Xor16FilterBuilder,
 };
 use risingwave_storage::monitor::{ObjectStoreMetrics, global_hummock_state_store_metrics};
 
@@ -71,7 +71,8 @@ impl<F: SstableWriterFactory> LocalTableBuilderFactory<F> {
 
 #[async_trait::async_trait]
 impl<F: SstableWriterFactory> TableBuilderFactory for LocalTableBuilderFactory<F> {
-    type Format = V2FormatBuilder<Xor16FilterBuilder>;
+    type Format =
+        risingwave_storage::hummock::sstable::format::DefaultSstableFormat<Xor16FilterBuilder>;
     type Writer = <F as SstableWriterFactory>::Writer;
 
     async fn open_builder(&mut self) -> HummockResult<SstableBuilder<Self::Writer, Self::Format>> {

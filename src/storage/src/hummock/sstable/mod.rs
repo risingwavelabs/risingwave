@@ -22,7 +22,6 @@ use std::ops::{BitXor, Bound, Range};
 
 pub use block::*;
 mod block_iterator;
-mod format;
 pub use block_iterator::*;
 mod xor_filter;
 use serde::{Deserialize, Serialize};
@@ -41,19 +40,24 @@ pub use forward_sstable_iterator::*;
 mod backward_sstable_iterator;
 pub use backward_sstable_iterator::*;
 use risingwave_hummock_sdk::HummockSstableObjectId;
-use risingwave_hummock_sdk::key::{FullKey, KeyPayloadType, UserKey, UserKeyRangeRef};
+use risingwave_hummock_sdk::key::{KeyPayloadType, UserKey, UserKeyRangeRef};
 
 mod filter;
+pub mod format;
+mod partitioned_sstable_iterator;
+pub(crate) use format::read::create_sstable_iterator;
+pub use partitioned_sstable_iterator::{FormatAwareSstableIterator, PartitionedSstableIterator};
 mod utils;
 
 pub use filter::{
     DEFAULT_FILTER_HASH_PREALLOC_KEY_COUNT_CAP, FilterBuilder, FilterBuilderOptions,
     NoneFilterBuilder,
 };
-pub use format::{
-    BlockWindow, MonotonicDeleteEvent, SstableFormatBuilder, SstableMeta, SstableMetadataInput,
-    SstableReadFormat, SstableWriteTail, SstableWrittenMetadata, V2FormatBuilder,
-};
+pub(crate) use format::DefaultSstableFormat;
+pub use format::block_meta::BlockMeta;
+pub use format::read::{BlockWindow, SstableReadFormat, SstableReadPartition, SstableRootSummary};
+pub use format::v2::{MonotonicDeleteEvent, SstableMeta};
+pub use format::write::RawBlockFormat;
 pub use utils::{CompressionAlgorithm, xxhash64_checksum, xxhash64_verify};
 use xxhash_rust::xxh64;
 
@@ -137,7 +141,22 @@ impl Sstable {
         bytes: &[u8],
         skip_bloom_filter_in_serde: bool,
     ) -> HummockResult<Self> {
-        let (meta, filter_reader) = format::decode_metadata(bytes, XorFilterReader::new)?;
+        Self::from_meta_bytes_version(
+            id,
+            bytes,
+            skip_bloom_filter_in_serde,
+            format::decode_meta_footer_version(bytes)?,
+        )
+    }
+
+    fn from_meta_bytes_version(
+        id: HummockSstableObjectId,
+        bytes: &[u8],
+        skip_bloom_filter_in_serde: bool,
+        version: u32,
+    ) -> HummockResult<Self> {
+        let (meta, filter_reader) =
+            SstableMeta::decode_with_filter_version(bytes, version, XorFilterReader::new)?;
         Ok(Self {
             id,
             meta,
@@ -152,7 +171,11 @@ impl Sstable {
     }
 
     pub fn calculate_block_info(&self, block_index: usize) -> (Range<usize>, usize) {
-        self.block_window().block_info(block_index)
+        let block_meta = &self.meta.block_metas[block_index];
+        (
+            block_meta.object_range(),
+            block_meta.uncompressed_size as usize,
+        )
     }
 
     #[inline(always)]
@@ -164,7 +187,8 @@ impl Sstable {
 
     #[inline(always)]
     pub fn may_match_hash(&self, user_key_range: &UserKeyRangeRef<'_>, hash: u64) -> bool {
-        SstableReadFormat::may_match_hash(self, user_key_range, hash)
+        self.filter_reader
+            .may_match(&self.meta.block_metas, user_key_range, hash)
     }
 
     #[inline(always)]
@@ -195,27 +219,6 @@ impl Sstable {
     }
 }
 
-#[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct BlockMeta {
-    #[serde(with = "serde_bytes")]
-    pub smallest_key: Vec<u8>,
-    pub offset: u32,
-    pub len: u32,
-    pub uncompressed_size: u32,
-    pub total_key_count: u32,
-    pub stale_key_count: u32,
-}
-
-impl BlockMeta {
-    pub fn table_id(&self) -> TableId {
-        FullKey::decode(&self.smallest_key).user_key.table_id
-    }
-
-    fn estimated_heap_size(&self) -> usize {
-        self.smallest_key.capacity()
-    }
-}
-
 #[derive(Default)]
 pub struct SstableIteratorReadOptions {
     pub cache_policy: CachePolicy,
@@ -223,8 +226,12 @@ pub struct SstableIteratorReadOptions {
     /// SST iterators can avoid blocks for other tables colocated in the same physical SST.
     /// Otherwise, they use the SST's full table ID range.
     pub read_table_id: Option<TableId>,
-    /// The only hard upper bound of this scan. It limits the iterator's block window.
+    /// The scan's lower user-key bound, used to limit the metadata partitions.
+    pub scan_start_user_key: Option<Bound<UserKey<KeyPayloadType>>>,
+    /// The scan's upper user-key bound. It limits the iterator's block window.
     pub scan_end_user_key: Option<Bound<UserKey<KeyPayloadType>>>,
+    /// Hash of a scan prefix hint, checked when a metadata partition opens.
+    pub prefix_filter_hash: Option<u64>,
     /// Whether to prefetch blocks within the already-bounded scan window.
     pub prefetch: bool,
 }
@@ -236,7 +243,9 @@ impl SstableIteratorReadOptions {
         Self {
             cache_policy: read_options.cache_policy,
             read_table_id: None,
+            scan_start_user_key: None,
             scan_end_user_key: None,
+            prefix_filter_hash: None,
             prefetch: false,
         }
     }
@@ -244,7 +253,6 @@ impl SstableIteratorReadOptions {
 
 #[cfg(test)]
 mod tests {
-    use super::format::v2::VERSION;
     use super::*;
     use crate::hummock::HummockValue;
     use crate::hummock::iterator::test_utils::{
@@ -263,72 +271,6 @@ mod tests {
         let iterator_options = SstableIteratorReadOptions::from_read_options(&read_options);
         assert!(!iterator_options.prefetch);
         assert!(iterator_options.scan_end_user_key.is_none());
-    }
-
-    #[test]
-    fn test_sstable_meta_enc_dec() {
-        #[expect(deprecated)]
-        let meta = SstableMeta {
-            block_metas: vec![
-                BlockMeta {
-                    smallest_key: b"0-smallest-key".to_vec(),
-                    len: 100,
-                    ..Default::default()
-                },
-                BlockMeta {
-                    smallest_key: b"5-some-key".to_vec(),
-                    offset: 100,
-                    len: 100,
-                    ..Default::default()
-                },
-            ],
-            bloom_filter: b"0123456789".to_vec(),
-            estimated_size: 123,
-            key_count: 123,
-            smallest_key: b"0-smallest-key".to_vec(),
-            largest_key: b"9-largest-key".to_vec(),
-            meta_offset: 123,
-            monotonic_tombstone_events: vec![],
-            version: VERSION,
-        };
-        let sz = meta.encoded_size();
-        let buf = meta.encode_to_bytes();
-        assert_eq!(sz, buf.len());
-        let decoded_meta = SstableMeta::decode(&buf[..]).unwrap();
-        assert_eq!(decoded_meta, meta);
-
-        // Bincode encodes structs like tuples. Plain Vec<u8> fields here reproduce the
-        // meta disk-cache format before serde_bytes, including nested block metadata.
-        let legacy_block_metas: Vec<_> = meta
-            .block_metas
-            .iter()
-            .map(|block| {
-                (
-                    &block.smallest_key,
-                    block.offset,
-                    block.len,
-                    block.uncompressed_size,
-                    block.total_key_count,
-                    block.stale_key_count,
-                )
-            })
-            .collect();
-        #[expect(deprecated)]
-        let legacy_meta = (
-            legacy_block_metas,
-            &meta.bloom_filter,
-            meta.estimated_size,
-            meta.key_count,
-            &meta.smallest_key,
-            &meta.largest_key,
-            meta.meta_offset,
-            &meta.monotonic_tombstone_events,
-            meta.version,
-        );
-        let legacy_bytes = bincode::serialize(&legacy_meta).unwrap();
-        assert_eq!(bincode::serialize(&meta).unwrap(), legacy_bytes);
-        let decoded_meta: SstableMeta = bincode::deserialize_from(&mut &legacy_bytes[..]).unwrap();
-        assert_eq!(decoded_meta, meta);
     }
 
     #[tokio::test]
@@ -359,6 +301,8 @@ mod tests {
             assert_eq!(value.estimated_size(), bytes.len());
 
             let decoded = SstableMetaCacheValue::decode(&mut legacy_bytes.as_slice()).unwrap();
+            let decoded = decoded.full().unwrap();
+            let value = value.full().unwrap();
             assert_eq!(decoded.id, value.id);
             assert_eq!(decoded.meta, value.meta);
             assert!(value.has_filter());

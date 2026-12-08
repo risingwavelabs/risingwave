@@ -46,9 +46,9 @@ use super::task_progress::TaskProgress;
 use super::{CompactionStatistics, TaskConfig};
 use crate::compaction_catalog_manager::{CompactionCatalogAgentRef, CompactionCatalogManagerRef};
 use crate::hummock::compactor::compaction_utils::{
-    blocked_xor_filter_key_count_threshold, build_multi_compaction_filter,
+    blocked_xor_filter_key_count_threshold, build_multi_compaction_filter, can_try_fast_compaction,
     estimate_output_key_count_for_task, estimate_task_output_capacity, generate_splits_for_task,
-    metrics_report_for_task, optimize_by_copy_block,
+    metrics_report_for_task,
 };
 use crate::hummock::compactor::iterator::ConcatSstableIterator;
 use crate::hummock::compactor::task_progress::TaskProgressGuard;
@@ -75,6 +75,7 @@ pub struct CompactorRunner {
     sstable_store: SstableStoreRef,
     key_range: KeyRange,
     split_index: usize,
+    metadata_reservation: Option<Arc<MemoryTracker>>,
 }
 
 impl CompactorRunner {
@@ -133,7 +134,13 @@ impl CompactorRunner {
             sstable_store: context.sstable_store,
             key_range,
             split_index,
+            metadata_reservation: None,
         }
+    }
+
+    pub(crate) fn with_metadata_reservation(mut self, reservation: Arc<MemoryTracker>) -> Self {
+        self.metadata_reservation = Some(reservation);
+        self
     }
 
     pub async fn run(
@@ -229,6 +236,12 @@ impl CompactorRunner {
                         compactor_iter_max_io_retry_times,
                     ));
                 }
+            }
+        }
+
+        if let Some(reservation) = &self.metadata_reservation {
+            for iter in &mut table_iters {
+                iter.set_metadata_reservation(reservation.clone());
             }
         }
 
@@ -355,7 +368,7 @@ pub async fn compact_with_agent(
         HashMap<TableId, TableStats>,
         HashMap<HummockSstableObjectId, u64>,
     ),
-    Option<MemoryTracker>,
+    Option<Arc<MemoryTracker>>,
 ) {
     let context = compactor_context.clone();
     let group_label = compact_task.compaction_group_id.to_string();
@@ -372,11 +385,8 @@ pub async fn compact_with_agent(
 
     let multi_filter = build_multi_compaction_filter(&compact_task);
     let mut task_status = TaskStatus::Success;
-    let optimize_by_copy_block = optimize_by_copy_block(&compact_task, &context);
-
-    if let Err(e) =
-        generate_splits_for_task(&mut compact_task, &context, optimize_by_copy_block).await
-    {
+    let fast_candidate = can_try_fast_compaction(&compact_task, &context);
+    if !fast_candidate && let Err(e) = generate_splits_for_task(&mut compact_task, &context).await {
         tracing::warn!(error = %e.as_report(), "Failed to generate_splits");
         task_status = TaskStatus::ExecuteFailed;
         return (
@@ -410,13 +420,13 @@ pub async fn compact_with_agent(
     .saturating_mul(parallelism as u64);
 
     tracing::info!(
-        "Ready to handle task: {} compact_task_statistics {:?} compression_algorithm {:?}  parallelism {} task_memory_capacity_with_parallelism {}, enable fast runner: {}, {}",
+        "Ready to handle task: {} compact_task_statistics {:?} compression_algorithm {:?}  parallelism {} task_memory_capacity_with_parallelism {}, fast compaction candidate: {}, {}",
         compact_task.task_id,
         compact_task_statistics,
         compact_task.compression_algorithm,
         parallelism,
         task_memory_capacity_with_parallelism,
-        optimize_by_copy_block,
+        fast_candidate,
         compact_task_to_string(&compact_task),
     );
 
@@ -429,6 +439,7 @@ pub async fn compact_with_agent(
         context
             .memory_limiter
             .try_require_memory(task_memory_capacity_with_parallelism)
+            .map(Arc::new)
     };
     if memory_detector.is_none() {
         tracing::warn!(
@@ -459,7 +470,45 @@ pub async fn compact_with_agent(
                 .sub(parallelism as _);
         });
 
-    if optimize_by_copy_block {
+    // Admission reserves one worker for fast candidates. A format fallback uses
+    // the original split, and only an admitted task pins its input metadata.
+    let fast_inputs = if fast_candidate {
+        let inputs = tokio::select! {
+            biased;
+            _ = &mut shutdown_rx => {
+                return (
+                    compact_done(compact_task, context.clone(), output_ssts, TaskStatus::ManualCanceled),
+                    memory_detector,
+                );
+            }
+            inputs = fast_compactor_runner::RawCopyInputs::prepare(
+                &compact_task,
+                &context.sstable_store,
+                fast_compactor_runner::raw_copy_output(&context, &compact_task),
+                &context.memory_limiter,
+                memory_detector.clone(),
+            ) => inputs,
+        };
+        match inputs {
+            Ok(inputs) => inputs,
+            Err(e) => {
+                tracing::warn!(error = %e.as_report(), "Failed to prepare raw-copy inputs");
+                return (
+                    compact_done(
+                        compact_task,
+                        context.clone(),
+                        output_ssts,
+                        TaskStatus::ExecuteFailed,
+                    ),
+                    memory_detector,
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(inputs) = fast_inputs {
         let fast_compaction = {
             let context = context.clone();
             let task = compact_task.clone();
@@ -473,6 +522,7 @@ pub async fn compact_with_agent(
                         fast_compactor_runner::CompactorRunner::<BlockedXor8FilterBuilder, _>::new(
                             context,
                             task,
+                            inputs,
                             compaction_catalog_agent_ref,
                             object_id_getter,
                             task_progress,
@@ -485,6 +535,7 @@ pub async fn compact_with_agent(
                         fast_compactor_runner::CompactorRunner::<BlockedXor16FilterBuilder, _>::new(
                             context,
                             task,
+                            inputs,
                             compaction_catalog_agent_ref,
                             object_id_getter,
                             task_progress,
@@ -546,6 +597,12 @@ pub async fn compact_with_agent(
             compactor_context.clone(),
             compact_task.clone(),
             object_id_getter.clone(),
+        )
+        .with_metadata_reservation(
+            memory_detector
+                .as_ref()
+                .expect("admitted compaction")
+                .clone(),
         );
         let task_progress = task_progress_guard.progress.clone();
         let runner = async move {
@@ -677,7 +734,7 @@ pub async fn compact(
         HashMap<TableId, TableStats>,
         HashMap<HummockSstableObjectId, u64>,
     ),
-    Option<MemoryTracker>,
+    Option<Arc<MemoryTracker>>,
 ) {
     let read_table_ids = compact_task.get_table_ids_from_input_ssts().collect_vec();
     let compaction_catalog_agent_ref =

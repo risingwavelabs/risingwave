@@ -57,6 +57,7 @@ pub async fn sstable_fixture<F: FilterBuilder>(
             .unwrap();
     }
     let (bytes, meta) = builder.finish().await.unwrap().writer_output;
+    let meta = meta.into_full_meta().unwrap();
     let meta = SstableMeta::decode(&bytes[meta.meta_offset as usize..]).unwrap();
     (bytes, meta)
 }

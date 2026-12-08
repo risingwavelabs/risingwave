@@ -1,4 +1,4 @@
-// Copyright 2022 RisingWave Labs
+// Copyright 2026 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,31 +12,63 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Native metadata for the V1 reader and V2 reader/writer.
-
-// Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+//! V2 SST file layout, with read compatibility for V1.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::{Buf, BufMut};
-use risingwave_hummock_sdk::HummockEpoch;
-use risingwave_hummock_sdk::key::FullKey;
-use risingwave_pb::hummock::{PbSstableFilterLayout, PbSstableFilterType};
+use risingwave_hummock_sdk::key::{FullKey, UserKeyRangeRef};
+use risingwave_hummock_sdk::key_range::KeyRange;
+use risingwave_hummock_sdk::{HummockEpoch, HummockSstableObjectId};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use super::{
-    BlockWindow, SstableFormatBuilder, SstableMetadataInput, SstableReadFormat, SstableWriteTail,
-    SstableWrittenMetadata,
+use super::block_meta::BlockMeta;
+use super::read::{PartitionSource, ResidentPartition, SstableReadFormat, SstableRootSummary};
+use super::write::{
+    RawBlockFormat, SstableFormatBuilder, SstableMetadataInput, SstableWriteTail,
+    SstableWrittenMetadata, filter_properties,
 };
+use super::{META_TRAILER_LEN, append_meta_trailer, decode_meta_footer_version};
 use crate::hummock::sstable::utils::{self, get_length_prefixed_slice, put_length_prefixed_slice};
-use crate::hummock::sstable::{BlockMeta, xxhash64_checksum, xxhash64_verify};
+use crate::hummock::sstable::xxhash64_verify;
 use crate::hummock::{FilterBuilder, HummockError, HummockResult, MemoryLimiter, Sstable};
+use crate::monitor::StoreLocalStatistic;
 
-const MAGIC: u32 = 0x5785ab73;
-const OLD_VERSION: u32 = 1;
-pub(in crate::hummock::sstable) const VERSION: u32 = 2;
+pub(super) const OLD_VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
+const FOOTER_LEN: usize = size_of::<u64>() + META_TRAILER_LEN;
+
+struct Footer {
+    meta_offset: u64,
+    checksum: u64,
+    version: u32,
+}
+
+impl Footer {
+    fn append(mut buf: impl BufMut + AsRef<[u8]>, metadata_start: usize, meta_offset: u64) {
+        buf.put_u64_le(meta_offset);
+        append_meta_trailer(buf, metadata_start, VERSION);
+    }
+
+    fn decode(mut bytes: &[u8], version: u32) -> HummockResult<Self> {
+        if bytes.len() != FOOTER_LEN {
+            return Err(HummockError::decode_error("invalid SST footer length"));
+        }
+        let meta_offset = bytes.get_u64_le();
+        let checksum = bytes.get_u64_le();
+        if version != VERSION && version != OLD_VERSION {
+            return Err(HummockError::invalid_format_version(version));
+        }
+        Ok(Self {
+            meta_offset,
+            checksum,
+            version,
+        })
+    }
+}
 
 /// Assume that watermark1 is 5, watermark2 is 7, watermark3 is 11, delete ranges
 /// `{ [0, wmk1) in epoch1, [wmk1, wmk2) in epoch2, [wmk2, wmk3) in epoch3 }`
@@ -91,62 +123,6 @@ impl MonotonicDeleteEvent {
     }
 }
 
-impl BlockMeta {
-    /// Format:
-    ///
-    /// ```plain
-    /// | offset (4B) | len (4B) | uncompressed size (4B) | smallest key len (4B) | smallest key |
-    /// ```
-    pub fn encode(&self, mut buf: impl BufMut) {
-        buf.put_u32_le(self.offset);
-        buf.put_u32_le(self.len);
-        buf.put_u32_le(self.uncompressed_size);
-        buf.put_u32_le(self.total_key_count);
-        buf.put_u32_le(self.stale_key_count);
-        put_length_prefixed_slice(buf, &self.smallest_key);
-    }
-
-    pub fn decode(buf: &mut &[u8]) -> Self {
-        let offset = buf.get_u32_le();
-        let len = buf.get_u32_le();
-        let uncompressed_size = buf.get_u32_le();
-
-        let total_key_count = buf.get_u32_le();
-        let stale_key_count = buf.get_u32_le();
-        let smallest_key = get_length_prefixed_slice(buf);
-        Self {
-            smallest_key,
-            offset,
-            len,
-            uncompressed_size,
-            total_key_count,
-            stale_key_count,
-        }
-    }
-
-    pub fn decode_from_v1(buf: &mut &[u8]) -> Self {
-        let offset = buf.get_u32_le();
-        let len = buf.get_u32_le();
-        let uncompressed_size = buf.get_u32_le();
-        let total_key_count = 0;
-        let stale_key_count = 0;
-        let smallest_key = get_length_prefixed_slice(buf);
-        Self {
-            smallest_key,
-            offset,
-            len,
-            uncompressed_size,
-            total_key_count,
-            stale_key_count,
-        }
-    }
-
-    #[inline]
-    pub fn encoded_size(&self) -> usize {
-        24 /* offset + len + key len + uncompressed size + total key count + stale key count */ + self.smallest_key.len()
-    }
-}
-
 #[derive(Default, Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct SstableMeta {
     pub block_metas: Vec<BlockMeta>,
@@ -179,6 +155,60 @@ pub struct SstableMeta {
 }
 
 impl SstableMeta {
+    pub(crate) fn footer_range(file_size: usize) -> HummockResult<Range<usize>> {
+        let start = file_size
+            .checked_sub(FOOTER_LEN)
+            .ok_or_else(|| HummockError::decode_error("SST is shorter than its footer"))?;
+        Ok(start..file_size)
+    }
+
+    #[cfg(test)]
+    pub(super) fn meta_offset_from_footer(footer: &[u8], start: usize) -> HummockResult<u64> {
+        Self::meta_offset_from_footer_version(footer, start, decode_meta_footer_version(footer)?)
+    }
+
+    pub(super) fn meta_offset_from_footer_version(
+        footer: &[u8],
+        start: usize,
+        version: u32,
+    ) -> HummockResult<u64> {
+        let offset = Footer::decode(footer, version)?.meta_offset;
+        if offset > start as u64 {
+            return Err(HummockError::decode_error(
+                "SST metadata starts after its footer",
+            ));
+        }
+        Ok(offset)
+    }
+
+    pub(in crate::hummock::sstable) fn new(
+        block_metas: Vec<BlockMeta>,
+        bloom_filter: Vec<u8>,
+        key_count: u64,
+        smallest_key: Vec<u8>,
+        largest_key: Vec<u8>,
+        meta_offset: u64,
+    ) -> Self {
+        #[expect(deprecated)]
+        let mut meta = Self {
+            block_metas,
+            bloom_filter,
+            estimated_size: 0,
+            key_count: u32::try_from(key_count)
+                .unwrap_or_else(|_| panic!("V2 SST key count exceeds u32: {key_count}")),
+            smallest_key,
+            largest_key,
+            meta_offset,
+            monotonic_tombstone_events: Vec::new(),
+            version: VERSION,
+        };
+        meta.estimated_size = meta_offset
+            .checked_add(meta.encoded_size() as u64)
+            .and_then(|file_size| u32::try_from(file_size).ok())
+            .expect("V2 SST file size exceeds u32");
+        meta
+    }
+
     /// Format:
     ///
     /// ```plain
@@ -236,20 +266,87 @@ impl SstableMeta {
         for monotonic_tombstone_event in &self.monotonic_tombstone_events {
             monotonic_tombstone_event.encode(&mut buf);
         }
-        buf.put_u64_le(self.meta_offset);
-
-        let end = buf.as_ref().len();
-
-        let checksum = xxhash64_checksum(&buf.as_ref()[start..end]);
-        buf.put_u64_le(checksum);
-        buf.put_u32_le(VERSION);
-        buf.put_u32_le(MAGIC);
+        Footer::append(buf, start, self.meta_offset);
     }
 
     pub fn decode(buf: &[u8]) -> HummockResult<Self> {
-        let (mut meta, bloom_filter) = decode_metadata(buf, |data, _| data.to_vec())?;
+        let (mut meta, bloom_filter) = Self::decode_with_filter(buf, |data, _| data.to_vec())?;
         meta.bloom_filter = bloom_filter;
         Ok(meta)
+    }
+
+    pub(in crate::hummock::sstable) fn decode_with_filter<F>(
+        buf: &[u8],
+        restore_filter: impl FnOnce(&[u8], &[BlockMeta]) -> F,
+    ) -> HummockResult<(Self, F)> {
+        Self::decode_with_filter_version(buf, decode_meta_footer_version(buf)?, restore_filter)
+    }
+
+    pub(in crate::hummock::sstable) fn decode_with_filter_version<F>(
+        buf: &[u8],
+        version: u32,
+        restore_filter: impl FnOnce(&[u8], &[BlockMeta]) -> F,
+    ) -> HummockResult<(Self, F)> {
+        let footer_range = Self::footer_range(buf.len())?;
+        let footer_start = footer_range.start;
+        let Footer {
+            meta_offset,
+            checksum,
+            version,
+        } = Footer::decode(&buf[footer_range], version)?;
+        // The metadata offset is part of the checksummed payload.
+        xxhash64_verify(&buf[..footer_start + size_of::<u64>()], checksum)?;
+        let buf = &mut &buf[..footer_start];
+
+        let block_meta_count = buf.get_u32_le() as usize;
+        let mut block_metas = Vec::with_capacity(block_meta_count);
+        if version == OLD_VERSION {
+            for _ in 0..block_meta_count {
+                block_metas.push(BlockMeta::decode_from_v1(buf));
+            }
+        } else {
+            for _ in 0..block_meta_count {
+                block_metas.push(BlockMeta::decode(buf));
+            }
+        }
+
+        let filter_len = buf.get_u32_le() as usize;
+        let filter_data = &buf[..filter_len];
+        buf.advance(filter_len);
+        let estimated_size = buf.get_u32_le();
+        let key_count = buf.get_u32_le();
+        let smallest_key = get_length_prefixed_slice(buf);
+        let largest_key = get_length_prefixed_slice(buf);
+        let tomb_event_count = buf.get_u32_le() as usize;
+        let mut monotonic_tombstone_events = Vec::with_capacity(tomb_event_count);
+        for _ in 0..tomb_event_count {
+            let monotonic_tombstone_event = MonotonicDeleteEvent::decode(buf);
+            monotonic_tombstone_events.push(monotonic_tombstone_event);
+        }
+        if !monotonic_tombstone_events.is_empty() {
+            warn!(
+                count = monotonic_tombstone_events.len(),
+                tables = ?monotonic_tombstone_events
+                    .iter()
+                    .map(|event| event.event_key.left_user_key.table_id)
+                    .collect::<HashSet<_>>(),
+                "read non-empty range tombstones");
+        }
+
+        let filter = restore_filter(filter_data, &block_metas);
+        #[expect(deprecated)]
+        let meta = Self {
+            block_metas,
+            bloom_filter: Vec::new(),
+            estimated_size,
+            key_count,
+            smallest_key,
+            largest_key,
+            meta_offset,
+            monotonic_tombstone_events,
+            version,
+        };
+        Ok((meta, filter))
     }
 
     #[inline]
@@ -269,10 +366,7 @@ impl SstableMeta {
             + self.smallest_key.len()
             + 4 // key len
             + self.largest_key.len()
-            + 8 // footer
-            + 8 // checksum
-            + 4 // version
-            + 4 // magic
+            + FOOTER_LEN
     }
 
     #[expect(
@@ -294,204 +388,255 @@ impl SstableMeta {
     }
 }
 
-pub(in crate::hummock::sstable) fn decode_metadata<F>(
-    buf: &[u8],
-    restore_filter: impl FnOnce(&[u8], &[BlockMeta]) -> F,
-) -> HummockResult<(SstableMeta, F)> {
-    let mut cursor = buf.len();
-
-    cursor -= 4;
-    let magic = (&buf[cursor..]).get_u32_le();
-    if magic != MAGIC {
-        return Err(HummockError::magic_mismatch(MAGIC, magic));
-    }
-
-    cursor -= 4;
-    let version = (&buf[cursor..cursor + 4]).get_u32_le();
-    if version != VERSION && version != OLD_VERSION {
-        return Err(HummockError::invalid_format_version(version));
-    }
-
-    cursor -= 8;
-    let checksum = (&buf[cursor..cursor + 8]).get_u64_le();
-    let buf = &mut &buf[..cursor];
-    xxhash64_verify(buf, checksum)?;
-
-    let block_meta_count = buf.get_u32_le() as usize;
-    let mut block_metas = Vec::with_capacity(block_meta_count);
-    if version == OLD_VERSION {
-        for _ in 0..block_meta_count {
-            block_metas.push(BlockMeta::decode_from_v1(buf));
-        }
-    } else {
-        for _ in 0..block_meta_count {
-            block_metas.push(BlockMeta::decode(buf));
-        }
-    }
-
-    let filter_len = buf.get_u32_le() as usize;
-    let filter_data = &buf[..filter_len];
-    buf.advance(filter_len);
-    let estimated_size = buf.get_u32_le();
-    let key_count = buf.get_u32_le();
-    let smallest_key = get_length_prefixed_slice(buf);
-    let largest_key = get_length_prefixed_slice(buf);
-    let tomb_event_count = buf.get_u32_le() as usize;
-    let mut monotonic_tombstone_events = Vec::with_capacity(tomb_event_count);
-    for _ in 0..tomb_event_count {
-        let monotonic_tombstone_event = MonotonicDeleteEvent::decode(buf);
-        monotonic_tombstone_events.push(monotonic_tombstone_event);
-    }
-    let meta_offset = buf.get_u64_le();
-
-    if !monotonic_tombstone_events.is_empty() {
-        warn!(
-            count = monotonic_tombstone_events.len(),
-            tables = ?monotonic_tombstone_events
-                .iter()
-                .map(|event| event.event_key.left_user_key.table_id)
-                .collect::<HashSet<_>>(),
-            "read non-empty range tombstones");
-    }
-
-    let filter = restore_filter(filter_data, &block_metas);
-    #[expect(deprecated)]
-    let meta = SstableMeta {
-        block_metas,
-        bloom_filter: Vec::new(),
-        estimated_size,
-        key_count,
-        smallest_key,
-        largest_key,
-        meta_offset,
-        monotonic_tombstone_events,
-        version,
-    };
-    Ok((meta, filter))
-}
-
-/// Finalize the native metadata after the common builder writes its last data block.
-fn build_metadata(input: SstableMetadataInput<'_>, filter: Option<Vec<u8>>) -> SstableMeta {
-    let SstableMetadataInput {
-        block_metas,
-        total_key_count,
-        smallest_key,
-        largest_key,
-        data_len: meta_offset,
-        last_table_id,
-        table_ids,
-    } = input;
-    #[expect(deprecated)]
-    let mut meta = SstableMeta {
-        block_metas,
-        bloom_filter: filter.unwrap_or_default(),
-        estimated_size: 0,
-        key_count: utils::checked_into_u32(total_key_count).unwrap_or_else(|_| {
-            panic!(
-                "WARN overflow can't convert total_key_count {} into u32 tables {:?}",
-                total_key_count, table_ids,
-            )
-        }),
-        smallest_key,
-        largest_key,
-        meta_offset,
-        monotonic_tombstone_events: vec![],
-        version: VERSION,
-    };
-
-    let meta_encode_size = meta.encoded_size();
-    let encoded_size_u32 = utils::checked_into_u32(meta_encode_size).unwrap_or_else(|_| {
-        panic!(
-            "WARN overflow can't convert meta_encoded_size {} into u32 tables {:?}",
-            meta_encode_size, table_ids,
-        )
-    });
-    let meta_offset_u32 = utils::checked_into_u32(meta_offset).unwrap_or_else(|_| {
-        panic!(
-            "WARN overflow can't convert meta_offset {} into u32 tables {:?}",
-            meta_offset, table_ids,
-        )
-    });
-    meta.estimated_size = encoded_size_u32
-        .checked_add(meta_offset_u32)
-        .unwrap_or_else(|| {
-            panic!(
-                "WARN overflow encoded_size_u32 {} meta_offset_u32 {} table_id {:?} table_ids {:?}",
-                encoded_size_u32, meta_offset_u32, last_table_id, table_ids
-            )
-        });
-    meta
+pub(super) fn decode_root(
+    object_id: HummockSstableObjectId,
+    bytes: &[u8],
+    _meta_offset: u64,
+    skip_bloom_filter_in_serde: bool,
+    version: u32,
+) -> HummockResult<super::cache::SstableMetaCacheValue> {
+    Sstable::from_meta_bytes_version(object_id, bytes, skip_bloom_filter_in_serde, version)
+        .map(Into::into)
 }
 
 impl SstableReadFormat for Sstable {
-    fn block_window(&self) -> BlockWindow<'_> {
-        BlockWindow {
-            object_id: self.id,
-            file_size: self.meta.estimated_size as u64,
-            first_block: 0,
-            blocks: &self.meta.block_metas,
+    fn heap_size(&self) -> usize {
+        self.estimated_meta_cache_memory_weight()
+    }
+
+    fn summary(&self) -> SstableRootSummary<'_> {
+        SstableRootSummary {
+            version: self.meta.version,
+            block_count: self.block_count(),
+            shard_count: None,
+            key_range: Some((&self.meta.smallest_key, &self.meta.largest_key)),
+            key_count: Some(self.meta.key_count),
+            filter_bytes: Some(if self.has_filter() {
+                self.filter_reader.serialized_len()
+            } else {
+                0
+            }),
+            estimated_size: Some(self.meta.estimated_size),
         }
     }
 
-    fn may_match_hash(
+    fn partitions_for_key_range(&self, _range: &KeyRange) -> Range<usize> {
+        0..1
+    }
+
+    fn partition_block_range(&self, ordinal: usize) -> Option<Range<usize>> {
+        (ordinal == 0).then(|| 0..self.block_count())
+    }
+
+    fn partition_smallest_key(&self, ordinal: usize) -> Option<&[u8]> {
+        (ordinal == 0).then_some(self.meta.smallest_key.as_slice())
+    }
+
+    fn partition(&self, ordinal: usize) -> Option<PartitionSource<'_>> {
+        (ordinal == 0).then_some(PartitionSource::Resident(ResidentPartition {
+            first_block: 0,
+            blocks: &self.meta.block_metas,
+            filter: Some(&self.filter_reader),
+            upper_key: Some(&self.meta.largest_key),
+        }))
+    }
+
+    fn raw_block_format(&self) -> Option<RawBlockFormat> {
+        if self.meta.version == VERSION {
+            self.filter_reader.raw_block_format()
+        } else {
+            None
+        }
+    }
+
+    fn prefilter(
         &self,
-        range: &risingwave_hummock_sdk::key::UserKeyRangeRef<'_>,
+        range: &UserKeyRangeRef<'_>,
         hash: u64,
+        stats: &mut StoreLocalStatistic,
     ) -> bool {
-        self.filter_reader
-            .may_match(&self.meta.block_metas, range, hash)
+        crate::hummock::hit_sstable_filter(self, range, hash, stats)
+    }
+
+    fn for_each_split_point(&self, visit: &mut dyn FnMut(u64, &[u8])) -> HummockResult<()> {
+        for block in self.block_window().blocks {
+            visit(u64::from(block.len), &block.smallest_key);
+        }
+        Ok(())
     }
 }
 
 pub struct V2FormatBuilder<F>(pub F);
 
 impl<F: FilterBuilder> SstableFormatBuilder for V2FormatBuilder<F> {
-    // The existing fast compactor chooses physical compatibility and provides reusable filters.
-    fn accepts_raw_blocks(&self) -> bool {
-        self.0.support_blocked_raw_data()
+    fn raw_block_format(&self) -> Option<RawBlockFormat> {
+        F::RAW_BLOCK_FORMAT
     }
 
     fn add_filter_key(&mut self, key: &[u8], table_id: u32) {
         self.0.add_key(key, table_id);
     }
 
-    fn finish_block(&mut self, _block: &BlockMeta, limiter: Option<Arc<MemoryLimiter>>) {
+    fn block_finished(&mut self, _block: &BlockMeta, limiter: Option<Arc<MemoryLimiter>>) {
         self.0.switch_block(limiter);
     }
 
-    fn estimated_metadata_size(&self) -> usize {
+    fn approximate_metadata_len(&self) -> usize {
         self.0.approximate_len()
     }
 
-    fn add_raw_block_filter(&mut self, filter: Vec<u8>) {
+    fn supports_raw_block_filter(&self) -> bool {
+        self.0.support_blocked_raw_data()
+    }
+
+    fn add_raw_block_filter(&mut self, filter: Vec<u8>) -> HummockResult<()> {
         self.0.add_raw_data(filter);
+        Ok(())
     }
 
     fn finish_metadata(
-        mut self,
-        input: SstableMetadataInput<'_>,
+        &mut self,
+        input: SstableMetadataInput,
         limiter: Option<Arc<MemoryLimiter>>,
     ) -> HummockResult<SstableWrittenMetadata> {
         let filter = self.0.finish(limiter);
-        let (filter_type, filter_layout) = if filter.is_none() {
-            (
-                PbSstableFilterType::SstableFilterNone,
-                PbSstableFilterLayout::Unspecified,
-            )
-        } else if self.0.support_blocked_raw_data() {
-            (self.0.filter_type(), PbSstableFilterLayout::Blocked)
-        } else {
-            (self.0.filter_type(), PbSstableFilterLayout::Plain)
-        };
-        let meta = build_metadata(input, filter);
+        let (filter_type, filter_layout) = filter_properties(&self.0, filter.is_some());
+        let meta = SstableMeta::new(
+            input.block_metas,
+            filter.unwrap_or_default(),
+            input.key_count,
+            input.smallest_key,
+            input.largest_key,
+            input.data_len,
+        );
         Ok(SstableWrittenMetadata {
             meta_offset: meta.meta_offset,
             file_size: meta.estimated_size as u64,
             metadata_size: meta.encoded_size(),
+            metadata_read_memory_bytes: None,
             filter_size: meta.bloom_filter.len(),
             filter_type,
             filter_layout,
-            tail: SstableWriteTail::from_v2(meta),
+            tail: SstableWriteTail::from_full_meta(meta),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hummock::xxhash64_checksum;
+
+    #[test]
+    fn test_v1_metadata_footer() {
+        // Fixed V1 layout. BlockMeta has no per-block key counts in this version.
+        let mut tail = vec![
+            1, 0, 0, 0, // Block count.
+            0, 0, 0, 0, // Block offset.
+            8, 0, 0, 0, // Encoded block size.
+            12, 0, 0, 0, // Uncompressed block size.
+            1, 0, 0, 0, b'k', // Block smallest key.
+            0, 0, 0, 0, // Empty filter.
+            0, 0, 0, 0, // Estimated file size (unused by this test).
+            1, 0, 0, 0, // SST key count.
+            1, 0, 0, 0, b'k', // SST smallest key.
+            1, 0, 0, 0, b'k', // SST largest key.
+            0, 0, 0, 0, // No range tombstone events.
+            8, 0, 0, 0, 0, 0, 0, 0, // Metadata offset.
+        ];
+        let checksum = xxhash64_checksum(&tail);
+        tail.put_u64_le(checksum);
+        tail.extend_from_slice(&[1, 0, 0, 0, 0x73, 0xab, 0x85, 0x57]);
+
+        let mut object = vec![0; 8];
+        object.extend_from_slice(&tail);
+        let range = SstableMeta::footer_range(object.len()).unwrap();
+        let offset = SstableMeta::meta_offset_from_footer(&object[range.clone()], range.start)
+            .unwrap() as usize;
+        assert_eq!(offset, 8);
+        let decoded = SstableMeta::decode(&object[offset..]).unwrap();
+        assert_eq!(decoded.version, 1);
+        assert_eq!(decoded.meta_offset, 8);
+        assert_eq!(decoded.key_count, 1);
+        assert_eq!(decoded.block_metas[0].object_range(), 0..8);
+        assert_eq!(decoded.block_metas[0].total_key_count, 0);
+
+        object[range.start] = 0xff;
+        assert!(SstableMeta::meta_offset_from_footer(&object[range.clone()], range.start).is_err());
+        assert!(SstableMeta::decode(&object[offset..]).is_err());
+    }
+
+    #[test]
+    fn test_sstable_meta_enc_dec() {
+        #[expect(deprecated)]
+        let meta = SstableMeta {
+            block_metas: vec![
+                BlockMeta {
+                    smallest_key: b"0-smallest-key".to_vec(),
+                    len: 100,
+                    ..Default::default()
+                },
+                BlockMeta {
+                    smallest_key: b"5-some-key".to_vec(),
+                    offset: 100,
+                    len: 100,
+                    ..Default::default()
+                },
+            ],
+            bloom_filter: b"0123456789".to_vec(),
+            estimated_size: 123,
+            key_count: 123,
+            smallest_key: b"0-smallest-key".to_vec(),
+            largest_key: b"9-largest-key".to_vec(),
+            meta_offset: 123,
+            monotonic_tombstone_events: vec![],
+            version: VERSION,
+        };
+        let sz = meta.encoded_size();
+        let buf = meta.encode_to_bytes();
+        assert_eq!(sz, buf.len());
+        // Keep the V2 footer bytes compatible with existing readers, independently of decode.
+        let (checksummed, trailer) = buf.split_at(buf.len() - 16);
+        assert_eq!(
+            &checksummed[checksummed.len() - 8..],
+            &123_u64.to_le_bytes()
+        );
+        assert_eq!(&trailer[..8], &xxhash64_checksum(checksummed).to_le_bytes());
+        assert_eq!(&trailer[8..], &[2, 0, 0, 0, 0x73, 0xab, 0x85, 0x57]);
+        let decoded_meta = SstableMeta::decode(&buf[..]).unwrap();
+        assert_eq!(decoded_meta, meta);
+
+        // Bincode encodes structs like tuples. Plain Vec<u8> fields here reproduce the
+        // meta disk-cache format before serde_bytes, including nested block metadata.
+        let legacy_block_metas: Vec<_> = meta
+            .block_metas
+            .iter()
+            .map(|block| {
+                (
+                    &block.smallest_key,
+                    block.offset,
+                    block.len,
+                    block.uncompressed_size,
+                    block.total_key_count,
+                    block.stale_key_count,
+                )
+            })
+            .collect();
+        #[expect(deprecated)]
+        let legacy_meta = (
+            legacy_block_metas,
+            &meta.bloom_filter,
+            meta.estimated_size,
+            meta.key_count,
+            &meta.smallest_key,
+            &meta.largest_key,
+            meta.meta_offset,
+            &meta.monotonic_tombstone_events,
+            meta.version,
+        );
+        let legacy_bytes = bincode::serialize(&legacy_meta).unwrap();
+        assert_eq!(bincode::serialize(&meta).unwrap(), legacy_bytes);
+        let decoded_meta: SstableMeta = bincode::deserialize_from(&mut &legacy_bytes[..]).unwrap();
+        assert_eq!(decoded_meta, meta);
     }
 }

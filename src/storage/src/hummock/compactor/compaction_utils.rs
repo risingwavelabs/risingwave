@@ -49,7 +49,7 @@ use crate::hummock::iterator::{
 use crate::hummock::multi_builder::TableBuilderFactory;
 use crate::hummock::{
     CachePolicy, FilterBuilder, GetObjectId, HummockResult, MemoryLimiter, SstableBuilder,
-    SstableBuilderOptions, SstableWriterFactory, SstableWriterOptions, V2FormatBuilder,
+    SstableBuilderOptions, SstableWriterFactory, SstableWriterOptions,
 };
 use crate::monitor::StoreLocalStatistic;
 
@@ -61,12 +61,13 @@ pub struct RemoteBuilderFactory<W: SstableWriterFactory, F: FilterBuilder> {
     pub remote_rpc_cost: Arc<AtomicU64>,
     pub compaction_catalog_agent_ref: CompactionCatalogAgentRef,
     pub sstable_writer_factory: W,
+    pub expected_raw_format: Option<crate::hummock::RawBlockFormat>,
     pub _phantom: PhantomData<F>,
 }
 
 #[async_trait::async_trait]
 impl<W: SstableWriterFactory, F: FilterBuilder> TableBuilderFactory for RemoteBuilderFactory<W, F> {
-    type Format = V2FormatBuilder<F>;
+    type Format = crate::hummock::DefaultSstableFormat<F>;
     type Writer = W::Writer;
 
     async fn open_builder(&mut self) -> HummockResult<SstableBuilder<Self::Writer, Self::Format>> {
@@ -96,6 +97,13 @@ impl<W: SstableWriterFactory, F: FilterBuilder> TableBuilderFactory for RemoteBu
             self.compaction_catalog_agent_ref.clone(),
             Some(self.limiter.clone()),
         );
+        if let Some(encoding) = self.expected_raw_format
+            && builder.raw_block_format() != Some(encoding)
+        {
+            return Err(crate::hummock::HummockError::compaction_executor(
+                "raw-copy output builder changed its encoding after preflight",
+            ));
+        }
         Ok(builder)
     }
 }
@@ -258,21 +266,43 @@ pub async fn generate_splits(
             ));
         }
         let mut indexes = vec![];
-        // preload the meta and get the smallest key to split sub_compaction
+        // Split at user-key boundaries. For partitioned files, use the index to
+        // estimate weights without reading shards that may be outside a split.
+        let split_key = |key: &[u8]| {
+            FullKey {
+                user_key: FullKey::decode(key).user_key,
+                epoch_with_gap: EpochWithGap::new_max_epoch(),
+            }
+            .encode()
+        };
         for sstable_info in sstable_infos {
-            let sstable = context
+            // Split planning runs before the task reservation. Keep the new metadata
+            // charge on the physical fetch if the planning future is cancelled.
+            let reservation = if let Some(estimate) = sstable_info.metadata_estimate {
+                let Some(tracker) = context
+                    .memory_limiter
+                    .try_require_memory_within_quota(estimate.read_memory_bytes)
+                else {
+                    return Ok(generate_splits_fast(
+                        sstable_infos,
+                        compaction_size,
+                        context,
+                        max_sub_compaction,
+                    ));
+                };
+                Some(Arc::new(tracker))
+            } else {
+                None
+            };
+            let mut stats = StoreLocalStatistic::default();
+            let metadata = context
                 .sstable_store
-                .sstable(sstable_info, &mut StoreLocalStatistic::default())
-                .await?;
-            indexes.extend(sstable.meta.block_metas.iter().map(|block| {
-                let data_size = block.len;
-                let full_key = FullKey {
-                    user_key: FullKey::decode(&block.smallest_key).user_key,
-                    epoch_with_gap: EpochWithGap::new_max_epoch(),
-                }
-                .encode();
-                (data_size as u64, full_key)
-            }));
+                .meta_index_with_reservation(sstable_info, &mut stats, reservation.clone())
+                .await;
+            stats.discard();
+            metadata?
+                .format()
+                .for_each_split_point(&mut |bytes, key| indexes.push((bytes, split_key(key))))?;
         }
         // sort by key, as for every data block has the same size;
         indexes.sort_by(|a, b| KeyComparator::compare_encoded_full_key(a.1.as_ref(), b.1.as_ref()));
@@ -553,25 +583,24 @@ async fn check_result<
     Ok(true)
 }
 
-pub fn optimize_by_copy_block(compact_task: &CompactTask, context: &CompactorContext) -> bool {
+pub fn can_try_fast_compaction(compact_task: &CompactTask, context: &CompactorContext) -> bool {
     let input_ssts = compact_task.read_input_ssts().collect_vec();
     let compaction_size = input_ssts_size(&input_ssts);
-    optimize_by_copy_block_with_input(compact_task, context, &input_ssts, compaction_size)
+    can_try_fast_compaction_with_input(compact_task, context, &input_ssts, compaction_size)
 }
 
-fn optimize_by_copy_block_with_input(
+fn can_try_fast_compaction_with_input(
     compact_task: &CompactTask,
     context: &CompactorContext,
     input_ssts: &[&SstableInfo],
     compaction_size: u64,
 ) -> bool {
-    let all_ssts_are_blocked_filter = input_ssts
-        .iter()
-        .all(|table_info| table_info.filter_layout == PbSstableFilterLayout::Blocked);
     let current_filter_type = compact_task.sstable_filter_type;
-    let all_ssts_match_filter_type = input_ssts
-        .iter()
-        .all(|table_info| table_info.filter_type == current_filter_type);
+    // The runner also checks the persisted format for every candidate input.
+    let all_inputs_have_compatible_filters = input_ssts.iter().all(|sst| {
+        sst.filter_layout == PbSstableFilterLayout::Blocked
+            && sst.filter_type == current_filter_type
+    });
     // Fast compaction path can only preserve blocked filters by copying block payloads (and their
     // per-block filter bytes). If the output-SST-level heuristic now wants a plain filter, fall back
     // to the normal compaction path to rebuild filters. This intentionally lets tasks that were
@@ -597,8 +626,7 @@ fn optimize_by_copy_block_with_input(
             current_filter_type,
             PbSstableFilterType::SstableFilterXor8 | PbSstableFilterType::SstableFilterXor16
         )
-        && all_ssts_are_blocked_filter
-        && all_ssts_match_filter_type
+        && all_inputs_have_compatible_filters
         && output_filter_layout == PbSstableFilterLayout::Blocked
         && !compact_task.contains_range_tombstone()
         && !compact_task.contains_ttl()
@@ -612,26 +640,22 @@ fn optimize_by_copy_block_with_input(
         && compact_task.task_type == PbTaskType::Dynamic
 }
 
-pub async fn generate_splits_for_task(
+pub(super) async fn generate_splits_for_task(
     compact_task: &mut CompactTask,
     context: &CompactorContext,
-    optimize_by_copy_block: bool,
 ) -> HummockResult<()> {
     let input_ssts = compact_task.read_input_ssts().collect_vec();
     let compaction_size = input_ssts_size(&input_ssts);
 
-    if !optimize_by_copy_block {
-        let splits = generate_splits(
-            &input_ssts,
-            compaction_size,
-            context,
-            compact_task.max_sub_compaction,
-        )
-        .await?;
-        if !splits.is_empty() {
-            compact_task.splits = splits;
-        }
-        return Ok(());
+    let splits = generate_splits(
+        &input_ssts,
+        compaction_size,
+        context,
+        compact_task.max_sub_compaction,
+    )
+    .await?;
+    if !splits.is_empty() {
+        compact_task.splits = splits;
     }
 
     Ok(())
@@ -693,10 +717,7 @@ fn read_sstable_size_and_count<'a>(
 pub fn calculate_task_parallelism(compact_task: &CompactTask, context: &CompactorContext) -> usize {
     let input_ssts = compact_task.read_input_ssts().collect_vec();
     let compaction_size = input_ssts_size(&input_ssts);
-    let optimize_by_copy_block =
-        optimize_by_copy_block_with_input(compact_task, context, &input_ssts, compaction_size);
-
-    if optimize_by_copy_block {
+    if can_try_fast_compaction_with_input(compact_task, context, &input_ssts, compaction_size) {
         return 1;
     }
 
@@ -737,7 +758,7 @@ mod tests {
     use risingwave_pb::hummock::{PbLevelType, PbSstableFilterLayout, PbSstableFilterType};
 
     use super::{
-        CompactTask, CompactorContext, estimate_output_key_count_by_size, optimize_by_copy_block,
+        CompactTask, CompactorContext, can_try_fast_compaction, estimate_output_key_count_by_size,
     };
     use crate::hummock::compactor::new_compaction_await_tree_reg_ref;
     use crate::hummock::iterator::test_utils::mock_sstable_store;
@@ -749,6 +770,20 @@ mod tests {
         total_key_count: u64,
         filter_type: PbSstableFilterType,
     ) -> risingwave_hummock_sdk::sstable_info::SstableInfo {
+        test_sstable_with_layout(
+            table_id,
+            total_key_count,
+            filter_type,
+            PbSstableFilterLayout::Blocked,
+        )
+    }
+
+    fn test_sstable_with_layout(
+        table_id: TableId,
+        total_key_count: u64,
+        filter_type: PbSstableFilterType,
+        filter_layout: PbSstableFilterLayout,
+    ) -> risingwave_hummock_sdk::sstable_info::SstableInfo {
         SstableInfoInner {
             object_id: 1.into(),
             sst_id: 1.into(),
@@ -757,7 +792,7 @@ mod tests {
             sst_size: 1024,
             uncompressed_file_size: 1024,
             filter_type,
-            filter_layout: PbSstableFilterLayout::Blocked,
+            filter_layout,
             ..Default::default()
         }
         .into()
@@ -822,7 +857,7 @@ mod tests {
             PbSstableFilterType::SstableFilterXor16,
         );
 
-        assert!(!optimize_by_copy_block(&compact_task, &context));
+        assert!(!can_try_fast_compaction(&compact_task, &context));
 
         let compact_task = test_compact_task(
             PbSstableFilterLayout::Auto,
@@ -830,7 +865,7 @@ mod tests {
             PbSstableFilterType::SstableFilterXor16,
         );
 
-        assert!(!optimize_by_copy_block(&compact_task, &context));
+        assert!(!can_try_fast_compaction(&compact_task, &context));
     }
 
     #[tokio::test]
@@ -842,7 +877,7 @@ mod tests {
             PbSstableFilterType::SstableFilterXor16,
         );
 
-        assert!(optimize_by_copy_block(&compact_task, &context));
+        assert!(can_try_fast_compaction(&compact_task, &context));
 
         let compact_task = test_compact_task(
             PbSstableFilterLayout::Blocked,
@@ -850,6 +885,35 @@ mod tests {
             PbSstableFilterType::SstableFilterXor8,
         );
 
-        assert!(optimize_by_copy_block(&compact_task, &context));
+        assert!(can_try_fast_compaction(&compact_task, &context));
+    }
+
+    #[tokio::test]
+    async fn test_optimize_by_copy_block_falls_back_for_non_raw_copy_input() {
+        let context = test_context().await;
+        let table_id = TableId::new(1);
+        let mut compact_task = test_compact_task(
+            PbSstableFilterLayout::Blocked,
+            Some(1024),
+            PbSstableFilterType::SstableFilterXor16,
+        );
+        compact_task.input_ssts[0].table_infos[0] = test_sstable_with_layout(
+            table_id,
+            10,
+            PbSstableFilterType::SstableFilterXor16,
+            PbSstableFilterLayout::Plain,
+        );
+
+        assert!(!can_try_fast_compaction(&compact_task, &context));
+
+        let mut compact_task = test_compact_task(
+            PbSstableFilterLayout::Blocked,
+            Some(1024),
+            PbSstableFilterType::SstableFilterXor16,
+        );
+        compact_task.input_ssts[0].table_infos[0] =
+            test_sstable(table_id, 10, PbSstableFilterType::SstableFilterXor8);
+
+        assert!(!can_try_fast_compaction(&compact_task, &context));
     }
 }

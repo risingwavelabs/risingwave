@@ -24,13 +24,12 @@ use crate::hummock::iterator::{Backward, HummockIterator, ValueMeta};
 use crate::hummock::sstable::SstableIteratorReadOptions;
 use crate::hummock::value::HummockValue;
 use crate::hummock::{
-    BlockIterator, HummockResult, SstableIteratorType, SstableReadFormat, SstableStoreRef,
-    TableHolder,
+    BlockIterator, HummockResult, SstableIteratorType, SstableStoreRef, TableHolder,
 };
 use crate::monitor::StoreLocalStatistic;
 
 /// Iterates backwards on a sstable.
-pub struct BackwardSstableIterator<R = TableHolder> {
+pub struct BackwardSstableIterator {
     /// The iterator of the current block.
     block_iter: Option<BlockIterator>,
 
@@ -38,7 +37,7 @@ pub struct BackwardSstableIterator<R = TableHolder> {
     cur_idx: usize,
 
     /// Reference to the sstable
-    sst: R,
+    sst: TableHolder,
 
     sstable_store: SstableStoreRef,
 
@@ -48,8 +47,12 @@ pub struct BackwardSstableIterator<R = TableHolder> {
     read_block_meta_range: Range<usize>,
 }
 
-impl<R: SstableReadFormat> BackwardSstableIterator<R> {
-    pub fn new(sstable: R, sstable_store: SstableStoreRef, sstable_info_ref: &SstableInfo) -> Self {
+impl BackwardSstableIterator {
+    pub fn new(
+        sstable: TableHolder,
+        sstable_store: SstableStoreRef,
+        sstable_info_ref: &SstableInfo,
+    ) -> Self {
         assert!(
             !sstable_info_ref.table_ids.is_empty(),
             "BackwardSstableIterator: SST {} (object {}) has empty table_ids",
@@ -114,7 +117,7 @@ impl<R: SstableReadFormat> BackwardSstableIterator<R> {
     }
 }
 
-impl<R: SstableReadFormat> HummockIterator for BackwardSstableIterator<R> {
+impl HummockIterator for BackwardSstableIterator {
     type Direction = Backward;
 
     async fn next(&mut self) -> HummockResult<()> {

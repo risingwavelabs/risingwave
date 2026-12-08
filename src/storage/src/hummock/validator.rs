@@ -21,7 +21,7 @@ use risingwave_hummock_sdk::compact_task::ValidationTask;
 use risingwave_hummock_sdk::key::FullKey;
 
 use crate::hummock::iterator::HummockIterator;
-use crate::hummock::sstable::SstableIteratorReadOptions;
+use crate::hummock::sstable::{SstableIteratorReadOptions, create_sstable_iterator};
 use crate::hummock::sstable_store::SstableStoreRef;
 use crate::hummock::{CachePolicy, SstableIterator};
 use crate::monitor::StoreLocalStatistic;
@@ -45,7 +45,7 @@ pub async fn validate_ssts(task: ValidationTask, sstable_store: SstableStoreRef)
             worker_id,
         );
         let holder = match sstable_store
-            .sstable(&sstable_info, unused.borrow_mut())
+            .meta_index(&sstable_info, unused.borrow_mut())
             .await
         {
             Ok(holder) => holder,
@@ -60,13 +60,15 @@ pub async fn validate_ssts(task: ValidationTask, sstable_store: SstableStoreRef)
             }
         };
 
-        let mut iter = SstableIterator::new(
+        let mut iter = create_sstable_iterator::<SstableIterator>(
             holder,
             sstable_store.clone(),
             Arc::new(SstableIteratorReadOptions {
                 cache_policy: CachePolicy::NotFill,
                 read_table_id: None,
+                scan_start_user_key: None,
                 scan_end_user_key: None,
+                prefix_filter_hash: None,
                 prefetch: false,
             }),
             &sstable_info,

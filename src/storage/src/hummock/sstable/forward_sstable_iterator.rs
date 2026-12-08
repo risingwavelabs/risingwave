@@ -15,17 +15,15 @@
 use std::ops::Bound::*;
 use std::sync::Arc;
 
-use await_tree::{InstrumentAwait, SpanExt};
 use risingwave_hummock_sdk::key::FullKey;
 use risingwave_hummock_sdk::sstable_info::SstableInfo;
 use sync_point::sync_point;
-use thiserror_ext::AsReport;
 
 use super::super::{HummockResult, HummockValue};
-use crate::hummock::block_stream::{PrefetchBlockStream, PrefetchLookup};
+use crate::hummock::block_stream::PrefetchBlockStream;
 use crate::hummock::iterator::{Forward, HummockIterator, ValueMeta};
 use crate::hummock::sstable::SstableIteratorReadOptions;
-use crate::hummock::{BlockIterator, SstableReadFormat, SstableStoreRef, TableHolder};
+use crate::hummock::{BlockIterator, SstableStoreRef, TableHolder};
 use crate::monitor::StoreLocalStatistic;
 
 pub trait SstableIteratorType: HummockIterator + 'static {
@@ -38,7 +36,7 @@ pub trait SstableIteratorType: HummockIterator + 'static {
 }
 
 /// Iterates on a sstable.
-pub struct SstableIterator<R = TableHolder> {
+pub struct SstableIterator {
     /// The iterator of the current block.
     block_iter: Option<BlockIterator>,
 
@@ -47,7 +45,7 @@ pub struct SstableIterator<R = TableHolder> {
 
     preload_stream: Option<Box<PrefetchBlockStream>>,
     /// Reference to the sst
-    pub sst: R,
+    pub sst: TableHolder,
     preload_end_block_idx: usize,
 
     sstable_store: SstableStoreRef,
@@ -61,9 +59,9 @@ pub struct SstableIterator<R = TableHolder> {
     block_end_idx_exclusive: usize,
 }
 
-impl<R: SstableReadFormat> SstableIterator<R> {
+impl SstableIterator {
     pub fn new(
-        sstable: R,
+        sstable: TableHolder,
         sstable_store: SstableStoreRef,
         options: Arc<SstableIteratorReadOptions>,
         sstable_info_ref: &SstableInfo,
@@ -93,13 +91,62 @@ impl<R: SstableReadFormat> SstableIterator<R> {
             read_table_id_range.0,
             read_table_id_range.1
         );
-        let window = sstable.block_window();
-        let table_blocks = window.blocks_for_tables(read_table_id_range.0, read_table_id_range.1);
-        let block_start_idx_inclusive = table_blocks.start;
-        let mut block_end_idx_exclusive = table_blocks.end;
+        let block_metas = &sstable.meta.block_metas;
+        let block_meta_count = block_metas.len();
+        assert!(block_meta_count > 0);
+        let first_table_id = block_metas[0].table_id();
+        let last_table_id = block_metas[block_meta_count - 1].table_id();
+        assert!(
+            first_table_id <= read_table_id_range.0,
+            "table id {} not found table_ids in block_meta {:?}",
+            read_table_id_range.0,
+            block_metas
+                .iter()
+                .map(|meta| meta.table_id())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            last_table_id >= read_table_id_range.1,
+            "table id {} not found table_ids in block_meta {:?}",
+            read_table_id_range.1,
+            block_metas
+                .iter()
+                .map(|meta| meta.table_id())
+                .collect::<Vec<_>>()
+        );
+
+        // Block table IDs follow key order. Full-range reads need neither search.
+        let block_start_idx_inclusive = if first_table_id == read_table_id_range.0 {
+            0
+        } else {
+            block_metas.partition_point(|meta| meta.table_id() < read_table_id_range.0)
+        };
+        // We assume that the table id read must exist in the sstable, otherwise it is a fatal error.
+        assert!(
+            block_start_idx_inclusive < block_meta_count,
+            "table id {} not found table_ids in block_meta {:?}",
+            read_table_id_range.0,
+            block_metas
+                .iter()
+                .map(|meta| meta.table_id())
+                .collect::<Vec<_>>()
+        );
+
+        let mut block_end_idx_exclusive = if last_table_id == read_table_id_range.1 {
+            block_meta_count
+        } else {
+            block_metas.partition_point(|meta| meta.table_id() <= read_table_id_range.1)
+        };
+        assert!(
+            block_end_idx_exclusive > block_start_idx_inclusive,
+            "block_end_idx_exclusive {} <= block_start_idx_inclusive {} block_meta_count {}",
+            block_end_idx_exclusive,
+            block_start_idx_inclusive,
+            block_meta_count
+        );
 
         if let Some(end_bound) = options.scan_end_user_key.as_ref() {
-            let block_metas = window.blocks_in(table_blocks);
+            let block_metas = &block_metas[block_start_idx_inclusive..block_end_idx_exclusive];
             let range_end_idx_exclusive = match end_bound {
                 Unbounded => block_metas.len(),
                 Included(end_key) => block_metas.partition_point(|block_meta| {
@@ -151,7 +198,7 @@ impl<R: SstableReadFormat> SstableIterator<R> {
         tracing::debug!(
             target: "events::storage::sstable::block_seek",
             "table iterator seek: sstable_object_id = {}, block_id = {}",
-            self.sst.block_window().object_id,
+            self.sst.id,
             idx,
         );
 
@@ -164,59 +211,16 @@ impl<R: SstableReadFormat> SstableIterator<R> {
             self.block_iter = None;
             return Ok(());
         }
-        let mut prefetched_block = None;
-        let should_prefetch = match self
-            .preload_stream
-            .as_mut()
-            .map(|stream| stream.take_block(idx))
-        {
-            Some(PrefetchLookup::Hit(block)) => {
-                prefetched_block = Some(block);
-                false
-            }
-            // Preserve the queue for subsequent forward reads after a backward seek.
-            Some(PrefetchLookup::BeforeStart) => false,
-            Some(PrefetchLookup::Exhausted) | None => {
-                // Release the old tracker before checking the prefetch memory budget again.
-                self.preload_stream = None;
-                true
-            }
-        };
-
-        // Try at most once per seek. Even an empty prefetch result must reach the block-get
-        // fallback instead of repeatedly recreating a stream without making progress.
-        if should_prefetch && idx + 1 < self.preload_end_block_idx {
-            match self
-                .sstable_store
-                .prefetch_blocks(
-                    &self.sst,
-                    idx,
-                    self.preload_end_block_idx,
-                    self.options.cache_policy,
-                    &mut self.stats,
-                )
-                .instrument_await("prefetch_blocks".verbose())
-                .await
-            {
-                Ok(mut stream) => {
-                    if let PrefetchLookup::Hit(block) = stream.take_block(idx) {
-                        prefetched_block = Some(block);
-                        self.preload_stream = Some(stream);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e.as_report(), "failed to prefetch data, fall back to block get");
-                }
-            }
-        }
-        let block = match prefetched_block {
-            Some(block) => block,
-            None => {
-                self.sstable_store
-                    .get(&self.sst, idx, self.options.cache_policy, &mut self.stats)
-                    .await?
-            }
-        };
+        let end = self.preload_end_block_idx.max(idx + 1);
+        let block = self
+            .sstable_store
+            .read_scan_block(
+                self.sst.block_window().slice(idx..end),
+                &mut self.preload_stream,
+                self.options.cache_policy,
+                &mut self.stats,
+            )
+            .await?;
         self.block_iter = Some(BlockIterator::new(block));
         let block_iter = self.block_iter.as_mut().unwrap();
         if let Some(key) = seek_key {
@@ -232,10 +236,8 @@ impl<R: SstableReadFormat> SstableIterator<R> {
 
     fn calculate_block_idx_by_key(&self, key: FullKey<&[u8]>) -> usize {
         self.block_start_idx_inclusive
-            + self
-                .sst
-                .block_window()
-                .blocks_in(self.block_start_idx_inclusive..self.block_end_idx_exclusive)
+            + self.sst.meta.block_metas
+                [self.block_start_idx_inclusive..self.block_end_idx_exclusive]
                 .partition_point(|block_meta| {
                     // compare by version comparator
                     // Note: we are comparing against the `smallest_key` of the `block`, thus the
@@ -246,7 +248,7 @@ impl<R: SstableReadFormat> SstableIterator<R> {
     }
 }
 
-impl<R: SstableReadFormat> HummockIterator for SstableIterator<R> {
+impl HummockIterator for SstableIterator {
     type Direction = Forward;
 
     async fn next(&mut self) -> HummockResult<()> {
@@ -308,7 +310,7 @@ impl<R: SstableReadFormat> HummockIterator for SstableIterator<R> {
 
     fn value_meta(&self) -> ValueMeta {
         ValueMeta {
-            object_id: Some(self.sst.block_window().object_id),
+            object_id: Some(self.sst.id),
             block_id: Some(self.cur_idx as _),
         }
     }
@@ -508,6 +510,7 @@ mod tests {
             read_table_id: None,
             scan_end_user_key: Some(Bound::Included(uk.clone())),
             prefetch: true,
+            ..Default::default()
         });
         let mut stats = StoreLocalStatistic::default();
         let mut sstable_iter = SstableIterator::create(
@@ -697,6 +700,7 @@ mod tests {
                 read_table_id: None,
                 scan_end_user_key: Some(Bound::Excluded(table_3_start.clone())),
                 prefetch,
+                ..Default::default()
             });
             let mut sstable_iter = SstableIterator::create(
                 sstable.clone(),
@@ -746,6 +750,7 @@ mod tests {
             read_table_id: Some(TableId::new(2)),
             scan_end_user_key: None,
             prefetch: false,
+            ..Default::default()
         });
         let mut sstable_iter = SstableIterator::create(
             sstable.clone(),
@@ -796,6 +801,7 @@ mod tests {
             read_table_id: None,
             scan_end_user_key: Some(Bound::Excluded(table_2_start)),
             prefetch: false,
+            ..Default::default()
         });
         let mut sstable_iter =
             SstableIterator::create(sstable, sstable_store, options, &table_2_sstable_info);

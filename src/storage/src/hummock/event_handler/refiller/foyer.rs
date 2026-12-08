@@ -20,6 +20,7 @@ use std::ops::{Bound, Range};
 use std::time::Instant;
 
 use ::foyer::RangeBoundsExt;
+use bytes::Bytes;
 use futures::future::{join_all, try_join_all};
 use itertools::Itertools;
 use risingwave_common::bitmap::Bitmap;
@@ -27,13 +28,16 @@ use risingwave_common::hash::VirtualNode;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_hummock_sdk::compaction_group::hummock_version_ext::SstDeltaInfo;
 use risingwave_hummock_sdk::key::{FullKey, vnode_range};
+use risingwave_hummock_sdk::sstable_info::SstableInfo;
 use risingwave_hummock_sdk::{HummockSstableObjectId, KeyComparator};
 use thiserror_ext::AsReport;
 use tokio::task::JoinHandle;
 
 use super::{CacheRefillContext, TableCacheRefillContext};
+use crate::hummock::sstable::SstableReadPartition;
+use crate::hummock::sstable_store::SstableReadMeta;
 use crate::hummock::{
-    Block, HummockError, HummockResult, RecentFilterTrait, Sstable, SstableBlockIndex, TableHolder,
+    Block, BlockMeta, HummockError, HummockResult, RecentFilterTrait, SstableBlockIndex,
 };
 use crate::monitor::{GLOBAL_CACHE_REFILL_METRICS, StoreLocalStatistic};
 
@@ -59,65 +63,61 @@ fn vnode_range_overlaps_bitmap(vnode_range: (usize, usize), bitmap: &Bitmap) -> 
 }
 
 impl TableCacheRefillContext {
-    fn allows_normal_data_refill_block(&self, sstable: &Sstable, block_index: usize) -> bool {
+    fn allows_normal_data_refill_block(&self, meta: &RefillMetadata, block_index: usize) -> bool {
         if self.policy.is_unscoped_enabled() {
             return true;
         }
 
         (self.policy.is_streaming_scoped()
-            && self.check_table_refill_streaming_vnodes(sstable, block_index))
+            && self.check_table_refill_streaming_vnodes(meta, block_index))
             || (self.policy.is_serving_scoped()
-                && self.check_table_refill_serving_vnodes(sstable, block_index))
+                && self.check_table_refill_serving_vnodes(meta, block_index))
     }
 
-    fn allows_insert_only_data_refill_block(&self, sstable: &Sstable, block_index: usize) -> bool {
+    fn allows_insert_only_data_refill_block(
+        &self,
+        meta: &RefillMetadata,
+        block_index: usize,
+    ) -> bool {
         // Insert-only deltas have no delete-side evidence for recent/inheritance filters.
         // Only serving-owned blocks need refill, because streaming writers already populated
         // their local cache.
         (self.policy.is_unscoped_enabled() || self.policy.is_serving_scoped())
-            && self.check_table_refill_serving_vnodes(sstable, block_index)
+            && self.check_table_refill_serving_vnodes(meta, block_index)
     }
 
-    fn check_table_refill_streaming_vnodes(&self, sstable: &Sstable, block_index: usize) -> bool {
+    fn check_table_refill_streaming_vnodes(
+        &self,
+        meta: &RefillMetadata,
+        block_index: usize,
+    ) -> bool {
         self.streaming_vnode_bitmap.as_ref().is_some_and(|bitmap| {
-            let vnode_range = block_vnode_range(sstable, block_index);
+            let vnode_range = block_vnode_range(meta, block_index);
             vnode_range_overlaps_bitmap(vnode_range, bitmap)
         })
     }
 
-    fn check_table_refill_serving_vnodes(&self, sstable: &Sstable, block_index: usize) -> bool {
+    fn check_table_refill_serving_vnodes(&self, meta: &RefillMetadata, block_index: usize) -> bool {
         self.serving_vnode_bitmap.as_ref().is_some_and(|bitmap| {
-            let vnode_range = block_vnode_range(sstable, block_index);
+            let vnode_range = block_vnode_range(meta, block_index);
             vnode_range_overlaps_bitmap(vnode_range, bitmap)
         })
     }
 }
 
-fn block_vnode_range(sstable: &Sstable, block_index: usize) -> (usize, usize) {
-    let block_meta = &sstable.meta.block_metas[block_index];
+fn block_vnode_range(meta: &RefillMetadata, block_index: usize) -> (usize, usize) {
+    let block_meta = &meta.blocks()[block_index];
     let block_smallest_key = FullKey::decode(&block_meta.smallest_key);
-    let table_key_end = match sstable.meta.block_metas.get(block_index + 1) {
-        // A table switch always starts a new block. The next table's smallest key has an
-        // unrelated vnode, so use the current table's terminal range instead.
-        Some(next_block_meta) if next_block_meta.table_id() != block_meta.table_id() => {
-            Bound::Unbounded
-        }
-        // Full-key versions of the same table key may span adjacent blocks. After projecting
-        // away the epoch, the boundary vnode therefore remains part of the current block.
-        Some(next_block_meta) => Bound::Included(
-            FullKey::decode(&next_block_meta.smallest_key)
-                .user_key
-                .table_key,
-        ),
-        // `SstableMeta::largest_key` is the actual last key, unlike the next block's smallest
-        // key above. Keep it inclusive, especially for singleton tables whose key contains only
-        // the vnode prefix.
-        None => Bound::Included(
-            FullKey::decode(&sstable.meta.largest_key)
-                .user_key
-                .table_key,
-        ),
-    };
+    // A separator in the same table includes its vnode because versions of
+    // one table key can straddle blocks. A separator in another table does not
+    // identify the last vnode in this block.
+    let table_key_end = meta
+        .upper_key(block_index + 1)
+        .map(FullKey::decode)
+        .filter(|key| key.user_key.table_id == block_smallest_key.user_key.table_id)
+        .map_or(Bound::Unbounded, |key| {
+            Bound::Included(key.user_key.table_key)
+        });
 
     let table_key_range = (
         Bound::Included(block_smallest_key.user_key.table_key),
@@ -138,14 +138,51 @@ fn block_vnode_range(sstable: &Sstable, block_index: usize) -> (usize, usize) {
     vnode_range(&table_key_range)
 }
 
+#[derive(Clone, Debug)]
+struct RefillMetadata {
+    partition: SstableReadPartition,
+    /// A virtual SST may end before the physical partition; deleted SSTs have no catalog bounds.
+    sst_right: Option<Bytes>,
+}
+
+impl RefillMetadata {
+    fn object_id(&self) -> HummockSstableObjectId {
+        self.partition.block_window().object_id
+    }
+
+    fn first_block(&self) -> usize {
+        self.partition.block_window().first_block
+    }
+
+    fn blocks(&self) -> &[BlockMeta] {
+        self.partition.block_window().blocks
+    }
+
+    fn upper_key(&self, end: usize) -> Option<&[u8]> {
+        match (
+            self.partition.upper_key(end),
+            self.sst_right.as_deref().filter(|right| !right.is_empty()),
+        ) {
+            (Some(upper), Some(right)) => Some(
+                if KeyComparator::compare_encoded_full_key(upper, right).is_gt() {
+                    right
+                } else {
+                    upper
+                },
+            ),
+            (upper, right) => upper.or(right),
+        }
+    }
+}
+
 struct DataCacheRefillTaskGenerator<'a> {
     context: &'a CacheRefillContext,
     delta: &'a SstDeltaInfo,
-    ssts: &'a [TableHolder],
+    ssts: &'a [SstableReadMeta],
 }
 
 impl DataCacheRefillTaskGenerator<'_> {
-    fn generate_unfiltered_tasks(&self) -> Vec<DataCacheRefillTask> {
+    async fn generate_unfiltered_tasks(&self) -> Vec<DataCacheRefillTask> {
         let mut tasks = Vec::new();
 
         // Skip data cache refill if data disk cache is not enabled.
@@ -172,46 +209,27 @@ impl DataCacheRefillTaskGenerator<'_> {
             return tasks;
         }
 
-        // Cache refill units must not cross a table boundary. A logical SST projection still
-        // decides whether to admit each single-table unit.
         let unit = self.context.config.unit;
         assert!(unit > 0, "cache refill unit must be positive");
-        let table_cache_refill_context_map = &self.context.table_cache_refill_context_map;
-        for (sst_info, sst) in self.delta.insert_sst_infos.iter().zip_eq_fast(self.ssts) {
-            debug_assert_eq!(sst_info.object_id, sst.id);
+        let check_recent = has_parent_ssts && !self.context.config.skip_recent_filter;
+        let mut recent_match = None;
+        for (sst_info, metadata) in self.delta.insert_sst_infos.iter().zip_eq_fast(self.ssts) {
+            debug_assert_eq!(sst_info.object_id, metadata.object_id());
             debug_assert!(sst_info.table_ids.is_sorted());
-            let mut blk_start = 0;
-            while blk_start < sst.block_count() {
-                // SstableBuilder ends a block before the table ID changes, so block metadata
-                // defines the exact physical boundary. `table_ids` below only admits logical
-                // projections and must not make a unit span another table.
-                let table_id = sst.meta.block_metas[blk_start].table_id();
-                let mut blk_end = std::cmp::min(sst.block_count(), blk_start + unit);
-                if let Some(table_boundary) = (blk_start + 1..blk_end)
-                    .find(|&block_index| sst.meta.block_metas[block_index].table_id() != table_id)
-                {
-                    blk_end = table_boundary;
-                }
-
-                let should_refill = sst_info.table_ids.binary_search(&table_id).is_ok()
-                    && (blk_start..blk_end).any(|block_index| {
-                        table_cache_refill_context_map
-                            .get(&table_id)
-                            .is_some_and(|context| {
-                                if has_parent_ssts {
-                                    context.allows_normal_data_refill_block(sst, block_index)
-                                } else {
-                                    context.allows_insert_only_data_refill_block(sst, block_index)
-                                }
-                            })
-                    });
-                if should_refill {
-                    tasks.push(DataCacheRefillTask {
-                        sst: sst.clone(),
-                        blks: blk_start..blk_end,
-                    });
-                }
-                blk_start = blk_end;
+            if let Some(partition) = metadata.inline_partition() {
+                let meta = RefillMetadata {
+                    sst_right: partition
+                        .upper_key(partition.block_window().blocks.len())
+                        .is_none()
+                        .then(|| sst_info.key_range.right.clone()),
+                    partition,
+                };
+                self.add_tasks(&mut tasks, sst_info, &meta, 0..meta.blocks().len());
+            } else if !check_recent
+                || *recent_match.get_or_insert_with(|| self.filter_by_recent_filter())
+            {
+                self.add_partitioned_tasks(&mut tasks, sst_info, metadata)
+                    .await;
             }
         }
 
@@ -221,10 +239,7 @@ impl DataCacheRefillTaskGenerator<'_> {
 
         // Policy/vnode ownership defines refill responsibility first, but it does not bypass
         // recent admission for normal insert+delete refill.
-        if has_parent_ssts
-            && !self.context.config.skip_recent_filter
-            && !self.filter_by_recent_filter()
-        {
+        if check_recent && !recent_match.unwrap_or_else(|| self.filter_by_recent_filter()) {
             GLOBAL_CACHE_REFILL_METRICS
                 .data_refill_filtered_total
                 .inc_by(self.delta.delete_sst_object_ids.len() as u64);
@@ -232,6 +247,104 @@ impl DataCacheRefillTaskGenerator<'_> {
         }
 
         tasks
+    }
+
+    async fn add_partitioned_tasks(
+        &self,
+        tasks: &mut Vec<DataCacheRefillTask>,
+        sst: &SstableInfo,
+        index: &SstableReadMeta,
+    ) {
+        let range = &sst.key_range;
+        for ordinal in index.format().partitions_for_key_range(range) {
+            let shard_left =
+                FullKey::decode(index.format().partition_smallest_key(ordinal).unwrap());
+            let shard_right = index
+                .format()
+                .partition_smallest_key(ordinal + 1)
+                .map(FullKey::decode);
+            if !sst.table_ids.iter().any(|table_id| {
+                *table_id >= shard_left.user_key.table_id
+                    && shard_right.is_none_or(|key| *table_id <= key.user_key.table_id)
+                    && self
+                        .context
+                        .table_cache_refill_context_map
+                        .contains_key(table_id)
+            }) {
+                continue;
+            }
+
+            let mut stats = StoreLocalStatistic::default();
+            let permit = match &self.context.meta_refill_concurrency {
+                Some(limit) => Some(limit.acquire().await.unwrap()),
+                None => None,
+            };
+            let shard = index
+                .load_partition(&self.context.sstable_store, ordinal, &mut stats)
+                .await;
+            drop(permit);
+            stats.discard();
+            let shard = match shard {
+                Ok(shard) => shard,
+                Err(error) => {
+                    tracing::warn!(
+                        object_id = %sst.object_id,
+                        shard = ordinal,
+                        error = %error.as_report(),
+                        "metadata shard refill failed"
+                    );
+                    continue;
+                }
+            };
+            let meta = RefillMetadata {
+                partition: shard,
+                sst_right: Some(range.right.clone()),
+            };
+            let blocks = BlockMeta::blocks_for_key_range(meta.blocks(), range);
+            self.add_tasks(tasks, sst, &meta, blocks);
+        }
+    }
+
+    fn add_tasks(
+        &self,
+        tasks: &mut Vec<DataCacheRefillTask>,
+        sst: &SstableInfo,
+        meta: &RefillMetadata,
+        range: Range<usize>,
+    ) {
+        let blocks = meta.blocks();
+        let unit = self.context.config.unit;
+        let has_parent_ssts = !self.delta.delete_sst_object_ids.is_empty();
+        let mut start = range.start;
+        while start < range.end {
+            // A cache refill unit must stay within one table and one metadata window.
+            let table_id = blocks[start].table_id();
+            let end = (start + unit).min(range.end);
+            let end =
+                start + blocks[start..end].partition_point(|block| block.table_id() == table_id);
+
+            if sst.table_ids.binary_search(&table_id).is_ok()
+                && self
+                    .context
+                    .table_cache_refill_context_map
+                    .get(&table_id)
+                    .is_some_and(|context| {
+                        (start..end).any(|block| {
+                            if has_parent_ssts {
+                                context.allows_normal_data_refill_block(meta, block)
+                            } else {
+                                context.allows_insert_only_data_refill_block(meta, block)
+                            }
+                        })
+                    })
+            {
+                tasks.push(DataCacheRefillTask {
+                    meta: meta.clone(),
+                    blks: start..end,
+                });
+            }
+            start = end;
+        }
     }
 
     async fn filter_by_inheritance_if_needed(
@@ -273,7 +386,7 @@ impl DataCacheRefillTaskGenerator<'_> {
         let futures = self.delta.delete_sst_object_ids.iter().map(|sst_obj_id| {
             let store = &sstable_store;
             async move {
-                let res = store.sstable_cached(*sst_obj_id).await;
+                let res = store.meta_index_cached(*sst_obj_id).await;
                 match res {
                     Ok(Some(_)) => GLOBAL_CACHE_REFILL_METRICS
                         .data_refill_parent_meta_lookup_hit_total
@@ -294,11 +407,18 @@ impl DataCacheRefillTaskGenerator<'_> {
             }
         };
 
+        // Inheritance cannot exclude a task whose upper bound is unknown.
+        if originals.iter().any(|task| task.largest_key().is_none()) {
+            return originals;
+        }
         // assert units in asc order
         if cfg!(debug_assertions) {
             originals.iter().tuple_windows().for_each(|(a, b)| {
                 debug_assert_ne!(
-                    KeyComparator::compare_encoded_full_key(a.largest_key(), b.smallest_key()),
+                    KeyComparator::compare_encoded_full_key(
+                        a.largest_key().unwrap(),
+                        b.smallest_key()
+                    ),
                     std::cmp::Ordering::Greater
                 )
             });
@@ -306,36 +426,21 @@ impl DataCacheRefillTaskGenerator<'_> {
 
         let mut filtered: HashSet<SstableUnit> = HashSet::default();
         let recent_filter = self.context.sstable_store.recent_filter();
-        for psst in parent_ssts {
-            for pblk in 0..psst.block_count() {
-                let pleft = &psst.meta.block_metas[pblk].smallest_key;
-                let pright = if pblk + 1 == psst.block_count() {
-                    // `largest_key` can be included or excluded, both are treated as included here
-                    &psst.meta.largest_key
-                } else {
-                    &psst.meta.block_metas[pblk + 1].smallest_key
-                };
-
-                // partition point: unit.right < pblk.left
-                let uleft = originals.partition_point(|task| {
-                    KeyComparator::compare_encoded_full_key(task.largest_key(), pleft)
-                        == std::cmp::Ordering::Less
-                });
-                // partition point: unit.left <= pblk.right
-                let uright = originals.partition_point(|task| {
-                    KeyComparator::compare_encoded_full_key(task.smallest_key(), pright)
-                        != std::cmp::Ordering::Greater
-                });
-
-                // overlapping: uleft..uright
-                for task in originals.iter().take(uright).skip(uleft) {
-                    let unit = task.unit();
-                    if filtered.contains(&unit) {
-                        continue;
-                    }
-                    if recent_filter.contains(&(psst.id, pblk)) {
-                        filtered.insert(unit);
-                    }
+        for parent in parent_ssts {
+            for ordinal in parent
+                .format()
+                .partitions_for_key_range(&Default::default())
+            {
+                if let Some(partition) = parent.cached_partition(&sstable_store, ordinal) {
+                    Self::inherit_units(
+                        &RefillMetadata {
+                            partition,
+                            sst_right: None,
+                        },
+                        &originals,
+                        &mut filtered,
+                        recent_filter.as_ref(),
+                    );
                 }
             }
         }
@@ -354,32 +459,68 @@ impl DataCacheRefillTaskGenerator<'_> {
             .filter(|task| filtered.contains(&task.unit()))
             .collect()
     }
+
+    fn inherit_units(
+        parent: &RefillMetadata,
+        originals: &[DataCacheRefillTask],
+        filtered: &mut HashSet<SstableUnit>,
+        recent_filter: &impl RecentFilterTrait<Item = (HummockSstableObjectId, usize)>,
+    ) {
+        let object_id = parent.object_id();
+        let first_block = parent.first_block();
+        for (local_block, block) in parent.blocks().iter().enumerate() {
+            if !recent_filter.contains(&(object_id, first_block + local_block)) {
+                continue;
+            }
+            let left = originals.partition_point(|task| {
+                KeyComparator::compare_encoded_full_key(
+                    task.largest_key().unwrap(),
+                    &block.smallest_key,
+                )
+                .is_lt()
+            });
+            let right = originals.partition_point(|task| {
+                if let Some(upper_key) = parent.upper_key(local_block + 1) {
+                    KeyComparator::compare_encoded_full_key(task.smallest_key(), upper_key).is_le()
+                } else {
+                    // The last block can lack an upper key in cached metadata.
+                    // It can only cover keys in the same table.
+                    FullKey::decode(task.smallest_key()).user_key.table_id <= block.table_id()
+                }
+            });
+            filtered.extend(
+                originals
+                    .iter()
+                    .take(right)
+                    .skip(left)
+                    .map(DataCacheRefillTask::unit),
+            );
+        }
+    }
 }
 
 #[derive(Debug)]
 struct DataCacheRefillTask {
-    sst: TableHolder,
+    meta: RefillMetadata,
+    /// Block ordinals relative to this metadata window.
     blks: Range<usize>,
 }
 
 impl DataCacheRefillTask {
     fn unit(&self) -> SstableUnit {
+        let first = self.meta.first_block();
         SstableUnit {
-            sst_obj_id: self.sst.id,
-            blks: self.blks.clone(),
+            sst_obj_id: self.meta.object_id(),
+            blks: first + self.blks.start..first + self.blks.end,
         }
     }
 
     fn smallest_key(&self) -> &[u8] {
-        &self.sst.meta.block_metas[self.blks.start].smallest_key
+        &self.meta.blocks()[self.blks.start].smallest_key
     }
 
-    fn largest_key(&self) -> &[u8] {
-        if self.blks.end == self.sst.block_count() {
-            &self.sst.meta.largest_key
-        } else {
-            &self.sst.meta.block_metas[self.blks.end].smallest_key
-        }
+    fn largest_key(&self) -> Option<&[u8]> {
+        self.meta.upper_key(self.blks.end)
     }
 }
 
@@ -408,7 +549,7 @@ impl CacheRefillTask {
                         delta,
                         ssts: &holders,
                     };
-                    let tasks = generator.generate_unfiltered_tasks();
+                    let tasks = generator.generate_unfiltered_tasks().await;
 
                     // Main counts after recent admission but before inheritance.
                     let unfiltered_block_count =
@@ -430,7 +571,7 @@ impl CacheRefillTask {
     async fn meta_cache_refill(
         context: &CacheRefillContext,
         delta: &SstDeltaInfo,
-    ) -> HummockResult<Vec<TableHolder>> {
+    ) -> HummockResult<Vec<SstableReadMeta>> {
         let tasks = delta
             .insert_sst_infos
             .iter()
@@ -445,7 +586,7 @@ impl CacheRefillTask {
                 };
 
                 let now = Instant::now();
-                let res = context.sstable_store.sstable(info, &mut stats).await;
+                let res = context.sstable_store.meta_index(info, &mut stats).await;
                 stats.discard();
                 if res.is_ok() {
                     GLOBAL_CACHE_REFILL_METRICS
@@ -464,19 +605,21 @@ impl CacheRefillTask {
     async fn data_cache_refill(context: &CacheRefillContext, tasks: Vec<DataCacheRefillTask>) {
         let mut futures = Vec::with_capacity(tasks.len());
         for task in tasks {
+            let object_id = task.meta.object_id();
             // update filter for sst id only
             context
                 .sstable_store
                 .recent_filter()
-                .insert((task.sst.id, usize::MAX));
+                .insert((object_id, usize::MAX));
 
             let blocks = task.blks.len();
             let mut contexts = Vec::with_capacity(blocks);
             let mut admits = 0;
 
-            let (range_first, _) = task.sst.calculate_block_info(task.blks.start);
-            let (range_last, _) = task.sst.calculate_block_info(task.blks.end - 1);
-            let range = range_first.start..range_last.end;
+            let metas = &task.meta.blocks()[task.blks.clone()];
+            let range = metas.first().unwrap().object_range().start
+                ..metas.last().unwrap().object_range().end;
+            let first_block = task.meta.first_block() + task.blks.start;
 
             let size = range.size().unwrap();
 
@@ -484,11 +627,12 @@ impl CacheRefillTask {
                 .data_refill_ideal_bytes
                 .inc_by(size as _);
 
-            for blk in task.blks {
-                let (range, uncompressed_capacity) = task.sst.calculate_block_info(blk);
+            for (local, meta) in metas.iter().enumerate() {
+                let range = meta.object_range();
+                let uncompressed_capacity = meta.uncompressed_size as usize;
                 let key = SstableBlockIndex {
-                    sst_id: task.sst.id,
-                    block_idx: blk as u64,
+                    sst_id: object_id,
+                    block_idx: (first_block + local) as u64,
                 };
 
                 let mut writer = context.sstable_store.block_cache().storage_writer(key);
@@ -514,7 +658,7 @@ impl CacheRefillTask {
 
                     let data = sstable_store
                         .store()
-                        .read(&sstable_store.get_sst_data_path(task.sst.id), range.clone())
+                        .read(&sstable_store.get_sst_data_path(object_id), range.clone())
                         .await?;
                     let mut apply_disk_cache_futures = vec![];
                     for (w, r, uc) in contexts {

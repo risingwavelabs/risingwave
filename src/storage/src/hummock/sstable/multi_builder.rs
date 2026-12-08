@@ -34,8 +34,7 @@ use crate::hummock::sstable_store::SstableStoreRef;
 use crate::hummock::value::HummockValue;
 use crate::hummock::{
     BatchUploadWriter, BlockMeta, CachePolicy, HummockError, HummockResult, MemoryLimiter,
-    SstableBuilder, SstableBuilderOptions, SstableFormatBuilder, SstableWriter,
-    SstableWriterOptions, V2FormatBuilder, Xor16FilterBuilder,
+    SstableBuilder, SstableBuilderOptions, SstableWriter, SstableWriterOptions, Xor16FilterBuilder,
 };
 use crate::monitor::CompactorMetrics;
 
@@ -44,7 +43,7 @@ pub type UploadJoinHandle = JoinHandle<HummockResult<()>>;
 #[async_trait::async_trait]
 pub trait TableBuilderFactory {
     type Writer: SstableWriter<Output = UploadJoinHandle>;
-    type Format: SstableFormatBuilder;
+    type Format: crate::hummock::SstableFormatBuilder;
     async fn open_builder(&mut self) -> HummockResult<SstableBuilder<Self::Writer, Self::Format>>;
 }
 
@@ -393,12 +392,14 @@ impl LocalTableBuilderFactory {
 
 #[async_trait::async_trait]
 impl TableBuilderFactory for LocalTableBuilderFactory {
-    type Format = V2FormatBuilder<Xor16FilterBuilder>;
+    type Format = crate::hummock::DefaultSstableFormat<Xor16FilterBuilder>;
     type Writer = BatchUploadWriter;
 
     async fn open_builder(
         &mut self,
-    ) -> HummockResult<SstableBuilder<BatchUploadWriter, Self::Format>> {
+    ) -> HummockResult<
+        SstableBuilder<BatchUploadWriter, crate::hummock::DefaultSstableFormat<Xor16FilterBuilder>>,
+    > {
         let id = self.next_id.fetch_add(1, SeqCst);
         let tracker = self
             .limiter

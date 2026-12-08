@@ -22,7 +22,9 @@ use risingwave_hummock_sdk::sstable_info::SstableInfo;
 use crate::hummock::iterator::{
     DirectionEnum, HummockIterator, HummockIteratorDirection, ValueMeta,
 };
-use crate::hummock::sstable::SstableIteratorReadOptions;
+use crate::hummock::sstable::{
+    FormatAwareSstableIterator, SstableIteratorReadOptions, create_sstable_iterator,
+};
 use crate::hummock::value::HummockValue;
 use crate::hummock::{HummockResult, IteratorStatsGuard, SstableIteratorType, SstableStoreRef};
 use crate::monitor::StoreLocalStatistic;
@@ -38,7 +40,7 @@ fn largest_key(sstable_info: &SstableInfo) -> &[u8] {
 /// Served as the concrete implementation of `ConcatIterator` and `BackwardConcatIterator`.
 pub struct ConcatIteratorInner<TI: SstableIteratorType> {
     /// The iterator of the current table.
-    sstable_iter: Option<TI>,
+    sstable_iter: Option<FormatAwareSstableIterator<TI>>,
 
     /// Current table index.
     cur_idx: usize,
@@ -85,9 +87,9 @@ impl<TI: SstableIteratorType> ConcatIteratorInner<TI> {
         } else {
             let table = self
                 .sstable_store
-                .sstable(&self.sstable_infos[idx], &mut self.stats)
+                .meta_index(&self.sstable_infos[idx], &mut self.stats)
                 .await?;
-            let sstable_iter = TI::create(
+            let sstable_iter = create_sstable_iterator::<TI>(
                 table,
                 self.sstable_store.clone(),
                 self.read_options.clone(),

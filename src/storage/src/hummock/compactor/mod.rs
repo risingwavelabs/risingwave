@@ -363,6 +363,7 @@ impl Compactor {
             remote_rpc_cost: self.get_id_time.clone(),
             compaction_catalog_agent_ref: compaction_catalog_agent_ref.clone(),
             sstable_writer_factory: writer_factory,
+            expected_raw_format: None,
             _phantom: PhantomData,
         };
 

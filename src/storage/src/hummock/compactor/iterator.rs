@@ -15,13 +15,11 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, atomic};
 use std::time::Instant;
 
 use await_tree::{InstrumentAwait, SpanExt};
 use risingwave_common::catalog::TableId;
-use risingwave_hummock_sdk::KeyComparator;
 use risingwave_hummock_sdk::key::FullKey;
 use risingwave_hummock_sdk::key_range::KeyRange;
 use risingwave_hummock_sdk::sstable_info::SstableInfo;
@@ -29,22 +27,24 @@ use risingwave_hummock_sdk::sstable_info::SstableInfo;
 use crate::hummock::compactor::block_stream::SstableBlockStream;
 use crate::hummock::compactor::task_progress::TaskProgress;
 use crate::hummock::iterator::{Forward, HummockIterator, ValueMeta};
-use crate::hummock::sstable_store::SstableStoreRef;
+use crate::hummock::sstable::SstableReadPartition;
+use crate::hummock::sstable_store::{SstableReadMeta, SstableStoreRef};
+use crate::hummock::utils::MemoryTracker;
 use crate::hummock::value::HummockValue;
-use crate::hummock::{
-    Block, BlockHolder, BlockIterator, BlockMeta, HummockResult, SstableReadFormat, TableHolder,
-};
+use crate::hummock::{Block, BlockHolder, BlockIterator, BlockMeta, HummockResult};
 use crate::monitor::StoreLocalStatistic;
 
 const PROGRESS_KEY_INTERVAL: usize = 100;
 
 /// Iterates over the KV-pairs in a selected range of an SST while downloading its blocks.
-pub struct SstableStreamIterator<R = TableHolder> {
-    block_stream: SstableBlockStream<R>,
+pub struct SstableStreamIterator {
+    metadata: SstableReadMeta,
+    remaining_partitions: Range<usize>,
+    current_partition: Option<SstableReadPartition>,
+    split_range: KeyRange,
+    block_stream: SstableBlockStream,
     /// Iterates over the KV-pairs of the current block.
     block_iter: Option<BlockIterator>,
-    /// Counts the time used for IO.
-    stats_ptr: Arc<AtomicU64>,
 
     /// Table ids used to decide which blocks should be read from this SST.
     read_table_ids: HashSet<TableId>,
@@ -54,31 +54,25 @@ pub struct SstableStreamIterator<R = TableHolder> {
     key_range_left: FullKey<Vec<u8>>,
     key_range_right: FullKey<Vec<u8>>,
     key_range_right_exclusive: bool,
+    metadata_reservation: Option<Arc<MemoryTracker>>,
 }
 
-impl<R: SstableReadFormat> SstableStreamIterator<R> {
-    /// Restricts the selected blocks to the virtual SST's key range before streaming them.
+impl SstableStreamIterator {
+    /// Selects the blocks to stream within the split and virtual SST bounds.
     pub fn new(
-        sstable: R,
-        block_metas_range: Range<usize>,
+        metadata: SstableReadMeta,
+        key_range: KeyRange,
         sstable_info: SstableInfo,
-        stats: &StoreLocalStatistic,
         task_progress: Arc<TaskProgress>,
         sstable_store: SstableStoreRef,
         max_io_retry_times: usize,
     ) -> Self {
         let read_table_ids = HashSet::from_iter(sstable_info.table_ids.iter().copied());
-        // Further filter the block_metas_range with sstable_info.key_range
-        // This is necessary when the SST is split into multiple SstableInfo with different key ranges
-        let block_metas_range = {
-            let window = sstable.block_window();
-            let block_metas = window.blocks_in(block_metas_range.clone());
-            let inner_range =
-                filter_block_metas(block_metas, &read_table_ids, sstable_info.key_range.clone());
-            // Adjust the range to be relative to the original block_metas
-            (block_metas_range.start + inner_range.start)
-                ..(block_metas_range.start + inner_range.end)
-        };
+        let sst_range = &sstable_info.key_range;
+        let split = metadata.format().partitions_for_key_range(&key_range);
+        let virtual_sst = metadata.format().partitions_for_key_range(sst_range);
+        let remaining_partitions =
+            split.start.max(virtual_sst.start)..split.end.min(virtual_sst.end);
 
         let key_range_left = FullKey::decode(&sstable_info.key_range.left).to_vec();
         let key_range_right = FullKey::decode(&sstable_info.key_range.right).to_vec();
@@ -86,29 +80,35 @@ impl<R: SstableReadFormat> SstableStreamIterator<R> {
 
         task_progress.inc_num_pending_read_io();
         Self {
+            metadata,
+            remaining_partitions,
+            current_partition: None,
+            split_range: key_range,
             block_stream: SstableBlockStream::new(
-                sstable,
-                block_metas_range,
+                0..0,
                 sstable_info,
                 sstable_store,
                 max_io_retry_times,
             ),
             block_iter: None,
-            stats_ptr: stats.remote_io_time.clone(),
             read_table_ids,
             task_progress,
             key_range_left,
             key_range_right,
             key_range_right_exclusive,
+            metadata_reservation: None,
         }
     }
 
-    async fn prune_from_valid_block_iter(&mut self) -> HummockResult<()> {
+    async fn prune_from_valid_block_iter(
+        &mut self,
+        stats: &mut StoreLocalStatistic,
+    ) -> HummockResult<()> {
         while let Some(block_iter) = self.block_iter.as_mut() {
             if self.read_table_ids.contains(&block_iter.table_id()) {
                 return Ok(());
             } else {
-                self.next_block().await?;
+                self.next_block(stats).await?;
             }
         }
         Ok(())
@@ -118,9 +118,13 @@ impl<R: SstableReadFormat> SstableStreamIterator<R> {
     /// key >= `seek_key`. If that block does not contain such a KV-pair, the iterator continues to
     /// the first KV-pair of the next block. If `seek_key` is not given, the iterator will move to
     /// the very first KV-pair of the stream's first block.
-    pub async fn seek(&mut self, seek_key: Option<FullKey<&[u8]>>) -> HummockResult<()> {
+    pub async fn seek(
+        &mut self,
+        seek_key: Option<FullKey<&[u8]>>,
+        stats: &mut StoreLocalStatistic,
+    ) -> HummockResult<()> {
         // Load first block.
-        self.next_block().await?;
+        self.next_block(stats).await?;
 
         // We assume that a block always contains at least one KV pair. Subsequently, if
         // `next_block()` loads a new block (i.e., `block_iter` is not `None`), then `block_iter` is
@@ -141,22 +145,58 @@ impl<R: SstableReadFormat> SstableStreamIterator<R> {
 
             if !block_iter.is_valid() {
                 // `seek_key` is larger than everything in the first block.
-                self.next_block().await?;
+                self.next_block(stats).await?;
             }
         }
 
-        self.prune_from_valid_block_iter().await?;
+        self.prune_from_valid_block_iter(stats).await?;
+        self.prune_from_right_bound();
         Ok(())
     }
 
     /// Loads and decodes the next block, or clears the iterator at the end of the stream.
-    async fn next_block(&mut self) -> HummockResult<()> {
+    async fn next_block(&mut self, stats: &mut StoreLocalStatistic) -> HummockResult<()> {
+        while !self.block_stream.has_next_block() {
+            self.current_partition = None;
+            if self.remaining_partitions.is_empty() {
+                self.block_iter = None;
+                return Ok(());
+            }
+            let partition = self
+                .metadata
+                .load_partition_with_reservation(
+                    &self.block_stream.sstable_store,
+                    self.remaining_partitions.start,
+                    stats,
+                    self.metadata_reservation.clone(),
+                )
+                .await?;
+            self.remaining_partitions.start += 1;
+            let window = partition.block_window();
+            let split = filter_block_metas(window.blocks, &self.read_table_ids, &self.split_range);
+            let selected = filter_block_metas(
+                &window.blocks[split.clone()],
+                &self.read_table_ids,
+                &self.block_stream.sstable_info.key_range,
+            );
+            if !selected.is_empty() {
+                let base = window.first_block + split.start;
+                self.block_stream
+                    .set_next_range(base + selected.start..base + selected.end);
+                self.current_partition = Some(partition);
+            }
+        }
+        let window = self.current_partition.as_ref().unwrap().block_window();
         let now = Instant::now();
-        let _time_stat = scopeguard::guard(self.stats_ptr.clone(), |stats_ptr: Arc<AtomicU64>| {
+        let _time_stat = scopeguard::guard(stats.remote_io_time.clone(), |stats_ptr| {
             let add = (now.elapsed().as_secs_f64() * 1000.0).ceil();
             stats_ptr.fetch_add(add as u64, atomic::Ordering::Relaxed);
         });
-        self.block_iter = match self.block_stream.next_block().await? {
+        self.block_iter = match self
+            .block_stream
+            .next_block(window.blocks, window.first_block)
+            .await?
+        {
             Some((buf, uncompressed_size)) => {
                 // Decode errors are terminal and must not recreate the I/O stream.
                 let block = Box::new(Block::decode(buf, uncompressed_size)?);
@@ -175,7 +215,7 @@ impl<R: SstableReadFormat> SstableStreamIterator<R> {
     /// Do not use `next()` to initialise the iterator (i.e. do not use it to find the first
     /// KV-pair). Instead, use `seek()`. Afterwards, use `next()` to reach the second KV-pair and
     /// onwards.
-    pub async fn next(&mut self) -> HummockResult<()> {
+    pub async fn next(&mut self, stats: &mut StoreLocalStatistic) -> HummockResult<()> {
         if !self.is_valid() {
             return Ok(());
         }
@@ -183,26 +223,20 @@ impl<R: SstableReadFormat> SstableStreamIterator<R> {
         let block_iter = self.block_iter.as_mut().expect("no block iter");
         block_iter.next();
         if !block_iter.is_valid() {
-            self.next_block().await?;
-            self.prune_from_valid_block_iter().await?;
+            self.next_block(stats).await?;
+            self.prune_from_valid_block_iter(stats).await?;
         }
 
-        if !self.is_valid() {
-            return Ok(());
-        }
+        self.prune_from_right_bound();
+        Ok(())
+    }
 
-        // Check if we need to skip the block.
-        let key = self
-            .block_iter
-            .as_ref()
-            .unwrap_or_else(|| panic!("no block iter sstinfo={}", self.sst_debug_info()))
-            .key();
-
-        if self.exceed_key_range_right(key) {
+    fn prune_from_right_bound(&mut self) {
+        if let Some(iter) = &self.block_iter
+            && self.exceed_key_range_right(iter.key())
+        {
             self.block_iter = None;
         }
-
-        Ok(())
     }
 
     pub fn key(&self) -> FullKey<&[u8]> {
@@ -269,7 +303,7 @@ impl<R: SstableReadFormat> SstableStreamIterator<R> {
     }
 }
 
-impl<R> Drop for SstableStreamIterator<R> {
+impl Drop for SstableStreamIterator {
     fn drop(&mut self) {
         self.task_progress.dec_num_pending_read_io()
     }
@@ -296,6 +330,7 @@ pub struct ConcatSstableIterator {
     stats: StoreLocalStatistic,
     task_progress: Arc<TaskProgress>,
     max_io_retry_times: usize,
+    metadata_reservation: Option<Arc<MemoryTracker>>,
 }
 
 impl ConcatSstableIterator {
@@ -318,7 +353,12 @@ impl ConcatSstableIterator {
             task_progress,
             stats: StoreLocalStatistic::default(),
             max_io_retry_times,
+            metadata_reservation: None,
         }
+    }
+
+    pub(super) fn set_metadata_reservation(&mut self, reservation: Arc<MemoryTracker>) {
+        self.metadata_reservation = Some(reservation);
     }
 
     #[cfg(test)]
@@ -357,46 +397,42 @@ impl ConcatSstableIterator {
         self.cur_idx = idx;
         while self.cur_idx < self.sstables.len() {
             let table_info = &self.sstables[self.cur_idx];
-            let read_table_ids = HashSet::from_iter(table_info.table_ids.iter().copied());
-            if read_table_ids.is_empty() {
+            if table_info.table_ids.is_empty() {
                 self.cur_idx += 1;
                 seek_key = None;
                 continue;
             }
-            let sstable = self
+            // Explicit metadata estimates cover the directory as well as its active partition.
+            // Leave the historical full-tail root fetch on its existing accounting path.
+            let root_reservation = if table_info.metadata_estimate.is_some() {
+                self.metadata_reservation.clone()
+            } else {
+                None
+            };
+            let metadata = self
                 .sstable_store
-                .sstable(table_info, &mut self.stats)
+                .meta_index_with_reservation(table_info, &mut self.stats, root_reservation)
                 .instrument_await("stream_iter_sstable".verbose())
                 .await?;
 
-            let filter_key_range = match seek_key {
-                Some(seek_key) => {
-                    KeyRange::new(seek_key.encode().into(), self.key_range.right.clone())
-                }
-                None => self.key_range.clone(),
-            };
+            let mut filter_key_range = self.key_range.clone();
+            if let Some(seek_key) = seek_key {
+                filter_key_range.left = seek_key.encode().into();
+            }
 
-            let window = sstable.block_window();
-            let selected = filter_block_metas(window.blocks, &read_table_ids, filter_key_range);
-            let block_metas_range =
-                (window.first_block + selected.start)..(window.first_block + selected.end);
-
-            if !block_metas_range.is_empty() {
-                let mut sstable_iter = SstableStreamIterator::new(
-                    sstable,
-                    block_metas_range,
-                    table_info.clone(),
-                    &self.stats,
-                    self.task_progress.clone(),
-                    self.sstable_store.clone(),
-                    self.max_io_retry_times,
-                );
-                sstable_iter.seek(seek_key).await?;
-
-                if sstable_iter.is_valid() {
-                    self.sstable_iter = Some(sstable_iter);
-                    return Ok(());
-                }
+            let mut sstable_iter = SstableStreamIterator::new(
+                metadata,
+                filter_key_range,
+                table_info.clone(),
+                self.task_progress.clone(),
+                self.sstable_store.clone(),
+                self.max_io_retry_times,
+            );
+            sstable_iter.metadata_reservation = self.metadata_reservation.clone();
+            sstable_iter.seek(seek_key, &mut self.stats).await?;
+            if sstable_iter.is_valid() {
+                self.sstable_iter = Some(sstable_iter);
+                return Ok(());
             }
 
             self.cur_idx += 1;
@@ -413,7 +449,7 @@ impl HummockIterator for ConcatSstableIterator {
         let sstable_iter = self.sstable_iter.as_mut().expect("no table iter");
 
         // Does just calling `next()` suffice?
-        sstable_iter.next().await?;
+        sstable_iter.next(&mut self.stats).await?;
         if sstable_iter.is_valid() {
             Ok(())
         } else {
@@ -546,40 +582,14 @@ impl<I: HummockIterator<Direction = Forward>> HummockIterator for MonitoredCompa
 pub(crate) fn filter_block_metas(
     block_metas: &[BlockMeta],
     read_table_ids: &HashSet<TableId>,
-    key_range: KeyRange,
+    key_range: &KeyRange,
 ) -> Range<usize> {
-    if block_metas.is_empty() {
+    let range = BlockMeta::blocks_for_key_range(block_metas, key_range);
+    if range.is_empty() {
         return 0..0;
     }
-
-    let mut start_index = if key_range.left.is_empty() {
-        0
-    } else {
-        // start_index points to the greatest block whose smallest_key <= seek_key.
-        block_metas
-            .partition_point(|block| {
-                KeyComparator::compare_encoded_full_key(&key_range.left, &block.smallest_key)
-                    != Ordering::Less
-            })
-            .saturating_sub(1)
-    };
-
-    let mut end_index = if key_range.right.is_empty() {
-        block_metas.len()
-    } else {
-        let ret = block_metas.partition_point(|block| {
-            KeyComparator::compare_encoded_full_key(&block.smallest_key, &key_range.right)
-                != Ordering::Greater
-        });
-
-        if ret == 0 {
-            // not found
-            return 0..0;
-        }
-
-        ret
-    }
-    .saturating_sub(1);
+    let mut start_index = range.start;
+    let mut end_index = range.end - 1;
 
     // Skip blocks that are not in the SST read table ids.
     while start_index <= end_index {
@@ -836,7 +846,7 @@ mod tests {
         {
             let block_metas = Vec::default();
 
-            let ret = filter_block_metas(&block_metas, &HashSet::default(), KeyRange::default());
+            let ret = filter_block_metas(&block_metas, &HashSet::default(), &KeyRange::default());
 
             assert!(ret.is_empty());
         }
@@ -860,7 +870,7 @@ mod tests {
             let ret = filter_block_metas(
                 &block_metas,
                 &HashSet::from_iter(vec![1_u32.into(), 2.into(), 3.into()].into_iter()),
-                KeyRange::default(),
+                &KeyRange::default(),
             );
             let ret = &block_metas[ret];
 
@@ -900,7 +910,7 @@ mod tests {
             let ret = filter_block_metas(
                 &block_metas,
                 &HashSet::from_iter(vec![2_u32.into(), 3.into()].into_iter()),
-                KeyRange::default(),
+                &KeyRange::default(),
             );
             let ret = &block_metas[ret];
 
@@ -940,7 +950,7 @@ mod tests {
             let ret = filter_block_metas(
                 &block_metas,
                 &HashSet::from_iter(vec![1_u32.into(), 2_u32.into()].into_iter()),
-                KeyRange::default(),
+                &KeyRange::default(),
             );
             let ret = &block_metas[ret];
 
@@ -979,7 +989,7 @@ mod tests {
             let ret = filter_block_metas(
                 &block_metas,
                 &HashSet::from_iter(vec![2_u32.into()].into_iter()),
-                KeyRange::default(),
+                &KeyRange::default(),
             );
             let ret = &block_metas[ret];
 
@@ -1019,7 +1029,7 @@ mod tests {
             let ret = filter_block_metas(
                 &block_metas,
                 &HashSet::from_iter(vec![2_u32.into()].into_iter()),
-                KeyRange::default(),
+                &KeyRange::default(),
             );
             let ret = &block_metas[ret];
 
@@ -1060,7 +1070,7 @@ mod tests {
             let ret = filter_block_metas(
                 &block_metas,
                 &HashSet::from_iter(vec![2_u32.into()].into_iter()),
-                KeyRange::default(),
+                &KeyRange::default(),
             );
             let ret = &block_metas[ret];
 
@@ -1093,7 +1103,7 @@ mod tests {
             let ret = filter_block_metas(
                 &block_metas,
                 &HashSet::from_iter(vec![1_u32.into(), 3_u32.into()].into_iter()),
-                KeyRange::default(),
+                &KeyRange::default(),
             );
             let ret = &block_metas[ret];
 

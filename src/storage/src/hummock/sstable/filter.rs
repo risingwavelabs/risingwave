@@ -36,6 +36,8 @@ pub struct FilterBuilderOptions {
 }
 
 pub trait FilterBuilder: Send {
+    const RAW_BLOCK_FORMAT: Option<super::format::write::RawBlockFormat> = None;
+
     /// add key which need to be filter for construct filter data.
     fn add_key(&mut self, dist_key: &[u8], table_id: u32);
     /// Builds serialized filter bytes from key hashes.

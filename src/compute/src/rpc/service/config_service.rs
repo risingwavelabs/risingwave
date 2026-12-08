@@ -17,12 +17,11 @@ use std::sync::Arc;
 use foyer::HybridCache;
 use risingwave_batch::task::BatchManager;
 use risingwave_common::error::tonic::ToTonicStatus;
-use risingwave_hummock_sdk::HummockSstableObjectId;
 use risingwave_pb::compute::config_service_server::ConfigService;
 use risingwave_pb::compute::{
     ResizeCacheRequest, ResizeCacheResponse, ShowConfigRequest, ShowConfigResponse,
 };
-use risingwave_storage::hummock::{Block, SstableBlockIndex, SstableMetaCacheValue};
+use risingwave_storage::hummock::{Block, SstableBlockIndex, SstableMetaCache};
 use risingwave_stream::task::LocalStreamManager;
 use thiserror_ext::AsReport;
 use tonic::{Code, Request, Response, Status};
@@ -30,7 +29,7 @@ use tonic::{Code, Request, Response, Status};
 pub struct ConfigServiceImpl {
     batch_mgr: Arc<BatchManager>,
     stream_mgr: LocalStreamManager,
-    meta_cache: Option<HybridCache<HummockSstableObjectId, SstableMetaCacheValue>>,
+    meta_cache: Option<SstableMetaCache>,
     block_cache: Option<HybridCache<SstableBlockIndex, Box<Block>>>,
 }
 
@@ -109,7 +108,7 @@ impl ConfigServiceImpl {
     pub fn new(
         batch_mgr: Arc<BatchManager>,
         stream_mgr: LocalStreamManager,
-        meta_cache: Option<HybridCache<HummockSstableObjectId, SstableMetaCacheValue>>,
+        meta_cache: Option<SstableMetaCache>,
         block_cache: Option<HybridCache<SstableBlockIndex, Box<Block>>>,
     ) -> Self {
         Self {

@@ -56,6 +56,7 @@ async fn encoded_sstable(key_count: usize, key_len: usize) -> Vec<u8> {
             .unwrap();
     }
     let (bytes, meta) = builder.finish().await.unwrap().writer_output;
+    let meta = meta.into_full_meta().unwrap();
     let meta = SstableMeta::decode(&bytes[meta.meta_offset as usize..]).unwrap();
     let sst = Box::new(Sstable::new(1.into(), meta, false));
     assert!(sst.has_filter());

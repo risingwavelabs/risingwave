@@ -21,14 +21,13 @@ use risingwave_hummock_sdk::sstable_info::SstableInfo;
 
 use crate::hummock::block_stream::BlockDataStream;
 use crate::hummock::sstable_store::SstableStoreRef;
-use crate::hummock::{HummockResult, SstableReadFormat, TableHolder};
+use crate::hummock::{BlockMeta, HummockResult};
 
 /// Streams a caller-selected range of physical SST blocks, resuming at block boundaries on I/O
 /// errors. Decoding and deciding which blocks may be copied belong to the consuming iterator.
-pub(super) struct SstableBlockStream<R = TableHolder> {
-    pub(super) sstable: R,
+pub(super) struct SstableBlockStream {
     pub(super) sstable_info: SstableInfo,
-    sstable_store: SstableStoreRef,
+    pub(super) sstable_store: SstableStoreRef,
     block_stream: Option<BlockDataStream>,
     /// Absolute SST indices. Advance the start only after a complete block has been read.
     remaining_blocks: Range<usize>,
@@ -36,16 +35,14 @@ pub(super) struct SstableBlockStream<R = TableHolder> {
     max_io_retry_times: usize,
 }
 
-impl<R: SstableReadFormat> SstableBlockStream<R> {
+impl SstableBlockStream {
     pub(super) fn new(
-        sstable: R,
         block_metas_range: Range<usize>,
         sstable_info: SstableInfo,
         sstable_store: SstableStoreRef,
         max_io_retry_times: usize,
     ) -> Self {
         Self {
-            sstable,
             sstable_info,
             sstable_store,
             block_stream: None,
@@ -63,7 +60,17 @@ impl<R: SstableReadFormat> SstableBlockStream<R> {
         !self.remaining_blocks.is_empty()
     }
 
-    pub(super) async fn next_block(&mut self) -> HummockResult<Option<(Bytes, usize)>> {
+    pub(super) fn set_next_range(&mut self, range: Range<usize>) {
+        assert!(!self.has_next_block());
+        self.block_stream = None;
+        self.remaining_blocks = range;
+    }
+
+    pub(super) async fn next_block(
+        &mut self,
+        block_metas: &[BlockMeta],
+        first_block_index: usize,
+    ) -> HummockResult<Option<(Bytes, usize)>> {
         while self.has_next_block() {
             if self.block_stream.is_none() {
                 // Opening a stream already uses the object store's initialization retry policy.
@@ -72,9 +79,8 @@ impl<R: SstableReadFormat> SstableBlockStream<R> {
                     self.sstable_store
                         .get_stream_for_blocks(
                             self.sstable_info.object_id,
-                            self.sstable
-                                .block_window()
-                                .blocks_in(self.remaining_blocks.clone()),
+                            &block_metas[self.remaining_blocks.start - first_block_index
+                                ..self.remaining_blocks.end - first_block_index],
                         )
                         .instrument_await("stream_iter_get_stream".verbose())
                         .await?,
@@ -121,7 +127,7 @@ mod tests {
     use bytes::Bytes;
     use risingwave_object_store::object::{MonitoredStreamingReader, ObjectError, ObjectResult};
 
-    use super::SstableBlockStream;
+    use super::{BlockMeta, SstableBlockStream};
     use crate::hummock::HummockValue;
     use crate::hummock::block_stream::BlockDataStream;
     use crate::hummock::iterator::test_utils::mock_sstable_store;
@@ -129,9 +135,9 @@ mod tests {
         default_builder_opt_for_test, default_writer_opt_for_test, gen_test_sstable_data, put_sst,
         test_key_of, test_value_of,
     };
-    use crate::monitor::{ObjectStoreMetrics, StoreLocalStatistic};
+    use crate::monitor::ObjectStoreMetrics;
 
-    async fn test_stream(max_io_retry_times: usize) -> (SstableBlockStream, Bytes) {
+    async fn test_stream(max_io_retry_times: usize) -> (SstableBlockStream, Vec<BlockMeta>, Bytes) {
         let store = mock_sstable_store().await;
         let mut options = default_builder_opt_for_test();
         options.block_capacity = 128;
@@ -144,25 +150,26 @@ mod tests {
         let info = put_sst(
             0,
             data.clone(),
-            meta,
+            meta.clone(),
             store.clone(),
             default_writer_opt_for_test(),
             vec![0],
         )
         .await
         .unwrap();
-        let table = store
-            .sstable(&info, &mut StoreLocalStatistic::default())
-            .await
-            .unwrap();
         // Both ends exclude physical SST blocks, so recovery must preserve the selected range.
         (
-            SstableBlockStream::new(table, 1..5, info, store, max_io_retry_times),
+            SstableBlockStream::new(1..5, info, store, max_io_retry_times),
+            meta.block_metas,
             data,
         )
     }
 
-    fn inject_stream(stream: &mut SstableBlockStream, packets: Vec<ObjectResult<Bytes>>) {
+    fn inject_stream(
+        stream: &mut SstableBlockStream,
+        blocks: &[BlockMeta],
+        packets: Vec<ObjectResult<Bytes>>,
+    ) {
         let reader = MonitoredStreamingReader::new(
             "test",
             Box::pin(futures::stream::iter(packets)),
@@ -171,13 +178,18 @@ mod tests {
         );
         stream.block_stream = Some(BlockDataStream::new(
             reader,
-            &stream.sstable.meta.block_metas[stream.remaining_blocks.clone()],
+            &blocks[stream.remaining_blocks.clone()],
         ));
     }
 
-    async fn assert_next_block(stream: &mut SstableBlockStream, original: &Bytes, index: usize) {
-        let meta = stream.sstable.meta.block_metas[index].clone();
-        let (data, uncompressed_size) = stream.next_block().await.unwrap().unwrap();
+    async fn assert_next_block(
+        stream: &mut SstableBlockStream,
+        blocks: &[BlockMeta],
+        original: &Bytes,
+        index: usize,
+    ) {
+        let meta = &blocks[index];
+        let (data, uncompressed_size) = stream.next_block(blocks, 0).await.unwrap().unwrap();
         assert_eq!(
             data,
             original.slice(meta.offset as usize..(meta.offset + meta.len) as usize)
@@ -189,25 +201,25 @@ mod tests {
     #[tokio::test]
     async fn test_compactor_block_stream_partial_read() {
         for unexpected_eof in [false, true] {
-            let (mut stream, original) = test_stream(1).await;
-            let first = &stream.sstable.meta.block_metas[1];
-            let second = &stream.sstable.meta.block_metas[2];
+            let (mut stream, blocks, original) = test_stream(1).await;
+            let first = &blocks[1];
+            let second = &blocks[2];
             let cutoff = second.offset as usize + second.len as usize / 2;
             let mut packets = vec![Ok(original.slice(first.offset as usize..cutoff))];
             if !unexpected_eof {
                 packets.push(Err(ObjectError::internal("injected after partial block")));
             }
-            inject_stream(&mut stream, packets);
-            assert_next_block(&mut stream, &original, 1).await;
+            inject_stream(&mut stream, &blocks, packets);
+            assert_next_block(&mut stream, &blocks, &original, 1).await;
             assert_eq!(stream.io_retry_times, 0);
             // Block 2 begins in the buffered packet. Its remaining bytes fail to arrive, so it
             // must be reread in full from the backing object, with no duplicate or skipped block.
             for index in 2..5 {
-                assert_next_block(&mut stream, &original, index).await;
+                assert_next_block(&mut stream, &blocks, &original, index).await;
             }
             assert_eq!(stream.io_retry_times, 1);
-            assert!(stream.next_block().await.unwrap().is_none());
-            assert!(stream.next_block().await.unwrap().is_none());
+            assert!(stream.next_block(&blocks, 0).await.unwrap().is_none());
+            assert!(stream.next_block(&blocks, 0).await.unwrap().is_none());
             assert_eq!(stream.next_block_index(), 5);
         }
     }
@@ -215,22 +227,30 @@ mod tests {
     #[tokio::test]
     async fn test_compactor_block_stream_retry_budget() {
         for budget in [0, 1, 2] {
-            let (mut stream, original) = test_stream(budget).await;
-            assert_next_block(&mut stream, &original, 1).await;
+            let (mut stream, blocks, original) = test_stream(budget).await;
+            assert_next_block(&mut stream, &blocks, &original, 1).await;
             for attempt in 0..budget {
                 inject_stream(
                     &mut stream,
+                    &blocks,
                     vec![Err(ObjectError::internal("injected read failure"))],
                 );
-                assert_next_block(&mut stream, &original, 2 + attempt).await;
+                assert_next_block(&mut stream, &blocks, &original, 2 + attempt).await;
                 assert_eq!(stream.io_retry_times, attempt + 1);
             }
             let failed_index = stream.next_block_index();
             inject_stream(
                 &mut stream,
+                &blocks,
                 vec![Err(ObjectError::internal("retry budget exhausted"))],
             );
-            assert!(stream.next_block().await.unwrap_err().is_object_error());
+            assert!(
+                stream
+                    .next_block(&blocks, 0)
+                    .await
+                    .unwrap_err()
+                    .is_object_error()
+            );
             assert_eq!(stream.next_block_index(), failed_index);
             assert_eq!(stream.io_retry_times, budget);
         }

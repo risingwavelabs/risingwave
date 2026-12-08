@@ -124,13 +124,14 @@ pub async fn get_from_sstable_info(
     dist_key_hash: Option<u64>,
     local_stats: &mut StoreLocalStatistic,
 ) -> HummockResult<Option<impl HummockIterator>> {
-    let sstable = sstable_store_ref.sstable(sstable_info, local_stats).await?;
+    let metadata = sstable_store_ref
+        .meta_index(sstable_info, local_stats)
+        .await?;
 
     // SST filter key is the distribution key, which does not need to be the prefix of pk, and does not
     // contain `TablePrefix` and `VnodePrefix`.
     if let Some(hash) = dist_key_hash
-        && !hit_sstable_filter(
-            &sstable,
+        && !metadata.format().prefilter(
             &(
                 Bound::Included(full_key.user_key),
                 Bound::Included(full_key.user_key),
@@ -144,17 +145,16 @@ pub async fn get_from_sstable_info(
 
     let mut iterator_read_options = SstableIteratorReadOptions::from_read_options(read_options);
     iterator_read_options.read_table_id = Some(full_key.user_key.table_id);
-
     let mut iter = IteratorStatsGuard::new(
-        SstableIterator::create(
-            sstable,
-            sstable_store_ref.clone(),
+        create_sstable_iterator::<SstableIterator>(
+            metadata,
+            sstable_store_ref,
             Arc::new(iterator_read_options),
             sstable_info,
         ),
         local_stats,
     );
-    iter.iter_mut().seek(full_key).await?;
+    iter.iter_mut().seek_point(full_key, dist_key_hash).await?;
     // Iterator has sought passed the borders.
     if !iter.iter().is_valid() {
         return Ok(None);
@@ -172,7 +172,7 @@ pub async fn get_from_sstable_info(
 }
 
 pub fn hit_sstable_filter(
-    sstable_ref: &impl SstableReadFormat,
+    sstable_ref: &Sstable,
     user_key_range: &UserKeyRangeRef<'_>,
     prefix_hash: u64,
     local_stats: &mut StoreLocalStatistic,
