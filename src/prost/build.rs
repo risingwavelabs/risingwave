@@ -144,6 +144,7 @@ for_all_wrapped_id_fields! (
         Subscription {
             id: SubscriptionId,
             dependent_table_id: TableId,
+            cross_db_downstream_job_id: JobId,
             schema_id: SchemaId,
             database_id: DatabaseId,
             owner: UserId,
@@ -259,6 +260,9 @@ for_all_wrapped_id_fields! (
         AlterSwapRenameRequest.ObjectNameSwapPair {
             src_object_id: ObjectId,
             dst_object_id: ObjectId,
+        }
+        AutoSchemaChangeResult {
+            table_id: TableId,
         }
         CompactIcebergTableRequest {
             sink_id: SinkId,
@@ -753,6 +757,7 @@ for_all_wrapped_id_fields! (
         }
         WarmUpTableCacheRequest {
             table_id: TableId,
+            user_id: UserId,
         }
         WorkerReschedule {
             worker_actor_diff: WorkerId,

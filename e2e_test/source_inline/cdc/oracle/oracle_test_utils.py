@@ -435,7 +435,7 @@ def __invoke_hook(hook, context: HookContext, kwargs: dict | None) -> None:
     hook(context, **(kwargs or {}))
 
 
-def __run_psql(sql: str, *, checkpoint=False, timeout=PSQL_PROCESS_TIMEOUT_SECONDS):
+def __run_psql(sql: str, *, timeout=PSQL_PROCESS_TIMEOUT_SECONDS):
     def __env(name: str) -> str:
         value = os.environ.get(name)
         if not value:
@@ -444,8 +444,6 @@ def __run_psql(sql: str, *, checkpoint=False, timeout=PSQL_PROCESS_TIMEOUT_SECON
 
     process_env = os.environ.copy()
     options = f"-c statement_timeout={DDL_STATEMENT_TIMEOUT_SECONDS}s"
-    if checkpoint:
-        options += " -c visibility_mode=checkpoint"
     process_env["PGOPTIONS"] = (
         process_env.get("PGOPTIONS", "") + " " + options
     ).strip()
@@ -477,7 +475,7 @@ def __run_psql(sql: str, *, checkpoint=False, timeout=PSQL_PROCESS_TIMEOUT_SECON
 
 
 def __query(sql: str) -> list[str]:
-    result = __run_psql(sql, checkpoint=True, timeout=CHECKPOINT_QUERY_TIMEOUT_SECONDS)
+    result = __run_psql(sql, timeout=CHECKPOINT_QUERY_TIMEOUT_SECONDS)
     result.check_returncode()
     return [line for line in result.stdout.splitlines() if line.strip()]
 
