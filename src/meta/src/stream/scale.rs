@@ -521,7 +521,7 @@ async fn ensure_not_refreshing(
         .await?;
     if let Some(table_id) = refreshing.first() {
         bail!(
-            "Cannot reschedule job {} because its table is being refreshed",
+            "Cannot change job {} while its table is being refreshed",
             table_id.as_job_id()
         );
     }

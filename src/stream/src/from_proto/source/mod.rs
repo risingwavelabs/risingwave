@@ -49,7 +49,7 @@ fn iceberg_update_mode(
     // Retract is also the protobuf default for legacy plans, so it does not imply opt-in.
     if !ingest_mode.is_streaming() || stream_kind != StreamKind::Retract {
         return Err(anyhow::anyhow!(
-            "Iceberg streaming_updates requires a retracting, non-refresh graph"
+            "Iceberg streaming_updates requires a retracting, streaming graph"
         )
         .into());
     }

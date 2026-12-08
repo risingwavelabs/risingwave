@@ -130,15 +130,15 @@ impl FetchState {
             && (need_rebuild || (self.splits_on_fetch == 0 && !self.file_queue.is_empty()))
     }
 
-    /// Mark one file as successfully fetched and resets the backoff
+    /// Mark one file as successfully fetched and resets the backoff once the whole batch succeeds
     fn mark_file_fetched(&mut self) {
         self.splits_on_fetch -= 1;
-        self.backoff = self.retry_policy.backoff();
 
         // When all files in the current batch complete successfully, clear in-flight tracking.
         if self.splits_on_fetch == 0 {
             tracing::info!("All files fetched successfully, clearing in_flight_files");
             self.in_flight_files.clear();
+            self.backoff = self.retry_policy.backoff();
         }
     }
 
