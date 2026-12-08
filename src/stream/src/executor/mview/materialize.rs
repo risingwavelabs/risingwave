@@ -1779,7 +1779,7 @@ mod tests {
             table
                 .get_row(
                     &OwnedRow::new(vec![Some(pk.into())]),
-                    HummockReadEpoch::NoWait(u64::MAX),
+                    HummockReadEpoch::Committed(u64::MAX),
                 )
                 .await
                 .unwrap()

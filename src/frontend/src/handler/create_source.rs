@@ -1564,7 +1564,7 @@ async fn handle_create_cdc_table_source(
         stmt.include_column_options.clone(),
         &mut columns,
         true,
-        false,
+        true,
     )?;
     let mut col_id_gen = ColumnIdGenerator::new_initial();
     for column in &mut columns {
