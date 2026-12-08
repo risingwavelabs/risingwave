@@ -101,7 +101,7 @@ use crate::model::{
     FragmentDownstreamRelation, FragmentReplaceUpstream, StreamContext, StreamJobFragments,
     StreamJobFragmentsToCreate,
 };
-use crate::stream::SplitAssignment;
+use crate::stream::{SplitAssignment, ensure_not_refreshing_or_loading};
 use crate::{MetaError, MetaResult};
 
 /// Result of [`CatalogController::try_abort_creating_streaming_job`].
@@ -1700,6 +1700,7 @@ impl CatalogController {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
 
+        ensure_not_refreshing_or_loading(&txn, [id]).await?;
         // 1. check version.
         streaming_job.verify_version_for_replace(&txn).await?;
         // 2. check concurrent replace.

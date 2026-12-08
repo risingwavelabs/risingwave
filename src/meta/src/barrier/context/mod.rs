@@ -35,9 +35,9 @@ use crate::barrier::load_tracker::LoadUpdate;
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::schedule::{MarkReadyOptions, ScheduledBarriers};
 use crate::barrier::{
-    BarrierManagerStatus, BarrierWorkerRuntimeInfoSnapshot, CreateStreamingJobCommandInfo,
-    CreateStreamingJobType, DatabaseRuntimeInfoSnapshot, IndependentStreamingJobType,
-    RecoveryReason, Scheduled, SnapshotBackfillInfo,
+    BarrierManagerStatus, BarrierScheduler, BarrierWorkerRuntimeInfoSnapshot,
+    CreateStreamingJobCommandInfo, CreateStreamingJobType, DatabaseRuntimeInfoSnapshot,
+    IndependentStreamingJobType, RecoveryReason, Scheduled, SnapshotBackfillInfo,
 };
 use crate::hummock::{CommitEpochInfo, HummockManagerRef};
 use crate::manager::iceberg_pk_index_sink::{
@@ -198,6 +198,8 @@ pub(super) struct GlobalBarrierWorkerContextImpl {
 
     pub(super) refresh_manager: GlobalRefreshManagerRef,
 
+    barrier_scheduler: BarrierScheduler,
+
     sink_manager: SinkCoordinatorManager,
 
     pub(super) iceberg_pk_index_sink_manager: IcebergPkIndexSinkManager,
@@ -215,6 +217,7 @@ impl GlobalBarrierWorkerContextImpl {
         scale_controller: ScaleControllerRef,
         env: MetaSrvEnv,
         refresh_manager: GlobalRefreshManagerRef,
+        barrier_scheduler: BarrierScheduler,
         sink_manager: SinkCoordinatorManager,
         iceberg_pk_index_sink_manager: IcebergPkIndexSinkManager,
     ) -> Self {
@@ -228,6 +231,7 @@ impl GlobalBarrierWorkerContextImpl {
             _scale_controller: scale_controller,
             env,
             refresh_manager,
+            barrier_scheduler,
             sink_manager,
             iceberg_pk_index_sink_manager,
         }

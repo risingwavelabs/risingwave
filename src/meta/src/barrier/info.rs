@@ -23,7 +23,7 @@ use parking_lot::RawRwLock;
 use parking_lot::lock_api::RwLockReadGuard;
 use risingwave_common::bitmap::Bitmap;
 use risingwave_common::catalog::{DatabaseId, FragmentTypeFlag, FragmentTypeMask, TableId};
-use risingwave_common::id::JobId;
+use risingwave_common::id::{JobId, SourceId};
 use risingwave_common::util::epoch::EpochPair;
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_mut;
 use risingwave_connector::source::{SplitImpl, SplitMetaData};
@@ -48,7 +48,7 @@ use crate::barrier::command::{
 };
 use crate::barrier::edge_builder::{FragmentEdgeBuildResult, FragmentEdgeBuilder};
 use crate::barrier::load_progress::LoadReport;
-use crate::barrier::load_tracker::{LoadActors, LoadSpec, LoadTracker, Loads};
+use crate::barrier::load_tracker::{LoadActors, LoadOwner, LoadSpec, LoadTracker, Loads};
 use crate::barrier::progress::{CreateMviewProgressTracker, StagingCommitInfo};
 use crate::barrier::rpc::{ControlStreamManager, to_partial_graph_id};
 use crate::barrier::{
@@ -763,10 +763,13 @@ impl InflightDatabaseInfo {
             .any(|tracker| tracker.is_finished())
     }
 
-    pub(super) fn take_pending_backfill_nodes(&mut self) -> Vec<FragmentId> {
-        self.iter_mut_creating_job_tracker()
+    pub(super) fn take_pending_backfill_nodes(&mut self) -> Option<Vec<FragmentId>> {
+        let fragment_ids: Vec<_> = self
+            .iter_mut_creating_job_tracker()
             .flat_map(|tracker| tracker.take_pending_backfill_nodes())
-            .collect()
+            .collect();
+
+        (!fragment_ids.is_empty()).then_some(fragment_ids)
     }
 
     pub(super) fn take_staging_commit_info(&mut self) -> StagingCommitInfo {
@@ -794,7 +797,8 @@ impl InflightDatabaseInfo {
         }
 
         let jobs = &self.jobs;
-        self.loads.retain(|job_id| jobs.contains_key(&job_id));
+        self.loads
+            .retain(|spec| spec.owner == LoadOwner::Bounded || jobs.contains_key(&spec.job_id));
         let load_updates = self.loads.take_updates();
 
         StagingCommitInfo {
@@ -1394,6 +1398,29 @@ impl InflightDatabaseInfo {
         self.loads.track(LoadTracker::new(spec, actors));
 
         Ok(())
+    }
+
+    pub(super) fn register_bounded_load(&mut self, job_id: JobId, source_id: SourceId) {
+        let spec = LoadSpec::bounded(self.database_id, job_id, source_id);
+
+        self.loads.register_pending(spec);
+    }
+
+    pub(super) fn take_pending_bounded_load(&mut self) -> Option<SourceId> {
+        let spec = self
+            .loads
+            .pending()
+            .find(|spec| self.jobs.contains_key(&spec.job_id))?;
+
+        self.loads
+            .start(spec, self.jobs[&spec.job_id].fragment_infos())
+    }
+
+    pub(super) fn retain_loads(&mut self, mut keep: impl FnMut(&LoadSpec) -> bool) {
+        let jobs = &self.jobs;
+
+        self.loads
+            .retain(|spec| jobs.contains_key(&spec.job_id) || keep(spec));
     }
 }
 

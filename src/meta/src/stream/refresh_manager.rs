@@ -274,7 +274,10 @@ impl GlobalRefreshManager {
         let LoadOwner::Refresh(RefreshCycle {
             staging_table_id,
             trigger_time,
-        }) = owner;
+        }) = owner
+        else {
+            unreachable!("not a refresh load: {owner:?}");
+        };
         let table_id = job_id.as_mv_table_id();
 
         if !self.cycles.lock().is_running(table_id, trigger_time) {

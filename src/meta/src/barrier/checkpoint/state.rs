@@ -533,6 +533,13 @@ impl DatabaseCheckpointControl {
         // upstream barrier into the same partial graph a second time.
         let mut skip_forward_to_iceberg_job = None;
 
+        if let Some(Command::CreateStreamingJob { info, .. }) = &command
+            && let Some(source_id) = info.bounded_load_source
+        {
+            self.database_info
+                .register_bounded_load(info.streaming_job.id(), source_id);
+        }
+
         // Each variant handles its own pre-apply, edge building, mutation generation,
         // collect base info, and post-apply. The match produces values consumed by the
         // common snapshot-backfill-merging code that follows.
@@ -1960,17 +1967,22 @@ impl DatabaseCheckpointControl {
                     }
                 }
 
+                self.database_info.retain_loads(|spec| {
+                    self.independent_checkpoint_job_controls
+                        .contains_key(&spec.job_id)
+                });
+
                 if let Some(mutation) = update_mutation {
                     Some(PbMutation::Update(mutation))
+                } else if let Some(fragment_ids) = self.database_info.take_pending_backfill_nodes()
+                {
+                    Some(PbMutation::StartFragmentBackfill(
+                        PbStartFragmentBackfillMutation { fragment_ids },
+                    ))
+                } else if let Some(source_id) = self.database_info.take_pending_bounded_load() {
+                    Some(Command::start_load_mutation(source_id))
                 } else {
-                    let fragment_ids = self.database_info.take_pending_backfill_nodes();
-                    if fragment_ids.is_empty() {
-                        None
-                    } else {
-                        Some(PbMutation::StartFragmentBackfill(
-                            PbStartFragmentBackfillMutation { fragment_ids },
-                        ))
-                    }
+                    None
                 }
             }
         };

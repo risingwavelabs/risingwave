@@ -25,7 +25,7 @@ use risingwave_pb::meta::list_bounded_jobs_response::{
 use sea_orm::prelude::DateTime;
 
 use super::*;
-use crate::barrier::bounded_progress::load_unfinished_bounded_jobs;
+use crate::barrier::bounded_progress::load_active_bounded_jobs;
 use crate::controller::fragment::FragmentTypeMaskExt;
 use crate::controller::utils::load_streaming_jobs_by_ids;
 
@@ -88,7 +88,7 @@ impl CatalogController {
     pub async fn list_unfinished_bounded_jobs(&self) -> MetaResult<HashMap<JobId, SourceId>> {
         let inner = self.inner.read().await;
 
-        load_unfinished_bounded_jobs(&inner.db, None).await
+        load_active_bounded_jobs(&inner.db, None).await
     }
 
     pub async fn list_refresh_jobs(&self) -> MetaResult<Vec<refresh_job::Model>> {

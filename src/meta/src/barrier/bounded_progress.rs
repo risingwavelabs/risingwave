@@ -22,14 +22,18 @@ use risingwave_meta_model::bounded_job::BoundedJobStatus;
 use risingwave_meta_model::{bounded_job, object};
 use risingwave_pb::stream_plan::StreamNode;
 use risingwave_pb::stream_plan::stream_node::NodeBody;
+use sea_orm::prelude::Expr;
 use sea_orm::{
     ActiveValue, ColumnTrait, ConnectionTrait, EntityTrait, JoinType, QueryFilter, QuerySelect,
     RelationTrait,
 };
+use thiserror_ext::AsReport;
 
 use crate::MetaResult;
+use crate::barrier::load_tracker::{LoadSpec, LoadStep, LoadUpdate};
+use crate::barrier::{BarrierScheduler, Command};
 
-pub(crate) async fn load_unfinished_bounded_jobs(
+pub(crate) async fn load_active_bounded_jobs(
     conn: &impl ConnectionTrait,
     database_id: Option<DatabaseId>,
 ) -> MetaResult<HashMap<JobId, SourceId>> {
@@ -101,6 +105,103 @@ pub(crate) async fn insert_bounded_job(
     })
     .exec(conn)
     .await?;
+
+    Ok(())
+}
+
+pub(crate) async fn apply_bounded_load_update(
+    conn: &impl ConnectionTrait,
+    barrier_scheduler: &BarrierScheduler,
+    update: LoadUpdate,
+) -> MetaResult<()> {
+    let LoadUpdate {
+        spec:
+            LoadSpec {
+                database_id,
+                job_id,
+                source_id,
+                ..
+            },
+        step,
+    } = update;
+
+    match step {
+        LoadStep::ListFinish => {
+            if let Err(error) = barrier_scheduler
+                .run_command_no_wait(database_id, Command::ListFinish { source_id })
+            {
+                tracing::warn!(%database_id, %source_id, error = %error.as_report(), "skip bounded list finish during recovery");
+            }
+        }
+        LoadStep::Complete => mark_bounded_job_complete(conn, job_id, source_id).await?,
+        LoadStep::Fail => {
+            tracing::warn!(%job_id, %source_id, "bounded load failed, see compute logs for the error");
+            mark_bounded_job_failed(conn, job_id, source_id).await?;
+        }
+        LoadStep::ReadFinish => unreachable!("bounded loads have no merge stage"),
+    }
+
+    Ok(())
+}
+
+async fn mark_bounded_job_complete(
+    conn: &impl ConnectionTrait,
+    job_id: JobId,
+    source_id: SourceId,
+) -> MetaResult<()> {
+    bounded_job::Entity::update_many()
+        .col_expr(
+            bounded_job::Column::Status,
+            Expr::value(BoundedJobStatus::Completed),
+        )
+        .col_expr(
+            bounded_job::Column::CompletedAt,
+            Expr::value(chrono::Utc::now().timestamp_millis()),
+        )
+        .filter(bounded_job::Column::JobId.eq(job_id))
+        .filter(bounded_job::Column::SourceId.eq(source_id))
+        .filter(bounded_job::Column::Status.eq(BoundedJobStatus::Loading))
+        .exec(conn)
+        .await?;
+
+    Ok(())
+}
+
+async fn mark_bounded_job_failed(
+    conn: &impl ConnectionTrait,
+    job_id: JobId,
+    source_id: SourceId,
+) -> MetaResult<()> {
+    bounded_job::Entity::update_many()
+        .col_expr(
+            bounded_job::Column::Status,
+            Expr::value(BoundedJobStatus::Failed),
+        )
+        .filter(bounded_job::Column::JobId.eq(job_id))
+        .filter(bounded_job::Column::SourceId.eq(source_id))
+        .filter(bounded_job::Column::Status.eq(BoundedJobStatus::Loading))
+        .exec(conn)
+        .await?;
+
+    Ok(())
+}
+
+pub(crate) async fn ensure_not_loading_bounded(
+    conn: &impl ConnectionTrait,
+    job_ids: impl IntoIterator<Item = JobId>,
+) -> MetaResult<()> {
+    let loading = bounded_job::Entity::find()
+        .filter(bounded_job::Column::JobId.is_in(job_ids))
+        .filter(bounded_job::Column::Status.eq(BoundedJobStatus::Loading))
+        .one(conn)
+        .await?;
+
+    if let Some(job) = loading {
+        bail!(
+            "Cannot change job {} while bounded ingestion is loading",
+            job.job_id
+        );
+    }
 
     Ok(())
 }

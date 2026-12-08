@@ -36,6 +36,7 @@ pub(crate) struct RefreshCycle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LoadOwner {
     Refresh(RefreshCycle),
+    Bounded,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +48,15 @@ pub(crate) struct LoadSpec {
 }
 
 impl LoadSpec {
+    pub fn bounded(database_id: DatabaseId, job_id: JobId, source_id: SourceId) -> Self {
+        Self {
+            database_id,
+            job_id,
+            source_id,
+            owner: LoadOwner::Bounded,
+        }
+    }
+
     pub fn refresh(
         database_id: DatabaseId,
         table_id: TableId,
@@ -160,6 +170,7 @@ impl LoadActors {
 
                 Some(RoleActors::new(mergers))
             }
+            LoadOwner::Bounded => None,
         };
 
         Ok(Self {
@@ -301,18 +312,86 @@ impl LoadTracker {
     }
 }
 
+#[derive(Debug)]
+enum LoadSlot {
+    Pending(LoadSpec),
+    Running(LoadTracker),
+}
+
+impl LoadSlot {
+    fn spec(&self) -> &LoadSpec {
+        match self {
+            LoadSlot::Pending(spec) => spec,
+            LoadSlot::Running(tracker) => &tracker.spec,
+        }
+    }
+
+    fn take_update(&mut self) -> Option<LoadUpdate> {
+        match self {
+            LoadSlot::Pending(_) => None,
+            LoadSlot::Running(tracker) => tracker.take_update(),
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        match self {
+            LoadSlot::Pending(_) => false,
+            LoadSlot::Running(tracker) => tracker.is_terminal(),
+        }
+    }
+}
+
 // maps the source id of a refresh table / bounded ingestion job to its tracker
 #[derive(Debug, Default)]
 pub(super) struct Loads {
-    trackers: HashMap<SourceId, LoadTracker>,
+    slots: HashMap<SourceId, LoadSlot>,
 }
 
 impl Loads {
     pub fn track(&mut self, tracker: LoadTracker) {
         let source_id = tracker.spec.source_id;
 
-        if let Some(stale) = self.trackers.insert(source_id, tracker) {
-            tracing::warn!(%source_id, spec = ?stale.spec, "replace a stale load tracker");
+        let stale = self.slots.insert(source_id, LoadSlot::Running(tracker));
+
+        debug_assert!(stale.is_none(), "replace a stale load {stale:?}");
+    }
+
+    pub fn register_pending(&mut self, spec: LoadSpec) {
+        self.slots
+            .entry(spec.source_id)
+            .or_insert(LoadSlot::Pending(spec));
+    }
+
+    pub fn pending(&self) -> impl Iterator<Item = LoadSpec> + '_ {
+        self.slots.values().filter_map(|slot| match slot {
+            LoadSlot::Pending(spec) => Some(*spec),
+            LoadSlot::Running(_) => None,
+        })
+    }
+
+    pub fn start<'a>(
+        &mut self,
+        spec: LoadSpec,
+        fragments: impl IntoIterator<Item = &'a InflightFragmentInfo>,
+    ) -> Option<SourceId> {
+        let source_id = spec.source_id;
+
+        match LoadActors::from_fragments(&spec, fragments) {
+            Ok(actors) => {
+                let tracker = LoadTracker::new(spec, actors);
+
+                self.slots.insert(source_id, LoadSlot::Running(tracker));
+
+                Some(source_id)
+            }
+            Err(err) => {
+                debug_assert!(false, "cannot start load {spec:?}: {err}");
+                tracing::error!(?spec, error = %err.as_report(), "cannot start load");
+
+                self.slots.remove(&source_id);
+
+                None
+            }
         }
     }
 
@@ -322,9 +401,9 @@ impl Loads {
             .into_iter()
             .into_group_map_by(|report| report.source_id)
         {
-            match self.trackers.get_mut(&source_id) {
-                Some(tracker) => tracker.apply_reports(&reports),
-                None => {
+            match self.slots.get_mut(&source_id) {
+                Some(LoadSlot::Running(tracker)) => tracker.apply_reports(&reports),
+                _ => {
                     tracing::warn!(%source_id, ?reports, "ignore load reports without a running load")
                 }
             }
@@ -333,18 +412,18 @@ impl Loads {
 
     pub fn take_updates(&mut self) -> Vec<LoadUpdate> {
         let actions = self
-            .trackers
+            .slots
             .values_mut()
-            .filter_map(|tracker| tracker.take_update())
+            .filter_map(LoadSlot::take_update)
             .collect_vec();
 
-        self.trackers.retain(|_, tracker| !tracker.is_terminal());
+        self.slots.retain(|_, slot| !slot.is_finished());
 
         actions
     }
 
-    pub fn retain(&mut self, keep: impl Fn(JobId) -> bool) {
-        self.trackers.retain(|_, tracker| keep(tracker.spec.job_id));
+    pub fn retain(&mut self, mut keep: impl FnMut(&LoadSpec) -> bool) {
+        self.slots.retain(|_, slot| keep(slot.spec()));
     }
 }
 

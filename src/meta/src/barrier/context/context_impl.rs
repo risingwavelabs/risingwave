@@ -30,6 +30,7 @@ use risingwave_pb::meta::subscribe_response::{Info, Operation};
 use risingwave_rpc_client::StreamingControlHandle;
 use thiserror_ext::AsReport;
 
+use crate::barrier::bounded_progress::apply_bounded_load_update;
 use crate::barrier::cdc_progress::CdcTableBackfillTracker;
 use crate::barrier::checkpoint::independent_job::BatchRefreshJobTriggerContext;
 use crate::barrier::command::{
@@ -348,6 +349,14 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
     async fn apply_load_update(&self, update: LoadUpdate) -> MetaResult<()> {
         match update.spec.owner {
             LoadOwner::Refresh(_) => self.refresh_manager.apply_load_update(update),
+            LoadOwner::Bounded => {
+                apply_bounded_load_update(
+                    &self.env.meta_store_ref().conn,
+                    &self.barrier_scheduler,
+                    update,
+                )
+                .await
+            }
         }
     }
 
