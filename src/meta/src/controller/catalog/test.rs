@@ -18,7 +18,7 @@ mod tests {
 
     use risingwave_common::catalog::{FragmentTypeFlag, FragmentTypeMask};
     use risingwave_common::config::streaming::STREAMING_CACHE_REFILL_POLICY_CONFIG_PATH;
-    use risingwave_common::hash::VirtualNode;
+    use risingwave_common::hash::{VirtualNode, VnodeCount};
     use risingwave_meta_model::FragmentId;
     use risingwave_meta_model::fragment::DistributionType;
     use risingwave_meta_model::table::HandleConflictBehavior;
@@ -34,7 +34,7 @@ mod tests {
 
     use crate::barrier::Command;
     use crate::controller::catalog::*;
-    use crate::manager::{LocalNotification, MetaOpts, Notification, WorkerKey};
+    use crate::manager::{LocalNotification, MetaOpts, SubscriptionEvent, WorkerKey};
     use crate::model::{Fragment, FragmentDownstreamRelation};
     use crate::serving::ServingVnodeMapping;
 
@@ -43,12 +43,13 @@ mod tests {
     const TEST_OWNER_ID: UserId = UserId::new(1);
 
     async fn recv_table_refill_policies(
-        rx: &mut mpsc::UnboundedReceiver<Notification>,
+        rx: &mut mpsc::UnboundedReceiver<SubscriptionEvent>,
     ) -> PbTableCacheRefillPolicies {
         let response = rx
             .recv()
             .await
             .expect("should receive hummock notification")
+            .into_notification()
             .expect("notification should be ok");
         assert_eq!(response.operation(), NotificationOperation::Update);
         let info = response.info;
@@ -1129,6 +1130,7 @@ mod tests {
                 .recv()
                 .await
                 .expect("frontend should receive a creating notification")
+                .into_notification()
                 .expect("creating notification should be valid");
             assert_eq!(notification.operation(), NotificationOperation::Add);
             let object_group = match notification.info {
@@ -1310,6 +1312,7 @@ mod tests {
                     .await
                     .expect("committed replacement must notify the frontend")
                     .expect("frontend subscription stays open")
+                    .into_notification()
                     .expect("notification succeeds");
             assert_eq!(response.version, version);
             let Some(NotificationInfo::ObjectGroup(group)) = response.info else {
@@ -1327,6 +1330,7 @@ mod tests {
                         .await
                         .expect("successful replacement must still refresh cache policies")
                         .expect("cache subscription stays open")
+                        .into_notification()
                         .expect("notification succeeds");
                 // The unversioned cache message inherits the catalog version already queued.
                 assert_eq!(cache_response.version, version);
@@ -1674,6 +1678,7 @@ mod tests {
             .recv()
             .await
             .expect("should receive hummock notification")
+            .into_notification()
             .expect("notification should be ok");
         assert_eq!(response.operation(), NotificationOperation::Update);
         let info = response.info;
@@ -2348,7 +2353,7 @@ mod tests {
         let mut subscription = PbSubscription {
             name: "subscription_in_original_schema".to_owned(),
             definition: "CREATE SUBSCRIPTION subscription_in_original_schema FROM mv_with_index_and_subscription".to_owned(),
-            retention_seconds: 86400,
+            retention_seconds: Some(86400),
             database_id: TEST_DATABASE_ID,
             schema_id: TEST_SCHEMA_ID,
             dependent_table_id: table_id,
@@ -2911,6 +2916,7 @@ mod tests {
             .recv()
             .await
             .expect("frontend should receive an abort notification")
+            .into_notification()
             .expect("abort notification should be valid");
         assert_eq!(notification.operation(), NotificationOperation::Delete);
         let object_group = match notification.info {
@@ -2939,15 +2945,25 @@ mod tests {
             FragmentTypeMask::empty(),
         )
         .await?;
+        let subscriptions = mgr
+            .create_cross_db_subscriptions(job_id, [table_id])
+            .await?;
 
         let abort_result = mgr.try_abort_creating_streaming_job(job_id, false).await?;
         assert!(!abort_result.aborted);
         assert_eq!(abort_result.database_id, Some(TEST_DATABASE_ID));
+        assert!(abort_result.cross_db_subscriptions.is_empty());
 
         let db = &mgr.inner.read().await.db;
         assert!(Object::find_by_id(job_id).one(db).await?.is_some());
         assert!(StreamingJob::find_by_id(job_id).one(db).await?.is_some());
         assert!(Table::find_by_id(table_id).one(db).await?.is_some());
+        assert!(
+            Subscription::find_by_id(subscriptions[0].subscription_id)
+                .one(db)
+                .await?
+                .is_some()
+        );
 
         Ok(())
     }
@@ -3179,7 +3195,7 @@ mod tests {
             name: "subscription_to_abort".to_owned(),
             definition: "CREATE SUBSCRIPTION subscription_to_abort FROM subscription_dep_view"
                 .to_owned(),
-            retention_seconds: 86400,
+            retention_seconds: Some(86400),
             database_id: TEST_DATABASE_ID,
             schema_id: TEST_SCHEMA_ID,
             dependent_table_id: view_id.as_object_id().as_table_id(),
@@ -3234,7 +3250,7 @@ mod tests {
             definition:
                 "CREATE SUBSCRIPTION subscription_to_drop_with_table FROM subscription_dep_table"
                     .to_owned(),
-            retention_seconds: 86400,
+            retention_seconds: Some(86400),
             database_id: TEST_DATABASE_ID,
             schema_id: TEST_SCHEMA_ID,
             dependent_table_id: table_id,
@@ -3298,7 +3314,7 @@ mod tests {
             name: "change_log_subscription".to_owned(),
             definition: "CREATE SUBSCRIPTION change_log_subscription FROM change_log_upstream"
                 .to_owned(),
-            retention_seconds: 123,
+            retention_seconds: Some(123),
             database_id: TEST_DATABASE_ID,
             schema_id: TEST_SCHEMA_ID,
             dependent_table_id: upstream_table_id,
@@ -3312,6 +3328,7 @@ mod tests {
         let txn = inner.db.begin().await?;
         let (job_id, _, state_table_id) =
             insert_test_streaming_job(&txn, "snapshot_job", true, None).await?;
+        let cross_db_progress_table_id = TableId::new(9998);
         let mut job = streaming_job::Entity::find_by_id(job_id)
             .one(&txn)
             .await?
@@ -3334,6 +3351,30 @@ mod tests {
                 ..Default::default()
             })),
             state_table_ids: Set(vec![state_table_id].into()),
+            upstream_fragment_id: Set(I32Array::default()),
+            vnode_count: Set(1),
+            parallelism: Set(None),
+        }
+        .insert(&txn)
+        .await?;
+        fragment::ActiveModel {
+            fragment_id: Set(FragmentId::new(104)),
+            job_id: Set(job_id),
+            fragment_type_mask: Set(FragmentTypeFlag::CrossDbSnapshotBackfillStreamScan as i32),
+            distribution_type: Set(fragment::DistributionType::Hash),
+            stream_node: Set(StreamNode::from(&PbStreamNode {
+                node_body: Some(PbNodeBody::StreamScan(Box::new(StreamScanNode {
+                    table_id: upstream_table_id,
+                    stream_scan_type: StreamScanType::CrossDbSnapshotBackfill as i32,
+                    state_table: Some(PbTable {
+                        id: cross_db_progress_table_id,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            })),
+            state_table_ids: Set(vec![cross_db_progress_table_id].into()),
             upstream_fragment_id: Set(I32Array::default()),
             vnode_count: Set(1),
             parallelism: Set(None),
@@ -3415,11 +3456,213 @@ mod tests {
             committed_epoch_truncate_job.upstream_table_snapshot_epochs,
             HashMap::from([(upstream_table_id, None)])
         );
-        assert_eq!(truncate_info.progress_table_subscribers.len(), 1);
-        let progress_subscriber = truncate_info.progress_table_subscribers.first().unwrap();
+        assert_eq!(truncate_info.progress_table_subscribers.len(), 2);
+        let progress_subscriber = truncate_info
+            .progress_table_subscribers
+            .iter()
+            .find(|subscriber| subscriber.subscriber_job_id == iceberg_job_id)
+            .unwrap();
         assert_eq!(progress_subscriber.subscriber_job_id, iceberg_job_id);
         assert_eq!(progress_subscriber.upstream_table_id, upstream_table_id);
         assert_eq!(progress_subscriber.progress_table_id, progress_table_id);
+        let cross_db_progress_subscriber = truncate_info
+            .progress_table_subscribers
+            .iter()
+            .find(|subscriber| subscriber.subscriber_job_id == job_id)
+            .unwrap();
+        assert_eq!(
+            cross_db_progress_subscriber.upstream_table_id,
+            upstream_table_id
+        );
+        assert_eq!(
+            cross_db_progress_subscriber.progress_table_id,
+            cross_db_progress_table_id
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cross_db_subscription_lifecycle_and_recovery_lookup() -> MetaResult<()> {
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let (_, upstream_database) = mgr
+            .create_database(PbDatabase {
+                name: "cross_db_upstream_database".to_owned(),
+                owner: TEST_OWNER_ID,
+                ..Default::default()
+            })
+            .await?;
+        let upstream_schema_id: SchemaId = Schema::find()
+            .inner_join(Object)
+            .select_only()
+            .column(schema::Column::SchemaId)
+            .filter(object::Column::DatabaseId.eq(upstream_database.database_id))
+            .into_tuple()
+            .one(&mgr.inner.read().await.db)
+            .await?
+            .unwrap();
+
+        let inner = mgr.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let upstream_job_id = CatalogController::create_object(
+            &txn,
+            ObjectType::Table,
+            TEST_OWNER_ID,
+            Some(upstream_schema_id.as_object_id()),
+        )
+        .await?
+        .oid
+        .as_job_id();
+        insert_test_table(
+            &txn,
+            upstream_job_id.as_mv_table_id(),
+            "cross_db_upstream_mv",
+            TableType::MaterializedView,
+            None,
+            "",
+        )
+        .await?;
+        insert_test_streaming_job_model(&txn, upstream_job_id, None).await?;
+        let (downstream_job_id, Some(downstream_table_id), progress_table_id) =
+            insert_test_streaming_job(&txn, "cross_db_downstream_mv", true, None).await?
+        else {
+            unreachable!()
+        };
+        let (aborted_downstream_job_id, _, _) =
+            insert_test_streaming_job(&txn, "cross_db_aborted_downstream_mv", true, None).await?;
+        streaming_job::ActiveModel {
+            job_id: Set(aborted_downstream_job_id),
+            job_status: Set(JobStatus::Initial),
+            ..Default::default()
+        }
+        .update(&txn)
+        .await?;
+        fragment::ActiveModel {
+            fragment_id: Set(FragmentId::new(101)),
+            job_id: Set(downstream_job_id),
+            fragment_type_mask: Set(FragmentTypeFlag::CrossDbSnapshotBackfillStreamScan as i32),
+            distribution_type: Set(fragment::DistributionType::Hash),
+            stream_node: Set(StreamNode::from(&PbStreamNode {
+                node_body: Some(PbNodeBody::StreamScan(Box::new(StreamScanNode {
+                    table_id: upstream_job_id.as_mv_table_id(),
+                    stream_scan_type: StreamScanType::CrossDbSnapshotBackfill as i32,
+                    state_table: Some(PbTable {
+                        id: progress_table_id,
+                        maybe_vnode_count: VnodeCount::set(1).to_protobuf(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            })),
+            state_table_ids: Set(vec![progress_table_id].into()),
+            upstream_fragment_id: Set(I32Array::default()),
+            vnode_count: Set(1),
+            parallelism: Set(None),
+        }
+        .insert(&txn)
+        .await?;
+        txn.commit().await?;
+        drop(inner);
+
+        let truncate_info_without_subscription = mgr.get_table_change_log_truncate_info().await?;
+        assert_eq!(
+            truncate_info_without_subscription.progress_table_subscribers[0].progress_table_id,
+            progress_table_id
+        );
+
+        let subscriptions = mgr
+            .create_cross_db_subscriptions(downstream_job_id, [upstream_job_id.as_mv_table_id()])
+            .await?;
+        assert_eq!(subscriptions.len(), 1);
+        let subscription = &subscriptions[0];
+        assert_eq!(
+            subscription.upstream_database_id,
+            upstream_database.database_id
+        );
+        assert_eq!(
+            subscription.upstream_table_id,
+            upstream_job_id.as_mv_table_id()
+        );
+        let subscription_model = Subscription::find_by_id(subscription.subscription_id)
+            .one(&mgr.inner.read().await.db)
+            .await?
+            .unwrap();
+        assert_eq!(subscription_model.retention_seconds, None);
+        assert_eq!(
+            subscription_model.cross_db_downstream_job_id,
+            Some(downstream_job_id)
+        );
+        let subscription_object = Object::find_by_id(subscription.subscription_id)
+            .one(&mgr.inner.read().await.db)
+            .await?
+            .unwrap();
+        assert_eq!(
+            subscription_object.belong_to_oid,
+            Some(downstream_job_id.as_object_id())
+        );
+
+        let upstream_subscriptions = mgr
+            .get_mv_depended_subscriptions(Some(upstream_database.database_id))
+            .await?;
+        assert!(
+            upstream_subscriptions[&upstream_job_id.as_mv_table_id()]
+                .contains(&subscription.subscription_id)
+        );
+        assert!(
+            mgr.get_mv_depended_subscriptions(Some(TEST_DATABASE_ID))
+                .await?
+                .is_empty()
+        );
+
+        let truncate_info = mgr.get_table_change_log_truncate_info().await?;
+        assert!(truncate_info.subscription_retention_seconds.is_empty());
+        assert_eq!(truncate_info.progress_table_subscribers.len(), 1);
+        assert_eq!(
+            truncate_info.progress_table_subscribers[0].progress_table_id,
+            progress_table_id
+        );
+
+        let aborted_subscriptions = mgr
+            .create_cross_db_subscriptions(
+                aborted_downstream_job_id,
+                [upstream_job_id.as_mv_table_id()],
+            )
+            .await?;
+        let abort_result = mgr
+            .try_abort_creating_streaming_job(aborted_downstream_job_id, false)
+            .await?;
+        assert!(abort_result.aborted);
+        assert_eq!(abort_result.cross_db_subscriptions.len(), 1);
+        assert_eq!(
+            abort_result.cross_db_subscriptions[0].subscription_id,
+            aborted_subscriptions[0].subscription_id
+        );
+        assert_eq!(
+            abort_result.cross_db_subscriptions[0].upstream_table_id,
+            upstream_job_id.as_mv_table_id()
+        );
+        assert_eq!(
+            abort_result.cross_db_subscriptions[0].upstream_database_id,
+            upstream_database.database_id
+        );
+        assert!(
+            Subscription::find_by_id(aborted_subscriptions[0].subscription_id)
+                .one(&mgr.inner.read().await.db)
+                .await?
+                .is_none()
+        );
+
+        let (release_context, _) = mgr
+            .drop_object(ObjectType::Table, downstream_table_id, DropMode::Restrict)
+            .await?;
+        assert_eq!(release_context.removed_cross_db_subscriptions.len(), 1);
+        assert!(
+            Subscription::find_by_id(subscription.subscription_id)
+                .one(&mgr.inner.read().await.db)
+                .await?
+                .is_none()
+        );
 
         Ok(())
     }

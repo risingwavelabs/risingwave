@@ -65,7 +65,8 @@ use risingwave_pb::meta::subscribe_response::{
 };
 use risingwave_pb::meta::table_cache_refill_policies::PbTableCacheRefillPolicy;
 use risingwave_pb::meta::{
-    PbObject, PbObjectGroup, PbTableCacheRefillPolicies, PbTableRefillRuntimeConfig,
+    ObjectDependency as PbObjectDependency, PbObject, PbObjectGroup, PbTableCacheRefillPolicies,
+    PbTableRefillRuntimeConfig,
 };
 use risingwave_pb::telemetry::PbTelemetryEventStage;
 use risingwave_pb::user::PbUserInfo;
@@ -154,6 +155,71 @@ pub struct ReleaseContext {
 
     /// Dropped iceberg sink ids. Retire coordinator registrations and all maintenance together.
     pub(crate) removed_iceberg_sink_ids: Vec<SinkId>,
+
+    /// Internal subscriptions owned by dropped cross-database streaming jobs. Their upstream
+    /// barrier commands must be sent after the downstream jobs have stopped.
+    pub(crate) removed_cross_db_subscriptions: Vec<CrossDbSubscriptionInfo>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CrossDbSubscriptionInfo {
+    pub subscription_id: SubscriptionId,
+    pub upstream_table_id: TableId,
+    pub upstream_database_id: DatabaseId,
+}
+
+pub(crate) async fn resolve_cross_db_subscriptions(
+    txn: &DatabaseTransaction,
+    object_models: &[PbObjectInfo],
+) -> MetaResult<Vec<CrossDbSubscriptionInfo>> {
+    let subscriptions = object_models
+        .iter()
+        .filter_map(|object_info| match object_info {
+            PbObjectInfo::Subscription(subscription)
+                if subscription.cross_db_downstream_job_id.is_some() =>
+            {
+                Some(subscription)
+            }
+            _ => None,
+        })
+        .collect_vec();
+    if subscriptions.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let upstream_objects = Object::find()
+        .filter(
+            object::Column::Oid.is_in(
+                subscriptions
+                    .iter()
+                    .map(|subscription| subscription.dependent_table_id.as_object_id()),
+            ),
+        )
+        .all(txn)
+        .await?
+        .into_iter()
+        .map(|object| (object.oid, object))
+        .collect::<HashMap<_, _>>();
+
+    subscriptions
+        .into_iter()
+        .map(|subscription| {
+            let upstream_database_id = upstream_objects
+                .get(&subscription.dependent_table_id.as_object_id())
+                .and_then(|object| object.database_id)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "cannot resolve upstream database for cross-database subscription {}",
+                        subscription.id
+                    )
+                })?;
+            Ok(CrossDbSubscriptionInfo {
+                subscription_id: subscription.id,
+                upstream_table_id: subscription.dependent_table_id,
+                upstream_database_id,
+            })
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -222,6 +288,13 @@ fn explicit_table_cache_refill_config(
 }
 
 impl CatalogControllerInner {
+    pub async fn list_created_object_dependencies(&self) -> MetaResult<Vec<PbObjectDependency>> {
+        let txn = self.db.begin().await?;
+        let dependencies = list_object_dependencies(&txn, false).await?;
+        txn.commit().await?;
+        Ok(dependencies)
+    }
+
     pub(crate) async fn table_cache_refill_policies_snapshot_if_job_has_explicit_config(
         &self,
         job_id: JobId,
@@ -381,7 +454,9 @@ impl CatalogController {
     }
 
     /// Used in `NotificationService::subscribe`.
-    /// Need to pay attention to the order of acquiring locks to prevent deadlock problems.
+    /// Acquire Hummock versioning and compaction group guards before this guard: `commit_epoch`
+    /// reads the catalog while holding those locks. Acquire synchronous snapshot guards last,
+    /// after all awaits. Subscription reads retain each guard through publishing its part marker.
     pub async fn get_inner_read_guard(&self) -> RwLockReadGuard<'_, CatalogControllerInner> {
         self.inner.read().await
     }
@@ -1119,7 +1194,7 @@ impl CatalogControllerInner {
         let tables = self.list_tables().await?;
         let sources = self.list_sources().await?;
         let sinks = self.list_sinks().await?;
-        let subscriptions = self.list_subscriptions().await?;
+        let subscriptions = self.list_user_created_subscriptions().await?;
         let indexes = self.list_indexes().await?;
         let views = self.list_views().await?;
         let functions = self.list_functions().await?;
@@ -1302,11 +1377,12 @@ impl CatalogControllerInner {
             .collect())
     }
 
-    /// `list_subscriptions` return all `CREATED` subscriptions.
-    async fn list_subscriptions(&self) -> MetaResult<Vec<PbSubscription>> {
+    /// Returns all user-created subscriptions in the `CREATED` state.
+    async fn list_user_created_subscriptions(&self) -> MetaResult<Vec<PbSubscription>> {
         let subscription_objs = Subscription::find()
             .find_also_related(Object)
             .filter(subscription::Column::SubscriptionState.eq(SubscriptionState::Created as i32))
+            .filter(subscription::Column::CrossDbDownstreamJobId.is_null())
             .all(&self.db)
             .await?;
 

@@ -865,7 +865,8 @@ mod tests {
             .await
             .unwrap();
         if let XorFilter::BlockXor16(reader) = &sstable.filter_reader.filter {
-            for idx in 0..sstable.meta.block_metas.len() {
+            let filters = &reader.filters[..sstable.meta.block_metas.len()];
+            for (idx, filter) in filters.iter().enumerate() {
                 let block = sstable_store
                     .get(
                         &sstable,
@@ -880,7 +881,7 @@ mod tests {
                 while iter.is_valid() {
                     let k = iter.key().user_key.encode();
                     let h = Sstable::hash_for_filter(&k, iter.key().user_key.table_id.as_raw_id());
-                    assert!(reader.filters[idx].contains(&h));
+                    assert!(filter.contains(&h));
                     iter.next();
                 }
             }

@@ -365,96 +365,6 @@ impl StreamJobFragments {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_stream_context_protobuf_round_trip() {
-        let context = StreamContext {
-            timezone: Some("UTC".to_owned()),
-            config_override: "{\"a\":1}".into(),
-        };
-
-        let prost = context.to_protobuf();
-
-        let round_trip = StreamContext::from_protobuf(&prost);
-        assert_eq!(round_trip.timezone, Some("UTC".to_owned()));
-        assert_eq!(&*round_trip.config_override, "{\"a\":1}");
-    }
-
-    #[test]
-    fn test_stream_context_from_model() {
-        let model = risingwave_meta_model::streaming_job::Model {
-            job_id: 1.into(),
-            job_status: risingwave_meta_model::JobStatus::Created,
-            create_type: risingwave_meta_model::CreateType::Foreground,
-            timezone: Some("Asia/Shanghai".to_owned()),
-            config_override: Some("{\"parallelism\":2}".to_owned()),
-            adaptive_parallelism_strategy: Some("AUTO".to_owned()),
-            parallelism: StreamingParallelism::Adaptive,
-            backfill_parallelism: Some(StreamingParallelism::Adaptive),
-            backfill_adaptive_parallelism_strategy: Some("RATIO(0.25)".to_owned()),
-            backfill_orders: None,
-            max_parallelism: 32,
-            specific_resource_group: None,
-            is_serverless_backfill: false,
-            refresh_interval_sec: None,
-        };
-
-        let context = model.stream_context();
-        assert_eq!(context.timezone, Some("Asia/Shanghai".to_owned()));
-        assert_eq!(&*context.config_override, "{\"parallelism\":2}");
-    }
-
-    fn fragment_type_mask(flags: impl IntoIterator<Item = FragmentTypeFlag>) -> FragmentTypeMask {
-        let mut mask = FragmentTypeMask::empty();
-        for flag in flags {
-            mask.add(flag);
-        }
-        mask
-    }
-
-    #[test]
-    fn test_tracking_progress_skips_only_cdc_fragments() {
-        let nodes = StreamNode::default();
-        let fragments = [
-            (
-                fragment_type_mask([FragmentTypeFlag::CdcFilter]),
-                &nodes,
-                vec![ActorId::new(1)].into_iter(),
-            ),
-            (
-                fragment_type_mask([
-                    FragmentTypeFlag::StreamCdcScan,
-                    FragmentTypeFlag::StreamScan,
-                ]),
-                &nodes,
-                vec![ActorId::new(2)].into_iter(),
-            ),
-            (
-                fragment_type_mask([FragmentTypeFlag::StreamScan]),
-                &nodes,
-                vec![ActorId::new(3), ActorId::new(4)].into_iter(),
-            ),
-            (
-                fragment_type_mask([FragmentTypeFlag::SourceScan]),
-                &nodes,
-                vec![ActorId::new(5)].into_iter(),
-            ),
-        ];
-
-        assert_eq!(
-            StreamJobFragments::tracking_progress_actor_ids_impl(fragments),
-            vec![
-                (ActorId::new(3), BackfillUpstreamType::MView),
-                (ActorId::new(4), BackfillUpstreamType::MView),
-                (ActorId::new(5), BackfillUpstreamType::Source),
-            ]
-        );
-    }
-}
-
 pub type StreamJobActorsToCreate = HashMap<
     WorkerId,
     HashMap<
@@ -809,5 +719,95 @@ impl BackfillUpstreamType {
         } else {
             unreachable!("invalid fragment type mask: {:?}", mask);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_stream_context_protobuf_round_trip() {
+        let context = StreamContext {
+            timezone: Some("UTC".to_owned()),
+            config_override: "{\"a\":1}".into(),
+        };
+
+        let prost = context.to_protobuf();
+
+        let round_trip = StreamContext::from_protobuf(&prost);
+        assert_eq!(round_trip.timezone, Some("UTC".to_owned()));
+        assert_eq!(&*round_trip.config_override, "{\"a\":1}");
+    }
+
+    #[test]
+    fn test_stream_context_from_model() {
+        let model = risingwave_meta_model::streaming_job::Model {
+            job_id: 1.into(),
+            job_status: risingwave_meta_model::JobStatus::Created,
+            create_type: risingwave_meta_model::CreateType::Foreground,
+            timezone: Some("Asia/Shanghai".to_owned()),
+            config_override: Some("{\"parallelism\":2}".to_owned()),
+            adaptive_parallelism_strategy: Some("AUTO".to_owned()),
+            parallelism: StreamingParallelism::Adaptive,
+            backfill_parallelism: Some(StreamingParallelism::Adaptive),
+            backfill_adaptive_parallelism_strategy: Some("RATIO(0.25)".to_owned()),
+            backfill_orders: None,
+            max_parallelism: 32,
+            specific_resource_group: None,
+            is_serverless_backfill: false,
+            refresh_interval_sec: None,
+        };
+
+        let context = model.stream_context();
+        assert_eq!(context.timezone, Some("Asia/Shanghai".to_owned()));
+        assert_eq!(&*context.config_override, "{\"parallelism\":2}");
+    }
+
+    fn fragment_type_mask(flags: impl IntoIterator<Item = FragmentTypeFlag>) -> FragmentTypeMask {
+        let mut mask = FragmentTypeMask::empty();
+        for flag in flags {
+            mask.add(flag);
+        }
+        mask
+    }
+
+    #[test]
+    fn test_tracking_progress_skips_only_cdc_fragments() {
+        let nodes = StreamNode::default();
+        let fragments = [
+            (
+                fragment_type_mask([FragmentTypeFlag::CdcFilter]),
+                &nodes,
+                vec![ActorId::new(1)].into_iter(),
+            ),
+            (
+                fragment_type_mask([
+                    FragmentTypeFlag::StreamCdcScan,
+                    FragmentTypeFlag::StreamScan,
+                ]),
+                &nodes,
+                vec![ActorId::new(2)].into_iter(),
+            ),
+            (
+                fragment_type_mask([FragmentTypeFlag::StreamScan]),
+                &nodes,
+                vec![ActorId::new(3), ActorId::new(4)].into_iter(),
+            ),
+            (
+                fragment_type_mask([FragmentTypeFlag::SourceScan]),
+                &nodes,
+                vec![ActorId::new(5)].into_iter(),
+            ),
+        ];
+
+        assert_eq!(
+            StreamJobFragments::tracking_progress_actor_ids_impl(fragments),
+            vec![
+                (ActorId::new(3), BackfillUpstreamType::MView),
+                (ActorId::new(4), BackfillUpstreamType::MView),
+                (ActorId::new(5), BackfillUpstreamType::Source),
+            ]
+        );
     }
 }

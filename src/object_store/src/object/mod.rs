@@ -1196,105 +1196,6 @@ where
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use futures::stream;
-    use tokio::io::AsyncReadExt;
-
-    use super::{Bytes, ObjectDataStreamReader, ObjectError};
-
-    #[tokio::test]
-    async fn test_object_data_stream_reader_reads_across_chunks() {
-        let stream = stream::iter([
-            Ok(Bytes::from_static(b"ab")),
-            Ok(Bytes::from_static(b"cdef")),
-            Ok(Bytes::from_static(b"g")),
-        ]);
-        let mut reader = ObjectDataStreamReader::new(stream);
-
-        let mut first = [0; 3];
-        reader.read_exact(&mut first).await.unwrap();
-        assert_eq!(&first, b"abc");
-
-        let mut rest = vec![];
-        reader.read_to_end(&mut rest).await.unwrap();
-        assert_eq!(&rest, b"defg");
-    }
-
-    #[cfg(not(madsim))]
-    #[tokio::test]
-    async fn test_owned_delete_waits_for_submitted_unlink_past_attempt_timeout() {
-        use std::cell::Cell;
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        use risingwave_common::config::ObjectStoreConfig;
-        use tokio::sync::oneshot;
-
-        use super::{ObjectStoreMetrics, OperationType, retry_request};
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("1001.sst");
-        std::fs::write(&path, b"old cache file").unwrap();
-        let (started_tx, started) = oneshot::channel();
-        let (resume, resume_rx) = oneshot::channel();
-        let unlink = Cell::new(Some((started_tx, resume_rx)));
-        let mut config = ObjectStoreConfig::default();
-        config.retry.delete_objects_attempt_timeout_ms = 10;
-        config.retry.delete_objects_retry_attempts = 0;
-
-        let delete = retry_request(
-            || {
-                let (started, resume) = unlink.take().unwrap();
-                let path = path.clone();
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        started.send(()).unwrap();
-                        // Wait inside the submitted blocking task, before the pathname is used.
-                        if resume.blocking_recv().is_ok() {
-                            std::fs::remove_file(path).unwrap();
-                        }
-                    })
-                    .await
-                    .unwrap();
-                    Ok(())
-                }
-            },
-            &config,
-            OperationType::DeleteObjectsOwned,
-            Arc::new(ObjectStoreMetrics::unused()),
-            "fs",
-        );
-        tokio::pin!(delete);
-        tokio::select! {
-            biased;
-            _ = &mut delete => panic!("delete returned before its submitted unlink completed"),
-            () = async {
-                started.await.unwrap();
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            } => {}
-        }
-
-        assert!(path.exists());
-        resume.send(()).unwrap();
-        delete.await.unwrap();
-        assert!(!path.exists());
-    }
-
-    #[tokio::test]
-    async fn test_object_data_stream_reader_returns_stream_error() {
-        let stream = stream::iter([
-            Ok(Bytes::from_static(b"ab")),
-            Err(ObjectError::internal("injected stream error")),
-        ]);
-        let mut reader = ObjectDataStreamReader::new(stream);
-
-        let mut output = vec![];
-        let err = reader.read_to_end(&mut output).await.unwrap_err();
-        assert!(err.to_string().contains("injected stream error"));
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 enum OperationType {
     Upload,
@@ -1456,4 +1357,103 @@ where
     };
 
     tokio_retry::RetryIf::spawn(backoff, f, retry_condition).await
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::stream;
+    use tokio::io::AsyncReadExt;
+
+    use super::{Bytes, ObjectDataStreamReader, ObjectError};
+
+    #[tokio::test]
+    async fn test_object_data_stream_reader_reads_across_chunks() {
+        let stream = stream::iter([
+            Ok(Bytes::from_static(b"ab")),
+            Ok(Bytes::from_static(b"cdef")),
+            Ok(Bytes::from_static(b"g")),
+        ]);
+        let mut reader = ObjectDataStreamReader::new(stream);
+
+        let mut first = [0; 3];
+        reader.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"abc");
+
+        let mut rest = vec![];
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"defg");
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn test_owned_delete_waits_for_submitted_unlink_past_attempt_timeout() {
+        use std::cell::Cell;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use risingwave_common::config::ObjectStoreConfig;
+        use tokio::sync::oneshot;
+
+        use super::{ObjectStoreMetrics, OperationType, retry_request};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1001.sst");
+        std::fs::write(&path, b"old cache file").unwrap();
+        let (started_tx, started) = oneshot::channel();
+        let (resume, resume_rx) = oneshot::channel();
+        let unlink = Cell::new(Some((started_tx, resume_rx)));
+        let mut config = ObjectStoreConfig::default();
+        config.retry.delete_objects_attempt_timeout_ms = 10;
+        config.retry.delete_objects_retry_attempts = 0;
+
+        let delete = retry_request(
+            || {
+                let (started, resume) = unlink.take().unwrap();
+                let path = path.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        started.send(()).unwrap();
+                        // Wait inside the submitted blocking task, before the pathname is used.
+                        if resume.blocking_recv().is_ok() {
+                            std::fs::remove_file(path).unwrap();
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    Ok(())
+                }
+            },
+            &config,
+            OperationType::DeleteObjectsOwned,
+            Arc::new(ObjectStoreMetrics::unused()),
+            "fs",
+        );
+        tokio::pin!(delete);
+        tokio::select! {
+            biased;
+            _ = &mut delete => panic!("delete returned before its submitted unlink completed"),
+            () = async {
+                started.await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            } => {}
+        }
+
+        assert!(path.exists());
+        resume.send(()).unwrap();
+        delete.await.unwrap();
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_object_data_stream_reader_returns_stream_error() {
+        let stream = stream::iter([
+            Ok(Bytes::from_static(b"ab")),
+            Err(ObjectError::internal("injected stream error")),
+        ]);
+        let mut reader = ObjectDataStreamReader::new(stream);
+
+        let mut output = vec![];
+        let err = reader.read_to_end(&mut output).await.unwrap_err();
+        assert!(err.to_string().contains("injected stream error"));
+    }
 }

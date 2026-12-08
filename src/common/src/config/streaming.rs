@@ -413,6 +413,17 @@ impl StreamingDeveloperConfig {
 }
 
 impl StreamingConfig {
+    /// Validate streaming configuration constraints.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.developer.exchange_initial_permits > self.developer.exchange_batched_permits,
+            "exchange_initial_permits ({}) must be greater than exchange_batched_permits ({})",
+            self.developer.exchange_initial_permits,
+            self.developer.exchange_batched_permits,
+        );
+        Ok(())
+    }
+
     /// Returns the dot-separated keys of all unrecognized fields, including those in `developer` section.
     pub fn unrecognized_keys(&self) -> impl Iterator<Item = String> {
         std::iter::from_coroutine(

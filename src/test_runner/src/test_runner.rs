@@ -15,6 +15,8 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 use std::cell::RefCell;
 use std::env;
+use std::process::{self, ExitCode};
+use std::sync::Arc;
 
 use crate::test::*;
 /// general tests function
@@ -55,19 +57,22 @@ impl<H: TestHook> Drop for TestWatcher<H> {
     }
 }
 
-pub fn run_test_inner(cases: &[&TestDescAndFn], hook: impl TestHook + 'static + Clone + Send) {
+pub fn run_test_inner(
+    cases: &[&TestDescAndFn],
+    hook: impl TestHook + 'static + Clone + Send + Sync,
+) {
     let cases = cases
         .iter()
         .map(|case| {
             let name = case.desc.name.as_slice().to_owned();
             let h = hook.clone();
             let f = match case.testfn {
-                TestFn::StaticTestFn(f) => TestFn::DynTestFn(Box::new(move || {
-                    let _watcher = TestWatcher::new(name, h);
+                TestFn::StaticTestFn(f) => TestFn::DynTestFn(Arc::new(move || {
+                    let _watcher = TestWatcher::new(name.clone(), h.clone());
                     f()
                 })),
-                TestFn::StaticBenchFn(f) => TestFn::DynTestFn(Box::new(move || {
-                    let _watcher = TestWatcher::new(name, h);
+                TestFn::StaticBenchFn(f) => TestFn::DynTestFn(Arc::new(move || {
+                    let _watcher = TestWatcher::new(name.clone(), h.clone());
                     bench::run_once(f)
                 })),
                 ref f => panic!("unexpected testfn {:?}", f),
@@ -77,9 +82,12 @@ pub fn run_test_inner(cases: &[&TestDescAndFn], hook: impl TestHook + 'static + 
                 testfn: f,
             }
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let cases = cases.iter().collect::<Vec<_>>();
     let args = env::args().collect::<Vec<_>>();
-    test_main(&args, cases, None)
+    if test_main(&args, &cases) != ExitCode::SUCCESS {
+        process::exit(i32::from(ERROR_EXIT_CODE));
+    }
 }
 
 thread_local!(static FS: RefCell<Option<fail::FailScenario<'static>>> = const { RefCell::new(None) });

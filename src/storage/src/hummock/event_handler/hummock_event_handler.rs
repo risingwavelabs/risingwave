@@ -41,7 +41,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use super::refiller::{CacheRefillConfig, CacheRefiller, table_cache_refill_monitor_snapshot};
 use super::version_update::{ResolvedVersionUpdate, VersionUpdateEvent, VersionUpdateQueue};
-use super::{LocalInstanceGuard, LocalInstanceId, ReadVersionMappingType};
+use super::{LocalInstanceGuard, LocalInstanceId, ReadOnlyRwLockRef, ReadVersionMappingType};
 use crate::compaction_catalog_manager::CompactionCatalogManagerRef;
 use crate::hummock::compactor::{CompactorContext, await_tree_key, compact};
 use crate::hummock::event_handler::pin_cache_membership::PinCacheMembership;
@@ -50,7 +50,6 @@ use crate::hummock::event_handler::uploader::{
 };
 use crate::hummock::event_handler::{
     HummockEvent, HummockObserverEvent, HummockReadVersionRef, HummockVersionUpdate,
-    ReadOnlyReadVersionMapping, ReadOnlyRwLockRef,
 };
 use crate::hummock::local_version::pinned_version::PinnedVersion;
 use crate::hummock::local_version::recent_versions::RecentVersions;
@@ -573,10 +572,6 @@ impl HummockEventHandler {
 
     pub fn recent_versions(&self) -> Arc<ArcSwap<RecentVersions>> {
         self.recent_versions.clone()
-    }
-
-    pub fn read_version_mapping(&self) -> ReadOnlyReadVersionMapping {
-        ReadOnlyRwLockRef::new(self.read_version_mapping.clone())
     }
 
     pub fn event_sender(&self) -> HummockEventSender {
