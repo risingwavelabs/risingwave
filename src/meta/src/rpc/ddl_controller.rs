@@ -71,7 +71,7 @@ use tokio::sync::Semaphore;
 use tokio::time::sleep;
 use tracing::Instrument;
 
-use crate::barrier::{BarrierManagerRef, Command};
+use crate::barrier::{BarrierManagerRef, Command, build_sink_schema_change};
 use crate::controller::catalog::{
     CrossDbSubscriptionInfo, DropTableConnectorContext, ReleaseContext,
 };
@@ -96,8 +96,8 @@ use crate::stream::{
     FragmentGraphDownstreamContext, FragmentGraphUpstreamContext, GlobalStreamManagerRef,
     ParallelismPolicy, ReplaceStreamJobContext, ReschedulePolicy, SourceChange, SourceManagerRef,
     StreamFragmentGraph, UpstreamSinkInfo, check_sink_fragments_support_refresh_schema,
-    create_source_worker, first_variant_column, rewrite_refresh_schema_sink_fragment, state_match,
-    validate_sink,
+    check_sink_schema_change, create_source_worker, first_variant_column,
+    rewrite_refresh_schema_sink_fragment, state_match, validate_sink,
 };
 use crate::telemetry::report_event;
 use crate::{MetaError, MetaResult};
@@ -1671,6 +1671,24 @@ impl DdlController {
                         variant_column.name_with_hidden(),
                         sink_names,
                     )));
+                }
+                // Reject before creating any temporary replacement catalogs or scheduling a barrier.
+                for sink in &auto_refresh_schema_sinks {
+                    let change = build_sink_schema_change(
+                        &sink.columns,
+                        newly_added_columns
+                            .iter()
+                            .map(|column| Field::from(&column.column_desc).to_prost()),
+                        &removed_columns
+                            .iter()
+                            .map(|column| column.name().to_owned())
+                            .collect_vec(),
+                    );
+                    check_sink_schema_change(&self.stream_manager.sink_manager, sink, &change)
+                        .await.with_context(|| format!(
+                            "schema change rejected before barrier scheduling for table {}: sink {} ({}) failed precheck",
+                            table.name, sink.name, sink.id
+                        ))?;
                 }
                 let mut sinks = Vec::with_capacity(auto_refresh_schema_sinks.len());
                 for sink in auto_refresh_schema_sinks {

@@ -14,11 +14,12 @@
 
 use anyhow::Context;
 use risingwave_common::catalog::ColumnCatalog;
-use risingwave_connector::dispatch_sink;
 use risingwave_connector::sink::catalog::SinkCatalog;
+use risingwave_connector::sink::file_sink::fs::FsSink;
 use risingwave_connector::sink::iceberg::ICEBERG_SINK;
 use risingwave_connector::sink::trivial::BLACKHOLE_SINK;
 use risingwave_connector::sink::{CONNECTOR_TYPE_KEY, Sink, SinkParam, build_sink};
+use risingwave_connector::{dispatch_sink, match_sink_name_str};
 use risingwave_pb::catalog::PbSink;
 
 use crate::{MetaError, MetaResult};
@@ -37,6 +38,33 @@ pub async fn validate_sink(prost_sink_catalog: &PbSink) -> MetaResult<()> {
         sink,
         Ok(sink.validate().await.context("failed to validate sink")?)
     )
+}
+
+/// Check sinks that require coordinator validation before an auto schema change.
+pub async fn check_sink_schema_change(
+    manager: &crate::manager::sink_coordination::SinkCoordinatorManager,
+    catalog: &PbSink,
+    change: &risingwave_pb::stream_plan::PbSinkSchemaChange,
+) -> MetaResult<()> {
+    let connector = catalog
+        .properties
+        .get(CONNECTOR_TYPE_KEY)
+        .ok_or_else(|| MetaError::invalid_parameter("missing sink connector".to_owned()))?
+        .to_lowercase();
+    let requires_precheck = match_sink_name_str!(
+        connector.as_str(),
+        SinkType,
+        Ok::<_, MetaError>(SinkType::AUTO_SCHEMA_CHANGE_REQUIRES_PRECHECK),
+        |other| Err(MetaError::invalid_parameter(format!(
+            "unsupported sink connector {other}"
+        )))
+    )?;
+    if requires_precheck {
+        manager
+            .check_schema_change(catalog.id, change.clone())
+            .await?;
+    }
+    Ok(())
 }
 
 /// Returns the first column whose type contains VARIANT (nested included). Callers use this to
@@ -91,6 +119,96 @@ mod tests {
             sink_type: PbSinkType::AppendOnly as i32,
             ..Default::default()
         })
+    }
+
+    #[tokio::test]
+    async fn test_schema_precheck_respects_connector_capability() {
+        use risingwave_common::catalog::Field;
+        use risingwave_pb::stream_plan::sink_schema_change::Op;
+        use risingwave_pb::stream_plan::{PbSinkAddColumnsOp, PbSinkSchemaChange};
+        let (manager, _stops) =
+            crate::manager::sink_coordination::SinkCoordinatorManager::for_test();
+        for (connector, properties) in [
+            (
+                "iceberg",
+                vec![
+                    ("type", "append-only"),
+                    ("database.name", "db"),
+                    ("table.name", "t"),
+                    ("warehouse.path", "s3://bucket"),
+                    ("catalog.type", "storage"),
+                ],
+            ),
+            (
+                "redshift",
+                vec![
+                    ("jdbc.url", "jdbc:redshift://example/db"),
+                    ("table.name", "t"),
+                    ("with_s3", "false"),
+                ],
+            ),
+            (
+                "snowflake_v2",
+                vec![
+                    ("type", "append-only"),
+                    ("jdbc.url", "jdbc:snowflake://example"),
+                    ("username", "test"),
+                    ("password", "test"),
+                    ("table.name", "t"),
+                    ("database", "db"),
+                    ("schema", "public"),
+                    ("with_s3", "false"),
+                    ("auto.schema.change", "true"),
+                ],
+            ),
+            ("blackhole", vec![]),
+            // Bypass does not construct a client or require any external configuration.
+            ("elasticsearch", vec![]),
+            ("test", vec![]),
+        ] {
+            let catalog = PbSink {
+                name: "probe".to_owned(),
+                sink_type: PbSinkType::AppendOnly as i32,
+                columns: vec![
+                    ColumnCatalog::visible(ColumnDesc::named(
+                        "id",
+                        ColumnId::new(0),
+                        DataType::Int32,
+                    ))
+                    .to_protobuf(),
+                ],
+                properties: properties
+                    .into_iter()
+                    .chain([(CONNECTOR_TYPE_KEY, connector)])
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect(),
+                ..Default::default()
+            };
+            let change = PbSinkSchemaChange {
+                original_schema: vec![Field::new("id", DataType::Int32).to_prost()],
+                op: Some(Op::AddColumns(PbSinkAddColumnsOp {
+                    fields: vec![Field::new("extra", DataType::Varchar).to_prost()],
+                })),
+            };
+            let result = check_sink_schema_change(&manager, &catalog, &change).await;
+            if [
+                "blackhole",
+                "elasticsearch",
+                "test",
+                "redshift",
+                "snowflake_v2",
+            ]
+            .contains(&connector)
+            {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    format!("{error:?}").contains("not ready"),
+                    "{connector}: {error:?}"
+                );
+            }
+        }
     }
 
     #[test]

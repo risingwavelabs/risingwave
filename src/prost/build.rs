@@ -930,7 +930,7 @@ for_all_wrapped_id_fields! (
             actor_splits: ActorId,
             actor_vnode_bitmap_update: ActorId,
             actor_new_dispatchers: ActorId,
-            sink_add_columns: SinkId,
+            sink_schema_change: SinkId,
         }
         UpdateMutation.DispatcherUpdate {
             actor_id: ActorId,

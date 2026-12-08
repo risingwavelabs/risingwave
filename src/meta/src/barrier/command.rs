@@ -857,6 +857,27 @@ impl BarrierKind {
     }
 }
 
+/// Build the same visible-schema transition for preflight and the replacement barrier.
+pub(crate) fn build_sink_schema_change(
+    columns: &[PbColumnCatalog],
+    added_fields: impl IntoIterator<Item = PbField>,
+    removed_column_names: &[String],
+) -> PbSinkSchemaChange {
+    let op = if !removed_column_names.is_empty() {
+        PbSinkSchemaChangeOp::DropColumns(PbSinkDropColumnsOp {
+            column_names: removed_column_names.to_vec(),
+        })
+    } else {
+        PbSinkSchemaChangeOp::AddColumns(PbSinkAddColumnsOp {
+            fields: added_fields.into_iter().collect(),
+        })
+    };
+    PbSinkSchemaChange {
+        original_schema: sink_original_schema_fields(columns),
+        op: Some(op),
+    }
+}
+
 fn sink_original_schema_fields(columns: &[PbColumnCatalog]) -> Vec<PbField> {
     columns
         .iter()
@@ -1672,27 +1693,13 @@ impl Command {
                 .into_iter()
                 .flat_map(|sinks| {
                     sinks.iter().map(|sink| {
-                        let op = if !sink.removed_column_names.is_empty() {
-                            PbSinkSchemaChangeOp::DropColumns(PbSinkDropColumnsOp {
-                                column_names: sink.removed_column_names.clone(),
-                            })
-                        } else {
-                            PbSinkSchemaChangeOp::AddColumns(PbSinkAddColumnsOp {
-                                fields: sink
-                                    .newly_add_fields
-                                    .iter()
-                                    .map(|field| field.to_prost())
-                                    .collect(),
-                            })
-                        };
                         (
-                            sink.original_sink.id.as_raw_id(),
-                            PbSinkSchemaChange {
-                                original_schema: sink_original_schema_fields(
-                                    &sink.original_sink.columns,
-                                ),
-                                op: Some(op),
-                            },
+                            sink.original_sink.id,
+                            build_sink_schema_change(
+                                &sink.original_sink.columns,
+                                sink.newly_add_fields.iter().map(|field| field.to_prost()),
+                                &sink.removed_column_names,
+                            ),
                         )
                     })
                 })
@@ -1820,6 +1827,30 @@ mod tests {
             }),
             is_hidden,
         }
+    }
+
+    #[test]
+    fn test_sink_schema_change_builder_matches_visible_schema() {
+        use super::{PbSinkSchemaChangeOp, build_sink_schema_change};
+        let columns = vec![
+            column("k", PbTypeName::Int32, false),
+            column("_row_id", PbTypeName::Serial, true),
+        ];
+        let fields = sink_original_schema_fields(&[column("v", PbTypeName::Varchar, false)]);
+        let change = build_sink_schema_change(&columns, fields.clone(), &[]);
+        assert_eq!(
+            change.original_schema,
+            sink_original_schema_fields(&columns)
+        );
+        let Some(PbSinkSchemaChangeOp::AddColumns(add)) = change.op else {
+            panic!("expected ADD")
+        };
+        assert_eq!(add.fields, fields);
+        let change = build_sink_schema_change(&columns, fields, &["k".to_owned()]);
+        let Some(PbSinkSchemaChangeOp::DropColumns(drop)) = change.op else {
+            panic!("expected DROP")
+        };
+        assert_eq!(drop.column_names, ["k"]);
     }
 
     #[test]

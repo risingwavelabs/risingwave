@@ -27,6 +27,7 @@ use futures::pin_mut;
 use itertools::Itertools;
 use risingwave_common::bail;
 use risingwave_common::bitmap::Bitmap;
+use risingwave_common::catalog::Field;
 use risingwave_common::util::retry::exponential_backoff;
 use risingwave_connector::connector_common::IcebergSinkCompactionUpdate;
 use risingwave_connector::dispatch_sink;
@@ -37,6 +38,7 @@ use risingwave_connector::sink::{
 use risingwave_meta_model::pending_sink_state::SinkState;
 use risingwave_pb::connector_service::{SinkMetadata, coordinate_request};
 use risingwave_pb::stream_plan::PbSinkSchemaChange;
+use rw_futures_util::pending_on_none;
 use sea_orm::DatabaseConnection;
 use thiserror_ext::AsReport;
 use tokio::select;
@@ -76,6 +78,24 @@ async fn run_future_with_periodic_fn<F: Future>(
 }
 
 type HandleId = usize;
+
+/// Requests handled between commits; terminal stop requests keep their separate channel.
+pub(crate) enum CoordinatorRequest {
+    CheckSchemaChange {
+        schema_change: PbSinkSchemaChange,
+        reply: oneshot::Sender<anyhow::Result<()>>,
+    },
+}
+
+impl CoordinatorRequest {
+    pub(super) fn reject(self, error: anyhow::Error) {
+        match self {
+            Self::CheckSchemaChange { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+}
 
 /// Terminal request that stops a coordinator worker.
 ///
@@ -328,7 +348,7 @@ struct CoordinationHandleManager {
     param: SinkParam,
     writer_handles: HashMap<HandleId, SinkWriterCoordinationHandle>,
     next_handle_id: HandleId,
-    request_rx: UnboundedReceiver<SinkWriterCoordinationHandle>,
+    new_writer_rx: UnboundedReceiver<SinkWriterCoordinationHandle>,
     /// Receiver of the terminal stop request. It is polled only in `next_event` and never again
     /// once the request is observed, because the request ends the coordination loop.
     stop_rx: oneshot::Receiver<CoordinatorStopRequest>,
@@ -443,7 +463,7 @@ impl CoordinationHandleManager {
             stop_request = &mut self.stop_rx => {
                 Err(stop_request.unwrap_or(CoordinatorStopRequest::Stop).into())
             }
-            handle = self.request_rx.recv() => {
+            handle = self.new_writer_rx.recv() => {
                 let handle = handle.ok_or_else(|| anyhow!("end of writer request stream"))?;
                 if handle.param() != &self.param {
                     warn!(prev_param = ?self.param, new_param = ?handle.param(), "sink param mismatch");
@@ -573,6 +593,7 @@ enum CoordinatorWorkerState {
 
 pub struct CoordinatorWorker {
     handle_manager: CoordinationHandleManager,
+    control_rx: UnboundedReceiver<CoordinatorRequest>,
     /// Last epoch whose commit has been acknowledged to sink writers.
     ///
     /// On recovery, pending sink states are treated as already acknowledged to writers, so this is
@@ -583,6 +604,7 @@ pub struct CoordinatorWorker {
 }
 
 enum CoordinatorWorkerEvent {
+    Request(CoordinatorRequest),
     HandleManagerEvent(HandleId, CoordinationHandleManagerEvent),
     ReadyToCommit(u64, Option<Vec<u8>>, Option<PbSinkSchemaChange>),
 }
@@ -590,7 +612,8 @@ enum CoordinatorWorkerEvent {
 impl CoordinatorWorker {
     pub async fn run(
         param: SinkParam,
-        request_rx: UnboundedReceiver<SinkWriterCoordinationHandle>,
+        new_writer_rx: UnboundedReceiver<SinkWriterCoordinationHandle>,
+        control_rx: UnboundedReceiver<CoordinatorRequest>,
         stop_rx: oneshot::Receiver<CoordinatorStopRequest>,
         db: DatabaseConnection,
         subscriber: SinkCommittedEpochSubscriber,
@@ -621,24 +644,35 @@ impl CoordinatorWorker {
                         return;
                     }
                 };
-            Self::execute_coordinator(db, param, request_rx, stop_rx, coordinator, subscriber).await
+            Self::execute_coordinator(
+                db,
+                param,
+                new_writer_rx,
+                control_rx,
+                stop_rx,
+                coordinator,
+                subscriber,
+            )
+            .await
         });
     }
 
     pub async fn execute_coordinator(
         db: DatabaseConnection,
         param: SinkParam,
-        request_rx: UnboundedReceiver<SinkWriterCoordinationHandle>,
+        new_writer_rx: UnboundedReceiver<SinkWriterCoordinationHandle>,
+        control_rx: UnboundedReceiver<CoordinatorRequest>,
         stop_rx: oneshot::Receiver<CoordinatorStopRequest>,
         mut coordinator: SinkCommitCoordinator,
         subscriber: SinkCommittedEpochSubscriber,
     ) {
         let mut worker = CoordinatorWorker {
+            control_rx,
             handle_manager: CoordinationHandleManager {
                 param,
                 writer_handles: HashMap::new(),
                 next_handle_id: 0,
-                request_rx,
+                new_writer_rx,
                 stop_rx,
             },
             last_writer_acked_epoch: None,
@@ -882,6 +916,9 @@ impl CoordinatorWorker {
         }
 
         select! {
+            request = pending_on_none(self.control_rx.recv()) => {
+                Ok(CoordinatorWorkerEvent::Request(request))
+            }
             next_handle_event = self.handle_manager.next_event() => {
                 let (handle_id, event) = next_handle_event?;
                 Ok(CoordinatorWorkerEvent::HandleManagerEvent(handle_id, event))
@@ -892,6 +929,37 @@ impl CoordinatorWorker {
                 Ok(CoordinatorWorkerEvent::ReadyToCommit(epoch, metadata, schema_change))
             }
         }
+    }
+
+    async fn check_schema_change(
+        &mut self,
+        coordinator: &mut SinkCommitCoordinator,
+        two_phase_handler: &mut TwoPhaseCommitHandler,
+        schema_change: &PbSinkSchemaChange,
+    ) -> anyhow::Result<()> {
+        if !matches!(self.curr_state, CoordinatorWorkerState::Running)
+            || two_phase_handler.has_uncommitted_schema_change()
+            || two_phase_handler.backoff_state.is_some()
+        {
+            bail!("sink coordinator has a pending schema change or failed external commit");
+        }
+        let original_schema = schema_change
+            .original_schema
+            .iter()
+            .map(Field::from)
+            .collect_vec();
+        if original_schema != self.handle_manager.param.schema().fields {
+            bail!("schema change does not match the running sink schema");
+        }
+        match coordinator {
+            SinkCommitCoordinator::SinglePhase(coordinator) => {
+                coordinator.check_schema_change(schema_change).await?
+            }
+            SinkCommitCoordinator::TwoPhase(coordinator) => {
+                coordinator.check_schema_change(schema_change).await?
+            }
+        }
+        Ok(())
     }
 
     async fn run_coordination(
@@ -925,6 +993,27 @@ impl CoordinatorWorker {
         loop {
             let event = self.next_event(&mut two_phase_handler).await?;
             let (handle_id, epoch, commit_request) = match event {
+                CoordinatorWorkerEvent::Request(CoordinatorRequest::CheckSchemaChange {
+                    schema_change,
+                    reply,
+                }) => {
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    let result = if pending_new_handles.is_empty() {
+                        self.check_schema_change(
+                            coordinator,
+                            &mut two_phase_handler,
+                            &schema_change,
+                        )
+                        .await
+                    } else {
+                        Err(anyhow!("sink coordinator is waiting for writer alignment"))
+                    };
+                    // A negative precheck result fails only the DDL, not the running sink.
+                    let _ = reply.send(result);
+                    continue;
+                }
                 CoordinatorWorkerEvent::HandleManagerEvent(handle_id, event) => match event {
                     CoordinationHandleManagerEvent::NewHandle => {
                         pending_new_handles.push(handle_id);
@@ -1160,5 +1249,274 @@ impl CoordinatorWorker {
 
     fn commit_span(stage: &str, sink_id: SinkId, epoch: u64) -> await_tree::Span {
         await_tree::span!("sink_coord_{stage} (sink_id {sink_id}, epoch {epoch})").long_running()
+    }
+}
+
+#[cfg(test)]
+mod precheck_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use futures::StreamExt;
+    use risingwave_connector::sink::catalog::SinkType;
+    use risingwave_connector::sink::{SinglePhaseCommitCoordinator, TwoPhaseCommitCoordinator};
+    use risingwave_pb::connector_service::SinkMetadata;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::*;
+
+    struct ProbeCoordinator {
+        calls: Arc<AtomicUsize>,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl ProbeCoordinator {
+        fn probe(&self) -> risingwave_connector::sink::Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(SinkError::Coordinator(anyhow!("external schema mismatch")));
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl SinglePhaseCommitCoordinator for ProbeCoordinator {
+        async fn init(&mut self) -> risingwave_connector::sink::Result<()> {
+            Ok(())
+        }
+
+        async fn check_schema_change(
+            &mut self,
+            _: &PbSinkSchemaChange,
+        ) -> risingwave_connector::sink::Result<()> {
+            self.probe()
+        }
+
+        async fn commit_data(
+            &mut self,
+            _: u64,
+            _: Vec<SinkMetadata>,
+        ) -> risingwave_connector::sink::Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[async_trait]
+    impl TwoPhaseCommitCoordinator for ProbeCoordinator {
+        async fn init(&mut self) -> risingwave_connector::sink::Result<()> {
+            Ok(())
+        }
+
+        async fn check_schema_change(
+            &mut self,
+            _: &PbSinkSchemaChange,
+        ) -> risingwave_connector::sink::Result<()> {
+            self.probe()
+        }
+
+        async fn pre_commit(
+            &mut self,
+            _: u64,
+            _: Vec<SinkMetadata>,
+            _: Option<PbSinkSchemaChange>,
+        ) -> risingwave_connector::sink::Result<Option<Vec<u8>>> {
+            unreachable!()
+        }
+
+        async fn commit_data(
+            &mut self,
+            _: u64,
+            _: Vec<u8>,
+        ) -> risingwave_connector::sink::Result<()> {
+            unreachable!()
+        }
+
+        async fn abort(&mut self, _: u64, _: Vec<u8>) {
+            unreachable!()
+        }
+    }
+
+    fn fixture() -> (
+        CoordinatorWorker,
+        TwoPhaseCommitHandler,
+        tokio::sync::mpsc::UnboundedSender<SinkWriterCoordinationHandle>,
+        oneshot::Sender<CoordinatorStopRequest>,
+    ) {
+        let param = SinkParam {
+            sink_id: SinkId::new(1),
+            sink_name: "test".into(),
+            properties: Default::default(),
+            columns: vec![],
+            downstream_pk: None,
+            sink_type: SinkType::AppendOnly,
+            ignore_delete: false,
+            format_desc: None,
+            db_name: "test".into(),
+            sink_from_name: "test".into(),
+        };
+        let (new_writer_tx, new_writer_rx) = unbounded_channel();
+        let (_control_tx, control_rx) = unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let (response_tx, _) = unbounded_channel();
+        let handle = SinkWriterCoordinationHandle::new(
+            futures::stream::pending().boxed(),
+            response_tx,
+            param.clone(),
+            Bitmap::ones(1),
+        );
+        let worker = CoordinatorWorker {
+            control_rx,
+            handle_manager: CoordinationHandleManager {
+                param,
+                writer_handles: HashMap::from([(0, handle)]),
+                next_handle_id: 1,
+                new_writer_rx,
+                stop_rx,
+            },
+            last_writer_acked_epoch: Some(1),
+            curr_state: CoordinatorWorkerState::Running,
+        };
+        let (_, epoch_rx) = unbounded_channel();
+        let handler = TwoPhaseCommitHandler::new(
+            DatabaseConnection::Disconnected,
+            SinkId::new(1),
+            1,
+            epoch_rx,
+            None,
+        );
+        (worker, handler, new_writer_tx, stop_tx)
+    }
+
+    #[tokio::test]
+    async fn precheck_rejection_does_not_poison_coordinator() {
+        for two_phase in [false, true] {
+            let (mut worker, mut handler, _tx, _stop) = fixture();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let fail = Arc::new(AtomicBool::new(true));
+            let probe = ProbeCoordinator {
+                calls: calls.clone(),
+                fail: fail.clone(),
+            };
+            let mut coordinator = if two_phase {
+                SinkCommitCoordinator::TwoPhase(Box::new(probe))
+            } else {
+                SinkCommitCoordinator::SinglePhase(Box::new(probe))
+            };
+            let result = worker
+                .check_schema_change(
+                    &mut coordinator,
+                    &mut handler,
+                    &PbSinkSchemaChange::default(),
+                )
+                .await;
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("external schema mismatch")
+            );
+            fail.store(false, Ordering::SeqCst);
+            let result = worker
+                .check_schema_change(
+                    &mut coordinator,
+                    &mut handler,
+                    &PbSinkSchemaChange::default(),
+                )
+                .await;
+            result.unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert_eq!(worker.last_writer_acked_epoch, Some(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn precheck_checks_running_schema_before_external_probe() {
+        use risingwave_common::catalog::{ColumnDesc, ColumnId};
+        use risingwave_common::types::DataType;
+        let (mut worker, mut handler, _tx, _stop) = fixture();
+        worker.handle_manager.param.columns.push(ColumnDesc::named(
+            "id",
+            ColumnId::new(0),
+            DataType::Int64,
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut coordinator = SinkCommitCoordinator::SinglePhase(Box::new(ProbeCoordinator {
+            calls: calls.clone(),
+            fail: Arc::new(AtomicBool::new(false)),
+        }));
+        let check = PbSinkSchemaChange {
+            original_schema: vec![Field::new("id", DataType::Int64).to_prost()],
+            ..Default::default()
+        };
+        let result = worker
+            .check_schema_change(&mut coordinator, &mut handler, &check)
+            .await;
+        result.unwrap();
+        let result = worker
+            .check_schema_change(
+                &mut coordinator,
+                &mut handler,
+                &PbSinkSchemaChange::default(),
+            )
+            .await;
+        assert!(result.unwrap_err().to_string().contains("does not match"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn precheck_rejects_pending_transition_and_failed_commit() {
+        let (mut worker, mut handler, _tx, _stop) = fixture();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut coordinator = SinkCommitCoordinator::TwoPhase(Box::new(ProbeCoordinator {
+            calls: calls.clone(),
+            fail: Arc::new(AtomicBool::new(false)),
+        }));
+        handler.push_new_item(2, None, Some(PbSinkSchemaChange::default()));
+        let result = worker
+            .check_schema_change(
+                &mut coordinator,
+                &mut handler,
+                &PbSinkSchemaChange::default(),
+            )
+            .await;
+        assert!(result.is_err());
+        handler.pending_epochs.clear();
+        handler.prepared_epochs.push_back((1, None, None));
+        handler.failed_committed(1, SinkError::Coordinator(anyhow!("catalog unavailable")));
+        let result = worker
+            .check_schema_change(
+                &mut coordinator,
+                &mut handler,
+                &PbSinkSchemaChange::default(),
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn precheck_control_channel_is_independent_of_writer_initialization() {
+        let (mut worker, mut handler, writer_tx, _stop) = fixture();
+        let (_epoch_tx, epoch_rx) = unbounded_channel();
+        handler.job_committed_epoch_rx = epoch_rx;
+        let handle = worker.handle_manager.writer_handles.remove(&0).unwrap();
+        let (control_tx, control_rx) = unbounded_channel();
+        worker.control_rx = control_rx;
+        let (reply, _result) = oneshot::channel();
+        control_tx
+            .send(CoordinatorRequest::CheckSchemaChange {
+                schema_change: PbSinkSchemaChange::default(),
+                reply,
+            })
+            .unwrap();
+        writer_tx.send(handle).unwrap();
+        assert!(worker.handle_manager.wait_init_handles().await.is_ok());
+        // Alignment consumes only writer registrations; the request remains for the outer loop.
+        assert!(matches!(
+            worker.next_event(&mut handler).await,
+            Ok(CoordinatorWorkerEvent::Request(_))
+        ));
     }
 }
