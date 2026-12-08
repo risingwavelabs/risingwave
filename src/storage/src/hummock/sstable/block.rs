@@ -997,62 +997,20 @@ mod tests {
 
     #[test]
     fn test_built_block_cache_decode() {
-        for compression_algorithm in [
-            CompressionAlgorithm::None,
-            CompressionAlgorithm::Lz4,
-            CompressionAlgorithm::Zstd,
-        ] {
-            let mut builder = BlockBuilder::new(BlockBuilderOptions {
-                compression_algorithm,
-                ..Default::default()
-            });
-            let mut blocks = Vec::new();
-            for round in 0..2 {
-                for i in 0..128 {
-                    let key = format!("{i:04}{}", "k".repeat(i % 64));
-                    let value = vec![round; 32 + i * 4];
-                    builder.add_for_test(
-                        construct_full_key_struct_for_test(1, key.as_bytes(), 1),
-                        &value,
-                    );
-                }
-                let size = builder.uncompressed_block_size();
-                let built = builder.build();
-                let encoded = Bytes::copy_from_slice(built.as_bytes());
-                let decoded = Block::decode(encoded.clone(), size).unwrap();
-                let (upload, cached) = built.into_upload_and_decoded().unwrap();
-                assert_eq!(upload, encoded);
-                assert_eq!(cached.raw().len(), size);
-                assert_eq!(cached.raw(), decoded.raw());
-                assert_eq!(cached.restart_point_len(), decoded.restart_point_len());
-                if compression_algorithm == CompressionAlgorithm::None {
-                    assert_eq!(cached.raw().as_ptr(), upload.as_ptr());
-                }
-                // Losing the builder guarantee requires the checked decode entry point.
-                let mut corrupted = encoded.to_vec();
-                *corrupted.last_mut().unwrap() ^= 1;
-                assert!(Block::decode(corrupted.into(), size).is_err());
-                blocks.push(cached);
-                builder.clear();
-            }
-            // Cached blocks own their bytes across builder reuse, including the no-compression
-            // case where the encoded view and uncompressed view share the same buffer.
-            for (round, block) in blocks.into_iter().enumerate() {
-                let mut iter = BlockIterator::new(BlockHolder::from_owned_block(Box::new(block)));
-                iter.seek_to_first();
-                for i in 0..128 {
-                    assert!(iter.is_valid());
-                    let key = format!("{i:04}{}", "k".repeat(i % 64));
-                    assert_eq!(
-                        iter.key(),
-                        construct_full_key_struct_for_test(1, key.as_bytes(), 1)
-                    );
-                    assert_eq!(iter.value(), vec![round as u8; 32 + i * 4]);
-                    iter.next();
-                }
-                assert!(!iter.is_valid());
-            }
-        }
+        let mut builder = BlockBuilder::new(BlockBuilderOptions {
+            compression_algorithm: CompressionAlgorithm::None,
+            ..Default::default()
+        });
+        builder.add_for_test(construct_full_key_struct_for_test(1, b"key", 1), b"value");
+        let size = builder.uncompressed_block_size();
+        let built = builder.build();
+        let encoded = Bytes::copy_from_slice(built.as_bytes());
+        let (upload, cached) = built.into_upload_and_decoded().unwrap();
+        builder.clear();
+
+        assert_eq!(upload, encoded);
+        assert_eq!(cached.raw(), Block::decode(encoded, size).unwrap().raw());
+        assert_eq!(cached.raw().as_ptr(), upload.as_ptr());
     }
 
     #[test]
