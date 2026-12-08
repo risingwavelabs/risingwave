@@ -47,7 +47,7 @@ pub use self::query::{
 pub use self::statement::*;
 pub use self::value::{
     ConnectionRefValue, CstyleEscapedString, DateTimeField, DollarQuotedString, JsonPredicateType,
-    SecretRefAsType, SecretRefValue, TrimWhereField, Value,
+    SecretRefAsType, SecretRefValue, Sensitive, TrimWhereField, Value,
 };
 pub use crate::ast::analyze::AnalyzeTarget;
 pub use crate::ast::ddl::{
@@ -1797,7 +1797,8 @@ impl Statement {
     pub fn try_to_string(&self) -> Result<String, ParserError> {
         let sql = self.to_string_unchecked();
 
-        // TODO(#20713): expand this check to all statements
+        // TODO(#20713): expand this check to all statements, except CREATE/ALTER SECRET, whose
+        // `Sensitive` value does not unparse to valid SQL.
         if matches!(
             self,
             Statement::CreateTable { .. } | Statement::CreateSource { .. }
@@ -2306,8 +2307,7 @@ impl Statement {
                 write!(f, "ALTER CONNECTION {} {}", name, operation)
             }
             Statement::AlterSecret { name, operation } => {
-                write!(f, "ALTER SECRET {}", name)?;
-                write!(f, "{}", operation)
+                write!(f, "ALTER SECRET {} {}", name, operation)
             }
             Statement::Discard(t) => write!(f, "DISCARD {}", t),
             Statement::Drop(stmt) => write!(f, "DROP {}", stmt),

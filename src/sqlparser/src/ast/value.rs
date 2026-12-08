@@ -14,6 +14,40 @@ use std::fmt;
 
 use super::ObjectName;
 
+/// A literal that holds a credential, such as the value of `CREATE SECRET ... AS`.
+///
+/// `Display` and `Debug` print `[REDACTED]` instead of the value, so a statement holding it
+/// can be logged or put into an error message as is, but does not unparse to valid SQL.
+/// Read the value with [`Sensitive::into_inner`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Sensitive<T>(T);
+
+impl<T> Sensitive<T> {
+    pub fn new(value: T) -> Self {
+        Self(value)
+    }
+
+    pub fn inner(&self) -> &T {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T> fmt::Display for Sensitive<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl<T> fmt::Debug for Sensitive<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 /// Primitive SQL values such as number and string
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Value {

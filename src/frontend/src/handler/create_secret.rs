@@ -58,7 +58,7 @@ pub async fn handle_create_secret(
         .into());
     }
 
-    let secret_payload = get_secret_payload(stmt.credential, with_options).await?;
+    let secret_payload = get_secret_payload(stmt.credential.into_inner(), with_options).await?;
 
     let (database_id, schema_id) = session.get_database_and_schema_id_for_create(schema_name)?;
 
