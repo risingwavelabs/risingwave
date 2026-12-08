@@ -152,13 +152,16 @@ impl PinCache {
                 .insert(id, PinCacheObject { published: None });
         }
         let metrics = &*GLOBAL_PIN_CACHE_METRICS;
-        let objects = pin_cache.store.list("").await;
-        let recovered = pin_cache
-            .recover_local_files(objects, &expected_sizes)
-            .await
-            .inspect_err(|_| {
-                metrics.recovery_failures.inc();
-            })?;
+        let recovered = async {
+            let objects = pin_cache.store.list("").await?;
+            pin_cache
+                .recover_local_files(objects, &expected_sizes)
+                .await
+        }
+        .await
+        .inspect_err(|_| {
+            metrics.recovery_failures.inc();
+        })?;
         metrics
             .published_objects
             .set(metric_bytes(recovered.objects));

@@ -583,7 +583,6 @@ pub async fn start_service_as_election_leader(
         stream_manager.clone(),
         source_manager.clone(),
         barrier_manager.clone(),
-        sink_manager.clone(),
         meta_metrics.clone(),
         iceberg_compaction_mgr.clone(),
         barrier_scheduler.clone(),
@@ -891,14 +890,10 @@ pub async fn start_service_as_election_leader(
 
 fn is_correct_data_directory(data_directory: &str) -> bool {
     let data_directory_regex = Regex::new(r"^[0-9a-zA-Z_/-]{1,}$").unwrap();
-    if data_directory.is_empty()
+    !(data_directory.is_empty()
         || !data_directory_regex.is_match(data_directory)
         || data_directory.ends_with('/')
         || data_directory.starts_with('/')
         || data_directory.contains("//")
-        || data_directory.len() > 800
-    {
-        return false;
-    }
-    true
+        || data_directory.len() > 800)
 }
