@@ -24,9 +24,9 @@ use crate::expr::ExprVisitor;
 /// - in streaming queries, it represents a retractable monotonic timestamp stream,
 /// - in batch queries, it represents a constant timestamp.
 ///
-/// `NOW()` should only appear during optimization, or in the table catalog for column default
-/// values. Before execution, it should be rewritten to `Literal` in batch queries, or `NowNode` in
-/// streaming queries.
+/// `NOW()` should only appear during optimization. Before execution, it should be rewritten to
+/// `Literal` in batch queries, or `NowNode` in streaming queries. The catalog of an old table may
+/// also hold it in column default values, see [`RewriteNowToProcTime`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Now;
 
@@ -83,9 +83,10 @@ impl ExprRewriter for InlineNowProcTime {
     }
 }
 
-/// Expression rewriter to rewrite `NOW()` to `PROCTIME()`
+/// Expression rewriter to rewrite `NOW()` to `PROCTIME()`.
 ///
-/// This is applied for the sink into table query for those column with default expression containing `now()` because streaming execution can not handle `now` expression
+/// This is applied to column default values before they are stored in the table catalog, because
+/// sinks into the table evaluate them in streaming execution, which cannot handle `NOW()`.
 pub struct RewriteNowToProcTime;
 
 impl ExprRewriter for RewriteNowToProcTime {

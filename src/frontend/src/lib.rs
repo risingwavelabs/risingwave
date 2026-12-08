@@ -17,7 +17,6 @@
 #![feature(coroutines)]
 #![feature(proc_macro_hygiene, stmt_expr_attributes)]
 #![feature(trait_alias)]
-#![feature(box_patterns)]
 #![feature(min_specialization)]
 #![feature(extend_one)]
 #![feature(impl_trait_in_assoc_type)]
@@ -25,7 +24,6 @@
 #![feature(iterator_try_collect)]
 #![feature(used_with_arg)]
 #![feature(try_trait_v2)]
-#![feature(never_type)]
 #![recursion_limit = "256"]
 
 #[cfg(test)]
@@ -155,10 +153,6 @@ pub struct FrontendOpts {
     #[clap(long, hide = true, env = "RW_HEAP_PROFILING_DIR")]
     #[override_opts(path = server.heap_profiling.dir)]
     pub heap_profiling_dir: Option<String>,
-
-    #[clap(long, hide = true, env = "ENABLE_BARRIER_READ")]
-    #[override_opts(path = batch.enable_barrier_read)]
-    pub enable_barrier_read: Option<bool>,
 
     /// The path of the temp secret file directory.
     #[clap(

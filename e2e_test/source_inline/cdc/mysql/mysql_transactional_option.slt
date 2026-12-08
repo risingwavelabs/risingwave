@@ -1,0 +1,88 @@
+control substitution on
+
+# A shared MySQL CDC source accepts both values of `transactional` and ingests the snapshot and
+# the changes of a multi-statement upstream transaction with either of them.
+
+statement ok
+drop source if exists s_mysql_transactional_off cascade;
+
+statement ok
+drop source if exists s_mysql_transactional_on cascade;
+
+system ok
+mysql -e "
+    CREATE DATABASE IF NOT EXISTS risedev;
+    USE risedev;
+    DROP TABLE IF EXISTS mysql_transactional_option;
+    CREATE TABLE mysql_transactional_option (id INT PRIMARY KEY, v INT);
+    INSERT INTO mysql_transactional_option VALUES (1, 10), (2, 20);
+"
+
+statement ok
+create source s_mysql_transactional_off with (
+  ${RISEDEV_MYSQL_WITH_OPTIONS_COMMON},
+  username = '${RISEDEV_MYSQL_USER}',
+  password = '${MYSQL_PWD}',
+  database.name = 'risedev',
+  transactional = 'false'
+);
+
+statement ok
+create source s_mysql_transactional_on with (
+  ${RISEDEV_MYSQL_WITH_OPTIONS_COMMON},
+  username = '${RISEDEV_MYSQL_USER}',
+  password = '${MYSQL_PWD}',
+  database.name = 'risedev',
+  transactional = 'true'
+);
+
+statement ok
+create table rw_mysql_transactional_off (id int primary key, v int)
+from s_mysql_transactional_off table 'risedev.mysql_transactional_option';
+
+statement ok
+create table rw_mysql_transactional_on (id int primary key, v int)
+from s_mysql_transactional_on table 'risedev.mysql_transactional_option';
+
+query II retry 30 backoff 1s
+select * from rw_mysql_transactional_off order by id;
+----
+1 10
+2 20
+
+query II retry 30 backoff 1s
+select * from rw_mysql_transactional_on order by id;
+----
+1 10
+2 20
+
+system ok
+mysql -e "
+    USE risedev;
+    START TRANSACTION;
+    UPDATE mysql_transactional_option SET v = 11 WHERE id = 1;
+    DELETE FROM mysql_transactional_option WHERE id = 2;
+    INSERT INTO mysql_transactional_option VALUES (3, 30);
+    COMMIT;
+"
+
+query II retry 30 backoff 1s
+select * from rw_mysql_transactional_off order by id;
+----
+1 11
+3 30
+
+query II retry 30 backoff 1s
+select * from rw_mysql_transactional_on order by id;
+----
+1 11
+3 30
+
+statement ok
+drop source s_mysql_transactional_off cascade;
+
+statement ok
+drop source s_mysql_transactional_on cascade;
+
+system ok
+mysql -e "DROP TABLE risedev.mysql_transactional_option;"

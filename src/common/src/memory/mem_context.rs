@@ -71,7 +71,7 @@ pub struct MemoryContext {
 
 impl MemoryContext {
     pub fn new(parent: Option<MemoryContext>, counter: impl MemCounter) -> Self {
-        let mem_limit = parent.as_ref().map_or_else(|| u64::MAX, |p| p.mem_limit());
+        let mem_limit = parent.as_ref().map_or(u64::MAX, |p| p.mem_limit());
         Self::new_with_mem_limit(parent, counter, mem_limit)
     }
 

@@ -248,8 +248,7 @@ impl MaterializeCache {
                                         old_row_deserialized,
                                         new_row_deserialized,
                                     );
-                                    self.lru_cache
-                                        .put(key.clone(), Some(CompactedRow { row: row.clone() }));
+                                    self.lru_cache.put(key.clone(), Some(CompactedRow { row }));
                                 }
                             };
                         }
@@ -261,8 +260,7 @@ impl MaterializeCache {
 
                             let old_row_deserialized =
                                 row_serde.deserializer.deserialize(old_row.row.clone())?;
-                            let new_row_deserialized =
-                                row_serde.deserializer.deserialize(row.clone())?;
+                            let new_row_deserialized = row_serde.deserializer.deserialize(row)?;
                             let need_overwrite = if !version_column_indices.is_empty() {
                                 versions_are_newer_or_equal(
                                     &old_row_deserialized,
@@ -278,7 +276,7 @@ impl MaterializeCache {
                                     old_row_deserialized.clone().into_inner().into_vec();
                                 replace_if_not_null(
                                     &mut row_deserialized_vec,
-                                    new_row_deserialized.clone(),
+                                    new_row_deserialized,
                                 );
                                 let mut updated_row = OwnedRow::new(row_deserialized_vec);
 
