@@ -113,7 +113,7 @@ fn plan_manifest_rewrite(
                     completed_bin = Some(std::mem::take(&mut current_bin));
                     break;
                 }
-                current_bin = Vec::new();
+                current_bin.clear();
                 current_bin_size_bytes = 0;
             }
 

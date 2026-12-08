@@ -13,7 +13,7 @@
 // limitations under the License.
 
 #![expect(clippy::derive_partial_eq_without_eq)]
-#![warn(clippy::large_futures, clippy::large_stack_frames)]
+#![warn(clippy::large_futures, clippy::large_unopt_stack_frames)]
 #![feature(coroutines)]
 #![feature(proc_macro_hygiene)]
 #![feature(stmt_expr_attributes)]
@@ -26,7 +26,6 @@
 #![feature(error_generic_member_access)]
 #![feature(negative_impls)]
 #![feature(register_tool)]
-#![feature(never_type)]
 #![feature(map_try_insert)]
 #![register_tool(rw)]
 #![recursion_limit = "256"]

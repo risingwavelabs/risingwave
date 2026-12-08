@@ -784,3 +784,47 @@ impl Debug for ExecutorParams {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_invalid_config_override_falls_back_to_global() {
+        let manager = Arc::new(StreamActorManager {
+            env: StreamEnvironment::for_test(),
+            streaming_metrics: Arc::new(StreamingMetrics::unused()),
+            watermark_epoch: Arc::new(AtomicU64::new(0)),
+            await_tree_reg: None,
+            runtime: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+                .into(),
+            config_override_cache: ConfigOverrideCache::new(CONFIG_OVERRIDE_CACHE_DEFAULT_CAPACITY),
+        });
+        let valid_override = "[streaming.developer]\nexchange_initial_permits = 512";
+        let config = manager.get_overridden_config(valid_override, 1.into());
+        assert_eq!(config.developer.exchange_initial_permits, 512);
+        assert!(Arc::ptr_eq(
+            &config,
+            &manager.get_overridden_config(valid_override, 2.into()),
+        ));
+
+        for config_override in [
+            "[streaming.developer]\nexchange_initial_permits = 128",
+            "[streaming.developer]\nexchange_initial_permits = 256",
+            "[streaming.developer]\nexchange_initial_permits = \"invalid\"",
+        ] {
+            let config = manager.get_overridden_config(config_override, 1.into());
+            assert!(Arc::ptr_eq(&config, manager.env.global_config()));
+            assert!(Arc::ptr_eq(
+                &manager.config_override_cache.get(config_override).unwrap(),
+                manager.env.global_config(),
+            ));
+        }
+    }
+}

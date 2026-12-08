@@ -37,9 +37,6 @@ rustflags = ["--cfg", "tokio_unstable", "-Zhigher-ranked-assumptions"]
 [build]
 rustdocflags = ["-Zhigher-ranked-assumptions"]
 
-[unstable]
-min-publish-age = true
-
 [registry]
 global-min-publish-age = "14 days"
 

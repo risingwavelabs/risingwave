@@ -43,11 +43,10 @@ impl PinCache {
     /// No remote SST metadata is read, and missing objects are not backfilled.
     pub(super) async fn recover_local_files(
         &mut self,
-        objects: ObjectResult<ObjectMetadataIter>,
+        mut objects: ObjectMetadataIter,
         expected_sizes: &HashMap<HummockSstableObjectId, u64>,
     ) -> ObjectResult<RecoveryStats> {
         let mut stats = RecoveryStats::default();
-        let mut objects = objects?;
         while let Some(metadata) = objects.try_next().await? {
             // An in-memory or buffered listing may stay ready for the entire inventory.
             tokio::task::consume_budget().await;
