@@ -33,7 +33,6 @@ use prometheus::core::{AtomicU64, GenericCounter};
 use risingwave_common::array::StreamChunk;
 use risingwave_common::bitmap::Bitmap;
 use risingwave_common::catalog::{Schema, TableId};
-use risingwave_common::config::StreamingConfig;
 use risingwave_common::metrics::LabelGuardedMetric;
 use risingwave_common::row::OwnedRow;
 use risingwave_common::types::{DataType, Datum, DefaultOrd, ScalarImpl};
@@ -755,44 +754,6 @@ impl Barrier {
                 },
             )
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use risingwave_common::util::epoch::test_epoch;
-
-    use super::*;
-
-    #[test]
-    fn test_has_more_downstream_fragments_for_new_dispatcher() {
-        let actor_id = ActorId::new(1);
-        let other_actor_id = ActorId::new(2);
-
-        let add_barrier =
-            Barrier::new_test_barrier(test_epoch(1)).with_mutation(Mutation::Add(AddMutation {
-                adds: HashMap::from([(actor_id, vec![PbDispatcher::default()])]),
-                ..Default::default()
-            }));
-        assert!(add_barrier.has_more_downstream_fragments(actor_id));
-        assert!(!add_barrier.has_more_downstream_fragments(other_actor_id));
-
-        let update_barrier = Barrier::new_test_barrier(test_epoch(2)).with_mutation(
-            Mutation::Update(UpdateMutation {
-                actor_new_dispatchers: HashMap::from([(actor_id, vec![PbDispatcher::default()])]),
-                ..Default::default()
-            }),
-        );
-        assert!(update_barrier.has_more_downstream_fragments(actor_id));
-        assert!(!update_barrier.has_more_downstream_fragments(other_actor_id));
-
-        let dispatcher_update_barrier = Barrier::new_test_barrier(test_epoch(3)).with_mutation(
-            Mutation::Update(UpdateMutation {
-                dispatchers: HashMap::from([(actor_id, vec![DispatcherUpdate::default()])]),
-                ..Default::default()
-            }),
-        );
-        assert!(!dispatcher_update_barrier.has_more_downstream_fragments(actor_id));
     }
 }
 
@@ -1823,7 +1784,6 @@ struct BuildInputContext {
     local_barrier_manager: LocalBarrierManager,
     metrics: Arc<StreamingMetrics>,
     fragment_id: FragmentId,
-    actor_config: Arc<StreamingConfig>,
 }
 
 impl BuildInputContext {
@@ -1832,14 +1792,12 @@ impl BuildInputContext {
         local_barrier_manager: LocalBarrierManager,
         metrics: Arc<StreamingMetrics>,
         fragment_id: FragmentId,
-        actor_config: Arc<StreamingConfig>,
     ) -> Self {
         Self {
             actor_id,
             local_barrier_manager,
             metrics,
             fragment_id,
-            actor_config,
         }
     }
 
@@ -1857,7 +1815,6 @@ impl BuildInputContext {
                 self.fragment_id,
                 upstream_actor,
                 upstream_fragment_id,
-                self.actor_config.clone(),
             )
             .await?;
 
@@ -1887,7 +1844,6 @@ impl DispatchBarrierBuffer {
         local_barrier_manager: LocalBarrierManager,
         metrics: Arc<StreamingMetrics>,
         fragment_id: FragmentId,
-        actor_config: Arc<StreamingConfig>,
     ) -> Self {
         Self {
             buffer: VecDeque::new(),
@@ -1900,7 +1856,6 @@ impl DispatchBarrierBuffer {
                 local_barrier_manager,
                 metrics,
                 fragment_id,
-                actor_config,
             )),
         }
     }
@@ -2021,5 +1976,43 @@ impl DispatchBarrierBuffer {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::util::epoch::test_epoch;
+
+    use super::*;
+
+    #[test]
+    fn test_has_more_downstream_fragments_for_new_dispatcher() {
+        let actor_id = ActorId::new(1);
+        let other_actor_id = ActorId::new(2);
+
+        let add_barrier =
+            Barrier::new_test_barrier(test_epoch(1)).with_mutation(Mutation::Add(AddMutation {
+                adds: HashMap::from([(actor_id, vec![PbDispatcher::default()])]),
+                ..Default::default()
+            }));
+        assert!(add_barrier.has_more_downstream_fragments(actor_id));
+        assert!(!add_barrier.has_more_downstream_fragments(other_actor_id));
+
+        let update_barrier = Barrier::new_test_barrier(test_epoch(2)).with_mutation(
+            Mutation::Update(UpdateMutation {
+                actor_new_dispatchers: HashMap::from([(actor_id, vec![PbDispatcher::default()])]),
+                ..Default::default()
+            }),
+        );
+        assert!(update_barrier.has_more_downstream_fragments(actor_id));
+        assert!(!update_barrier.has_more_downstream_fragments(other_actor_id));
+
+        let dispatcher_update_barrier = Barrier::new_test_barrier(test_epoch(3)).with_mutation(
+            Mutation::Update(UpdateMutation {
+                dispatchers: HashMap::from([(actor_id, vec![DispatcherUpdate::default()])]),
+                ..Default::default()
+            }),
+        );
+        assert!(!dispatcher_update_barrier.has_more_downstream_fragments(actor_id));
     }
 }

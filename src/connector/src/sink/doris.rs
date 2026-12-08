@@ -573,27 +573,6 @@ impl DorisField {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use risingwave_common::types::DataType;
-
-    use super::DorisSink;
-
-    #[test]
-    fn test_jsonb_can_write_to_variant() {
-        assert!(
-            DorisSink::check_and_correct_column_type(&DataType::Jsonb, "VARIANT".into()).unwrap()
-        );
-    }
-
-    #[test]
-    fn test_varchar_can_write_to_variant() {
-        assert!(
-            DorisSink::check_and_correct_column_type(&DataType::Varchar, "VARIANT".into()).unwrap()
-        );
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DorisInsertResultResponse {
     #[serde(rename = "TxnId")]
@@ -669,5 +648,26 @@ impl DorisClient {
             )));
         };
         Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::types::DataType;
+
+    use super::DorisSink;
+
+    #[test]
+    fn test_jsonb_can_write_to_variant() {
+        assert!(
+            DorisSink::check_and_correct_column_type(&DataType::Jsonb, "VARIANT".into()).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_varchar_can_write_to_variant() {
+        assert!(
+            DorisSink::check_and_correct_column_type(&DataType::Varchar, "VARIANT".into()).unwrap()
+        );
     }
 }

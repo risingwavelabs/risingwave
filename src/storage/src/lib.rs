@@ -27,7 +27,6 @@
 #![feature(impl_trait_in_assoc_type)]
 #![feature(iter_from_coroutine)]
 #![feature(map_try_insert)]
-#![feature(never_type)]
 #![feature(backtrace_frames)]
 
 pub mod hummock;
