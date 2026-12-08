@@ -6,6 +6,7 @@ import "backup_service.proto";
 import "catalog.proto";
 import "common.proto";
 import "hummock.proto";
+import "plan_common.proto";
 import "secret.proto";
 import "source.proto";
 import "stream_plan.proto";
@@ -455,6 +456,28 @@ message ListCdcProgressResponse {
   map<uint32, CdcProgress> cdc_progress = 1;
 }
 
+message ListBoundedJobsRequest {}
+
+message ListBoundedJobsResponse {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    STATUS_LOADING = 1;
+    STATUS_COMPLETED = 2;
+    STATUS_FAILED = 3;
+  }
+
+  message BoundedJob {
+    uint32 job_id = 1;
+    uint32 source_id = 2;
+    // The input pinned at creation, as stored in the source's ingest mode.
+    plan_common.SourceIngestMode.SourceIngestModeBounded input = 3;
+    // Set only when the load completed.
+    optional int64 completed_at_ms = 4;
+    Status status = 5;
+  }
+  repeated BoundedJob jobs = 1;
+}
+
 message ListRefreshTableStatesRequest {}
 
 message ListRefreshTableStatesResponse {
@@ -521,6 +544,7 @@ service StreamManagerService {
   rpc ListCdcProgress(ListCdcProgressRequest) returns (ListCdcProgressResponse);
   rpc ListUnmigratedTables(ListUnmigratedTablesRequest) returns (ListUnmigratedTablesResponse);
   rpc ListRefreshTableStates(ListRefreshTableStatesRequest) returns (ListRefreshTableStatesResponse);
+  rpc ListBoundedJobs(ListBoundedJobsRequest) returns (ListBoundedJobsResponse);
   rpc ListIcebergCompactionStatus(ListIcebergCompactionStatusRequest) returns (ListIcebergCompactionStatusResponse);
 }
 
@@ -615,8 +639,9 @@ message MetaSnapshot {
     uint64 catalog_version = 1;
     reserved 2;
     reserved "parallel_unit_mapping_version";
-    uint64 worker_node_version = 3;
-    uint64 streaming_worker_slot_mapping_version = 4;
+    // Legacy client-side filtering fields. The server now filters each part before the snapshot.
+    uint64 worker_node_version = 3 [deprecated = true];
+    uint64 streaming_worker_slot_mapping_version = 4 [deprecated = true];
   }
   repeated catalog.Database databases = 1;
   repeated catalog.Schema schemas = 2;
@@ -960,6 +985,8 @@ message WarmUpTableCacheRequest {
   uint32 table_id = 1;
   // Maximum number of vnodes scanned concurrently on each compute node.
   uint32 concurrency = 2;
+  // SQL user asserted by the trusted frontend. Missing identity is rejected.
+  optional uint32 user_id = 3;
 }
 
 message WarmUpTableCacheResponse {

@@ -29,7 +29,7 @@ use thiserror_ext::AsReport;
 
 use super::MessageMeta;
 use crate::parser::utils::{
-    extract_cdc_meta_column, extract_header_inner_from_meta, extract_headers_from_meta,
+    extract_header_inner_from_meta, extract_headers_from_meta,
     extract_pulsar_message_id_data_from_meta, extract_subject_from_meta,
     extract_timestamp_from_meta,
 };
@@ -228,7 +228,8 @@ impl SourceStreamChunkBuilder {
 /// providing a closure that produces one or two [`Datum`]s by corresponding [`SourceColumnDesc`].
 /// Specifically,
 /// - only columns with [`SourceColumnType::Normal`] need to be handled;
-/// - errors for non-primary key columns will be ignored and filled with default value instead;
+/// - missing non-primary key columns are filled with their default value, or `NULL` if none is set;
+/// - other access errors for non-primary key columns are ignored and filled with `NULL`;
 /// - other errors will be propagated.
 pub struct SourceStreamChunkRowWriter<'a> {
     builder: &'a mut SourceStreamChunkBuilder,
@@ -283,9 +284,13 @@ impl SourceStreamChunkRowWriter<'_> {
 
                 // Throw error for failed access to primary key columns.
                 Err(e) if desc.is_pk => Err(e),
+                // Buffered CDC events may predate ADD COLUMN. Fill missing fields with the
+                // same default used when reading older rows from storage.
+                Err(AccessError::Undefined { .. }) if desc.default_value.is_some() => {
+                    Ok(A::output_for(desc.default_value.clone()))
+                }
                 // Ignore error for other columns and fill in `NULL` instead.
                 Err(error) => {
-                    // TODO: figure out a way to fill in not-null default value if user specifies one
                     // TODO: decide whether the error should not be ignored (e.g., even not a valid Debezium message)
                     // TODO: not using tracing span to provide `split_id` and `offset` due to performance concern,
                     //       see #13105
@@ -331,41 +336,10 @@ impl SourceStreamChunkRowWriter<'_> {
                 }
 
                 (
-                    _, // for cdc tables
-                    &Some(ref col @ AdditionalColumnType::DatabaseName(_))
-                    | &Some(ref col @ AdditionalColumnType::TableName(_)),
-                ) => {
-                    // For MongoDB CDC, both database_name and collection_name should be parsed from payload
-                    // Check if this is MongoDB CDC by looking for CollectionName column in schema
-                    let is_mongodb_cdc = self.builder.column_descs.iter().any(|d| {
-                        matches!(
-                            d.additional_column.column_type,
-                            Some(AdditionalColumnType::CollectionName(_))
-                        )
-                    });
-
-                    if matches!(col, AdditionalColumnType::DatabaseName(_)) && is_mongodb_cdc {
-                        // MongoDB CDC database_name should be parsed from payload.source.db
-                        parse_field(desc)
-                    } else {
-                        match self.row_meta {
-                            Some(row_meta) => {
-                                if let SourceMeta::DebeziumCdc(cdc_meta) = row_meta.source_meta {
-                                    Ok(A::output_for(extract_cdc_meta_column(
-                                        cdc_meta,
-                                        col,
-                                        desc.name.as_str(),
-                                    )?))
-                                } else {
-                                    Err(AccessError::Uncategorized {
-                                        message: "CDC metadata not found in the message".to_owned(),
-                                    })
-                                }
-                            }
-                            None => parse_field(desc), // parse from payload
-                        }
-                    }
-                }
+                    _,
+                    &Some(AdditionalColumnType::DatabaseName(_))
+                    | &Some(AdditionalColumnType::TableName(_)),
+                ) => parse_field(desc),
                 (_, &Some(AdditionalColumnType::Timestamp(_))) => match self.row_meta {
                     Some(row_meta) => Ok(A::output_for(extract_timestamp_from_meta(
                         row_meta.source_meta,
@@ -471,8 +445,8 @@ impl SourceStreamChunkRowWriter<'_> {
                 Ok(())
             }
             Err(e) => {
-                for i in 0..applied_columns {
-                    A::rollback(&mut self.builder.builders[i]);
+                for builder in &mut self.builder.builders[..applied_columns] {
+                    A::rollback(builder);
                 }
                 Err(e)
             }

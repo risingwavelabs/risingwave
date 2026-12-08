@@ -27,7 +27,7 @@ anchors:
         nienbo/cache#v2.4.21:
           id: maven
           key: >-
-            v1-cache-maven-{{ runner.os }}-{{ checksum 'ci/scripts/build-other.sh' }}-{{ checksum 'java/pom.xml' }}-{{ checksum 'e2e_test/udf/remote_java/pom.xml' }}
+            v1-cache-maven-{{ runner.os }}-{{ checksum 'ci/scripts/build-other.sh' }}-{{ checksum 'java/build-debezium.sh' }}-{{ checksum 'java/pom.xml' }}-{{ checksum 'e2e_test/udf/remote_java/pom.xml' }}-{{ env.DEBEZIUM_COMMIT }}
           restore-keys:
             - "v1-cache-maven-{{ runner.os }}-"
             - "v1-cache-maven-"
@@ -97,6 +97,7 @@ steps:
     key: "build-other"
     plugins:
       - *cargo-cache
+      - ./ci/plugins/debezium-submodule-commit
       - *maven-cache
       - seek-oss/aws-sm#v2.3.2:
           env:
@@ -263,7 +264,8 @@ steps:
           <<: *docker-compose
           run: source-cdc-test-env
       - ./ci/plugins/upload-failure-logs
-    timeout_in_minutes: 30
+    timeout_in_minutes: 40
+    parallelism: 2
     retry: *auto-retry
 
   - label: "end-to-end pulsar source test"
@@ -894,15 +896,15 @@ steps:
       - ./ci/plugins/upload-failure-logs
     matrix:
       setup:
-        # Test the 4 latest versions against the latest main. Each matrix entry
-        # upgrades through the latest stable patch of every intermediate release line.
-        # e.g.
-        # 1: 2.0.0
-        # 2: 1.1.1
-        # 3: 1.0.1
-        # 4: 1.0.0
-        # It is ordered by the full version number, rather than minor / major version.
-        # We can change to just be on major version in the future.
+        # Test at most the two newest releases of the two newest release lines at or below
+        # the version in Cargo.toml (see `get_old_version`). Each matrix entry upgrades
+        # through the latest stable patch of every intermediate release line.
+        # e.g. for 3.3.0-alpha
+        # 1: 3.1.2
+        # 2: 3.1.1
+        # 3: 3.0.6
+        # 4: 3.0.5
+        # An entry is skipped when its release does not exist yet.
         version_offset:
           - "1"
           - "2"

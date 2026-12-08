@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use core::str::FromStr;
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -53,7 +54,7 @@ use crate::catalog::root_catalog::SchemaPath;
 use crate::error::ErrorCode::ProtocolError;
 use crate::error::{ErrorCode, Result as RwResult, RwError};
 use crate::session::SessionImpl;
-use crate::{Binder, HashSet, TableCatalog};
+use crate::{Binder, TableCatalog};
 
 pub fn ensure_local_fs_connector_allowed(session: &SessionImpl, connector: &str) -> RwResult<()> {
     let is_local_fs_connector = is_local_fs_connector(connector);
@@ -81,7 +82,7 @@ fn is_local_fs_connector(connector: &str) -> bool {
 }
 
 pin_project! {
-    /// Wrapper struct that converts a stream of DataChunk to a stream of RowSet based on formatting
+    /// Wrapper struct that converts a stream of `DataChunk` to a stream of `RowSet` based on formatting
     /// parameters.
     ///
     /// This is essentially `StreamExt::map(self, move |res| res.map(|chunk| to_pg_rows(chunk,

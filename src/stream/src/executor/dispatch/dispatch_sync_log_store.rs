@@ -61,7 +61,7 @@ impl<S: StateStore> SyncLogStoreDispatchExecutor<S> {
         dispatchers: Vec<stream_plan::Dispatcher>,
         actor_context: &ActorContextRef,
         sync: &stream_plan::SyncLogStoreNode,
-        vnode_bitmap: Option<Bitmap>,
+        vnode_bitmap: Bitmap,
         state_store: S,
     ) -> StreamResult<Self> {
         let chunk_size = actor_context.config.developer.chunk_size;
@@ -85,8 +85,7 @@ impl<S: StateStore> SyncLogStoreDispatchExecutor<S> {
             .sync_log_store_pause_duration_ms;
         let max_buffer_size = actor_context.config.developer.sync_log_store_buffer_size;
 
-        let serde =
-            LogStoreRowSerde::new(table, vnode_bitmap.map(Into::into), &KV_LOG_STORE_V2_INFO);
+        let serde = LogStoreRowSerde::new(table, vnode_bitmap.into(), &KV_LOG_STORE_V2_INFO);
         let log_store_context = SyncKvLogStoreContext {
             table_id: table.id,
             fragment_id,
@@ -531,7 +530,6 @@ mod tests {
     use crate::common::log_store_impl::kv_log_store::test_utils::{
         check_stream_chunk_eq, gen_test_log_store_table,
     };
-    use crate::executor::exchange::permit::channel_for_test;
     use crate::executor::test_utils::MockSource;
     use crate::executor::{ActorContext, BarrierInner as Barrier};
     use crate::task::ActorId;
@@ -552,9 +550,9 @@ mod tests {
         let actor_id = ActorId::new(ACTOR_ID);
         let downstream_actor = ActorId::new(DOWNSTREAM_ACTOR_ID);
         let (new_output_request_tx, new_output_request_rx) = unbounded_channel();
-        let (down_tx, mut down_rx) = channel_for_test();
+        let (result_sender, receiver) = tokio::sync::oneshot::channel();
         new_output_request_tx
-            .send((downstream_actor, NewOutputRequest::Local(down_tx)))
+            .send((downstream_actor, NewOutputRequest::Local(result_sender)))
             .unwrap();
 
         let barrier1 = Barrier::new_test_barrier(test_epoch(1));
@@ -584,7 +582,7 @@ mod tests {
         };
         let pk_info = &KV_LOG_STORE_V2_INFO;
         let table = gen_test_log_store_table(pk_info);
-        let vnodes = Some(Arc::new(Bitmap::ones(VirtualNode::COUNT_FOR_TEST)));
+        let vnodes = Arc::new(Bitmap::ones(VirtualNode::COUNT_FOR_TEST));
         let serde = LogStoreRowSerde::new(&table, vnodes, pk_info);
         let log_store_config = SyncKvLogStoreContext {
             table_id: table.id,
@@ -635,6 +633,7 @@ mod tests {
             .unwrap();
         assert_eq!(observed1.epoch.curr, test_epoch(1));
 
+        let mut down_rx = receiver.await.unwrap().unwrap();
         let msg = timeout(Duration::from_secs(1), down_rx.recv())
             .await
             .unwrap()

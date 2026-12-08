@@ -40,9 +40,12 @@ use risingwave_common::util::value_encoding::DatumToProtoExt;
 use risingwave_common::{bail, bail_not_implemented};
 use risingwave_connector::source::cdc::external::ExternalCdcTableType;
 use risingwave_connector::source::cdc::{
-    build_cdc_table_id, normalize_simple_postgres_quoted_table_name,
+    CDC_COLUMN_EXCLUDE_LIST, CdcSourceExternalTableIdentifier, build_cdc_table_id,
+    parse_cdc_column_exclude_list,
 };
-use risingwave_connector::{AUTO_SCHEMA_CHANGE_KEY, WithOptionsSecResolved, WithPropertiesExt};
+use risingwave_connector::{
+    AUTO_SCHEMA_CHANGE_KEY, WithOptionsSecResolved, WithPropertiesExt, dispatch_cdc_source_type,
+};
 use risingwave_pb::catalog::connection::Info as ConnectionInfo;
 use risingwave_pb::catalog::connection_params::ConnectionType;
 use risingwave_pb::catalog::{PbSource, PbWebhookSourceInfo, WatermarkDesc};
@@ -71,11 +74,11 @@ use crate::catalog::source_catalog::SourceCatalog;
 use crate::catalog::table_catalog::TableVersion;
 use crate::catalog::{ColumnId, DatabaseId, SchemaId, SourceId, check_column_name_not_reserved};
 use crate::error::{ErrorCode, Result, RwError, bail_bind_error};
-use crate::expr::{Expr, ExprImpl, ExprRewriter};
+use crate::expr::{Expr, ExprImpl, ExprRewriter, rewrite_now_to_proctime};
 use crate::handler::HandlerArgs;
 use crate::handler::cdc::{
     bind_cdc_pk_comparisons_externally, bind_cdc_table_schema, bind_cdc_table_schema_externally,
-    derive_with_options_for_cdc_table, not_null_check_for_cdc_table,
+    derive_connect_properties_for_cdc_table, not_null_check_for_cdc_table,
     reject_pk_filtered_by_debezium_column_filter, sanity_check_for_table_on_cdc_source,
 };
 use crate::handler::create_source::{
@@ -325,8 +328,7 @@ pub fn bind_sql_column_constraints(
                         column_catalogs[idx].column_desc.generated_or_default_column =
                             Some(GeneratedOrDefaultColumn::DefaultColumn(DefaultColumnDesc {
                                 snapshot_value: Some(snapshot_value.to_protobuf()),
-                                expr: Some(expr_impl.to_expr_proto()),
-                                // persist the original expression
+                                expr: Some(rewrite_now_to_proctime(expr_impl).to_expr_proto()),
                             }));
                     } else {
                         return Err(ErrorCode::BindError(format!(
@@ -349,8 +351,12 @@ pub fn bind_sql_column_constraints(
                         );
                     }
 
-                    let desc = DefaultColumnDesc::decode(&**persisted)
+                    let mut desc = DefaultColumnDesc::decode(&**persisted)
                         .expect("failed to decode persisted `DefaultColumnDesc`");
+                    if let Some(expr) = desc.expr.take() {
+                        let expr_impl = ExprImpl::from_expr_proto(&expr)?;
+                        desc.expr = Some(rewrite_now_to_proctime(expr_impl).to_expr_proto());
+                    }
 
                     column_catalogs[idx].column_desc.generated_or_default_column =
                         Some(GeneratedOrDefaultColumn::DefaultColumn(desc));
@@ -485,7 +491,7 @@ pub(crate) async fn gen_create_table_plan_with_source(
     }
 
     let session = &handler_args.session;
-    let (with_properties, refresh_mode) =
+    let (with_properties, ingest_mode) =
         bind_connector_props(&handler_args, &format_encode, false)?;
     if with_properties.is_shareable_cdc_connector() {
         generated_columns_check_for_cdc_table(&column_defs)?;
@@ -503,6 +509,9 @@ pub(crate) async fn gen_create_table_plan_with_source(
 
     let db_name: &str = &session.database();
     let (schema_name, _) = Binder::resolve_schema_qualified_name(db_name, &table_name)?;
+    // Check the CREATE privilege before `bind_columns_from_source`, which may fetch from
+    // user-supplied URLs (schema registry, schema file).
+    session.get_database_and_schema_id_for_create(schema_name.clone())?;
 
     // TODO: omit this step if `sql_column_strategy` is `Follow`.
     let (columns_from_resolve_source, source_info) = bind_columns_from_source(
@@ -513,14 +522,14 @@ pub(crate) async fn gen_create_table_plan_with_source(
     )
     .await?;
 
-    let overwrite_options = OverwriteOptions::new(&mut handler_args);
+    let overwrite_options = OverwriteOptions::new(&mut handler_args)?;
     let rate_limit = overwrite_options.source_rate_limit;
     let source = bind_create_source_or_table_with_connector(
         handler_args.clone(),
         table_name,
         format_encode,
         with_properties,
-        &column_defs,
+        column_defs,
         constraints,
         wildcard_idx,
         source_watermarks,
@@ -531,11 +540,11 @@ pub(crate) async fn gen_create_table_plan_with_source(
         CreateSourceType::Table,
         rate_limit,
         sql_column_strategy,
-        refresh_mode,
+        ingest_mode,
     )
     .await?;
 
-    let context = OptimizerContext::new(handler_args, explain_options);
+    let context = OptimizerContext::new(handler_args, explain_options)?;
 
     let (plan, table) = gen_table_plan_with_source(
         context.into(),
@@ -910,6 +919,12 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
         .collect_vec();
     let non_generated_column_num = non_generated_column_descs.len();
     let cdc_table_type = ExternalCdcTableType::from_properties(&options);
+    let canonical_name = dispatch_cdc_source_type!(
+        options.cdc_source_type(),
+        T,
+        T::canonical_name(&options),
+        unreachable!("CDC table without a CDC connector")
+    );
     let cdc_table_desc = CdcTableDesc {
         table_id,
         source_id: source.id, // id of cdc source streaming job
@@ -923,10 +938,13 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
     };
 
     tracing::debug!(?cdc_table_desc, "create cdc table");
-    let options = build_cdc_scan_options_with_options(context.with_options(), &cdc_table_type)?;
+    let options = build_cdc_scan_options_with_options(
+        context.with_options(),
+        cdc_table_desc.connect_properties.cdc_source_type(),
+    )?;
 
     let logical_scan = LogicalCdcScan::create(
-        external_table_name.clone(),
+        external_table_name,
         Rc::new(cdc_table_desc),
         context.clone(),
         options,
@@ -942,15 +960,7 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
         vec![],
     );
 
-    let cdc_table_id_external_table_name = if let ExternalCdcTableType::Postgres = cdc_table_type
-        && let Some(normalized_table_name) =
-            normalize_simple_postgres_quoted_table_name(&external_table_name)
-    {
-        normalized_table_name
-    } else {
-        external_table_name
-    };
-    let cdc_table_id = build_cdc_table_id(source.id, &cdc_table_id_external_table_name);
+    let cdc_table_id = build_cdc_table_id(source.id, &canonical_name);
     let materialize = plan_root.gen_table_plan(
         context,
         resolved_table_name,
@@ -982,6 +992,23 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
         ensure_sync_log_store_fragment_root(materialize.into()),
         table,
     ))
+}
+
+fn derive_with_options_for_cdc_table(
+    source_with_properties: &WithOptionsSecResolved,
+    table_with_options: &WithOptions,
+    external_table_name: String,
+) -> Result<(WithOptionsSecResolved, String)> {
+    let (mut properties, external_table_name) =
+        derive_connect_properties_for_cdc_table(source_with_properties, external_table_name)?;
+    if let Some(value) = table_with_options.get("bypass_pk_order_validation") {
+        value
+            .to_ascii_lowercase()
+            .parse::<bool>()
+            .map_err(|_| anyhow::anyhow!("bypass_pk_order_validation must be true or false"))?;
+        properties.insert("bypass_pk_order_validation".into(), value.clone());
+    }
+    Ok((properties, external_table_name))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1052,7 +1079,7 @@ pub(super) async fn handle_create_table_plan(
             None,
         ),
         (None, None) => {
-            let context = OptimizerContext::new(handler_args, explain_options);
+            let context = OptimizerContext::new(handler_args, explain_options)?;
             let (plan, table) = gen_create_table_plan(
                 context,
                 table_name.clone(),
@@ -1105,14 +1132,37 @@ pub(super) async fn handle_create_table_plan(
                 source.clone()
             };
             check_cdc_source_select_privilege(session, &source)?;
-            let (cdc_with_options, normalized_external_table_name) =
-                derive_with_options_for_cdc_table(
-                    &source.with_properties,
-                    cdc_table.external_table_name.clone(),
-                )?;
+            let (cdc_with_options, external_table_name) = derive_with_options_for_cdc_table(
+                &source.with_properties,
+                &handler_args.with_options,
+                cdc_table.external_table_name.clone(),
+            )?;
+
+            let excluded_columns = match handler_args.with_options.get(CDC_COLUMN_EXCLUDE_LIST) {
+                Some(list) => {
+                    let columns = parse_cdc_column_exclude_list(list);
+                    if columns.is_empty() {
+                        return Err(ErrorCode::InvalidInputSyntax(format!(
+                            "`{CDC_COLUMN_EXCLUDE_LIST}` must list at least one column"
+                        ))
+                        .into());
+                    }
+                    if wildcard_idx.is_none() {
+                        return Err(ErrorCode::InvalidInputSyntax(format!(
+                            "`{CDC_COLUMN_EXCLUDE_LIST}` requires the `(*)` wildcard in the column list"
+                        ))
+                        .into());
+                    }
+                    columns
+                }
+                None => HashSet::new(),
+            };
 
             let (columns, pk_names, pk_comparisons) = match wildcard_idx {
-                Some(_) => bind_cdc_table_schema_externally(cdc_with_options.clone()).await?,
+                Some(_) => {
+                    bind_cdc_table_schema_externally(cdc_with_options.clone(), &excluded_columns)
+                        .await?
+                }
                 None => {
                     for column_def in &column_defs {
                         for option_def in &column_def.options {
@@ -1147,12 +1197,12 @@ pub(super) async fn handle_create_table_plan(
             reject_pk_filtered_by_debezium_column_filter(&pk_names, &cdc_with_options)?;
 
             let context: OptimizerContextRef =
-                OptimizerContext::new(handler_args, explain_options).into();
+                OptimizerContext::new(handler_args, explain_options)?.into();
             let shared_source_id = source.id;
             let (plan, table) = gen_create_table_plan_for_cdc_table(
                 context,
                 source,
-                normalized_external_table_name,
+                external_table_name,
                 column_defs,
                 source_watermarks,
                 columns,
@@ -1701,9 +1751,9 @@ pub async fn create_iceberg_engine_table(
     source_handler_args.with_options =
         WithOptions::new(source_with, Default::default(), connection_ref);
 
-    let overwrite_options = OverwriteOptions::new(&mut source_handler_args);
+    let overwrite_options = OverwriteOptions::new(&mut source_handler_args)?;
     let format_encode = create_source_stmt.format_encode.into_v2_with_warning();
-    let (with_properties, refresh_mode) =
+    let (with_properties, ingest_mode) =
         bind_connector_props(&source_handler_args, &format_encode, true)?;
 
     // Create iceberg sink table, used for iceberg source column binding. See `bind_columns_from_source_for_non_cdc` for more details.
@@ -1733,7 +1783,7 @@ pub async fn create_iceberg_engine_table(
         create_source_stmt.source_name,
         format_encode,
         with_properties,
-        &create_source_stmt.columns,
+        create_source_stmt.columns,
         create_source_stmt.constraints,
         create_source_stmt.wildcard_idx,
         create_source_stmt.source_watermarks,
@@ -1744,7 +1794,7 @@ pub async fn create_iceberg_engine_table(
         create_source_type,
         overwrite_options.source_rate_limit,
         SqlColumnStrategy::FollowChecked,
-        refresh_mode,
+        ingest_mode,
     )
     .await?;
 
@@ -1892,8 +1942,7 @@ pub async fn generate_stream_graph_for_replace_table(
         original_catalog.associated_source_id().is_some() && format_encode.is_none();
     if is_drop_connector {
         debug_assert!(
-            source_watermarks.is_empty()
-                && include_column_options.is_empty()
+            include_column_options.is_empty()
                 && with_options
                     .iter()
                     .all(|opt| opt.name.real_value().to_lowercase() != "connector")
@@ -1932,7 +1981,7 @@ pub async fn generate_stream_graph_for_replace_table(
             TableJobType::General,
         ),
         (None, None) => {
-            let context = OptimizerContext::from_handler_args(handler_args);
+            let context = OptimizerContext::from_handler_args(handler_args)?;
             let (plan, table) = gen_create_table_plan(
                 context,
                 table_name,
@@ -1958,11 +2007,11 @@ pub async fn generate_stream_graph_for_replace_table(
             let (source, resolved_table_name) =
                 get_source_and_resolved_table_name(session, cdc_table.clone(), table_name.clone())?;
 
-            let (cdc_with_options, normalized_external_table_name) =
-                derive_with_options_for_cdc_table(
-                    &source.with_properties,
-                    cdc_table.external_table_name.clone(),
-                )?;
+            let (cdc_with_options, external_table_name) = derive_with_options_for_cdc_table(
+                &source.with_properties,
+                &handler_args.with_options,
+                cdc_table.external_table_name.clone(),
+            )?;
 
             let (column_catalogs, pk_names) = bind_cdc_table_schema(&columns, &constraints, true)?;
             let pk_comparisons = Box::pin(bind_cdc_pk_comparisons_externally(
@@ -1976,11 +2025,11 @@ pub async fn generate_stream_graph_for_replace_table(
             reject_pk_filtered_by_debezium_column_filter(&pk_names, &cdc_with_options)?;
 
             let context: OptimizerContextRef =
-                OptimizerContext::new(handler_args, ExplainOptions::default()).into();
+                OptimizerContext::new(handler_args, ExplainOptions::default())?.into();
             let (plan, table) = gen_create_table_plan_for_cdc_table(
                 context,
                 source,
-                normalized_external_table_name,
+                external_table_name,
                 columns,
                 source_watermarks,
                 column_catalogs,
@@ -2184,12 +2233,54 @@ fn bind_webhook_info(
 #[cfg(test)]
 mod tests {
     use risingwave_common::catalog::{
-        DEFAULT_DATABASE_NAME, ROW_ID_COLUMN_NAME, RW_TIMESTAMP_COLUMN_NAME,
+        DEFAULT_DATABASE_NAME, ROW_ID_COLUMN_NAME, RW_TIMESTAMP_COLUMN_NAME, RW_VNODE_COLUMN_NAME,
     };
     use risingwave_common::types::StructType;
 
     use super::*;
     use crate::test_utils::{LocalFrontend, PROTO_FILE_DATA, create_proto_file};
+
+    #[test]
+    fn test_cdc_table_bypass_pk_order_validation_properties() {
+        for (connector, upstream_table) in [
+            ("postgres-cdc", "public.t"),
+            ("mysql-cdc", "db.t"),
+            ("sqlserver-cdc", "dbo.t"),
+        ] {
+            let source = WithOptionsSecResolved::new(
+                BTreeMap::from([
+                    ("connector".into(), connector.into()),
+                    ("database.name".into(), "db".into()),
+                ]),
+                Default::default(),
+            );
+            let (derived, _) = derive_with_options_for_cdc_table(
+                &source,
+                &WithOptions::default(),
+                upstream_table.into(),
+            )
+            .unwrap();
+            assert!(derived.get("bypass_pk_order_validation").is_none());
+            let mut table_options = WithOptions::default();
+            table_options.insert("bypass_pk_order_validation".into(), "true".into());
+            let (mut derived, _) =
+                derive_with_options_for_cdc_table(&source, &table_options, upstream_table.into())
+                    .unwrap();
+            assert_eq!(derived.get("bypass_pk_order_validation").unwrap(), "true");
+            // A table can explicitly override a source-level setting.
+            table_options.insert("bypass_pk_order_validation".into(), "false".into());
+            derived =
+                derive_with_options_for_cdc_table(&derived, &table_options, upstream_table.into())
+                    .unwrap()
+                    .0;
+            assert_eq!(derived.get("bypass_pk_order_validation").unwrap(), "false");
+            table_options.insert("bypass_pk_order_validation".into(), "typo".into());
+            assert!(
+                derive_with_options_for_cdc_table(&source, &table_options, upstream_table.into())
+                    .is_err()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn test_iceberg_engine_primary_key_types() {
@@ -2437,6 +2528,7 @@ mod tests {
             .with_ids([3, 4, 5].map(ColumnId::new))
             .into(),
             RW_TIMESTAMP_COLUMN_NAME => DataType::Timestamptz,
+            RW_VNODE_COLUMN_NAME => DataType::Int16,
         };
 
         assert_eq!(columns, expected_columns, "{columns:#?}");

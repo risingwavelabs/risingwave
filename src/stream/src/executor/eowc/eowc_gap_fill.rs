@@ -174,7 +174,7 @@ impl<S: StateStore> ExecutorInner<S> {
                         curr_row.datum_at(i),
                         row_count + 1,
                     );
-                    interpolation_steps.push(step.clone());
+                    interpolation_steps.push(step);
                     interpolation_states.push(prev_row.datum_at(i).to_owned_datum());
                 } else {
                     interpolation_steps.push(None);

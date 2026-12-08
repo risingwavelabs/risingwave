@@ -128,12 +128,9 @@ pub trait ObjectStore: Send + Sync {
         MonitoredObjectStore::new(self, metrics, config)
     }
 
-    async fn list(
-        &self,
-        prefix: &str,
-        start_after: Option<String>,
-        limit: Option<usize>,
-    ) -> ObjectResult<ObjectMetadataIter>;
+    /// Lists objects under `prefix`. Keep consuming the returned stream to advance
+    /// through backend pages; each new call starts a fresh listing.
+    async fn list(&self, prefix: &str) -> ObjectResult<ObjectMetadataIter>;
 
     fn store_media_type(&self) -> &'static str;
 }
@@ -334,13 +331,8 @@ impl ObjectStoreImpl {
         object_store_impl_method_body!(self, delete_objects(paths).await)
     }
 
-    pub async fn list(
-        &self,
-        prefix: &str,
-        start_after: Option<String>,
-        limit: Option<usize>,
-    ) -> ObjectResult<ObjectMetadataIter> {
-        object_store_impl_method_body!(self, list(prefix, start_after, limit).await)
+    pub async fn list(&self, prefix: &str) -> ObjectResult<ObjectMetadataIter> {
+        object_store_impl_method_body!(self, list(prefix).await)
     }
 
     pub fn get_object_prefix(&self, obj_id: u64, use_new_object_prefix_strategy: bool) -> String {
@@ -834,12 +826,7 @@ impl<OS: ObjectStore> MonitoredObjectStore<OS> {
         res
     }
 
-    pub async fn list(
-        &self,
-        prefix: &str,
-        start_after: Option<String>,
-        limit: Option<usize>,
-    ) -> ObjectResult<ObjectMetadataIter> {
+    pub async fn list(&self, prefix: &str) -> ObjectResult<ObjectMetadataIter> {
         let operation_type = OperationType::List;
         let operation_type_str = operation_type.as_str();
         let media_type = self.media_type();
@@ -852,7 +839,7 @@ impl<OS: ObjectStore> MonitoredObjectStore<OS> {
 
         let builder = || async {
             self.inner
-                .list(prefix, start_after.clone(), limit)
+                .list(prefix)
                 .instrument_await(operation_type_str.verbose())
                 .await
         };
@@ -1146,45 +1133,6 @@ where
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use futures::stream;
-    use tokio::io::AsyncReadExt;
-
-    use super::{Bytes, ObjectDataStreamReader, ObjectError};
-
-    #[tokio::test]
-    async fn test_object_data_stream_reader_reads_across_chunks() {
-        let stream = stream::iter([
-            Ok(Bytes::from_static(b"ab")),
-            Ok(Bytes::from_static(b"cdef")),
-            Ok(Bytes::from_static(b"g")),
-        ]);
-        let mut reader = ObjectDataStreamReader::new(stream);
-
-        let mut first = [0; 3];
-        reader.read_exact(&mut first).await.unwrap();
-        assert_eq!(&first, b"abc");
-
-        let mut rest = vec![];
-        reader.read_to_end(&mut rest).await.unwrap();
-        assert_eq!(&rest, b"defg");
-    }
-
-    #[tokio::test]
-    async fn test_object_data_stream_reader_returns_stream_error() {
-        let stream = stream::iter([
-            Ok(Bytes::from_static(b"ab")),
-            Err(ObjectError::internal("injected stream error")),
-        ]);
-        let mut reader = ObjectDataStreamReader::new(stream);
-
-        let mut output = vec![];
-        let err = reader.read_to_end(&mut output).await.unwrap_err();
-        assert!(err.to_string().contains("injected stream error"));
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 enum OperationType {
     Upload,
@@ -1342,4 +1290,43 @@ where
     };
 
     tokio_retry::RetryIf::spawn(backoff, f, retry_condition).await
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::stream;
+    use tokio::io::AsyncReadExt;
+
+    use super::{Bytes, ObjectDataStreamReader, ObjectError};
+
+    #[tokio::test]
+    async fn test_object_data_stream_reader_reads_across_chunks() {
+        let stream = stream::iter([
+            Ok(Bytes::from_static(b"ab")),
+            Ok(Bytes::from_static(b"cdef")),
+            Ok(Bytes::from_static(b"g")),
+        ]);
+        let mut reader = ObjectDataStreamReader::new(stream);
+
+        let mut first = [0; 3];
+        reader.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"abc");
+
+        let mut rest = vec![];
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"defg");
+    }
+
+    #[tokio::test]
+    async fn test_object_data_stream_reader_returns_stream_error() {
+        let stream = stream::iter([
+            Ok(Bytes::from_static(b"ab")),
+            Err(ObjectError::internal("injected stream error")),
+        ]);
+        let mut reader = ObjectDataStreamReader::new(stream);
+
+        let mut output = vec![];
+        let err = reader.read_to_end(&mut output).await.unwrap_err();
+        assert!(err.to_string().contains("injected stream error"));
+    }
 }

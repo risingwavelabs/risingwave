@@ -64,7 +64,8 @@ use risingwave_pb::meta::subscribe_response::{
 };
 use risingwave_pb::meta::table_cache_refill_policies::PbTableCacheRefillPolicy;
 use risingwave_pb::meta::{
-    PbObject, PbObjectGroup, PbTableCacheRefillPolicies, PbTableRefillRuntimeConfig,
+    ObjectDependency as PbObjectDependency, PbObject, PbObjectGroup, PbTableCacheRefillPolicies,
+    PbTableRefillRuntimeConfig,
 };
 use risingwave_pb::telemetry::PbTelemetryEventStage;
 use risingwave_pb::user::PbUserInfo;
@@ -91,7 +92,7 @@ use crate::controller::catalog::util::{
 use crate::controller::fragment::FragmentTypeMaskExt;
 use crate::controller::utils::*;
 use crate::manager::{
-    IGNORED_NOTIFICATION_VERSION, MetaSrvEnv, NotificationVersion,
+    FrontendNotificationBatch, IGNORED_NOTIFICATION_VERSION, MetaSrvEnv, NotificationVersion,
     get_referred_connection_ids_from_source, get_referred_secret_ids_from_source,
 };
 use crate::rpc::ddl_controller::DropMode;
@@ -153,14 +154,73 @@ pub struct ReleaseContext {
     /// Dropped iceberg table sinks
     pub(crate) removed_iceberg_table_sinks: Vec<PbSink>,
 
-    /// Dropped iceberg sink ids. Used to clear iceberg maintenance (compaction
-    /// schedule and snapshot expiration) in `IcebergCompactionManager`.
+    /// Dropped iceberg sink ids. Retire coordinator registrations and all maintenance together.
     pub(crate) removed_iceberg_sink_ids: Vec<SinkId>,
 
-    /// Dropped Iceberg pk-index sink ids. Used to unregister per-sink commit workers
-    /// owned by `IcebergPkIndexSinkManager`. Filtered via `is_iceberg_pk_index_sink` on
-    /// the sink properties so user-created pk-index sinks (any name) are included.
-    pub(crate) removed_iceberg_pk_index_sink_ids: Vec<SinkId>,
+    /// Internal subscriptions owned by dropped cross-database streaming jobs. Their upstream
+    /// barrier commands must be sent after the downstream jobs have stopped.
+    pub(crate) removed_cross_db_subscriptions: Vec<CrossDbSubscriptionInfo>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CrossDbSubscriptionInfo {
+    pub subscription_id: SubscriptionId,
+    pub upstream_table_id: TableId,
+    pub upstream_database_id: DatabaseId,
+}
+
+pub(crate) async fn resolve_cross_db_subscriptions(
+    txn: &DatabaseTransaction,
+    object_models: &[PbObjectInfo],
+) -> MetaResult<Vec<CrossDbSubscriptionInfo>> {
+    let subscriptions = object_models
+        .iter()
+        .filter_map(|object_info| match object_info {
+            PbObjectInfo::Subscription(subscription)
+                if subscription.cross_db_downstream_job_id.is_some() =>
+            {
+                Some(subscription)
+            }
+            _ => None,
+        })
+        .collect_vec();
+    if subscriptions.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let upstream_objects = Object::find()
+        .filter(
+            object::Column::Oid.is_in(
+                subscriptions
+                    .iter()
+                    .map(|subscription| subscription.dependent_table_id.as_object_id()),
+            ),
+        )
+        .all(txn)
+        .await?
+        .into_iter()
+        .map(|object| (object.oid, object))
+        .collect::<HashMap<_, _>>();
+
+    subscriptions
+        .into_iter()
+        .map(|subscription| {
+            let upstream_database_id = upstream_objects
+                .get(&subscription.dependent_table_id.as_object_id())
+                .and_then(|object| object.database_id)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "cannot resolve upstream database for cross-database subscription {}",
+                        subscription.id
+                    )
+                })?;
+            Ok(CrossDbSubscriptionInfo {
+                subscription_id: subscription.id,
+                upstream_table_id: subscription.dependent_table_id,
+                upstream_database_id,
+            })
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -197,6 +257,13 @@ fn explicit_cache_refill_policy(config_override: &str) -> MetaResult<Option<Cach
 }
 
 impl CatalogControllerInner {
+    pub async fn list_created_object_dependencies(&self) -> MetaResult<Vec<PbObjectDependency>> {
+        let txn = self.db.begin().await?;
+        let dependencies = list_object_dependencies(&txn, false).await?;
+        txn.commit().await?;
+        Ok(dependencies)
+    }
+
     pub(crate) async fn table_cache_refill_policies_snapshot_if_job_has_explicit_policy(
         &self,
         job_id: JobId,
@@ -301,6 +368,10 @@ impl CatalogControllerInner {
 }
 
 impl CatalogController {
+    pub(crate) fn frontend_notification_batch(&self) -> FrontendNotificationBatch<'_> {
+        FrontendNotificationBatch::new(self.env.notification_manager())
+    }
+
     pub(crate) async fn notify_hummock_table_cache_refill_policy_if_explicit(
         &self,
         inner: &CatalogControllerInner,
@@ -310,16 +381,13 @@ impl CatalogController {
             .table_cache_refill_policies_snapshot_if_job_has_explicit_policy(job_id)
             .await?
         {
-            self.env
-                .notification_manager()
-                .notify_hummock(
-                    NotificationOperation::Update,
-                    NotificationInfo::TableRefillRuntimeConfig(PbTableRefillRuntimeConfig {
-                        table_cache_refill_policies: Some(policies),
-                        ..Default::default()
-                    }),
-                )
-                .await;
+            self.env.notification_manager().notify_hummock(
+                NotificationOperation::Update,
+                NotificationInfo::TableRefillRuntimeConfig(PbTableRefillRuntimeConfig {
+                    table_cache_refill_policies: Some(policies),
+                    ..Default::default()
+                }),
+            );
         }
         Ok(())
     }
@@ -347,7 +415,9 @@ impl CatalogController {
     }
 
     /// Used in `NotificationService::subscribe`.
-    /// Need to pay attention to the order of acquiring locks to prevent deadlock problems.
+    /// Acquire Hummock versioning and compaction group guards before this guard: `commit_epoch`
+    /// reads the catalog while holding those locks. Acquire synchronous snapshot guards last,
+    /// after all awaits. Subscription reads retain each guard through publishing its part marker.
     pub async fn get_inner_read_guard(&self) -> RwLockReadGuard<'_, CatalogControllerInner> {
         self.inner.read().await
     }
@@ -371,45 +441,41 @@ pub struct CatalogControllerInner {
 }
 
 impl CatalogController {
+    #[must_use]
     pub(crate) async fn notify_frontend(
         &self,
         operation: NotificationOperation,
         info: NotificationInfo,
     ) -> NotificationVersion {
-        self.env
-            .notification_manager()
-            .notify_frontend(operation, info)
+        let mut notifications = self.frontend_notification_batch();
+        notifications.add(operation, info);
+        notifications
+            .publish()
             .await
+            .expect("the frontend notification batch contains the added notification")
     }
 
+    #[must_use]
     pub(crate) async fn notify_frontend_relation_info(
         &self,
         operation: NotificationOperation,
         relation_info: PbObjectInfo,
     ) -> NotificationVersion {
-        self.env
-            .notification_manager()
-            .notify_frontend_object_info(operation, relation_info)
-            .await
+        self.notify_frontend(
+            operation,
+            NotificationInfo::ObjectGroup(PbObjectGroup {
+                objects: vec![PbObject {
+                    object_info: relation_info.into(),
+                }],
+                dependencies: vec![],
+            }),
+        )
+        .await
     }
 
-    /// Trivially advance the notification version and notify to frontend,
-    /// return the notification version for frontend to wait for.
-    ///
-    /// Cannot simply return the current version, because the current version may not be sent
-    /// to frontend, and the frontend may endlessly wait for this version, until a frontend
-    /// related notification is sent.
-    pub(crate) async fn notify_frontend_trivial(&self) -> NotificationVersion {
-        self.env
-            .notification_manager()
-            .notify_frontend(
-                NotificationOperation::Update,
-                NotificationInfo::ObjectGroup(PbObjectGroup {
-                    objects: vec![],
-                    dependencies: vec![],
-                }),
-            )
-            .await
+    /// Return the latest version published to frontend catalog observers.
+    pub(crate) async fn current_notification_version(&self) -> NotificationVersion {
+        self.env.notification_manager().current_version().await
     }
 }
 
@@ -470,20 +536,19 @@ impl CatalogController {
             list_object_dependencies_by_object_id(&txn, subscription_id.into()).await?;
         txn.commit().await?;
 
-        let mut version = self
-            .notify_frontend(
-                NotificationOperation::Add,
-                NotificationInfo::ObjectGroup(PbObjectGroup {
-                    objects: vec![PbObject {
-                        object_info: PbObjectInfo::Subscription(
-                            ObjectModel(subscription, obj.unwrap(), None).into(),
-                        )
-                        .into(),
-                    }],
-                    dependencies,
-                }),
-            )
-            .await;
+        let mut notifications = self.frontend_notification_batch();
+        notifications.add(
+            NotificationOperation::Add,
+            NotificationInfo::ObjectGroup(PbObjectGroup {
+                objects: vec![PbObject {
+                    object_info: PbObjectInfo::Subscription(
+                        ObjectModel(subscription, obj.unwrap(), None).into(),
+                    )
+                    .into(),
+                }],
+                dependencies,
+            }),
+        );
 
         // notify default privileges about the new subscription
         let updated_user_ids: Vec<UserId> = UserPrivilege::find()
@@ -497,8 +562,12 @@ impl CatalogController {
 
         if !updated_user_ids.is_empty() {
             let updated_user_infos = list_user_info_by_ids(updated_user_ids, &inner.db).await?;
-            version = self.notify_users_update(updated_user_infos).await;
+            Self::add_users_update_notifications(&mut notifications, updated_user_infos);
         }
+        let version = notifications
+            .publish()
+            .await
+            .expect("the subscription notification batch contains the subscription");
 
         Ok(version)
     }
@@ -878,7 +947,7 @@ impl CatalogController {
         Ok(version)
     }
 
-    async fn notify_hummock_dropped_tables(&self, tables: Vec<PbTable>) {
+    fn notify_hummock_dropped_tables(&self, tables: Vec<PbTable>) {
         if tables.is_empty() {
             return;
         }
@@ -894,24 +963,22 @@ impl CatalogController {
         });
         self.env
             .notification_manager()
-            .notify_hummock(NotificationOperation::Delete, group.clone())
-            .await;
+            .notify_hummock(NotificationOperation::Delete, group.clone());
         self.env
             .notification_manager()
-            .notify_compactor(NotificationOperation::Delete, group)
-            .await;
+            .notify_compactor(NotificationOperation::Delete, group);
     }
 
     pub async fn complete_dropped_tables(&self, table_ids: impl IntoIterator<Item = TableId>) {
         let mut inner = self.inner.write().await;
         let tables = inner.complete_dropped_tables(table_ids);
-        self.notify_hummock_dropped_tables(tables).await;
+        self.notify_hummock_dropped_tables(tables);
     }
 
     pub async fn cleanup_dropped_tables(&self) {
         let mut inner = self.inner.write().await;
         let tables = inner.dropped_tables.drain().map(|(_, t)| t).collect();
-        self.notify_hummock_dropped_tables(tables).await;
+        self.notify_hummock_dropped_tables(tables);
     }
 
     pub async fn stats(&self) -> MetaResult<CatalogStats> {
@@ -1014,6 +1081,17 @@ impl CatalogController {
         Ok(result.into_iter().collect())
     }
 
+    pub async fn count_pending_sink_epochs(&self, sink_id: SinkId) -> MetaResult<u64> {
+        let inner = self.inner.read().await;
+        let pending_epoch_count = pending_sink_state::Entity::find()
+            .filter(pending_sink_state::Column::SinkId.eq(sink_id).and(
+                pending_sink_state::Column::SinkState.eq(pending_sink_state::SinkState::Pending),
+            ))
+            .count(&inner.db)
+            .await?;
+        Ok(pending_epoch_count)
+    }
+
     pub async fn abort_pending_sink_epochs(
         &self,
         sink_committed_epoch: HashMap<SinkId, u64>,
@@ -1061,7 +1139,7 @@ impl CatalogControllerInner {
         let tables = self.list_tables().await?;
         let sources = self.list_sources().await?;
         let sinks = self.list_sinks().await?;
-        let subscriptions = self.list_subscriptions().await?;
+        let subscriptions = self.list_user_created_subscriptions().await?;
         let indexes = self.list_indexes().await?;
         let views = self.list_views().await?;
         let functions = self.list_functions().await?;
@@ -1244,11 +1322,12 @@ impl CatalogControllerInner {
             .collect())
     }
 
-    /// `list_subscriptions` return all `CREATED` subscriptions.
-    async fn list_subscriptions(&self) -> MetaResult<Vec<PbSubscription>> {
+    /// Returns all user-created subscriptions in the `CREATED` state.
+    async fn list_user_created_subscriptions(&self) -> MetaResult<Vec<PbSubscription>> {
         let subscription_objs = Subscription::find()
             .find_also_related(Object)
             .filter(subscription::Column::SubscriptionState.eq(SubscriptionState::Created as i32))
+            .filter(subscription::Column::CrossDbDownstreamJobId.is_null())
             .all(&self.db)
             .await?;
 

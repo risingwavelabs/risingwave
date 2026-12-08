@@ -76,6 +76,10 @@ mod m20260624_000000_pending_sink_state_object_fk;
 mod m20260705_000000_subscription_dependent_object_fk;
 mod m20260804_000000_worker_property_resource;
 mod m20260805_000000_object_belong_to_oid;
+mod m20261013_000000_backfill_iceberg_writer_fragment_flag;
+mod m20261031_000000_sql_server_cdc_table_name_with_database;
+mod m20261103_000000_function_purity_options;
+mod m20261117_000000_implicit_cross_db_subscription;
 mod utils;
 
 pub struct Migrator;
@@ -190,6 +194,10 @@ impl MigratorTrait for Migrator {
             Box::new(m20260705_000000_subscription_dependent_object_fk::Migration),
             Box::new(m20260804_000000_worker_property_resource::Migration),
             Box::new(m20260805_000000_object_belong_to_oid::Migration),
+            Box::new(m20261013_000000_backfill_iceberg_writer_fragment_flag::Migration),
+            Box::new(m20261031_000000_sql_server_cdc_table_name_with_database::Migration),
+            Box::new(m20261103_000000_function_purity_options::Migration),
+            Box::new(m20261117_000000_implicit_cross_db_subscription::Migration),
         ]
     }
 }

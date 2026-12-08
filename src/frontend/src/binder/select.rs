@@ -27,9 +27,9 @@ use super::bind_context::{Clause, ColumnBinding};
 use super::statement::RewriteExprsRecursive;
 use super::{BoundShareInput, UNNAMED_COLUMN};
 use crate::binder::{Binder, Relation};
-use crate::catalog::check_column_name_not_reserved;
+use crate::catalog::{TableCatalog, check_column_name_not_reserved};
 use crate::error::{ErrorCode, Result, RwError};
-use crate::expr::{CorrelatedId, Depth, Expr as _, ExprImpl, ExprType, FunctionCall, InputRef};
+use crate::expr::{CorrelatedId, Expr as _, ExprImpl, ExprType, FunctionCall, InputRef, ScopeId};
 use crate::optimizer::plan_node::generic::CHANGELOG_OP;
 use crate::utils::group_by::GroupBy;
 
@@ -129,11 +129,11 @@ impl BoundSelect {
             .chain(self.having.iter_mut())
     }
 
-    pub fn is_correlated_by_depth(&self, depth: Depth) -> bool {
+    pub fn is_correlated_by_scope(&self, scope: ScopeId) -> bool {
         self.exprs()
-            .any(|expr| expr.has_correlated_input_ref_by_depth(depth))
+            .any(|expr| expr.has_correlated_input_ref_by_scope(scope))
             || match self.from.as_ref() {
-                Some(relation) => relation.is_correlated_by_depth(depth),
+                Some(relation) => relation.is_correlated_by_scope(scope),
                 None => false,
             }
     }
@@ -147,21 +147,21 @@ impl BoundSelect {
             }
     }
 
-    pub fn collect_correlated_indices_by_depth_and_assign_id(
+    pub fn collect_correlated_indices_by_scope_and_assign_id(
         &mut self,
-        depth: Depth,
+        scope: ScopeId,
         correlated_id: CorrelatedId,
     ) -> Vec<usize> {
         let mut correlated_indices = self
             .exprs_mut()
             .flat_map(|expr| {
-                expr.collect_correlated_indices_by_depth_and_assign_id(depth, correlated_id)
+                expr.collect_correlated_indices_by_scope_and_assign_id(scope, correlated_id)
             })
             .collect_vec();
 
         if let Some(relation) = self.from.as_mut() {
             correlated_indices.extend(
-                relation.collect_correlated_indices_by_depth_and_assign_id(depth, correlated_id),
+                relation.collect_correlated_indices_by_scope_and_assign_id(scope, correlated_id),
             );
         }
 
@@ -540,6 +540,7 @@ impl Binder {
     pub fn bind_returning_list(
         &mut self,
         returning_items: Vec<SelectItem>,
+        table: &TableCatalog,
     ) -> Result<(Vec<ExprImpl>, Vec<Field>)> {
         let (returning_list, aliases) = self.bind_select_list(&returning_items)?;
         if returning_list
@@ -548,6 +549,18 @@ impl Binder {
         {
             return Err(RwError::from(ErrorCode::BindError(
                 "should not have agg/window in the `RETURNING` list".to_owned(),
+            )));
+        }
+
+        // DML returns the persisted row, without runtime-generated system columns.
+        // Reject references before they become out-of-range input refs in the plan.
+        let input_refs = crate::expr::collect_input_refs(table.columns().len(), &returning_list);
+        if input_refs
+            .ones()
+            .any(|index| table.columns()[index].is_rw_sys_column())
+        {
+            return Err(RwError::from(ErrorCode::BindError(
+                "system columns are not supported in the `RETURNING` list".to_owned(),
             )));
         }
 

@@ -1,0 +1,53 @@
+name: Debezium Submodule Check
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches: [ main, 'release-*' ]
+  merge_group:
+    types: [ checks_requested ]
+
+jobs:
+  check:
+    name: Debezium submodule is merged in the fork
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check that the submodule commit is on the fork branch
+        env:
+          BASE_REF: ${{ github.event.merge_group.base_ref || github.base_ref }}
+        run: |
+          set -euo pipefail
+
+          url="$(git config -f .gitmodules submodule.java/debezium.url)"
+          branch="$(git config -f .gitmodules submodule.java/debezium.branch)"
+          commit="$(git ls-tree HEAD java/debezium | awk '{print $3}')"
+          base="${BASE_REF#refs/heads/}"
+
+          if [[ "${base}" == release-* ]]; then
+            expected="release-risingwave-${base#release-}"
+            if [[ "${branch}" != "${expected}" ]]; then
+              echo "::error::.gitmodules sets the java/debezium branch to ${branch}, but a pull request into ${base} must use ${expected}. Cherry-pick the Debezium change into ${expected} in the fork, then point the submodule at that commit."
+              exit 1
+            fi
+          elif [[ ! "${branch}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.rw$ ]]; then
+            echo "::error::.gitmodules sets the java/debezium branch to ${branch}, but a pull request into ${base} must use a vX.Y.Z.rw branch of the fork."
+            exit 1
+          fi
+
+          if ! git ls-remote --exit-code --heads "${url}" "refs/heads/${branch}" >/dev/null; then
+            echo "::error::The ${branch} branch does not exist in ${url}. Create it from the commit that ${base} pins."
+            exit 1
+          fi
+
+          git init -q fork
+          git -C fork fetch -q --filter=tree:0 "${url}" "refs/heads/${branch}"
+
+          if git -C fork merge-base --is-ancestor "${commit}" FETCH_HEAD 2>/dev/null; then
+            echo "java/debezium points at ${commit}, which is on the ${branch} branch of ${url}"
+          else
+            echo "::error::java/debezium points at ${commit}, which is not on the ${branch} branch of ${url}. Merge the Debezium fork PR first, then point the submodule at its merge commit."
+            exit 1
+          fi

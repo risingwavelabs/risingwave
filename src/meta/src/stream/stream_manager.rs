@@ -50,9 +50,11 @@ use crate::barrier::{
 };
 use crate::controller::catalog::DropTableConnectorContext;
 use crate::controller::fragment::{InflightActorInfo, InflightFragmentInfo};
+use crate::controller::streaming_job::AbortCreatingJobResult;
 use crate::error::bail_invalid_parameter;
 use crate::hummock::HummockManagerRef;
-use crate::manager::iceberg_compaction::IcebergCompactionManagerRef;
+use crate::manager::iceberg_pk_index_sink::IcebergPkIndexSinkManager;
+use crate::manager::sink_coordination::SinkCoordinatorManager;
 use crate::manager::{
     MetaSrvEnv, MetadataManager, NotificationVersion, StreamingJob, StreamingJobType,
 };
@@ -77,14 +79,39 @@ pub type CreateStreamingJobResult =
 /// that, prioritize eventual completion by continuing to wait through transient errors.
 const FOREGROUND_DDL_EARLY_FAILURE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Stop sink runtimes after catalog deletion, even when the drop barrier fails.
+pub(crate) async fn cleanup_dropped_sink_runtimes(
+    sink_manager: &SinkCoordinatorManager,
+    iceberg_pk_index_sink_manager: &IcebergPkIndexSinkManager,
+    streaming_job_ids: impl IntoIterator<Item = JobId>,
+) {
+    let streaming_job_ids = streaming_job_ids.into_iter().collect::<Vec<_>>();
+    iceberg_pk_index_sink_manager.retire_sinks(streaming_job_ids.iter().map(|id| id.as_sink_id()));
+    if !streaming_job_ids.is_empty() {
+        sink_manager
+            .stop_sink_coordinators_for_jobs(streaming_job_ids)
+            .await;
+    }
+}
+
 pub(crate) async fn cleanup_dropped_streaming_jobs(
     refresh_manager: &GlobalRefreshManagerRef,
     hummock_manager: &HummockManagerRef,
     metadata_manager: &MetadataManager,
+    sink_manager: &SinkCoordinatorManager,
+    iceberg_pk_index_sink_manager: &IcebergPkIndexSinkManager,
     streaming_job_ids: impl IntoIterator<Item = JobId>,
     state_table_ids: Vec<TableId>,
     progress_status: &str,
 ) -> MetaResult<()> {
+    let streaming_job_ids = streaming_job_ids.into_iter().collect::<Vec<_>>();
+    // Coordinators may still access state tables until their workers have exited.
+    cleanup_dropped_sink_runtimes(
+        sink_manager,
+        iceberg_pk_index_sink_manager,
+        streaming_job_ids.iter().copied(),
+    )
+    .await;
     for job_id in streaming_job_ids {
         refresh_manager.remove_progress_tracker(job_id.as_mv_table_id(), progress_status);
     }
@@ -141,6 +168,7 @@ pub struct CreateStreamingJobContext {
 
     pub snapshot_backfill_info: Option<SnapshotBackfillInfo>,
     pub cross_db_snapshot_backfill_info: SnapshotBackfillInfo,
+    pub cross_db_subscriptions: Vec<crate::controller::catalog::CrossDbSubscriptionInfo>,
 
     pub cdc_table_snapshot_splits: Option<Vec<CdcTableSnapshotSplitRaw>>,
 
@@ -331,7 +359,9 @@ pub struct GlobalStreamManager {
 
     pub refresh_manager: GlobalRefreshManagerRef,
 
-    pub iceberg_compaction_manager: IcebergCompactionManagerRef,
+    pub sink_manager: SinkCoordinatorManager,
+
+    pub iceberg_pk_index_sink_manager: IcebergPkIndexSinkManager,
 
     /// Creating streaming job info.
     creating_job_info: CreatingStreamingJobInfoRef,
@@ -347,7 +377,8 @@ impl GlobalStreamManager {
         hummock_manager: HummockManagerRef,
         source_manager: SourceManagerRef,
         refresh_manager: GlobalRefreshManagerRef,
-        iceberg_compaction_manager: IcebergCompactionManagerRef,
+        sink_manager: SinkCoordinatorManager,
+        iceberg_pk_index_sink_manager: IcebergPkIndexSinkManager,
         scale_controller: ScaleControllerRef,
     ) -> MetaResult<Self> {
         Ok(Self {
@@ -357,7 +388,8 @@ impl GlobalStreamManager {
             hummock_manager,
             source_manager,
             refresh_manager,
-            iceberg_compaction_manager,
+            sink_manager,
+            iceberg_pk_index_sink_manager,
             creating_job_info: Arc::new(CreatingStreamingJobInfo::default()),
             scale_controller,
         })
@@ -398,8 +430,15 @@ impl GlobalStreamManager {
         let stream_manager = self.clone();
         let fut = async move {
             let create_type = ctx.create_type;
-            let streaming_job = stream_manager
-                .run_create_streaming_job_command(stream_job_fragments, ctx)
+            for subscription in &ctx.cross_db_subscriptions {
+                stream_manager
+                    .create_cross_db_subscription(subscription)
+                    .await
+                    .map_err(|err| (err, false, None))?;
+            }
+            let streaming_job = Box::pin(
+                stream_manager.run_create_streaming_job_command(stream_job_fragments, ctx),
+            )
                 .await
                 .map_err(|err| (err, false, None))?;
             // The create command has been collected, so rescheduling no longer conflicts with
@@ -411,7 +450,7 @@ impl GlobalStreamManager {
                     stream_manager
                         .metadata_manager
                         .catalog_controller
-                        .notify_frontend_trivial()
+                        .current_notification_version()
                         .await
                 }
                 CreateType::Foreground => {
@@ -864,18 +903,91 @@ impl GlobalStreamManager {
                         &self.refresh_manager,
                         &self.hummock_manager,
                         &self.metadata_manager,
+                        &self.sink_manager,
+                        &self.iceberg_pk_index_sink_manager,
                         cleanup_streaming_job_ids,
                         cleanup_state_table_ids,
                         "drop_streaming_jobs",
                     )
                     .await
                 }
-                Err(err) => Err(err),
+                Err(err) => {
+                    cleanup_dropped_sink_runtimes(
+                        &self.sink_manager,
+                        &self.iceberg_pk_index_sink_manager,
+                        cleanup_streaming_job_ids,
+                    )
+                    .await;
+                    Err(err)
+                }
             };
             let _ = result.inspect_err(|err| {
                 tracing::error!(error = ?err.as_report(), "failed to run drop command");
             });
         }
+    }
+
+    /// Clean the runtimes of an aborted job and release its state only after the drop barrier.
+    #[await_tree::instrument(boxed)]
+    pub(crate) async fn cleanup_aborted_streaming_job(
+        &self,
+        abort_result: AbortCreatingJobResult,
+    ) -> MetaResult<()> {
+        let AbortCreatingJobResult {
+            aborted,
+            database_id,
+            aborted_sink_ids,
+            cancel_info,
+            cross_db_subscriptions,
+        } = abort_result;
+        if !aborted {
+            return Ok(());
+        }
+        self.iceberg_pk_index_sink_manager
+            .retire_sinks(aborted_sink_ids.iter().copied());
+        let cleanup_result =
+            if let (Some(database_id), Some(cancel_info)) = (database_id, cancel_info) {
+                let result = self
+                    .barrier_scheduler
+                    .run_command(database_id, cancel_info.command)
+                    .await;
+                if let Err(err) = result {
+                    // Catalog deletion has committed. Recovery will release state, but must not be
+                    // required to stop the coordinator of a job no longer present in the catalog.
+                    cleanup_dropped_sink_runtimes(
+                        &self.sink_manager,
+                        &self.iceberg_pk_index_sink_manager,
+                        cancel_info.streaming_job_ids,
+                    )
+                    .await;
+                    Err(err)
+                } else {
+                    cleanup_dropped_streaming_jobs(
+                        &self.refresh_manager,
+                        &self.hummock_manager,
+                        &self.metadata_manager,
+                        &self.sink_manager,
+                        &self.iceberg_pk_index_sink_manager,
+                        cancel_info.streaming_job_ids,
+                        cancel_info.state_table_ids,
+                        "cancel_streaming_job",
+                    )
+                    .await
+                }
+            } else {
+                cleanup_dropped_sink_runtimes(
+                    &self.sink_manager,
+                    &self.iceberg_pk_index_sink_manager,
+                    aborted_sink_ids.iter().map(|id| id.as_job_id()),
+                )
+                .await;
+                Ok(())
+            };
+
+        for subscription in cross_db_subscriptions {
+            self.drop_cross_db_subscription(&subscription).await;
+        }
+        cleanup_result
     }
 
     /// Cancel streaming jobs and return the canceled table ids.
@@ -916,25 +1028,10 @@ impl GlobalStreamManager {
                 .catalog_controller
                 .try_abort_creating_streaming_job(id, true)
                 .await?;
-            self.iceberg_compaction_manager
-                .clear_maintenance_for_aborted_job(&abort_result);
-            let Some(cancel_info) = abort_result.cancel_info else {
+            let cancelled = abort_result.cancel_info.is_some();
+            self.cleanup_aborted_streaming_job(abort_result).await?;
+            if !cancelled {
                 return Ok(None);
-            };
-
-            if let Some(database_id) = abort_result.database_id {
-                self.barrier_scheduler
-                    .run_command(database_id, cancel_info.command)
-                    .await?;
-                cleanup_dropped_streaming_jobs(
-                    &self.refresh_manager,
-                    &self.hummock_manager,
-                    &self.metadata_manager,
-                    cancel_info.streaming_job_ids,
-                    cancel_info.state_table_ids,
-                    "cancel_streaming_job",
-                )
-                .await?;
             }
 
             tracing::info!(?id, "cancelled background streaming job");
@@ -1154,7 +1251,6 @@ impl GlobalStreamManager {
         let command = Command::CreateSubscription {
             subscription_id: subscription.id,
             upstream_mv_table_id: subscription.dependent_table_id,
-            retention_second: subscription.retention_seconds,
         };
 
         tracing::debug!("sending Command::CreateSubscription");
@@ -1164,9 +1260,34 @@ impl GlobalStreamManager {
         Ok(())
     }
 
+    pub async fn create_cross_db_subscription(
+        self: &Arc<Self>,
+        info: &crate::controller::catalog::CrossDbSubscriptionInfo,
+    ) -> MetaResult<()> {
+        let command = Command::CreateSubscription {
+            subscription_id: info.subscription_id,
+            upstream_mv_table_id: info.upstream_table_id,
+        };
+        self.barrier_scheduler
+            .run_command(info.upstream_database_id, command)
+            .await
+    }
+
+    pub async fn drop_cross_db_subscription(
+        &self,
+        info: &crate::controller::catalog::CrossDbSubscriptionInfo,
+    ) {
+        self.drop_subscription(
+            info.upstream_database_id,
+            info.subscription_id,
+            info.upstream_table_id,
+        )
+        .await;
+    }
+
     // Don't need to add actor, just send a command
     pub async fn drop_subscription(
-        self: &Arc<Self>,
+        &self,
         database_id: DatabaseId,
         subscription_id: SubscriptionId,
         table_id: TableId,
@@ -1184,25 +1305,5 @@ impl GlobalStreamManager {
             .inspect_err(|err| {
                 tracing::error!(error = ?err.as_report(), "failed to run drop command");
             });
-    }
-
-    pub async fn alter_subscription_retention(
-        self: &Arc<Self>,
-        database_id: DatabaseId,
-        subscription_id: SubscriptionId,
-        table_id: TableId,
-        retention_second: u64,
-    ) -> MetaResult<()> {
-        let command = Command::AlterSubscriptionRetention {
-            subscription_id,
-            upstream_mv_table_id: table_id,
-            retention_second,
-        };
-
-        tracing::debug!("sending Command::AlterSubscriptionRetention");
-        self.barrier_scheduler
-            .run_command(database_id, command)
-            .await?;
-        Ok(())
     }
 }

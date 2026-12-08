@@ -132,6 +132,12 @@ impl SharedActorInfosInner {
     pub fn iter_over_fragments(&self) -> impl Iterator<Item = (&FragmentId, &SharedFragmentInfo)> {
         self.info.values().flatten()
     }
+
+    pub fn worker_slot_mappings(&self) -> Vec<PbFragmentWorkerSlotMapping> {
+        self.iter_over_fragments()
+            .map(|(_, fragment)| rebuild_fragment_mapping(fragment))
+            .collect()
+    }
 }
 
 #[derive(Clone, educe::Educe)]
@@ -392,7 +398,7 @@ impl BarrierInfo {
 
 #[derive(Clone, Debug)]
 pub enum SubscriberType {
-    Subscription(u64),
+    Subscription,
     SnapshotBackfill,
 }
 
@@ -415,19 +421,6 @@ pub(super) struct InflightStreamingJobInfo {
 impl InflightStreamingJobInfo {
     pub fn fragment_infos(&self) -> impl Iterator<Item = &InflightFragmentInfo> + '_ {
         self.fragment_infos.values()
-    }
-
-    pub fn snapshot_backfill_actor_ids(
-        fragment_infos: &HashMap<FragmentId, InflightFragmentInfo>,
-    ) -> impl Iterator<Item = ActorId> + '_ {
-        fragment_infos
-            .values()
-            .filter(|fragment| {
-                fragment
-                    .fragment_type_mask
-                    .contains(FragmentTypeFlag::SnapshotBackfillStreamScan)
-            })
-            .flat_map(|fragment| fragment.actors.keys().copied())
     }
 
     pub fn tracking_progress_actor_ids(
@@ -816,7 +809,7 @@ impl InflightDatabaseInfo {
         self.jobs.iter().filter_map(|(job_id, info)| {
             info.subscribers
                 .values()
-                .any(|subscriber| matches!(subscriber, SubscriberType::Subscription(_)))
+                .any(|subscriber| matches!(subscriber, SubscriberType::Subscription))
                 .then_some(job_id.as_mv_table_id())
         })
     }
@@ -845,30 +838,6 @@ impl InflightDatabaseInfo {
             .expect("should exist")
             .subscribers
             .remove(&subscriber_id)
-    }
-
-    pub fn update_subscription_retention(
-        &mut self,
-        job_id: JobId,
-        subscriber_id: SubscriberId,
-        retention_second: u64,
-    ) {
-        let job = self.jobs.get_mut(&job_id).expect("should exist");
-        match job.subscribers.get_mut(&subscriber_id) {
-            Some(SubscriberType::Subscription(current_retention)) => {
-                *current_retention = retention_second;
-            }
-            Some(SubscriberType::SnapshotBackfill) => {
-                warn!(
-                    %job_id,
-                    %subscriber_id,
-                    "cannot update retention for snapshot backfill subscriber"
-                );
-            }
-            None => {
-                warn!(%job_id, %subscriber_id, "subscription subscriber not found");
-            }
-        }
     }
 
     fn fragment_mut(&mut self, fragment_id: FragmentId) -> (&mut InflightFragmentInfo, JobId) {
@@ -1206,7 +1175,7 @@ impl InflightDatabaseInfo {
 
     pub(super) fn build_edge(
         &self,
-        info: Option<(&CreateStreamingJobCommandInfo, bool)>,
+        info: Option<&CreateStreamingJobCommandInfo>,
         replace_job: Option<&ReplaceStreamJobPlan>,
         new_upstream_sink: Option<&UpstreamSinkInfo>,
         control_stream_manager: &ControlStreamManager,
@@ -1222,13 +1191,13 @@ impl InflightDatabaseInfo {
         //  - should contain the `fragment_id` of the downstream table.
         let existing_fragment_ids = info
             .into_iter()
-            .flat_map(|(info, _)| info.upstream_fragment_downstreams.keys())
+            .flat_map(|info| info.upstream_fragment_downstreams.keys())
             .chain(replace_job.into_iter().flat_map(|replace_job| {
                 replace_job
                     .upstream_fragment_downstreams
                     .keys()
                     .filter(|fragment_id| {
-                        info.map(|(info, _)| {
+                        info.map(|info| {
                             !info
                                 .stream_job_fragments
                                 .fragments
@@ -1247,11 +1216,8 @@ impl InflightDatabaseInfo {
         // Collect new fragments with their partial graph IDs
         let new_fragments = info
             .into_iter()
-            .flat_map(|(info, is_snapshot_backfill)| {
-                let partial_graph_id = to_partial_graph_id(
-                    self.database_id,
-                    is_snapshot_backfill.then_some(info.streaming_job.id()),
-                );
+            .flat_map(|info| {
+                let partial_graph_id = to_partial_graph_id(self.database_id, None);
                 info.stream_job_fragments
                     .fragments
                     .values()
@@ -1292,7 +1258,7 @@ impl InflightDatabaseInfo {
                 control_stream_manager,
             )
             .finish_fragments();
-        if let Some((info, _)) = info {
+        if let Some(info) = info {
             builder = builder
                 .add_relations(&info.upstream_fragment_downstreams)?
                 .add_relations(&info.stream_job_fragments.downstreams)?;

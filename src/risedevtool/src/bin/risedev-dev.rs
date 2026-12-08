@@ -28,13 +28,14 @@ use fs_err::OpenOptions;
 use indicatif::{MultiProgress, ProgressBar};
 use risedev::util::{begin_spin, complete_spin, fail_spin};
 use risedev::{
-    ClickHouseService, CompactorService, ComputeNodeService, ConfigExpander, ConfigureTmuxTask,
-    DummyService, ElasticSearchService, EnsureStopService, ExecuteContext, FrontendService,
-    GrafanaService, KafkaService, LakekeeperService, MetaNodeService, MinioService, MoatService,
-    MongoDbService, MongoDbSetupTask, MotoService, MqttService, MySqlService, NatsService,
-    OpenSearchService, PostgresService, PrometheusService, PubsubService, PulsarService,
-    RISEDEV_NAME, RedisService, SchemaRegistryService, ServiceConfig, SqlServerService,
-    SqliteConfig, Task, TaskGroup, TempoService, generate_risedev_env, preflight_check,
+    CassandraService, ClickHouseService, CompactorService, ComputeNodeService, ConfigExpander,
+    ConfigureTmuxTask, DorisService, DummyService, ElasticSearchService, EnsureStopService,
+    ExecuteContext, FrontendService, GrafanaService, KafkaService, LakekeeperService,
+    MariaDbService, MetaNodeService, MinioService, MoatService, MongoDbService, MongoDbSetupTask,
+    MotoService, MqttService, MySqlService, NatsService, OpenSearchService, OracleService,
+    PostgresService, PrometheusService, PubsubService, PulsarService, RISEDEV_NAME, RedisService,
+    SchemaRegistryService, ServiceConfig, SqlServerService, SqliteConfig, StarrocksService, Task,
+    TaskGroup, TempoService, generate_risedev_env, preflight_check,
 };
 use sqlx::mysql::MySqlConnectOptions;
 use sqlx::postgres::PgConnectOptions;
@@ -42,7 +43,7 @@ use tempfile::tempdir;
 use thiserror_ext::AsReport;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
-use yaml_rust::YamlEmitter;
+use yaml_rust2::YamlEmitter;
 
 pub struct ProgressManager {
     pa: MultiProgress,
@@ -310,6 +311,14 @@ fn task_main(
                     ctx.pb
                         .set_message(format!("redis {}:{}", c.address, c.port));
                 }
+                ServiceConfig::Cassandra(c) => {
+                    let mut service = CassandraService::new(c.clone());
+                    service.execute(&mut ctx)?;
+                    let mut task = risedev::CassandraReadyCheckTask::new(c.clone());
+                    task.execute(&mut ctx)?;
+                    ctx.pb
+                        .set_message(format!("cassandra {}:{}", c.address, c.port));
+                }
                 ServiceConfig::ClickHouse(c) => {
                     let mut service = ClickHouseService::new(c.clone());
                     service.execute(&mut ctx)?;
@@ -317,6 +326,26 @@ fn task_main(
                     task.execute(&mut ctx)?;
                     ctx.pb
                         .set_message(format!("clickhouse http://{}:{}", c.address, c.http_port));
+                }
+                ServiceConfig::Doris(c) => {
+                    let mut service = DorisService::new(c.clone());
+                    service.execute(&mut ctx)?;
+                    let mut task = risedev::DorisReadyCheckTask::new(c.clone());
+                    task.execute(&mut ctx)?;
+                    ctx.pb.set_message(format!(
+                        "doris http://{}:{}, query {}:{}",
+                        c.address, c.http_port, c.address, c.query_port
+                    ));
+                }
+                ServiceConfig::Starrocks(c) => {
+                    let mut service = StarrocksService::new(c.clone())?;
+                    service.execute(&mut ctx)?;
+                    let mut task = risedev::StarrocksReadyCheckTask::new(c.clone());
+                    task.execute(&mut ctx)?;
+                    ctx.pb.set_message(format!(
+                        "starrocks http://{}:{}, query {}",
+                        c.address, c.http_port, c.query_port
+                    ));
                 }
                 ServiceConfig::MySql(c) => {
                     MySqlService::new(c.clone()).execute(&mut ctx)?;
@@ -331,6 +360,22 @@ fn task_main(
                     ctx.pb
                         .set_message(format!("mysql {}:{}", c.address, c.port));
                 }
+                ServiceConfig::MariaDb(c) => {
+                    MariaDbService::new(c.clone()).execute(&mut ctx)?;
+                    let connect_options = MySqlConnectOptions::new()
+                        .host(&c.address)
+                        .port(c.port)
+                        .username(&c.user);
+                    let connect_options = if c.password.is_empty() {
+                        connect_options
+                    } else {
+                        connect_options.password(&c.password)
+                    };
+                    let mut task = risedev::DbReadyCheckTask::new(connect_options);
+                    task.execute(&mut ctx)?;
+                    ctx.pb
+                        .set_message(format!("mariadb {}:{}", c.address, c.port));
+                }
                 ServiceConfig::Postgres(c) => {
                     PostgresService::new(c.clone()).execute(&mut ctx)?;
                     let mut task = risedev::DbReadyCheckTask::new(
@@ -344,6 +389,24 @@ fn task_main(
                     task.execute(&mut ctx)?;
                     ctx.pb
                         .set_message(format!("postgres {}:{}", c.address, c.port));
+                }
+                ServiceConfig::Oracle(c) => {
+                    OracleService::new(c.clone()).execute(&mut ctx)?;
+                    if c.user_managed {
+                        let mut task = risedev::TcpReadyCheckTask::new(
+                            c.address.clone(),
+                            c.port,
+                            c.user_managed,
+                        )?;
+                        task.execute(&mut ctx)?;
+                    } else {
+                        let mut task =
+                            risedev::LogReadyCheckTask::new("DATABASE IS READY TO USE!")?
+                                .with_timeout(Duration::from_secs(600));
+                        task.execute(&mut ctx)?;
+                    }
+                    ctx.pb
+                        .set_message(format!("oracle {}:{}", c.address, c.port));
                 }
                 ServiceConfig::SqlServer(c) => {
                     // only `c.password` will be used in `SqlServerService` as the password for user `sa`.

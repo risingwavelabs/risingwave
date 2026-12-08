@@ -501,57 +501,55 @@ validate_cross_db_subscription_after_upgrade() {
 
 ################################### Entry Points
 
+# Pick $OLD_VERSION, the release that the test upgrades from.
+#
+# Candidates are the stable releases (vX.Y.Z tags, without suffixes such as -rc.1) at or
+# below $NEW_VERSION, the version in Cargo.toml:
+#   - On main, the version is X.Y.0-alpha and matches no tag.
+#   - On a release branch, Cargo.toml only changes in the PR that makes the next patch
+#     release. Until then it keeps the version of the last release, while the branch
+#     already holds the changes for the next one, so that last release is a candidate.
+#
+# From the two newest release lines (X.Y), take at most the two newest releases of each.
+# VERSION_OFFSET picks one of them:
+#   1: newest release of the newer line    2: the release before it
+#   3: newest release of the older line    4: the release before it
+#
+# Offsets 1 and 3 always find a release, since a line only exists because it has one.
+# Offsets 2 and 4 find none while their line has a single release, such as only vX.Y.0,
+# and the test is then skipped.
+#
+# The test fails instead when no release is found at all, or offset 1 or 3 finds none,
+# since the git tags are then missing or incomplete and nothing would be tested.
 get_old_version() {
-  # For backwards compat test we assume we are testing the latest version of RW (i.e. latest main commit)
-  # against the Nth latest release candidate, where N > 1. N can be larger,
-  # in case some old cluster did not upgrade.
-  if [[ -z ${VERSION_OFFSET:-} ]]; then
-    local VERSION_OFFSET=1
-  fi
+  local offset=${VERSION_OFFSET:-1}
 
-  # First get the new version to offset against
   get_new_version
   echo "--- NEW VERSION: $NEW_VERSION"
 
-  # Extract X.Y.Z tags
-  echo "--- VERSION BRANCHES"
-  local tags=$(git tag | grep -E "^v[0-9]+\.[0-9]+\.[0-9]+$" | tr -d 'v' | tr -d ' ')
-  echo "$tags"
-
-  # Then we sort them in descending order.
-  echo "--- VERSIONS"
-  local sorted_versions=$(echo -e "$tags" | sort -V)
-  echo "$sorted_versions"
-
-  # Find the index of NEW_VERSION in the sorted list
-  local new_version_index=$(echo -e "$sorted_versions" | grep -n "$NEW_VERSION" | cut -d: -f1)
-  if [[ -z $new_version_index ]]; then
-    echo "Could not find NEW_VERSION ($NEW_VERSION) in git tags, looking for latest version in same minor series"
-    # Extract major.minor from NEW_VERSION
-    local major_minor=$(echo "$NEW_VERSION" | cut -d. -f1,2)
-    # Find the latest version in the same minor series
-    local latest_in_series=$(echo -e "$sorted_versions" | grep "^$major_minor\." | tail -n1)
-    if [[ -n "$latest_in_series" ]]; then
-      echo "Found latest version in series $major_minor: $latest_in_series"
-      new_version_index=$(echo -e "$sorted_versions" | grep -n "$latest_in_series" | cut -d: -f1)
-    else
-      echo "No version found in series $major_minor, using latest tag as reference"
-      # Get the total number of versions
-      local total_versions=$(echo -e "$sorted_versions" | wc -l)
-      # Use the latest version's index + 1 as reference
-      new_version_index=$((total_versions + 1))
+  local tags
+  tags=$(git tag)
+  local releases=$(echo "$tags" | grep -E "^v[0-9]+\.[0-9]+\.[0-9]+$" | tr -d 'v' | sort -V | while read -r version; do
+    if version_le "$version" "$NEW_VERSION"; then
+      echo "$version"
     fi
-    echo "Using reference index: $new_version_index"
+  done)
+  echo "--- RELEASES AT OR BELOW $NEW_VERSION"
+  echo "$releases"
+  if [[ -z $releases ]]; then
+    echo "Error: no release at or below $NEW_VERSION in the git tags"
+    exit 1
   fi
 
-  # Calculate the target index by subtracting the offset
-  local target_index=$((new_version_index - VERSION_OFFSET))
-
-  # Get the version at the target index
-  OLD_VERSION=$(echo -e "$sorted_versions" | sed -n "${target_index}p")
+  local release_line=$(echo "$releases" | cut -d. -f1,2 | uniq | tail -n 2 | sort -rV | sed -n "$(( (offset - 1) / 2 + 1 ))p")
+  OLD_VERSION=$(echo "$releases" | awk -F. -v line="$release_line" '$1 "." $2 == line' | sort -rV | sed -n "$(( (offset - 1) % 2 + 1 ))p")
   if [[ -z $OLD_VERSION ]]; then
-    echo "Error: Could not find version at offset $VERSION_OFFSET from reference version"
-    exit 1
+    if (( offset % 2 == 1 )); then
+      echo "Error: no release for VERSION_OFFSET=$offset"
+      exit 1
+    fi
+    echo "--- No release to test for VERSION_OFFSET=$offset, skipping"
+    exit 0
   fi
   echo "--- OLD VERSION: $OLD_VERSION"
 }
@@ -643,6 +641,12 @@ seed_old_cluster() {
   echo "--- EOWC OVER WINDOW NUMBERING TEST: Validating old cluster"
   sqllogictest -d dev -h localhost -p 4566 "$TEST_DIR/eowc-over-window-numbering/validate_original.slt"
 
+  echo "--- EOWC OVER WINDOW SESSION TEST: Seeding old cluster with data"
+  sqllogictest -d dev -h localhost -p 4566 "$TEST_DIR/eowc-over-window-session/seed.slt"
+
+  echo "--- EOWC OVER WINDOW SESSION TEST: Validating old cluster"
+  sqllogictest -d dev -h localhost -p 4566 "$TEST_DIR/eowc-over-window-session/validate_original.slt"
+
   echo "--- NEXMARK TEST: Seeding old cluster with data"
   sqllogictest -d dev -h localhost -p 4566 "$TEST_DIR/nexmark-backwards-compat/seed.slt"
 
@@ -714,6 +718,12 @@ seed_old_cluster() {
   echo "--- ASOF JOIN TEST: Validating old cluster"
   sqllogictest -d dev -h localhost -p 4566 "$TEST_DIR/asof-join/validate_original.slt"
 
+  echo "--- DECIMAL TEST: Seeding old cluster with data"
+  sqllogictest -d dev -h localhost -p 4566 "$TEST_DIR/decimal/seed.slt"
+
+  echo "--- DECIMAL TEST: Validating old cluster"
+  sqllogictest -d dev -h localhost -p 4566 "$TEST_DIR/decimal/validate_original.slt"
+
   echo "--- CDC TEST: Seeding old cluster with data"
   sqllogictest -d dev -h localhost -p 4566 "$TEST_DIR/cdc/seed.slt"
 
@@ -741,6 +751,9 @@ seed_old_cluster() {
 }
 
 validate_new_cluster() {
+  echo "--- CDC TEST: Writing upstream changes while the cluster is down"
+  sqllogictest -d dev -h localhost -p 4566 "$TEST_DIR/cdc/write_while_down.slt"
+
   echo "--- Start cluster on latest"
   ENABLE_UDF=1 ./risedev d full-without-monitoring
 
@@ -756,6 +769,9 @@ validate_new_cluster() {
 
   echo "--- EOWC OVER WINDOW NUMBERING TEST: Validating new cluster"
   sqllogictest -d dev -h localhost -p 4566 "$TEST_DIR/eowc-over-window-numbering/validate_restart.slt"
+
+  echo "--- EOWC OVER WINDOW SESSION TEST: Validating new cluster"
+  sqllogictest -d dev -h localhost -p 4566 "$TEST_DIR/eowc-over-window-session/validate_restart.slt"
 
   echo "--- NEXMARK TEST: Validating new cluster"
   sqllogictest -d dev -h localhost -p 4566 "$TEST_DIR/nexmark-backwards-compat/validate_restart.slt"
@@ -792,6 +808,9 @@ validate_new_cluster() {
 
   echo "--- ASOF JOIN TEST: Validating new cluster"
   sqllogictest -d dev -h localhost -p 4566 "$TEST_DIR/asof-join/validate_restart.slt"
+
+  echo "--- DECIMAL TEST: Validating new cluster"
+  sqllogictest -d dev -h localhost -p 4566 "$TEST_DIR/decimal/validate_restart.slt"
 
   echo "--- CDC TEST: Validating new cluster"
   sqllogictest -d dev -h localhost -p 4566 "$TEST_DIR/cdc/validate_restart.slt"

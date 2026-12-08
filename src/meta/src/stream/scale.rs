@@ -22,11 +22,12 @@ use itertools::Itertools;
 use risingwave_common::bail;
 use risingwave_common::catalog::{DatabaseId, TableId};
 use risingwave_common::hash::{ActorMapping, VnodeBitmapExt};
+use risingwave_common::util::worker_util::DEFAULT_RESOURCE_GROUP;
 use risingwave_connector::source::{SplitId, SplitMetaData};
 use risingwave_meta_model::{
     StreamingParallelism, WorkerId, fragment, fragment_relation, object, streaming_job,
 };
-use risingwave_pb::common::{WorkerNode, WorkerType};
+use risingwave_pb::common::WorkerNode;
 use risingwave_pb::stream_plan::{PbDispatchOutputMapping, PbDispatcher};
 use sea_orm::{ConnectionTrait, JoinType, QuerySelect, RelationTrait};
 use thiserror_ext::AsReport;
@@ -41,7 +42,10 @@ use crate::controller::scale::{
     find_fragment_no_shuffle_dags_detailed, load_fragment_context, load_fragment_context_for_jobs,
 };
 use crate::error::bail_invalid_parameter;
-use crate::manager::{ActiveStreamingWorkerNodes, LocalNotification, MetaSrvEnv, MetadataManager};
+use crate::manager::{
+    ActiveStreamingWorkerChange, ActiveStreamingWorkerNodes, LocalNotification, MetaSrvEnv,
+    MetadataManager,
+};
 use crate::model::{ActorId, FragmentId, StreamActor, StreamActorWithDispatchers};
 use crate::stream::{GlobalStreamManager, SourceManagerRef};
 use crate::{MetaError, MetaResult};
@@ -67,6 +71,24 @@ use crate::controller::utils::{
 };
 
 pub type ScaleControllerRef = Arc<ScaleController>;
+
+fn worker_placement_changed(
+    recovered_workers: &HashMap<WorkerId, WorkerNode>,
+    current_workers: &HashMap<WorkerId, WorkerNode>,
+) -> bool {
+    let resource_group = |worker: &WorkerNode| {
+        worker
+            .resource_group()
+            .unwrap_or_else(|| DEFAULT_RESOURCE_GROUP.to_owned())
+    };
+    recovered_workers.len() != current_workers.len()
+        || current_workers.iter().any(|(id, worker)| {
+            recovered_workers.get(id).is_none_or(|recovered| {
+                recovered.compute_node_parallelism() != worker.compute_node_parallelism()
+                    || resource_group(recovered) != resource_group(worker)
+            })
+        })
+}
 
 // Field order is intentional: derived `Ord` is used to canonicalize actor
 // layout for no-op detection, so new fields must preserve meaningful
@@ -1033,6 +1055,355 @@ pub(crate) fn build_reschedule_commands(
     Ok(commands)
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParallelismPolicy {
+    pub parallelism: StreamingParallelism,
+    pub adaptive_parallelism_strategy: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResourceGroupPolicy {
+    pub resource_group: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ReschedulePolicy {
+    Parallelism(ParallelismPolicy),
+    ResourceGroup(ResourceGroupPolicy),
+    Both(ParallelismPolicy, ResourceGroupPolicy),
+}
+
+impl GlobalStreamManager {
+    #[await_tree::instrument("acquire_reschedule_read_guard")]
+    pub async fn reschedule_lock_read_guard(&self) -> RwLockReadGuard<'_, ()> {
+        self.scale_controller.reschedule_lock.read().await
+    }
+
+    #[await_tree::instrument("acquire_reschedule_write_guard")]
+    pub async fn reschedule_lock_write_guard(&self) -> RwLockWriteGuard<'_, ()> {
+        self.scale_controller.reschedule_lock.write().await
+    }
+
+    /// When new worker nodes joined, or the parallelism of existing worker nodes changed,
+    /// examines if there are any jobs can be scaled, and scales them if found.
+    ///
+    /// This method will iterate over all `CREATED` jobs, and can be repeatedly called.
+    ///
+    /// Returns
+    /// - `Ok(false)` if no jobs can be scaled;
+    /// - `Ok(true)` if some jobs are scaled, and it is possible that there are more jobs can be scaled.
+    async fn trigger_parallelism_control(&self) -> MetaResult<bool> {
+        tracing::info!("trigger parallelism control");
+
+        let _reschedule_job_lock = self.reschedule_lock_write_guard().await;
+
+        let creating_streaming_jobs = self.metadata_manager.list_creating_jobs().await?;
+
+        let mut blocked_jobs = self
+            .metadata_manager
+            .collect_reschedule_blocked_jobs_for_creating_jobs(&creating_streaming_jobs, true)
+            .await?;
+        // A refreshing table is skipped like a job blocked by a creating one and picked up by a
+        // later pass once its cycle ends.
+        blocked_jobs.extend(
+            self.metadata_manager
+                .list_refresh_jobs()
+                .await?
+                .into_iter()
+                .filter(|job| job.current_status != RefreshState::Idle)
+                .map(|job| job.table_id.as_job_id()),
+        );
+        let has_blocked_jobs = !blocked_jobs.is_empty();
+
+        let database_objects: HashMap<risingwave_meta_model::DatabaseId, Vec<JobId>> = self
+            .metadata_manager
+            .catalog_controller
+            .list_streaming_job_with_database()
+            .await?;
+
+        let job_ids = database_objects
+            .iter()
+            .flat_map(|(database_id, job_ids)| {
+                job_ids
+                    .iter()
+                    .enumerate()
+                    .map(move |(idx, job_id)| (idx, database_id, job_id))
+            })
+            .sorted_by(|(idx_a, database_a, _), (idx_b, database_b, _)| {
+                idx_a.cmp(idx_b).then(database_a.cmp(database_b))
+            })
+            .map(|(_, database_id, job_id)| (*database_id, *job_id))
+            .filter(|(_, job_id)| !blocked_jobs.contains(job_id))
+            .collect_vec();
+
+        if job_ids.is_empty() {
+            tracing::info!("no streaming jobs for scaling, maybe an empty cluster");
+            // Retry periodically while some jobs are temporarily blocked by creating
+            // unreschedulable backfill jobs. This allows us to scale them
+            // automatically once the creating jobs finish.
+            return Ok(has_blocked_jobs);
+        }
+
+        let batch_size = match self.env.opts.parallelism_control_batch_size {
+            0 => job_ids.len(),
+            n => n,
+        };
+
+        tracing::info!(
+            jobs = ?job_ids,
+            "total {} streaming jobs, batch size {}",
+            job_ids.len(),
+            batch_size,
+        );
+
+        let batches: Vec<_> = job_ids
+            .into_iter()
+            .chunks(batch_size)
+            .into_iter()
+            .map(|chunk| chunk.collect_vec())
+            .collect();
+
+        for batch in batches {
+            let jobs = batch.iter().map(|(_, job_id)| *job_id).collect();
+
+            let commands = self.scale_controller.rerender(jobs).await?;
+
+            let futures = commands.into_iter().map(|(database_id, command)| {
+                let barrier_scheduler = self.barrier_scheduler.clone();
+                async move { barrier_scheduler.run_command(database_id, command).await }
+            });
+
+            let _results = future::try_join_all(futures).await?;
+        }
+
+        Ok(has_blocked_jobs)
+    }
+
+    /// Handles notification of worker node activation and deletion, and triggers parallelism control.
+    async fn run(
+        &self,
+        mut shutdown_rx: Receiver<()>,
+        mut initial_workers_rx: Receiver<HashMap<WorkerId, WorkerNode>>,
+    ) {
+        tracing::info!("starting automatic parallelism control monitor");
+
+        let check_period =
+            Duration::from_secs(self.env.opts.parallelism_control_trigger_period_sec);
+
+        let mut ticker = tokio::time::interval_at(
+            Instant::now()
+                + Duration::from_secs(self.env.opts.parallelism_control_trigger_first_delay_sec),
+            check_period,
+        );
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        let (local_notification_tx, mut local_notification_rx) =
+            tokio::sync::mpsc::unbounded_channel();
+
+        // ActiveStreamingWorkerNodes consumes and ignores non-worker notifications, so keep
+        // a separate subscription for StreamingJobBackfillFinished.
+        self.env
+            .notification_manager()
+            .insert_local_sender(local_notification_tx);
+        let mut active_workers =
+            ActiveStreamingWorkerNodes::new_snapshot(self.metadata_manager.clone())
+                .await
+                .expect("subscribe active streaming compute nodes");
+
+        // Keep the monitor's snapshot current while bootstrap recovery is in progress. Worker
+        // changes already included in recovery's placement do not need another control pass.
+        let recovered_workers = loop {
+            tokio::select! {
+                biased;
+
+                _ = &mut shutdown_rx => {
+                    tracing::info!("Stream manager is stopped during bootstrap recovery");
+                    return;
+                }
+                // Process queued worker updates before comparing the two snapshots.
+                _ = active_workers.changed() => {}
+                workers = &mut initial_workers_rx => {
+                    break workers.expect("bootstrap recovery dropped its worker snapshot sender");
+                }
+            }
+        };
+        let mut should_trigger =
+            worker_placement_changed(&recovered_workers, active_workers.current());
+
+        // Preserve the initial tick that delays the first control round.
+        ticker.tick().await;
+
+        loop {
+            tokio::select! {
+                biased;
+
+                _ = &mut shutdown_rx => {
+                    tracing::info!("Stream manager is stopped");
+                    break;
+                }
+
+                _ = ticker.tick(), if should_trigger => {
+                    if active_workers.current().is_empty() {
+                        tracing::debug!("no available worker nodes");
+                        should_trigger = false;
+                        continue;
+                    }
+
+                    tracing::info!(worker_count = active_workers.current().len(), "trigger parallelism control for active workers");
+                    match self.trigger_parallelism_control().await {
+                        Ok(cont) => {
+                            should_trigger = cont;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e.as_report(), "Failed to trigger scale out, waiting for next tick to retry after {}s", ticker.period().as_secs());
+                            ticker.reset();
+                        }
+                    }
+                }
+
+                changed_worker = active_workers.changed() => {
+                    match changed_worker {
+                        ActiveStreamingWorkerChange::Add(worker) => {
+                            tracing::info!(
+                                worker = %worker.id,
+                                parallelism = worker.compute_node_parallelism(),
+                                resource_group = worker.resource_group(),
+                                "new worker joined",
+                            );
+                            should_trigger = true;
+                        }
+                        ActiveStreamingWorkerChange::Update(worker) => {
+                            // The helper compares the entire WorkerNode, including resource metadata.
+                            tracing::info!(
+                                worker = %worker.id,
+                                parallelism = worker.compute_node_parallelism(),
+                                resource_group = worker.resource_group(),
+                                "worker properties changed",
+                            );
+                            should_trigger = true;
+                        }
+                        // Passive scale-in is handled by the barrier manager. The helper has
+                        // already removed the worker from its current snapshot.
+                        ActiveStreamingWorkerChange::Remove(worker) => {
+                            tracing::info!(worker = %worker.id, "worker removed from parallelism control monitor");
+                        }
+                    }
+                }
+
+                notification = local_notification_rx.recv() => {
+                    let notification = notification.expect("local notification channel closed in loop of stream manager");
+                    match notification {
+                        // TODO(#25478): add a local notification path for relevant session
+                        // parameter updates and trigger a control round here when the cluster
+                        // defaults for stream/backfill parallelism change.
+                        LocalNotification::SystemParamsChange(_) => {}
+                        LocalNotification::StreamingJobBackfillFinished(job_id) => {
+                            tracing::debug!(job_id = %job_id, "received backfill finished notification");
+                            if let Err(e) = self.apply_post_backfill_parallelism(job_id).await {
+                                tracing::warn!(job_id = %job_id, error = %e.as_report(), "failed to restore parallelism after backfill");
+                                // Retry in the next periodic tick. This avoids triggering
+                                // unnecessary full control passes when restore succeeds.
+                                should_trigger = true;
+                            }
+                        }
+
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Restores a streaming job's parallelism to its target value after backfill completes.
+    async fn apply_post_backfill_parallelism(&self, job_id: JobId) -> MetaResult<()> {
+        // Fetch both the target parallelism (final desired state) and the backfill parallelism
+        // (temporary parallelism used during backfill phase) from the catalog.
+        let Some((
+            target,
+            target_adaptive_parallelism_strategy,
+            backfill_parallelism,
+            backfill_adaptive_parallelism_strategy,
+        )) = self
+            .metadata_manager
+            .catalog_controller
+            .get_job_parallelisms(job_id)
+            .await?
+        else {
+            // The job may have been dropped before this notification is processed.
+            // Treat it as a benign no-op so we don't trigger unnecessary retries.
+            tracing::debug!(
+                job_id = %job_id,
+                "streaming job not found when applying post-backfill parallelism, skip"
+            );
+            return Ok(());
+        };
+
+        // Determine if we need to reschedule based on the backfill configuration.
+        match backfill_parallelism {
+            Some(backfill_parallelism)
+                if backfill_parallelism == target
+                    && backfill_adaptive_parallelism_strategy
+                        == target_adaptive_parallelism_strategy =>
+            {
+                // Backfill parallelism matches target - no reschedule needed since the job
+                // is already running at the desired parallelism.
+                tracing::debug!(
+                    job_id = %job_id,
+                    ?backfill_parallelism,
+                    ?target,
+                    "backfill parallelism equals job parallelism, skip reschedule"
+                );
+                return Ok(());
+            }
+            Some(_) => {
+                // Backfill parallelism differs from target - proceed to restore target parallelism.
+            }
+            None => {
+                // No backfill parallelism was configured, meaning the job was created without
+                // a special backfill override. No reschedule is necessary.
+                tracing::debug!(
+                    job_id = %job_id,
+                    ?target,
+                    "no backfill parallelism configured, skip post-backfill reschedule"
+                );
+                return Ok(());
+            }
+        }
+
+        // Reschedule the job to restore its target parallelism.
+        tracing::info!(
+            job_id = %job_id,
+            ?target,
+            ?backfill_parallelism,
+            "restoring parallelism after backfill via reschedule"
+        );
+        let policy = ReschedulePolicy::Parallelism(ParallelismPolicy {
+            parallelism: target,
+            adaptive_parallelism_strategy: target_adaptive_parallelism_strategy,
+        });
+        if let Err(e) = self.reschedule_streaming_job(job_id, policy, false).await {
+            tracing::warn!(job_id = %job_id, error = %e.as_report(), "reschedule after backfill failed");
+            return Err(e);
+        }
+
+        tracing::info!(job_id = %job_id, "parallelism reschedule after backfill submitted");
+        Ok(())
+    }
+
+    pub fn start_auto_parallelism_monitor(
+        self: Arc<Self>,
+        initial_workers_rx: Receiver<HashMap<WorkerId, WorkerNode>>,
+    ) -> (JoinHandle<()>, oneshot::Sender<()>) {
+        tracing::info!("Automatic parallelism scale-out is enabled for streaming jobs");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let join_handle = tokio::spawn(async move {
+            self.run(shutdown_rx, initial_workers_rx).await;
+        });
+
+        (join_handle, shutdown_tx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
@@ -1043,6 +1414,59 @@ mod tests {
     use risingwave_connector::source::test_source::TestSourceSplit;
 
     use super::*;
+
+    fn worker(id: u32, parallelism: u32, resource_group: Option<&str>) -> WorkerNode {
+        WorkerNode {
+            id: id.into(),
+            r#type: risingwave_pb::common::WorkerType::ComputeNode as i32,
+            property: Some(risingwave_pb::common::worker_node::Property {
+                is_streaming: true,
+                parallelism,
+                resource_group: resource_group.map(str::to_owned),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn worker_placement_detects_membership_and_capacity_changes() {
+        let worker1 = worker(1, 8, Some("rg-a"));
+        let worker2 = worker(2, 8, Some("rg-a"));
+        let recovered = HashMap::from([(worker1.id, worker1.clone())]);
+
+        assert!(worker_placement_changed(
+            &recovered,
+            &HashMap::from([(worker1.id, worker1), (worker2.id, worker2.clone())]),
+        ));
+        assert!(worker_placement_changed(&recovered, &HashMap::new()));
+        assert!(worker_placement_changed(
+            &recovered,
+            &HashMap::from([(worker2.id, worker2)]),
+        ));
+
+        for changed in [worker(1, 16, Some("rg-a")), worker(1, 8, Some("rg-b"))] {
+            assert!(worker_placement_changed(
+                &recovered,
+                &HashMap::from([(changed.id, changed)]),
+            ));
+        }
+    }
+
+    #[test]
+    fn worker_placement_ignores_metadata_and_normalizes_default_group() {
+        let worker = worker(1, 8, None);
+        let recovered = HashMap::from([(worker.id, worker.clone())]);
+        let mut current = recovered.clone();
+        let changed = current.get_mut(&worker.id).unwrap();
+        changed.started_at = Some(42);
+        changed.property.as_mut().unwrap().is_serving = true;
+        changed.property.as_mut().unwrap().resource_group = Some(DEFAULT_RESOURCE_GROUP.to_owned());
+
+        assert!(!worker_placement_changed(&recovered, &recovered));
+        assert!(!worker_placement_changed(&recovered, &current));
+        assert!(!worker_placement_changed(&HashMap::new(), &HashMap::new()));
+    }
 
     fn actor(worker_id: impl Into<WorkerId>, vnode_bitmap: Option<Bitmap>) -> InflightActorInfo {
         InflightActorInfo {
@@ -1272,367 +1696,5 @@ mod tests {
         let prev = HashMap::from([(fragment_id, &prev_fragment)]);
 
         assert!(rendered_layout_matches_current(&rendered, &prev,).unwrap());
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ParallelismPolicy {
-    pub parallelism: StreamingParallelism,
-    pub adaptive_parallelism_strategy: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ResourceGroupPolicy {
-    pub resource_group: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub enum ReschedulePolicy {
-    Parallelism(ParallelismPolicy),
-    ResourceGroup(ResourceGroupPolicy),
-    Both(ParallelismPolicy, ResourceGroupPolicy),
-}
-
-impl GlobalStreamManager {
-    #[await_tree::instrument("acquire_reschedule_read_guard")]
-    pub async fn reschedule_lock_read_guard(&self) -> RwLockReadGuard<'_, ()> {
-        self.scale_controller.reschedule_lock.read().await
-    }
-
-    #[await_tree::instrument("acquire_reschedule_write_guard")]
-    pub async fn reschedule_lock_write_guard(&self) -> RwLockWriteGuard<'_, ()> {
-        self.scale_controller.reschedule_lock.write().await
-    }
-
-    /// When new worker nodes joined, or the parallelism of existing worker nodes changed,
-    /// examines if there are any jobs can be scaled, and scales them if found.
-    ///
-    /// This method will iterate over all `CREATED` jobs, and can be repeatedly called.
-    ///
-    /// Returns
-    /// - `Ok(false)` if no jobs can be scaled;
-    /// - `Ok(true)` if some jobs are scaled, and it is possible that there are more jobs can be scaled.
-    async fn trigger_parallelism_control(&self) -> MetaResult<bool> {
-        tracing::info!("trigger parallelism control");
-
-        let _reschedule_job_lock = self.reschedule_lock_write_guard().await;
-
-        let creating_streaming_jobs = self.metadata_manager.list_creating_jobs().await?;
-
-        let mut blocked_jobs = self
-            .metadata_manager
-            .collect_reschedule_blocked_jobs_for_creating_jobs(&creating_streaming_jobs, true)
-            .await?;
-        // A refreshing table is skipped like a job blocked by a creating one and picked up by a
-        // later pass once its cycle ends.
-        blocked_jobs.extend(
-            self.metadata_manager
-                .list_refresh_jobs()
-                .await?
-                .into_iter()
-                .filter(|job| job.current_status != RefreshState::Idle)
-                .map(|job| job.table_id.as_job_id()),
-        );
-        let has_blocked_jobs = !blocked_jobs.is_empty();
-
-        let database_objects: HashMap<risingwave_meta_model::DatabaseId, Vec<JobId>> = self
-            .metadata_manager
-            .catalog_controller
-            .list_streaming_job_with_database()
-            .await?;
-
-        let job_ids = database_objects
-            .iter()
-            .flat_map(|(database_id, job_ids)| {
-                job_ids
-                    .iter()
-                    .enumerate()
-                    .map(move |(idx, job_id)| (idx, database_id, job_id))
-            })
-            .sorted_by(|(idx_a, database_a, _), (idx_b, database_b, _)| {
-                idx_a.cmp(idx_b).then(database_a.cmp(database_b))
-            })
-            .map(|(_, database_id, job_id)| (*database_id, *job_id))
-            .filter(|(_, job_id)| !blocked_jobs.contains(job_id))
-            .collect_vec();
-
-        if job_ids.is_empty() {
-            tracing::info!("no streaming jobs for scaling, maybe an empty cluster");
-            // Retry periodically while some jobs are temporarily blocked by creating
-            // unreschedulable backfill jobs. This allows us to scale them
-            // automatically once the creating jobs finish.
-            return Ok(has_blocked_jobs);
-        }
-
-        let active_workers =
-            ActiveStreamingWorkerNodes::new_snapshot(self.metadata_manager.clone()).await?;
-
-        tracing::info!(
-            "trigger parallelism control for jobs: {:#?}, workers {:#?}",
-            job_ids,
-            active_workers.current()
-        );
-
-        let batch_size = match self.env.opts.parallelism_control_batch_size {
-            0 => job_ids.len(),
-            n => n,
-        };
-
-        tracing::info!(
-            "total {} streaming jobs, batch size {}, schedulable worker ids: {:?}",
-            job_ids.len(),
-            batch_size,
-            active_workers.current()
-        );
-
-        let batches: Vec<_> = job_ids
-            .into_iter()
-            .chunks(batch_size)
-            .into_iter()
-            .map(|chunk| chunk.collect_vec())
-            .collect();
-
-        for batch in batches {
-            let jobs = batch.iter().map(|(_, job_id)| *job_id).collect();
-
-            let commands = self.scale_controller.rerender(jobs).await?;
-
-            let futures = commands.into_iter().map(|(database_id, command)| {
-                let barrier_scheduler = self.barrier_scheduler.clone();
-                async move { barrier_scheduler.run_command(database_id, command).await }
-            });
-
-            let _results = future::try_join_all(futures).await?;
-        }
-
-        Ok(has_blocked_jobs)
-    }
-
-    /// Handles notification of worker node activation and deletion, and triggers parallelism control.
-    async fn run(&self, mut shutdown_rx: Receiver<()>) {
-        tracing::info!("starting automatic parallelism control monitor");
-
-        let check_period =
-            Duration::from_secs(self.env.opts.parallelism_control_trigger_period_sec);
-
-        let mut ticker = tokio::time::interval_at(
-            Instant::now()
-                + Duration::from_secs(self.env.opts.parallelism_control_trigger_first_delay_sec),
-            check_period,
-        );
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-        let (local_notification_tx, mut local_notification_rx) =
-            tokio::sync::mpsc::unbounded_channel();
-
-        self.env
-            .notification_manager()
-            .insert_local_sender(local_notification_tx);
-
-        // waiting for the first tick
-        ticker.tick().await;
-
-        let worker_nodes = self
-            .metadata_manager
-            .list_active_streaming_compute_nodes()
-            .await
-            .expect("list active streaming compute nodes");
-
-        let mut worker_cache: BTreeMap<_, _> = worker_nodes
-            .into_iter()
-            .map(|worker| (worker.id, worker))
-            .collect();
-
-        let mut should_trigger = false;
-
-        loop {
-            tokio::select! {
-                biased;
-
-                _ = &mut shutdown_rx => {
-                    tracing::info!("Stream manager is stopped");
-                    break;
-                }
-
-                _ = ticker.tick(), if should_trigger => {
-                    let include_workers = worker_cache.keys().copied().collect_vec();
-
-                    if include_workers.is_empty() {
-                        tracing::debug!("no available worker nodes");
-                        should_trigger = false;
-                        continue;
-                    }
-
-                    match self.trigger_parallelism_control().await {
-                        Ok(cont) => {
-                            should_trigger = cont;
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e.as_report(), "Failed to trigger scale out, waiting for next tick to retry after {}s", ticker.period().as_secs());
-                            ticker.reset();
-                        }
-                    }
-                }
-
-                notification = local_notification_rx.recv() => {
-                    let notification = notification.expect("local notification channel closed in loop of stream manager");
-
-                    // Only maintain the cache for streaming compute nodes.
-                    let worker_is_streaming_compute = |worker: &WorkerNode| {
-                        worker.get_type() == Ok(WorkerType::ComputeNode)
-                            && worker.property.as_ref().unwrap().is_streaming
-                    };
-
-                    match notification {
-                        // TODO(#25478): add a local notification path for relevant session
-                        // parameter updates and trigger a control round here when the cluster
-                        // defaults for stream/backfill parallelism change.
-                        LocalNotification::SystemParamsChange(_) => {}
-                        LocalNotification::WorkerNodeActivated(worker) => {
-                            if !worker_is_streaming_compute(&worker) {
-                                continue;
-                            }
-
-                            tracing::info!(worker = %worker.id, "worker activated notification received");
-
-                            let prev_worker = worker_cache.insert(worker.id, worker.clone());
-
-                            match prev_worker {
-                                Some(prev_worker) if prev_worker.compute_node_parallelism() != worker.compute_node_parallelism()  => {
-                                    tracing::info!(worker = %worker.id, "worker parallelism changed");
-                                    should_trigger = true;
-                                }
-                                Some(prev_worker) if prev_worker.resource_group() != worker.resource_group()  => {
-                                    tracing::info!(worker = %worker.id, "worker label changed");
-                                    should_trigger = true;
-                                }
-                                None => {
-                                    tracing::info!(worker = %worker.id, "new worker joined");
-                                    should_trigger = true;
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        // Since our logic for handling passive scale-in is within the barrier manager,
-                        // there’s not much we can do here. All we can do is proactively remove the entries from our cache.
-                        LocalNotification::WorkerNodeDeleted(worker) => {
-                            if !worker_is_streaming_compute(&worker) {
-                                continue;
-                            }
-
-                            match worker_cache.remove(&worker.id) {
-                                Some(prev_worker) => {
-                                    tracing::info!(worker = %prev_worker.id, "worker removed from stream manager cache");
-                                }
-                                None => {
-                                    tracing::warn!(worker = %worker.id, "worker not found in stream manager cache, but it was removed");
-                                }
-                            }
-                        }
-
-                        LocalNotification::StreamingJobBackfillFinished(job_id) => {
-                            tracing::debug!(job_id = %job_id, "received backfill finished notification");
-                            if let Err(e) = self.apply_post_backfill_parallelism(job_id).await {
-                                tracing::warn!(job_id = %job_id, error = %e.as_report(), "failed to restore parallelism after backfill");
-                                // Retry in the next periodic tick. This avoids triggering
-                                // unnecessary full control passes when restore succeeds.
-                                should_trigger = true;
-                            }
-                        }
-
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-
-    /// Restores a streaming job's parallelism to its target value after backfill completes.
-    async fn apply_post_backfill_parallelism(&self, job_id: JobId) -> MetaResult<()> {
-        // Fetch both the target parallelism (final desired state) and the backfill parallelism
-        // (temporary parallelism used during backfill phase) from the catalog.
-        let Some((
-            target,
-            target_adaptive_parallelism_strategy,
-            backfill_parallelism,
-            backfill_adaptive_parallelism_strategy,
-        )) = self
-            .metadata_manager
-            .catalog_controller
-            .get_job_parallelisms(job_id)
-            .await?
-        else {
-            // The job may have been dropped before this notification is processed.
-            // Treat it as a benign no-op so we don't trigger unnecessary retries.
-            tracing::debug!(
-                job_id = %job_id,
-                "streaming job not found when applying post-backfill parallelism, skip"
-            );
-            return Ok(());
-        };
-
-        // Determine if we need to reschedule based on the backfill configuration.
-        match backfill_parallelism {
-            Some(backfill_parallelism)
-                if backfill_parallelism == target
-                    && backfill_adaptive_parallelism_strategy
-                        == target_adaptive_parallelism_strategy =>
-            {
-                // Backfill parallelism matches target - no reschedule needed since the job
-                // is already running at the desired parallelism.
-                tracing::debug!(
-                    job_id = %job_id,
-                    ?backfill_parallelism,
-                    ?target,
-                    "backfill parallelism equals job parallelism, skip reschedule"
-                );
-                return Ok(());
-            }
-            Some(_) => {
-                // Backfill parallelism differs from target - proceed to restore target parallelism.
-            }
-            None => {
-                // No backfill parallelism was configured, meaning the job was created without
-                // a special backfill override. No reschedule is necessary.
-                tracing::debug!(
-                    job_id = %job_id,
-                    ?target,
-                    "no backfill parallelism configured, skip post-backfill reschedule"
-                );
-                return Ok(());
-            }
-        }
-
-        // Reschedule the job to restore its target parallelism.
-        tracing::info!(
-            job_id = %job_id,
-            ?target,
-            ?backfill_parallelism,
-            "restoring parallelism after backfill via reschedule"
-        );
-        let policy = ReschedulePolicy::Parallelism(ParallelismPolicy {
-            parallelism: target,
-            adaptive_parallelism_strategy: target_adaptive_parallelism_strategy,
-        });
-        if let Err(e) = self.reschedule_streaming_job(job_id, policy, false).await {
-            tracing::warn!(job_id = %job_id, error = %e.as_report(), "reschedule after backfill failed");
-            return Err(e);
-        }
-
-        tracing::info!(job_id = %job_id, "parallelism reschedule after backfill submitted");
-        Ok(())
-    }
-
-    pub fn start_auto_parallelism_monitor(
-        self: Arc<Self>,
-    ) -> (JoinHandle<()>, oneshot::Sender<()>) {
-        tracing::info!("Automatic parallelism scale-out is enabled for streaming jobs");
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let join_handle = tokio::spawn(async move {
-            self.run(shutdown_rx).await;
-        });
-
-        (join_handle, shutdown_tx)
     }
 }

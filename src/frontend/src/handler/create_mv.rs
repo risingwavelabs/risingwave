@@ -257,9 +257,9 @@ pub(crate) fn resolve_streaming_job_resource_type(
     Ok(resource_type)
 }
 
-fn get_with_options(handler_args: HandlerArgs) -> WithOptions {
-    let context = OptimizerContext::from_handler_args(handler_args);
-    context.with_options().clone()
+fn get_with_options(handler_args: HandlerArgs) -> Result<WithOptions> {
+    let context = OptimizerContext::from_handler_args(handler_args)?;
+    Ok(context.with_options().clone())
 }
 
 pub async fn handle_create_mv_bound(
@@ -355,7 +355,7 @@ pub(crate) fn gen_create_mv_graph(
     streaming_job_resource_type::ResourceType,
     Option<u64>,
 )> {
-    let mut with_options = get_with_options(handler_args.clone());
+    let mut with_options = get_with_options(handler_args.clone())?;
     let refresh_interval_sec = with_options.refresh_interval_sec()?;
     with_options.remove(MV_REFRESH_INTERVAL_SEC_KEY);
     let resource_type =
@@ -369,7 +369,7 @@ pub(crate) fn gen_create_mv_graph(
         ))));
     }
 
-    let context = OptimizerContext::from_handler_args(handler_args);
+    let context = OptimizerContext::from_handler_args(handler_args)?;
     let has_order_by = !query.order.is_empty();
     if has_order_by {
         context.warn_to_user(r#"The ORDER BY clause in the CREATE MATERIALIZED VIEW statement does not guarantee that the rows selected out of this materialized view is returned in this order.
@@ -431,6 +431,7 @@ pub mod tests {
     use pgwire::pg_response::StatementType::CREATE_MATERIALIZED_VIEW;
     use risingwave_common::catalog::{
         DEFAULT_DATABASE_NAME, DEFAULT_SCHEMA_NAME, ROW_ID_COLUMN_NAME, RW_TIMESTAMP_COLUMN_NAME,
+        RW_VNODE_COLUMN_NAME,
     };
     use risingwave_common::types::{DataType, StructType};
 
@@ -488,6 +489,7 @@ pub mod tests {
             // .with_ids([3, 4, 7].map(ColumnId::new))
             .into(),
             RW_TIMESTAMP_COLUMN_NAME => DataType::Timestamptz,
+            RW_VNODE_COLUMN_NAME => DataType::Int16,
         };
         assert_eq!(columns, expected_columns, "{columns:#?}");
     }

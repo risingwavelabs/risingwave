@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, anyhow};
 use futures::stream::BoxStream;
@@ -22,12 +23,14 @@ use itertools::Itertools;
 use risingwave_common::bail;
 use risingwave_common::catalog::{ColumnDesc, ColumnId, Field, Schema};
 use risingwave_common::row::OwnedRow;
-use risingwave_common::types::{DataType, ScalarImpl};
+use risingwave_common::types::ScalarImpl;
 use serde::{Deserialize, Serialize};
+use serde_with::{DisplayFromStr, serde_as};
 use tiberius::{Config, Query, QueryItem};
 
+use crate::connector_common::sql_server::{MssqlTimeouts, mssql_type_to_rw_type};
 use crate::error::{ConnectorError, ConnectorResult};
-use crate::parser::{ScalarImplTiberiusWrapper, sql_server_row_to_owned_row_with_strict_pk};
+use crate::parser::{ScalarImplTiberiusWrapper, SqlServerRowDecoder};
 use crate::sink::sqlserver::SqlServerClient;
 use crate::source::CdcTableSnapshotSplit;
 use crate::source::cdc::external::{
@@ -37,6 +40,37 @@ use crate::source::cdc::external::{
 
 // The maximum commit_lsn value in Sql Server
 const MAX_COMMIT_LSN: &str = "ffffffff:ffffffff:ffff";
+
+/// Timeouts of the connections that RisingWave opens to SQL Server itself: schema discovery, LSN
+/// queries and backfill. The change stream uses the Debezium connector's own settings.
+#[serde_as]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct SqlServerCdcTimeouts {
+    /// Milliseconds allowed to establish a connection: TCP connect, TLS and login. Unset or 0
+    /// means no limit.
+    #[serde(rename = "database.connect.timeout.ms", default)]
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    pub connect_timeout_ms: Option<u64>,
+    /// Milliseconds to wait for each response of SQL Server while a statement runs, including the
+    /// first one. This does not limit the total time of a statement. Unset or 0 means no limit.
+    #[serde(rename = "database.command.timeout.ms", default)]
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    pub command_timeout_ms: Option<u64>,
+}
+
+impl SqlServerCdcTimeouts {
+    pub fn from_properties(properties: &BTreeMap<String, String>) -> ConnectorResult<Self> {
+        let options = serde_json::from_value(serde_json::to_value(properties)?)
+            .context("invalid `database.connect.timeout.ms` or `database.command.timeout.ms`")?;
+        Ok(options)
+    }
+
+    pub fn timeouts(&self) -> MssqlTimeouts {
+        MssqlTimeouts::from_millis(self.connect_timeout_ms, self.command_timeout_ms)
+    }
+}
+
+type SqlServerCatalogColumn = (String, String, bool, Option<String>);
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SqlServerOffset {
@@ -97,7 +131,9 @@ impl SqlServerExternalTable {
         }
         client_config.trust_cert();
 
-        let mut client = SqlServerClient::new_with_config(client_config).await?;
+        let mut client =
+            SqlServerClient::new_with_config(client_config, config.sql_server_timeouts.timeouts())
+                .await?;
 
         let mut column_descs = vec![];
         let mut pk_names = vec![];
@@ -127,7 +163,11 @@ impl SqlServerExternalTable {
                         column_descs.push(ColumnDesc::named(
                             col_name,
                             ColumnId::placeholder(),
-                            mssql_type_to_rw_type(col_type, col_name)?,
+                            mssql_type_to_rw_type(col_type).with_context(|| {
+                                format!(
+                                    "unsupported SQL Server data type {col_type:?}, column name: {col_name}"
+                                )
+                            })?,
                         ));
                     }
                 }
@@ -186,35 +226,6 @@ impl SqlServerExternalTable {
     pub fn pk_names(&self) -> &Vec<String> {
         &self.pk_names
     }
-}
-
-fn mssql_type_to_rw_type(col_type: &str, col_name: &str) -> ConnectorResult<DataType> {
-    let dtype = match col_type.to_lowercase().as_str() {
-        "bit" => DataType::Boolean,
-        "binary" | "varbinary" => DataType::Bytea,
-        "tinyint" | "smallint" => DataType::Int16,
-        "integer" | "int" => DataType::Int32,
-        "bigint" => DataType::Int64,
-        "real" => DataType::Float32,
-        "float" => DataType::Float64,
-        "decimal" | "numeric" => DataType::Decimal,
-        "date" => DataType::Date,
-        "time" => DataType::Time,
-        "datetime" | "datetime2" | "smalldatetime" => DataType::Timestamp,
-        "datetimeoffset" => DataType::Timestamptz,
-        "char" | "nchar" | "varchar" | "nvarchar" | "text" | "ntext" | "xml"
-        | "uniqueidentifier" => DataType::Varchar,
-        "money" => DataType::Decimal,
-        mssql_type => {
-            return Err(anyhow!(
-                "Unsupported Sql Server data type: {:?}, column name: {}",
-                mssql_type,
-                col_name
-            )
-            .into());
-        }
-    };
-    Ok(dtype)
 }
 
 #[derive(Debug)]
@@ -327,7 +338,18 @@ impl SqlServerExternalTableReader {
         }
         client_config.trust_cert();
 
-        let client = SqlServerClient::new_with_config(client_config).await?;
+        let mut client =
+            SqlServerClient::new_with_config(client_config, config.sql_server_timeouts.timeouts())
+                .await?;
+
+        let primary_keys = pk_indices
+            .iter()
+            .map(|index| rw_schema.fields[*index].name.clone())
+            .collect_vec();
+        if !config.bypass_pk_order_validation {
+            Self::validate_pk_ordering(&mut client, &config.schema, &config.table, &primary_keys)
+                .await?;
+        }
 
         let field_names = rw_schema
             .fields
@@ -341,6 +363,152 @@ impl SqlServerExternalTableReader {
             field_names,
             client: tokio::sync::Mutex::new(client),
         })
+    }
+
+    async fn validate_pk_ordering(
+        client: &mut SqlServerClient,
+        schema: &str,
+        table: &str,
+        primary_keys: &[String],
+    ) -> ConnectorResult<()> {
+        let mut column_types = HashMap::new();
+        for primary_key in primary_keys {
+            let mut query = Query::new(
+                "SELECT col.name, COALESCE(base_schema.name, type_schema.name), \
+                    COALESCE(base_typ.name, typ.name), typ.is_assembly_type, \
+                    col.collation_name \
+             FROM sys.columns col \
+             JOIN sys.tables tbl ON tbl.object_id = col.object_id \
+             JOIN sys.schemas table_schema ON table_schema.schema_id = tbl.schema_id \
+             JOIN sys.types typ ON typ.user_type_id = col.user_type_id \
+             LEFT JOIN sys.types base_typ ON base_typ.user_type_id = typ.system_type_id \
+               AND base_typ.is_user_defined = 0 AND typ.is_assembly_type = 0 \
+             LEFT JOIN sys.schemas base_schema ON base_schema.schema_id = base_typ.schema_id \
+             JOIN sys.schemas type_schema ON type_schema.schema_id = typ.schema_id \
+             WHERE table_schema.name = @P1 AND tbl.name = @P2 AND col.name = @P3",
+            );
+            query.bind(schema.to_owned());
+            query.bind(table.to_owned());
+            // Let SQL Server resolve the identifier using its catalog collation, including
+            // case/accent sensitivity. Rust string folding does not implement that contract.
+            query.bind(primary_key.to_owned());
+            let mut stream = query.query(&mut client.inner_client).await?;
+            while let Some(item) = stream.try_next().await? {
+                if let QueryItem::Row(row) = item {
+                    let _column_name: &str = row
+                        .try_get(0)?
+                        .context("SQL Server system catalog returned a column without a name")?;
+                    let type_schema: &str = row
+                        .try_get(1)?
+                        .context("SQL Server system catalog returned a type without a schema")?;
+                    let type_name: &str = row
+                        .try_get(2)?
+                        .context("SQL Server system catalog returned a type without a name")?;
+                    let is_assembly_type: bool = row.try_get(3)?.unwrap_or(false);
+                    let collation_name: Option<&str> = row.try_get(4)?;
+                    if column_types
+                        .insert(
+                            primary_key.to_owned(),
+                            (
+                                type_schema.to_owned(),
+                                type_name.to_owned(),
+                                is_assembly_type,
+                                collation_name.map(str::to_owned),
+                            ),
+                        )
+                        .is_some()
+                    {
+                        return Err(anyhow!("SQL Server catalog returned ambiguous primary-key column `{primary_key}`").into());
+                    }
+                }
+            }
+        }
+
+        Self::validate_pk_ordering_catalog(&column_types, schema, table, primary_keys)
+    }
+
+    fn validate_pk_ordering_catalog(
+        column_types: &HashMap<String, SqlServerCatalogColumn>,
+        schema: &str,
+        table: &str,
+        primary_keys: &[String],
+    ) -> ConnectorResult<()> {
+        for column_name in primary_keys {
+            let (type_schema, type_name, is_assembly_type, collation_name) =
+                column_types.get(column_name).ok_or_else(|| {
+                    anyhow!(
+                        "SQL Server system catalog did not return primary-key column \
+                         `{column_name}` from table `{schema}`.`{table}`"
+                    )
+                })?;
+            if let Some(reason) = Self::unsupported_pk_ordering_reason(
+                type_name,
+                *is_assembly_type,
+                collation_name.as_deref(),
+            ) {
+                return Err(anyhow!(
+                    "SQL Server CDC primary-key column `{column_name}` has type \
+                     `{type_schema}`.`{type_name}`, which is not supported because {reason}"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn unsupported_pk_ordering_reason(
+        type_name: &str,
+        is_assembly_type: bool,
+        collation_name: Option<&str>,
+    ) -> Option<String> {
+        if is_assembly_type {
+            // CLR types are not rejected solely because their order is unknown.
+            // SQL alias types are resolved to their base system type by the catalog query.
+            return None;
+        }
+        // Accept the space-padding corner case for variable-length keys containing
+        // characters below U+0020. Other collation/code-page mismatches remain rejected.
+        match type_name.to_ascii_lowercase().as_str() {
+            "nchar" | "nvarchar" | "ntext"
+                if Self::sql_server_unicode_text_order_matches_rw(collation_name) =>
+            {
+                None
+            }
+            "char" | "varchar" | "text"
+                if Self::sql_server_utf8_text_order_matches_rw(collation_name) =>
+            {
+                None
+            }
+            "char" | "varchar" | "text" => Some(format!(
+                "its collation `{}` is not a UTF-8 BIN2 collation; use a `*_BIN2_UTF8` collation",
+                collation_name.unwrap_or("unknown"),
+            )),
+            "nchar" | "nvarchar" | "ntext" => Some(format!(
+                "its collation `{}` is not a BIN2 collation; use a `*_BIN2` collation",
+                collation_name.unwrap_or("unknown"),
+            )),
+            "xml" => Some("SQL Server XML ordering is not canonical".to_owned()),
+            "uniqueidentifier" => Some(
+                "SQL Server uniqueidentifier ordering does not match the canonical string \
+                 representation used by RisingWave"
+                    .to_owned(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Require BIN2 Unicode ordering, accepting the space-padding corner case noted above.
+    fn sql_server_unicode_text_order_matches_rw(collation_name: Option<&str>) -> bool {
+        let Some(collation_name) = collation_name else {
+            return false;
+        };
+        let collation_name = collation_name.to_ascii_uppercase();
+        collation_name.ends_with("_BIN2") || collation_name.ends_with("_BIN2_UTF8")
+    }
+
+    /// Non-Unicode text additionally requires UTF8 to avoid code-page ordering differences.
+    fn sql_server_utf8_text_order_matches_rw(collation_name: Option<&str>) -> bool {
+        collation_name.is_some_and(|name| name.to_ascii_uppercase().ends_with("_BIN2_UTF8"))
     }
 
     pub fn get_cdc_offset_parser() -> CdcOffsetParseFunc {
@@ -396,12 +564,21 @@ impl SqlServerExternalTableReader {
             }
         }
 
-        let stream = sql.query(&mut client.inner_client).await?.into_row_stream();
+        let mut query_stream = sql.query(&mut client.inner_client).await?;
+        let decoder = SqlServerRowDecoder::new(
+            query_stream
+                .columns()
+                .await?
+                .context("SQL Server snapshot query returned no result metadata")?,
+            &self.rw_schema,
+        )?;
+        let stream = query_stream.into_row_stream();
 
         let row_stream = stream.map(|res| {
             // convert sql server row into OwnedRow
             let mut row = res?;
-            sql_server_row_to_owned_row_with_strict_pk(&mut row, &self.rw_schema, &self.pk_indices)
+            decoder
+                .decode_with_strict_pk(&mut row, &self.pk_indices)
                 .map_err(ConnectorError::from)
         });
 
@@ -417,7 +594,8 @@ impl SqlServerExternalTableReader {
     pub fn get_normalized_table_name(table_name: &SchemaTableName) -> String {
         format!(
             "\"{}\".\"{}\"",
-            table_name.schema_name, table_name.table_name
+            table_name.schema_name.replace('"', "\"\""),
+            table_name.table_name.replace('"', "\"\"")
         )
     }
 
@@ -458,13 +636,139 @@ impl SqlServerExternalTableReader {
     }
 
     fn quote_column(column: &str) -> String {
-        format!("\"{}\"", column)
+        format!("\"{}\"", column.replace('"', "\"\""))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use crate::source::cdc::external::SqlServerExternalTableReader;
+
+    /// Run against both CI and CS catalog databases using an ADO connection string.
+    #[tokio::test]
+    #[ignore = "requires SQLSERVER_TEST_CONNECTION_STRING and permission to create schemas/types"]
+    async fn test_sql_server_pk_catalog_aliases_and_identifiers() -> anyhow::Result<()> {
+        use crate::connector_common::sql_server::MssqlTimeouts;
+        use crate::sink::sqlserver::SqlServerClient;
+
+        let config =
+            tiberius::Config::from_ado_string(&std::env::var("SQLSERVER_TEST_CONNECTION_STRING")?)?;
+        let mut client = SqlServerClient::new_with_config(config, MssqlTimeouts::default()).await?;
+        let schema = format!(
+            "cdc_order_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+        client
+            .inner_client
+            .simple_query(format!("CREATE SCHEMA [{schema}]"))
+            .await?
+            .into_results()
+            .await?;
+        // Create each type in a separate batch before compiling statements that use it.
+        for ddl in [
+            format!("CREATE TYPE [{schema}].[text_key] FROM nvarchar(40) NOT NULL"),
+            format!("CREATE TYPE [{schema}].[integer_key] FROM int NOT NULL"),
+            format!("CREATE TABLE [{schema}].[names] ([Id] int PRIMARY KEY)"),
+            format!(
+                "CREATE TABLE [{schema}].[bad_alias] ([Id] [{schema}].[text_key]
+                COLLATE Latin1_General_100_CI_AS PRIMARY KEY)"
+            ),
+            format!(
+                "CREATE TABLE [{schema}].[good_alias] ([Id] [{schema}].[text_key]
+                COLLATE Latin1_General_100_BIN2 PRIMARY KEY)"
+            ),
+            format!(
+                "CREATE TABLE [{schema}].[numeric_alias] ([Id] [{schema}].[integer_key] PRIMARY KEY)"
+            ),
+        ] {
+            client
+                .inner_client
+                .simple_query(ddl)
+                .await?
+                .into_results()
+                .await?;
+        }
+
+        // Use actual identifier binding as the oracle for either catalog collation.
+        let snapshot_resolves_lowercase = match client
+            .inner_client
+            .simple_query(format!("SELECT TOP (0) [id] FROM [{schema}].[names]"))
+            .await
+        {
+            Ok(stream) => stream.into_results().await.is_ok(),
+            Err(_) => false,
+        };
+        let lowercase = SqlServerExternalTableReader::validate_pk_ordering(
+            &mut client,
+            &schema,
+            "names",
+            &["id".into()],
+        )
+        .await;
+        let exact = SqlServerExternalTableReader::validate_pk_ordering(
+            &mut client,
+            &schema,
+            "names",
+            &["Id".into()],
+        )
+        .await;
+        let missing = SqlServerExternalTableReader::validate_pk_ordering(
+            &mut client,
+            &schema,
+            "names",
+            &["missing".into()],
+        )
+        .await;
+        let bad_alias = SqlServerExternalTableReader::validate_pk_ordering(
+            &mut client,
+            &schema,
+            "bad_alias",
+            &["Id".into()],
+        )
+        .await;
+        let good_alias = SqlServerExternalTableReader::validate_pk_ordering(
+            &mut client,
+            &schema,
+            "good_alias",
+            &["Id".into()],
+        )
+        .await;
+        let numeric_alias = SqlServerExternalTableReader::validate_pk_ordering(
+            &mut client,
+            &schema,
+            "numeric_alias",
+            &["Id".into()],
+        )
+        .await;
+
+        client
+            .inner_client
+            .simple_query(format!(
+                "DROP TABLE [{schema}].[names], [{schema}].[bad_alias],
+                 [{schema}].[good_alias], [{schema}].[numeric_alias];
+             DROP TYPE [{schema}].[text_key]; DROP TYPE [{schema}].[integer_key];
+             DROP SCHEMA [{schema}];"
+            ))
+            .await?
+            .into_results()
+            .await?;
+        assert_eq!(lowercase.is_ok(), snapshot_resolves_lowercase);
+        exact?;
+        assert!(missing.unwrap_err().to_string().contains("did not return"));
+        assert!(
+            bad_alias
+                .unwrap_err()
+                .to_string()
+                .contains("not a BIN2 collation")
+        );
+        good_alias?;
+        numeric_alias?;
+        Ok(())
+    }
 
     #[test]
     fn test_sql_server_filter_expr() {
@@ -478,5 +782,87 @@ mod tests {
             expr,
             "(\"aa\" > @P1) OR ((\"aa\" = @P1) AND (\"bb\" > @P2)) OR ((\"aa\" = @P1) AND (\"bb\" = @P2) AND (\"cc\" > @P3))"
         );
+    }
+
+    #[test]
+    fn test_sql_server_text_pk_ordering_checks_collation() {
+        for type_name in ["char", "varchar", "text", "nchar", "nvarchar", "ntext"] {
+            let unicode = type_name.starts_with('n');
+            for (collation_name, accepted) in [
+                (Some("Latin1_General_100_BIN2_UTF8"), true),
+                (Some("Latin1_General_100_BIN2"), unicode),
+                (Some("Latin1_General_100_CI_AS_SC_UTF8"), false),
+                (Some("Latin1_General_100_CI_AS_SC"), false),
+                (None, false),
+            ] {
+                assert_eq!(
+                    SqlServerExternalTableReader::unsupported_pk_ordering_reason(
+                        type_name,
+                        false,
+                        collation_name,
+                    )
+                    .is_none(),
+                    accepted,
+                    "{type_name}/{collation_name:?}",
+                );
+            }
+        }
+        for type_name in ["xml", "uniqueidentifier"] {
+            assert!(
+                SqlServerExternalTableReader::unsupported_pk_ordering_reason(
+                    type_name, false, None,
+                )
+                .is_some()
+            );
+        }
+        assert!(
+            SqlServerExternalTableReader::unsupported_pk_ordering_reason("int", false, None)
+                .is_none()
+        );
+        assert!(
+            SqlServerExternalTableReader::unsupported_pk_ordering_reason("custom_id", true, None,)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_sql_server_catalog_column_names_preserve_case() {
+        let column_types = HashMap::from([
+            (
+                "A".to_owned(),
+                (
+                    "sys".to_owned(),
+                    "nvarchar".to_owned(),
+                    false,
+                    Some("Latin1_General_100_BIN2".to_owned()),
+                ),
+            ),
+            (
+                "a".to_owned(),
+                (
+                    "sys".to_owned(),
+                    "nvarchar".to_owned(),
+                    false,
+                    Some("Latin1_General_100_CI_AS_SC".to_owned()),
+                ),
+            ),
+        ]);
+
+        SqlServerExternalTableReader::validate_pk_ordering_catalog(
+            &column_types,
+            "dbo",
+            "case_sensitive_pk",
+            &["A".to_owned()],
+        )
+        .unwrap();
+        let error = SqlServerExternalTableReader::validate_pk_ordering_catalog(
+            &column_types,
+            "dbo",
+            "case_sensitive_pk",
+            &["A".to_owned(), "a".to_owned()],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("`a`"));
+        assert!(error.to_string().contains("Latin1_General_100_CI_AS_SC"));
     }
 }

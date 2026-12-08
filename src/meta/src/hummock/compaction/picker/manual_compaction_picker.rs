@@ -82,12 +82,16 @@ impl ManualCompactionPicker {
             }
         };
         // Construct input.
+        // The interval may include sublevels that did not match the option filter.
         for level in l0
             .sub_levels
             .iter()
             .skip(start_idx as usize)
             .take((end_idx - start_idx + 1) as usize)
         {
+            if level_handlers[0].is_level_pending_compact(level) {
+                return None;
+            }
             input_levels.push(InputLevel {
                 level_idx: 0,
                 level_type: level.level_type,
@@ -135,14 +139,18 @@ impl ManualCompactionPicker {
             return None;
         }
         // Construct input.
-        for idx in 0..=max_sub_level_idx {
-            for table in &l0.sub_levels[idx].table_infos {
+        for level in &l0.sub_levels[..=max_sub_level_idx] {
+            // The prefix may include sublevels that did not match the option filter.
+            if level_handlers[0].is_level_pending_compact(level) {
+                return None;
+            }
+            for table in &level.table_infos {
                 info.update(&table.key_range);
             }
             input_levels.push(InputLevel {
                 level_idx: 0,
-                level_type: l0.sub_levels[idx].level_type,
-                table_infos: l0.sub_levels[idx].table_infos.clone(),
+                level_type: level.level_type,
+                table_infos: level.table_infos.clone(),
             })
         }
         let target_input_ssts_range =
@@ -827,7 +835,7 @@ pub mod tests {
             };
             let mut picker = ManualCompactionPicker::new(
                 Arc::new(RangeOverlapStrategy::default()),
-                option.clone(),
+                option,
                 // l0 to l0 will ignore target_level
                 input_level + 1,
             );
@@ -1151,7 +1159,7 @@ pub mod tests {
             };
             let mut picker = ManualCompactionPicker::new(
                 Arc::new(RangeOverlapStrategy::default()),
-                option.clone(),
+                option,
                 input_level + 1,
             );
             let result = picker
@@ -1199,7 +1207,7 @@ pub mod tests {
             };
             let mut picker = ManualCompactionPicker::new(
                 Arc::new(RangeOverlapStrategy::default()),
-                option.clone(),
+                option,
                 *input_level as _,
             );
             let result = picker

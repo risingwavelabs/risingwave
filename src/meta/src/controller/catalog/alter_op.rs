@@ -813,6 +813,14 @@ impl CatalogController {
                 drop_table_connector_ctx.to_remove_source_id,
             ));
         }
+        // Without its connector, the table is no longer refreshable.
+        RefreshJob::delete_by_id(
+            drop_table_connector_ctx
+                .to_change_streaming_job_id
+                .as_mv_table_id(),
+        )
+        .exec(txn)
+        .await?;
         let user_infos = list_user_info_by_ids(to_update_user_ids, txn).await?;
 
         Ok((user_infos, to_drop_objects))
@@ -904,18 +912,26 @@ impl CatalogController {
         subscription_id: SubscriptionId,
         retention_seconds: u64,
         definition: String,
-    ) -> MetaResult<(NotificationVersion, PbSubscription)> {
+    ) -> MetaResult<NotificationVersion> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
 
-        let obj = Object::find_by_id(subscription_id)
+        let (current_subscription, obj) = Subscription::find_by_id(subscription_id)
+            .find_also_related(Object)
             .one(&txn)
             .await?
             .ok_or_else(|| MetaError::catalog_id_not_found("subscription", subscription_id))?;
+        let obj =
+            obj.ok_or_else(|| MetaError::catalog_id_not_found("subscription", subscription_id))?;
+        if current_subscription.cross_db_downstream_job_id.is_some() {
+            return Err(MetaError::permission_denied(
+                "internal cross-database subscriptions cannot be altered".to_owned(),
+            ));
+        }
 
         let active_model = subscription::ActiveModel {
             subscription_id: Set(subscription_id),
-            retention_seconds: Set(retention_seconds as i64),
+            retention_seconds: Set(Some(retention_seconds as i64)),
             definition: Set(definition),
             ..Default::default()
         };
@@ -924,7 +940,7 @@ impl CatalogController {
         txn.commit().await?;
 
         let pb_subscription: PbSubscription = ObjectModel(subscription, obj, None).into();
-        let subscription_info = PbObjectInfo::Subscription(pb_subscription.clone());
+        let subscription_info = PbObjectInfo::Subscription(pb_subscription);
 
         let version = self
             .notify_frontend(
@@ -938,7 +954,7 @@ impl CatalogController {
             )
             .await;
 
-        Ok((version, pb_subscription))
+        Ok(version)
     }
 
     pub async fn alter_streaming_job_config(
@@ -1013,16 +1029,13 @@ impl CatalogController {
 
         if updates_cache_refill_policy {
             let policies = self.table_cache_refill_policies_snapshot().await?;
-            self.env
-                .notification_manager()
-                .notify_hummock(
-                    NotificationOperation::Update,
-                    NotificationInfo::TableRefillRuntimeConfig(PbTableRefillRuntimeConfig {
-                        table_cache_refill_policies: Some(policies),
-                        ..Default::default()
-                    }),
-                )
-                .await;
+            self.env.notification_manager().notify_hummock(
+                NotificationOperation::Update,
+                NotificationInfo::TableRefillRuntimeConfig(PbTableRefillRuntimeConfig {
+                    table_cache_refill_policies: Some(policies),
+                    ..Default::default()
+                }),
+            );
         }
 
         Ok(IGNORED_NOTIFICATION_VERSION)

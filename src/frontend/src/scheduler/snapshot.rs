@@ -23,7 +23,9 @@ use risingwave_hummock_sdk::{
     FrontendHummockVersion, FrontendHummockVersionDelta, HummockVersionId, INVALID_VERSION_ID,
 };
 use risingwave_pb::batch_plan::plan_node::NodeBody;
-use risingwave_pb::common::{BatchQueryCommittedEpoch, BatchQueryEpoch, batch_query_epoch};
+use risingwave_pb::common::{
+    BatchQueryCommittedEpoch, BatchQueryEpoch, BatchQueryLatestCommittedEpoch, batch_query_epoch,
+};
 use risingwave_pb::hummock::{HummockVersionDeltas, StateTableInfoDelta};
 use tokio::sync::watch;
 
@@ -37,16 +39,15 @@ use crate::scheduler::{SchedulerError, SchedulerResult};
 #[derive(Clone)]
 pub enum ReadSnapshot {
     /// A frontend-pinned snapshot.
-    FrontendPinned {
-        snapshot: PinnedSnapshotRef,
+    FrontendPinned { snapshot: PinnedSnapshotRef },
+
+    /// Resolve a committed snapshot for each storage read at the serving node.
+    LatestCommitted {
+        hummock_version_id: HummockVersionId,
     },
 
-    ReadUncommitted,
-
-    /// Other arbitrary epoch, e.g. user specified.
-    /// Availability and consistency of underlying data should be guaranteed accordingly.
-    /// Currently it's only used for querying meta snapshot backup.
-    Other(Epoch),
+    /// A user-specified `query_epoch` backed by a meta snapshot backup.
+    Backup(Epoch),
 }
 
 impl ReadSnapshot {
@@ -64,10 +65,14 @@ impl ReadSnapshot {
                     },
                 )),
             },
-            ReadSnapshot::ReadUncommitted => BatchQueryEpoch {
-                epoch: Some(batch_query_epoch::Epoch::Current(Epoch::now().0)),
+            ReadSnapshot::LatestCommitted { hummock_version_id } => BatchQueryEpoch {
+                epoch: Some(batch_query_epoch::Epoch::LatestCommitted(
+                    BatchQueryLatestCommittedEpoch {
+                        hummock_version_id: *hummock_version_id,
+                    },
+                )),
             },
-            ReadSnapshot::Other(e) => BatchQueryEpoch {
+            ReadSnapshot::Backup(e) => BatchQueryEpoch {
                 epoch: Some(batch_query_epoch::Epoch::Backup(e.0)),
             },
         })
@@ -137,15 +142,10 @@ impl ReadSnapshot {
                 .max_table_committed_epoch()
                 .map(Epoch)
                 .unwrap_or_else(Epoch::now),
-            ReadSnapshot::ReadUncommitted => Epoch::now(),
-            ReadSnapshot::Other(epoch) => *epoch,
+            ReadSnapshot::LatestCommitted { .. } => Epoch::now(),
+            ReadSnapshot::Backup(epoch) => *epoch,
         };
         InlineNowProcTime::new(epoch)
-    }
-
-    /// Returns true if this snapshot is a barrier read.
-    pub fn support_barrier_read(&self) -> bool {
-        matches!(self, ReadSnapshot::ReadUncommitted)
     }
 }
 
@@ -212,13 +212,7 @@ fn invalid_snapshot() -> FrontendHummockVersion {
 pub struct HummockSnapshotManager {
     /// The latest snapshot synced from the meta service.
     ///
-    /// The `max_committed_epoch` and `max_current_epoch` are pushed from meta node to reduce rpc
-    /// number.
-    ///
-    /// We have two epoch(committed and current), We only use `committed_epoch` to pin or unpin,
-    /// because `committed_epoch` always less or equal `current_epoch`, and the data with
-    /// `current_epoch` is always in the shared buffer, so it will never be gc before the data
-    /// of `committed_epoch`.
+    /// The latest committed Hummock version is pushed from the meta node to reduce RPC calls.
     latest_snapshot: watch::Sender<PinnedSnapshotRef>,
 
     version_update_notification_sender: watch::Sender<()>,
@@ -357,6 +351,103 @@ mod tests {
 
     use super::*;
     use crate::test_utils::MockFrontendMetaClient;
+
+    #[test]
+    fn test_latest_committed_inlines_wall_clock() {
+        use crate::expr::{ExprRewriter, Now};
+
+        let before = Epoch::now().as_scalar();
+        let value = ReadSnapshot::LatestCommitted {
+            hummock_version_id: 123.into(),
+        }
+        .inline_now_proc_time()
+        .rewrite_now(Now);
+        let after = Epoch::now().as_scalar();
+        let value = value.as_literal().unwrap().get_data().as_ref().unwrap();
+        assert!(before.as_timestamptz() <= value.as_timestamptz());
+        assert!(value.as_timestamptz() <= after.as_timestamptz());
+    }
+
+    #[tokio::test]
+    async fn test_latest_committed_epoch_propagation() {
+        use risingwave_pb::batch_plan::{
+            DistributedLookupJoinNode, LocalLookupJoinNode, LogRowSeqScanNode, RowSeqScanNode,
+            VectorIndexNearestNode,
+        };
+
+        let mut query = crate::scheduler::distributed::tests::create_query().await;
+        let historical = BatchQueryEpoch {
+            epoch: Some(batch_query_epoch::Epoch::TimeTravel(123)),
+        };
+        // Include every epoch-bearing read node, at both stage roots and nested children.
+        let nodes = [
+            NodeBody::RowSeqScan(RowSeqScanNode {
+                table_desc: Some(Default::default()),
+                ..Default::default()
+            }),
+            NodeBody::LocalLookupJoin(LocalLookupJoinNode {
+                inner_side_table_desc: Some(Default::default()),
+                ..Default::default()
+            }),
+            NodeBody::DistributedLookupJoin(DistributedLookupJoinNode {
+                inner_side_table_desc: Some(Default::default()),
+                ..Default::default()
+            }),
+            NodeBody::VectorIndexNearest(VectorIndexNearestNode {
+                reader_desc: Some(Default::default()),
+                ..Default::default()
+            }),
+            NodeBody::RowSeqScan(RowSeqScanNode {
+                table_desc: Some(Default::default()),
+                query_epoch: Some(historical),
+                ..Default::default()
+            }),
+            NodeBody::LogRowSeqScan(LogRowSeqScanNode {
+                old_epoch: Some(historical),
+                new_epoch: Some(historical),
+                ..Default::default()
+            }),
+        ];
+        for stage in query.stage_graph.stages.values_mut() {
+            let template = stage.root.clone();
+            stage.root.children = nodes
+                .iter()
+                .map(|node| ExecutionPlanNode {
+                    node: node.clone(),
+                    children: vec![],
+                    ..template.clone()
+                })
+                .collect();
+        }
+        let snapshot = ReadSnapshot::LatestCommitted {
+            hummock_version_id: 123.into(),
+        };
+        snapshot.fill_batch_query_epoch(&mut query).unwrap();
+        let latest = Some(BatchQueryEpoch {
+            epoch: Some(batch_query_epoch::Epoch::LatestCommitted(
+                BatchQueryLatestCommittedEpoch {
+                    hummock_version_id: 123.into(),
+                },
+            )),
+        });
+        for stage in query.stage_graph.stages.values() {
+            for (i, child) in stage.root.children.iter().enumerate() {
+                let epoch = match &child.node {
+                    NodeBody::RowSeqScan(scan) => scan.query_epoch,
+                    NodeBody::LocalLookupJoin(join) => join.query_epoch,
+                    NodeBody::DistributedLookupJoin(join) => join.query_epoch,
+                    NodeBody::VectorIndexNearest(vector) => vector.query_epoch,
+                    NodeBody::LogRowSeqScan(log) => {
+                        assert_eq!(log.old_epoch, Some(historical));
+                        assert_eq!(log.new_epoch, Some(historical));
+                        continue;
+                    }
+                    _ => unreachable!(),
+                };
+                assert_eq!(epoch, if i == 4 { Some(historical) } else { latest });
+            }
+        }
+    }
 
     /// Verifies that an already-available seek epoch is observed immediately without waiting for
     /// another version-update notification.

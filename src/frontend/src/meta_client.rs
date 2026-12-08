@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Context;
-use risingwave_common::id::{ConnectionId, JobId, SourceId, TableId, WorkerId};
+use risingwave_common::id::{ConnectionId, JobId, SourceId, TableId, UserId, WorkerId};
 use risingwave_common::session_config::SessionConfig;
 use risingwave_common::system_param::reader::SystemParamsReader;
 use risingwave_common::util::cluster_limit::ClusterLimit;
@@ -25,7 +25,7 @@ use risingwave_hummock_sdk::{CompactionGroupId, HummockVersionId};
 use risingwave_pb::backup_service::{BackupJobStatus, MetaSnapshotMetadata};
 use risingwave_pb::catalog::Table;
 use risingwave_pb::common::WorkerNode;
-use risingwave_pb::ddl_service::DdlProgress;
+use risingwave_pb::ddl_service::{DdlProgress, RemoveIcebergTableOrphanFilesResponse};
 use risingwave_pb::hummock::rise_ctl_update_compaction_config_request::mutable_config::MutableConfig as PbMutableConfig;
 use risingwave_pb::hummock::write_limits::WriteLimit;
 use risingwave_pb::hummock::{
@@ -166,6 +166,13 @@ pub trait FrontendMetaClient: Send + Sync {
 
     async fn get_cluster_recovery_status(&self) -> Result<RecoveryStatus>;
 
+    async fn warm_up_table_cache(
+        &self,
+        table_id: TableId,
+        concurrency: u32,
+        user_id: UserId,
+    ) -> Result<(u64, u32)>;
+
     async fn get_cluster_limits(&self) -> Result<Vec<ClusterLimit>>;
 
     async fn list_rate_limits(&self) -> Result<Vec<RateLimitInfo>>;
@@ -234,6 +241,11 @@ pub trait FrontendMetaClient: Send + Sync {
     async fn rewrite_iceberg_table_manifests(&self, sink_id: SinkId) -> Result<()>;
 
     async fn expire_iceberg_table_snapshots(&self, sink_id: SinkId) -> Result<()>;
+
+    async fn remove_iceberg_table_orphan_files(
+        &self,
+        sink_id: SinkId,
+    ) -> Result<RemoveIcebergTableOrphanFilesResponse>;
 
     async fn refresh(&self, request: RefreshRequest) -> Result<RefreshResponse>;
 
@@ -474,6 +486,17 @@ impl FrontendMetaClient for FrontendMetaClientImpl {
         self.0.get_cluster_recovery_status().await
     }
 
+    async fn warm_up_table_cache(
+        &self,
+        table_id: TableId,
+        concurrency: u32,
+        user_id: UserId,
+    ) -> Result<(u64, u32)> {
+        self.0
+            .warm_up_table_cache(table_id, concurrency, user_id)
+            .await
+    }
+
     async fn get_cluster_limits(&self) -> Result<Vec<ClusterLimit>> {
         self.0.get_cluster_limits().await
     }
@@ -596,6 +619,13 @@ impl FrontendMetaClient for FrontendMetaClientImpl {
 
     async fn expire_iceberg_table_snapshots(&self, sink_id: SinkId) -> Result<()> {
         self.0.expire_iceberg_table_snapshots(sink_id).await
+    }
+
+    async fn remove_iceberg_table_orphan_files(
+        &self,
+        sink_id: SinkId,
+    ) -> Result<RemoveIcebergTableOrphanFilesResponse> {
+        self.0.remove_iceberg_table_orphan_files(sink_id).await
     }
 
     async fn refresh(&self, request: RefreshRequest) -> Result<RefreshResponse> {

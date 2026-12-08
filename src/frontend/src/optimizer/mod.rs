@@ -36,7 +36,7 @@ pub use plan_visitor::DataFusionExecuteCheckerExt;
 pub use plan_visitor::{
     ExecutionModeDecider, PlanVisitor, RelationCollectorVisitor, SysTableVisitor,
 };
-use risingwave_pb::plan_common::source_refresh_mode::RefreshMode;
+use risingwave_pb::plan_common::source_ingest_mode::IngestMode;
 
 pub mod backfill_order_strategy;
 mod logical_optimization;
@@ -94,7 +94,7 @@ use crate::optimizer::plan_node::{
     StreamUpstreamSinkUnion, StreamVectorIndexWrite, ToStream, VisitExprsRecursive,
 };
 use crate::optimizer::plan_visitor::{
-    LocalityBackfillScanEstimator, LocalityProviderCounter, RwTimestampValidator,
+    LocalityBackfillScanEstimator, LocalityProviderCounter, SystemColumnValidator,
     TemporalJoinValidator,
 };
 use crate::optimizer::property::Distribution;
@@ -708,6 +708,14 @@ impl LogicalPlanRoot {
             ctx.trace(plan.explain_to_string());
         }
 
+        // Run after expression rewrites and project merging, so asynchronous evaluation windows
+        // never include unrelated synchronous computations. Keep nested expressions intact.
+        plan = plan.optimize_by_rules(&OptimizationStage::new(
+            "Split asynchronous StreamProject",
+            vec![StreamProjectSplitRule::create()],
+            ApplyOrder::BottomUp,
+        ))?;
+
         #[cfg(debug_assertions)]
         InputRefValidator.validate(plan.clone());
 
@@ -718,10 +726,12 @@ impl LogicalPlanRoot {
             ).into());
         }
 
-        if RwTimestampValidator::select_rw_timestamp_in_stream_query(plan.clone()) {
+        if let Some(column) =
+            SystemColumnValidator::unsupported_column_in_stream_query(plan.clone())
+        {
             return Err(ErrorCode::NotSupported(
-                "selecting `_rw_timestamp` in a streaming query is not allowed".to_owned(),
-                "please run the sql in batch mode or remove the column `_rw_timestamp` from the streaming query".to_owned(),
+                format!("selecting `{column}` in a streaming query is not allowed"),
+                format!("please run the sql in batch mode or remove the column `{column}` from the streaming query"),
             ).into());
         }
 
@@ -962,12 +972,12 @@ impl LogicalPlanRoot {
             .map(|c| c.column_desc.clone())
             .collect();
 
-        let mut not_null_idxs = vec![];
-        for (idx, column) in column_descs.iter().enumerate() {
-            if !column.nullable {
-                not_null_idxs.push(idx);
-            }
-        }
+        // The NOT NULL filter goes on the union below, after generated columns are computed, so its
+        // schema has all `columns`, generated ones included, in order.
+        let not_null_idxs = columns
+            .iter()
+            .positions(|c| !c.column_desc.nullable)
+            .collect_vec();
 
         let version_column_indices = if !with_version_columns.is_empty() {
             find_version_column_indices(&columns, with_version_columns)?
@@ -1130,10 +1140,10 @@ impl LogicalPlanRoot {
                 catalog.with_properties.supports_full_reload_refresh()
                     && matches!(
                         catalog
-                            .refresh_mode
+                            .ingest_mode
                             .as_ref()
-                            .map(|refresh_mode| refresh_mode.refresh_mode),
-                        Some(Some(RefreshMode::FullReload(_)))
+                            .map(|ingest_mode| ingest_mode.ingest_mode),
+                        Some(Some(IngestMode::FullReload(_)))
                     )
             })
             .unwrap_or(false);
@@ -1266,6 +1276,15 @@ impl LogicalPlanRoot {
             && properties
                 .get(ENABLE_PK_INDEX)
                 .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+
+        if is_iceberg_v3 && auto_refresh_schema_from_table.is_some() {
+            return Err(ErrorCode::InvalidInputSyntax(
+                "Iceberg sink with `enable_pk_index='true'` does not support `auto.schema.change='true'`."
+                    .to_owned(),
+            )
+            .into());
+        }
+
         let backfill_type = if is_iceberg_v3 {
             if without_snapshot || since_timestamp {
                 return Err(ErrorCode::InvalidInputSyntax(
@@ -1328,7 +1347,7 @@ impl LogicalPlanRoot {
         }
         let stream_plan = self.gen_optimized_stream_plan(emit_on_window_close, backfill_type)?;
         let target_columns_to_plan_mapping = target_table.as_ref().map(|t| {
-            let columns = t.columns_without_rw_timestamp();
+            let columns = t.columns_without_system_columns();
             stream_plan.target_columns_to_plan_mapping(&columns, user_specified_columns)
         });
 
@@ -1371,6 +1390,9 @@ impl LogicalPlanRoot {
 
 impl<P: PlanPhase> PlanRoot<P> {
     /// used when the plan has a target relation such as DML and sink into table, return the mapping from table's columns to the plan's schema
+    ///
+    /// The result has one entry per column in `tar_cols`, so it can be indexed by a column's position in
+    /// the table. Columns that the plan doesn't provide, including generated columns, map to `None`.
     pub fn target_columns_to_plan_mapping(
         &self,
         tar_cols: &[ColumnCatalog],
@@ -1389,16 +1411,22 @@ impl<P: PlanPhase> PlanRoot<P> {
             .map(|(i, name)| (name.as_ref(), *i))
             .collect::<BTreeMap<_, _>>();
 
+        // Without a column list, the plan's columns go to the target's DML columns by position,
+        // skipping generated columns.
+        let mut dml_i = 0;
         tar_cols
             .iter()
-            .enumerate()
-            .filter(|(_, tar_col)| tar_col.can_dml())
-            .map(|(tar_i, tar_col)| {
-                if user_specified_columns {
+            .map(|tar_col| {
+                if !tar_col.can_dml() {
+                    return None;
+                }
+                let plan_i = if user_specified_columns {
                     visible_col_idxes_by_name.get(tar_col.name()).cloned()
                 } else {
-                    (tar_i < visible_col_idxes.len()).then(|| visible_cols[tar_i].0)
-                }
+                    visible_col_idxes.get(dml_i).copied()
+                };
+                dml_i += 1;
+                plan_i
             })
             .collect()
     }

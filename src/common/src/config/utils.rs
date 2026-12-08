@@ -87,6 +87,7 @@ where
             .unwrap()
     };
     cli_override.r#override(&mut config);
+    config.validate().expect("invalid configuration");
     config
 }
 
@@ -106,4 +107,52 @@ pub struct NoOverride;
 
 impl OverrideConfig for NoOverride {
     fn r#override(&self, _config: &mut RwConfig) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct InitialPermits(usize);
+
+    impl OverrideConfig for InitialPermits {
+        fn r#override(&self, config: &mut RwConfig) {
+            config.streaming.developer.exchange_initial_permits = self.0;
+        }
+    }
+
+    fn invalid_config_file() -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(
+            file.path(),
+            "[streaming.developer]\nexchange_initial_permits = 256",
+        )
+        .unwrap();
+        file
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "exchange_initial_permits (256) must be greater than exchange_batched_permits (256)"
+    )]
+    fn test_load_config_rejects_invalid_file() {
+        let file = invalid_config_file();
+        load_config(file.path().to_str().unwrap(), NoOverride);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "exchange_initial_permits (256) must be greater than exchange_batched_permits (256)"
+    )]
+    fn test_load_config_rejects_invalid_cli_override() {
+        load_config("", InitialPermits(256));
+    }
+
+    #[test]
+    fn test_load_config_validates_after_cli_overrides() {
+        let file = invalid_config_file();
+        let config = load_config(file.path().to_str().unwrap(), InitialPermits(512));
+        assert_eq!(config.streaming.developer.exchange_initial_permits, 512);
+        assert_eq!(config.streaming.developer.exchange_batched_permits, 256);
+    }
 }
