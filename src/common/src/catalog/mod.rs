@@ -154,12 +154,8 @@ pub const RISINGWAVE_ICEBERG_COMMIT_EPOCH: &str = "risingwave.commit.epoch";
 
 /// The local system catalog reader in the frontend node.
 pub trait SysCatalogReader: Sync + Send + 'static {
-    /// Reads full-width rows. Readers may skip computing columns outside `column_indices`.
-    fn read_table<'a>(
-        &'a self,
-        table_id: TableId,
-        column_indices: &'a [usize],
-    ) -> BoxStream<'a, Result<DataChunk, BoxedError>>;
+    /// Reads the data of the system catalog table.
+    fn read_table(&self, table_id: TableId) -> BoxStream<'_, Result<DataChunk, BoxedError>>;
 }
 
 pub type SysCatalogReaderRef = Arc<dyn SysCatalogReader>;

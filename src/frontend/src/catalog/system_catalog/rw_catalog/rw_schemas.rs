@@ -17,7 +17,7 @@ use risingwave_common::types::Fields;
 use risingwave_frontend_macro::system_catalog;
 
 use crate::catalog::OwnedByUserCatalog;
-use crate::catalog::system_catalog::{CatalogAcl, SysCatalogReaderImpl, SystemCatalogProjection};
+use crate::catalog::system_catalog::{CatalogAcl, SysCatalogReaderImpl};
 use crate::error::Result;
 
 #[derive(Fields)]
@@ -30,14 +30,11 @@ struct RwSchema {
 }
 
 #[system_catalog(table, "rw_catalog.rw_schemas")]
-fn read_rw_schema_info(
-    reader: &SysCatalogReaderImpl,
-    projection: SystemCatalogProjection<'_>,
-) -> Result<Vec<RwSchema>> {
+fn read_rw_schema_info(reader: &SysCatalogReaderImpl) -> Result<Vec<RwSchema>> {
     let catalog_reader = reader.catalog_reader.read_guard();
     let schemas = catalog_reader.iter_schemas(&reader.auth_context.database)?;
     let user_reader = reader.user_info_reader.read_guard();
-    let acl = CatalogAcl::new(projection, &user_reader);
+    let acl = CatalogAcl::new(&user_reader);
 
     Ok(schemas
         .map(|schema| RwSchema {

@@ -19,7 +19,7 @@ use serde_json::{Map as JsonMap, json};
 
 use crate::WithOptionsSecResolved;
 use crate::catalog::catalog_service::CatalogReadGuard;
-use crate::catalog::system_catalog::{CatalogAcl, SysCatalogReaderImpl, SystemCatalogProjection};
+use crate::catalog::system_catalog::{CatalogAcl, SysCatalogReaderImpl};
 use crate::error::Result;
 use crate::handler::create_source::UPSTREAM_SOURCE_KEY;
 
@@ -51,17 +51,14 @@ struct RwSource {
 }
 
 #[system_catalog(table, "rw_catalog.rw_sources")]
-fn read_rw_sources_info(
-    reader: &SysCatalogReaderImpl,
-    projection: SystemCatalogProjection<'_>,
-) -> Result<Vec<RwSource>> {
+fn read_rw_sources_info(reader: &SysCatalogReaderImpl) -> Result<Vec<RwSource>> {
     let catalog_reader = reader.catalog_reader.read_guard();
     let schemas = catalog_reader.iter_schemas(&reader.auth_context.database)?;
     let user_reader = reader.user_info_reader.read_guard();
     let current_user = user_reader
         .get_user_by_name(&reader.auth_context.user_name)
         .expect("user not found");
-    let acl = CatalogAcl::new(projection, &user_reader);
+    let acl = CatalogAcl::new(&user_reader);
 
     Ok(schemas
         .flat_map(|schema| {

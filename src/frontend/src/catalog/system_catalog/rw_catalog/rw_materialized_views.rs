@@ -17,7 +17,7 @@ use risingwave_common::id::{SchemaId, TableId, UserId};
 use risingwave_common::types::{Fields, Timestamptz};
 use risingwave_frontend_macro::system_catalog;
 
-use crate::catalog::system_catalog::{CatalogAcl, SysCatalogReaderImpl, SystemCatalogProjection};
+use crate::catalog::system_catalog::{CatalogAcl, SysCatalogReaderImpl};
 use crate::error::Result;
 
 #[derive(Fields)]
@@ -40,17 +40,14 @@ struct RwMaterializedView {
 }
 
 #[system_catalog(table, "rw_catalog.rw_materialized_views")]
-fn read_rw_materialized_views(
-    reader: &SysCatalogReaderImpl,
-    projection: SystemCatalogProjection<'_>,
-) -> Result<Vec<RwMaterializedView>> {
+fn read_rw_materialized_views(reader: &SysCatalogReaderImpl) -> Result<Vec<RwMaterializedView>> {
     let catalog_reader = reader.catalog_reader.read_guard();
     let schemas = catalog_reader.iter_schemas(&reader.auth_context.database)?;
     let user_reader = reader.user_info_reader.read_guard();
     let current_user = user_reader
         .get_user_by_name(&reader.auth_context.user_name)
         .expect("user not found");
-    let acl = CatalogAcl::new(projection, &user_reader);
+    let acl = CatalogAcl::new(&user_reader);
 
     Ok(schemas
         .flat_map(|schema| {
