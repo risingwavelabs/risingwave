@@ -58,4 +58,7 @@ count: 1
 
 
 statement ok
-drop table t cascade;
+drop materialized view mv;
+
+statement ok
+drop table t;
