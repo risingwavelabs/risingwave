@@ -13599,7 +13599,6 @@ dependencies = [
  "jni 0.21.1",
  "jsonbb",
  "lance",
- "lance-table",
  "lancedb",
  "madsim-rdkafka",
  "madsim-tokio",
