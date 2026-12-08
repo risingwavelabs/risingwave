@@ -24,14 +24,16 @@ jobs:
     if: |
       (github.event_name == 'pull_request' &&
        github.event.pull_request.merged &&
-       ((github.event.action == 'labeled' && startsWith(github.event.label.name, 'need-cherry-pick-since')) ||
-       (github.event.action == 'closed' && contains(toJson(github.event.pull_request.labels), 'need-cherry-pick-since')))) ||
+       ((github.event.action == 'labeled' && startsWith(github.event.label.name, 'need-cherry-pick-since-release-')) ||
+       (github.event.action == 'closed' && contains(toJson(github.event.pull_request.labels), 'need-cherry-pick-since-release-')))) ||
       github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       branches: ${{ steps.filter-release-branches.outputs.branches }}
       pr_number: ${{ steps.filter-release-branches.outputs.pr_number }}
       pr_sha: ${{ steps.filter-release-branches.outputs.pr_sha }}
+      debezium_change: ${{ steps.filter-release-branches.outputs.debezium_change }}
+      legacy_branches: ${{ steps.filter-release-branches.outputs.legacy_branches }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -40,39 +42,59 @@ jobs:
 
       - name: Get all release branches including label version and higher
         id: filter-release-branches
+        env:
+          BASE_VERSION_INPUT: ${{ inputs.base_version }}
+          PR_NUMBER_INPUT: ${{ inputs.pr_number }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            # For manual workflow dispatch
-            base_version="${{ github.event.inputs.base_version }}"
-            pr_number="${{ github.event.inputs.pr_number }}"
-            echo "Using manually provided base version: $base_version for PR #$pr_number"
-            # Get the PR merge commit SHA
-            pr_sha=$(gh pr view $pr_number --repo ${{ github.repository }} --json mergeCommit --jq .mergeCommit.oid)
-            echo "PR merge commit SHA: $pr_sha"
-            echo "pr_sha=$pr_sha" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            base_version="$BASE_VERSION_INPUT"
+            pr_number="$PR_NUMBER_INPUT"
+            pr_sha=$(gh pr view "$pr_number" --repo "$GITHUB_REPOSITORY" --json mergeCommit --jq .mergeCommit.oid)
           else
-            # For automatic trigger from PR events
-            if [[ "${{ github.event.action }}" == 'labeled' ]]; then
-              label="${{ github.event.label.name }}"
+            if [[ "$(jq -r .action "$GITHUB_EVENT_PATH")" == labeled ]]; then
+              label=$(jq -er .label.name "$GITHUB_EVENT_PATH")
             else
-              labels='${{ toJson(github.event.pull_request.labels) }}'
-              label=$(echo "$labels" | jq -r '.[] | select(.name | contains("need-cherry-pick-since")).name' | sort -V | head -n 1)
+              label=$(jq -r '.pull_request.labels[].name | select(startswith("need-cherry-pick-since-release-"))' "$GITHUB_EVENT_PATH" | sort -V | sed -n '1p')
             fi
-            base_version=$(echo "$label" | sed 's/need-cherry-pick-since-release-//')
-            pr_number="${{ github.event.number }}"
+            base_version="${label#need-cherry-pick-since-release-}"
+            pr_number=$(jq -er .number "$GITHUB_EVENT_PATH")
+            pr_sha=$(jq -er .pull_request.merge_commit_sha "$GITHUB_EVENT_PATH")
+          fi
+          [[ "$base_version" =~ ^[0-9]+(\.[0-9]+)*$ ]]
+          [[ "$pr_sha" =~ ^[0-9a-f]{40}$ ]]
+          git fetch origin "$pr_sha"
+
+          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+          echo "pr_sha=$pr_sha" >> "$GITHUB_OUTPUT"
+
+          # RisingWave uses squash merges. Inspect the same commit the action will cherry-pick.
+          old_line=$(git config --blob "$pr_sha^:.gitmodules" --get submodule.java/debezium.branch 2>/dev/null || true)
+          new_line=$(git config --blob "$pr_sha:.gitmodules" --get submodule.java/debezium.branch 2>/dev/null || true)
+          version_diff=$(git diff -U0 "$pr_sha^" "$pr_sha" -- java/pom.xml)
+          if [[ "$old_line" != "$new_line" && "$new_line" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.rw$ ]] ||
+             { [[ -n "$new_line" ]] && grep -Eq '^[+-][[:space:]]*<debezium\.version>' <<< "$version_diff"; }; then
+            echo "debezium_change=upstream-bump" >> "$GITHUB_OUTPUT"
+            echo "branches=[]" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
-          # Output the PR number for use in downstream jobs
-          echo "PR number: $pr_number"
-          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+          pointer_changed=false
+          old_pointer=$(git ls-tree "$pr_sha^" -- java/debezium | awk '$1 == "160000" {print $3}')
+          new_pointer=$(git ls-tree "$pr_sha" -- java/debezium | awk '$1 == "160000" {print $3}')
+          if [[ "$old_pointer" != "$new_pointer" ]]; then
+            pointer_changed=true
+            echo "debezium_change=pointer" >> "$GITHUB_OUTPUT"
+          fi
 
           echo "Base version from label: $base_version"
 
-          branches=$(git branch -r | grep "origin/release-" | sed 's|origin/release-||' | sort -V)
+          branches=$(git for-each-ref --format='%(refname:strip=3)' 'refs/remotes/origin/release-*' | sed 's/^release-//' | sort -V)
 
           echo "Branches: $branches"
 
           target_branches=()
+          legacy_branches=()
 
           while IFS= read -r version; do
             version=$(echo "$version" | xargs)
@@ -83,10 +105,16 @@ jobs:
             fi
 
             if [[ -n "$version" ]] && [[ "$version" == "$(printf "%s\n%s" "$base_version" "$version" | sort -V | tail -n1)" ]]; then
+              if [[ "$pointer_changed" == true ]] &&
+                 [[ "$(git ls-tree "origin/release-$version" -- java/debezium | awk '{print $1}')" != 160000 ]]; then
+                legacy_branches+=("release-$version")
+                continue
+              fi
               target_branches+=("release-$version")
             fi
           done <<< "$branches"
 
+          echo "legacy_branches=${legacy_branches[*]}" >> "$GITHUB_OUTPUT"
           if [ ${#target_branches[@]} -eq 0 ]; then
             echo "No matching release branches found."
             echo "branches=[]" >> "$GITHUB_OUTPUT"
@@ -108,49 +136,72 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.get-target-release-branches.outputs.pr_sha }}
+
+      - name: Prepare Debezium backport instructions
+        id: instructions
+        if: needs.get-target-release-branches.outputs.debezium_change == 'pointer'
+        env:
+          TARGET_BRANCH: ${{ matrix.branch }}
+        run: |
+          fork_branch="release-risingwave-${TARGET_BRANCH#release-}"
+          echo "body=This commit changes the Debezium submodule. Backport the Debezium fix to \`$fork_branch\` in risingwavelabs/debezium and update the RisingWave backport to pin the merged fork commit before merging." >> "$GITHUB_OUTPUT"
 
       - name: Create PR to branch
         uses: risingwavelabs/github-action-cherry-pick@master
         with:
-          # For automatic trigger from PR events, `pr_sha` is unset,
-          # and it will use the triggering SHA (GITHUB_SHA) instead.
-          commit_sha: ${{ needs.get-target-release-branches.outputs.pr_sha || '' }}
+          commit_sha: ${{ needs.get-target-release-branches.outputs.pr_sha }}
           pr_branch: ${{ matrix.branch }}
           pr_labels: "cherry-pick"
           pr_body: |
             Cherry picking #${{ needs.get-target-release-branches.outputs.pr_number }} onto branch ${{ matrix.branch }}
 
             Original-PR: ${{ github.repository }}#${{ needs.get-target-release-branches.outputs.pr_number }}
+
+            ${{ steps.instructions.outputs.body }}
         env:
           GITHUB_TOKEN: ${{ secrets.RISINGWAVE_CI_GITHUB_TOKEN }}
 
   # This job runs after all cherry-pick attempts and reports the final status
   report_status:
     needs: [get-target-release-branches, release_pull_request]
-    if: always() && needs.get-target-release-branches.result == 'success' && needs.get-target-release-branches.outputs.branches != '[]'
+    if: >-
+      always() && needs.get-target-release-branches.result == 'success' &&
+      (needs.get-target-release-branches.outputs.branches != '[]' ||
+       needs.get-target-release-branches.outputs.debezium_change == 'upstream-bump' ||
+       needs.get-target-release-branches.outputs.legacy_branches != '')
     runs-on: ubuntu-latest
     steps:
       - name: Report final status
         uses: actions/github-script@v7
+        env:
+          JOB_STATUS: ${{ needs.release_pull_request.result }}
+          PR_NUMBER: ${{ needs.get-target-release-branches.outputs.pr_number }}
+          DEBEZIUM_CHANGE: ${{ needs.get-target-release-branches.outputs.debezium_change }}
+          LEGACY_BRANCHES: ${{ needs.get-target-release-branches.outputs.legacy_branches }}
         with:
+          github-token: ${{ secrets.RISINGWAVE_CI_GITHUB_TOKEN }}
           script: |
-            const jobStatus = '${{ needs.release_pull_request.result }}';
-            const prNumber = ${{ needs.get-target-release-branches.outputs.pr_number }};
-
-            if (jobStatus === 'success') {
+            const lines = [];
+            if (process.env.DEBEZIUM_CHANGE === 'upstream-bump') {
+              lines.push('Skipped automatic cherry-picking because release branches retain the Debezium upstream version they shipped with.');
+            }
+            if (process.env.LEGACY_BRANCHES) {
+              lines.push(`Manual backport required for ${process.env.LEGACY_BRANCHES}. These branches do not use the Debezium submodule.`);
+            }
+            if (process.env.JOB_STATUS === 'success') {
+              lines.push('✅ Cherry-pick completed for all eligible target branches. A conflict is reported as an issue.');
+            } else if (process.env.JOB_STATUS === 'failure') {
+              const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+              lines.push(`❌ Cherry-pick failed for one or more branches. See the [workflow run logs](${runUrl}).`);
+            }
+            if (lines.length) {
               await github.rest.issues.createComment({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                issue_number: prNumber,
-                body: '✅ Cherry-pick PRs (or issues if encountered conflicts) have been created successfully to all target branches.'
-              });
-            } else if (jobStatus === 'failure') {
-              const runUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${process.env.GITHUB_RUN_ID}`;
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: prNumber,
-                body: `❌ Cherry-pick failed for one or more branches. Please check the [workflow run logs](${runUrl}) and consider retrying or manually cherry-picking.`
+                issue_number: Number(process.env.PR_NUMBER),
+                body: lines.join('\n\n')
               });
             }
 
