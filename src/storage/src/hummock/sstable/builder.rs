@@ -691,9 +691,8 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
             }
         }
 
-        let writer_output = self
-            .writer
-            .finish(meta)
+        // Boxed so that the writer's finish future does not inflate the builder future.
+        let writer_output = Box::pin(self.writer.finish(meta))
             .instrument_await("sstable_writer_finish".verbose())
             .await?;
         // The timestamp is only used during full GC.

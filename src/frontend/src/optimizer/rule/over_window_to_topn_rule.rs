@@ -388,7 +388,7 @@ fn add_rank_offset_if_needed(
     let mut exprs = Vec::with_capacity(output_len);
 
     for idx in 0..output_len {
-        let input: ExprImpl = InputRef::new(idx, schema.fields()[idx].data_type().clone()).into();
+        let input: ExprImpl = InputRef::new(idx, schema.fields()[idx].data_type()).into();
         if idx == window_func_pos {
             let offset_expr: ExprImpl =
                 Literal::new(Some(ScalarImpl::Int64(offset as i64)), DataType::Int64).into();

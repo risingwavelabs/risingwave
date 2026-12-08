@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::future::{Future, ready};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use fail::fail_point;
 use foyer::HybridCacheProperties;
+use futures::TryFutureExt;
+use futures::future::Either;
 use risingwave_hummock_sdk::HummockSstableObjectId;
 use risingwave_object_store::object::ObjectStreamingUploader;
 use tokio::task::JoinHandle;
@@ -31,19 +34,26 @@ use crate::hummock::{
 };
 
 /// A consumer of SST data.
-#[async_trait::async_trait]
 pub trait SstableWriter: Send {
     type Output;
 
     /// Write a freshly built SST block. Cache preparation is handled by the block module.
-    async fn write_block(&mut self, block: BuiltBlock<'_>, meta: &BlockMeta) -> HummockResult<()>;
+    fn write_block(
+        &mut self,
+        block: BuiltBlock<'_>,
+        meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send;
 
     /// Write an encoded block without a builder origin guarantee. Cache filling uses checked
     /// decoding, including checksum verification.
-    async fn write_block_bytes(&mut self, block: Bytes, meta: &BlockMeta) -> HummockResult<()>;
+    fn write_block_bytes(
+        &mut self,
+        block: Bytes,
+        meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send;
 
     /// Finish writing the SST.
-    async fn finish(self, meta: SstableMeta) -> HummockResult<Self::Output>;
+    fn finish(self, meta: SstableMeta) -> impl Future<Output = HummockResult<Self::Output>> + Send;
 
     /// Get the length of data that has already been written.
     fn data_len(&self) -> usize;
@@ -68,18 +78,25 @@ impl From<&SstableBuilderOptions> for InMemWriter {
     }
 }
 
-#[async_trait::async_trait]
 impl SstableWriter for InMemWriter {
     type Output = (Bytes, SstableMeta);
 
-    async fn write_block(&mut self, block: BuiltBlock<'_>, _meta: &BlockMeta) -> HummockResult<()> {
+    fn write_block(
+        &mut self,
+        block: BuiltBlock<'_>,
+        _meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send {
         self.buf.extend_from_slice(block.as_bytes());
-        Ok(())
+        ready(Ok(()))
     }
 
-    async fn write_block_bytes(&mut self, block: Bytes, _meta: &BlockMeta) -> HummockResult<()> {
+    fn write_block_bytes(
+        &mut self,
+        block: Bytes,
+        _meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send {
         self.buf.extend_from_slice(&block);
-        Ok(())
+        ready(Ok(()))
     }
 
     async fn finish(mut self, meta: SstableMeta) -> HummockResult<Self::Output> {
@@ -172,28 +189,47 @@ impl BatchUploadWriter {
             tracker: options.tracker,
         }
     }
+
+    fn cache_block(&mut self, block: Bytes, meta: &BlockMeta) -> HummockResult<()> {
+        self.block_info
+            .push(Block::decode(block, meta.uncompressed_size as usize)?);
+        Ok(())
+    }
 }
 
-#[async_trait::async_trait]
+// Block writes only buffer data, so they return ready futures. An `async` body would capture
+// `&mut self`, and rustc would have to prove `SstableStore: Sync` again for every such future.
 impl SstableWriter for BatchUploadWriter {
     type Output = JoinHandle<HummockResult<()>>;
 
-    async fn write_block(&mut self, block: BuiltBlock<'_>, _meta: &BlockMeta) -> HummockResult<()> {
+    fn write_block(
+        &mut self,
+        block: BuiltBlock<'_>,
+        _meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send {
         self.buf.extend_from_slice(block.as_bytes());
-        if let CachePolicy::Fill(_) = self.policy {
-            let (_, block) = block.into_upload_and_decoded()?;
-            self.block_info.push(block);
-        }
-        Ok(())
+        let result = if let CachePolicy::Fill(_) = self.policy {
+            block
+                .into_upload_and_decoded()
+                .map(|(_, block)| self.block_info.push(block))
+        } else {
+            Ok(())
+        };
+        ready(result)
     }
 
-    async fn write_block_bytes(&mut self, block: Bytes, meta: &BlockMeta) -> HummockResult<()> {
+    fn write_block_bytes(
+        &mut self,
+        block: Bytes,
+        meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send {
         self.buf.extend_from_slice(&block);
-        if let CachePolicy::Fill(_) = self.policy {
-            self.block_info
-                .push(Block::decode(block, meta.uncompressed_size as usize)?);
-        }
-        Ok(())
+        let result = if let CachePolicy::Fill(_) = self.policy {
+            self.cache_block(block, meta)
+        } else {
+            Ok(())
+        };
+        ready(result)
     }
 
     async fn finish(mut self, meta: SstableMeta) -> HummockResult<Self::Output> {
@@ -275,37 +311,57 @@ impl StreamingUploadWriter {
             tracker: options.tracker,
         }
     }
+
+    /// Returns the upload future directly instead of wrapping it in an `async` body, so the
+    /// future only borrows the uploader and does not capture `&mut self`. The upload future is
+    /// boxed so that it does not inflate the futures of the SST builders that await it.
+    fn upload_block(
+        &mut self,
+        block: Bytes,
+        meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send {
+        self.data_len += block.len();
+        if let CachePolicy::Fill(_) = self.policy {
+            match Block::decode(block.clone(), meta.uncompressed_size as usize) {
+                Ok(decoded) => self.blocks.push(decoded),
+                Err(e) => return Either::Left(ready(Err(e))),
+            }
+        }
+        Either::Right(Box::pin(self.object_uploader.write_bytes(block).err_into()))
+    }
 }
 
-#[async_trait::async_trait]
 impl SstableWriter for StreamingUploadWriter {
     type Output = JoinHandle<HummockResult<()>>;
 
-    async fn write_block(&mut self, block: BuiltBlock<'_>, _meta: &BlockMeta) -> HummockResult<()> {
+    fn write_block(
+        &mut self,
+        block: BuiltBlock<'_>,
+        _meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send {
         self.data_len += block.as_bytes().len();
         let block_data = if let CachePolicy::Fill(_) = self.policy {
-            let (encoded, block) = block.into_upload_and_decoded()?;
-            self.blocks.push(block);
-            encoded
+            match block.into_upload_and_decoded() {
+                Ok((encoded, block)) => {
+                    self.blocks.push(block);
+                    encoded
+                }
+                Err(err) => return Either::Left(ready(Err(err))),
+            }
         } else {
             block.into_bytes()
         };
-        self.object_uploader
-            .write_bytes(block_data)
-            .await
-            .map_err(Into::into)
+        Either::Right(Box::pin(
+            self.object_uploader.write_bytes(block_data).err_into(),
+        ))
     }
 
-    async fn write_block_bytes(&mut self, block: Bytes, meta: &BlockMeta) -> HummockResult<()> {
-        self.data_len += block.len();
-        if let CachePolicy::Fill(_) = self.policy {
-            let block = Block::decode(block.clone(), meta.uncompressed_size as usize)?;
-            self.blocks.push(block);
-        }
-        self.object_uploader
-            .write_bytes(block)
-            .await
-            .map_err(Into::into)
+    fn write_block_bytes(
+        &mut self,
+        block: Bytes,
+        meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send {
+        self.upload_block(block, meta)
     }
 
     async fn finish(mut self, meta: SstableMeta) -> HummockResult<UploadJoinHandle> {

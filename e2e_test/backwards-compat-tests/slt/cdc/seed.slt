@@ -35,7 +35,7 @@ system ok
 PGHOST=db PGPORT=5432 PGUSER=postgres PGPASSWORD='post\tgres' PGDATABASE=rwcdc createdb
 
 system ok
-PGHOST=db PGPORT=5432 PGUSER=postgres PGPASSWORD='post\tgres' PGDATABASE=rwcdc psql << EOF
+PGHOST=db PGPORT=5432 PGUSER=postgres PGPASSWORD='post\tgres' PGDATABASE=rwcdc psql -v ON_ERROR_STOP=1 << EOF
 CREATE TABLE table_in_postgres (
     id INT PRIMARY KEY,
     name VARCHAR(255)
