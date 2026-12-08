@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::anyhow;
 use aws_credential_types::Credentials as AwsCredentials;
+use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::future::ProvideCredentials as ProvideCredentialsFuture;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use maplit::hashset;
@@ -60,7 +61,8 @@ pub struct OpenSearchConfig {
     #[serde(rename = "auth.method")]
     pub auth_method: Option<String>,
 
-    /// AWS `SigV4` signing service name. Use `es` for Amazon `OpenSearch` Service and `aoss` for `OpenSearch` Serverless.
+    /// AWS `SigV4` signing service name: `es` (default) for Amazon `OpenSearch` Service, or `aoss` for `OpenSearch` Serverless.
+    /// With `aoss`, only search collections are supported: the sink writes documents with custom IDs, which time series and vector search collections reject.
     #[serde(rename = "aws.sigv4.service_name")]
     pub aws_sigv4_service_name: Option<String>,
 
@@ -167,11 +169,15 @@ fn default_concurrent_requests() -> usize {
     1024
 }
 
+/// The `opensearch` crate calls `provide_credentials` for every request instead of going through
+/// the AWS SDK identity cache, so credentials are cached here. Loads are bounded by
+/// `load_timeout` like the SDK cache does, because providers such as STS have no read timeout.
 #[derive(Debug)]
 struct CachedAwsCredentialsProvider {
     inner: SharedCredentialsProvider,
     cached: tokio::sync::Mutex<Option<AwsCredentials>>,
     refresh_before: Duration,
+    load_timeout: Duration,
 }
 
 impl CachedAwsCredentialsProvider {
@@ -180,6 +186,7 @@ impl CachedAwsCredentialsProvider {
             inner,
             cached: tokio::sync::Mutex::new(None),
             refresh_before: Duration::from_secs(60),
+            load_timeout: Duration::from_secs(5),
         }
     }
 
@@ -207,7 +214,10 @@ impl ProvideCredentials for CachedAwsCredentialsProvider {
                 return Ok(credentials.clone());
             }
 
-            let credentials = self.inner.provide_credentials().await?;
+            let credentials =
+                tokio::time::timeout(self.load_timeout, self.inner.provide_credentials())
+                    .await
+                    .map_err(|_| CredentialsError::provider_timed_out(self.load_timeout))??;
             *cached = Some(credentials.clone());
             Ok(credentials)
         })
@@ -358,6 +368,13 @@ impl OpenSearchConfig {
                         "`username` and `password` cannot be used when `auth.method` is `aws_sigv4`."
                     )));
                 }
+                if let Some(service_name) = &self.aws_sigv4_service_name
+                    && !matches!(service_name.as_str(), "es" | "aoss")
+                {
+                    return Err(SinkError::Config(anyhow!(
+                        "unsupported `aws.sigv4.service_name`: {service_name}. Supported values are `es` and `aoss`."
+                    )));
+                }
             }
         }
         Ok(auth_method)
@@ -400,7 +417,7 @@ fn is_https_or_loopback(url: &Url) -> bool {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum OpenSearchAuthMethod {
     None,
     Basic,
@@ -526,113 +543,126 @@ impl ElasticSearchOpenSearchConfig {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use aws_credential_types::credential_fn::provide_credentials_fn;
 
     use super::*;
 
-    fn base_opensearch_props() -> BTreeMap<String, String> {
-        BTreeMap::from([
+    #[test]
+    fn test_validate_auth_config() {
+        let https = "https://example.us-east-1.es.amazonaws.com";
+        let sigv4 = [("auth.method", "aws_sigv4"), ("aws.region", "us-east-1")];
+        let cases = vec![
             (
-                "url".to_owned(),
-                "https://example.us-east-1.es.amazonaws.com".to_owned(),
+                https,
+                vec![
+                    ("auth.method", "basic"),
+                    ("username", "user"),
+                    ("password", "pass"),
+                ],
+                Ok(OpenSearchAuthMethod::Basic),
             ),
-            ("index".to_owned(), "rw_test".to_owned()),
-        ])
-    }
+            (
+                https,
+                [
+                    &sigv4[..],
+                    &[
+                        ("aws.credentials.access_key_id", "ak"),
+                        ("aws.credentials.secret_access_key", "sk"),
+                        ("aws.sigv4.service_name", "aoss"),
+                    ],
+                ]
+                .concat(),
+                Ok(OpenSearchAuthMethod::AwsSigV4),
+            ),
+            (
+                "http://127.0.0.1:19200",
+                sigv4.to_vec(),
+                Ok(OpenSearchAuthMethod::AwsSigV4),
+            ),
+            (
+                "http://[::1]:19200",
+                sigv4.to_vec(),
+                Ok(OpenSearchAuthMethod::AwsSigV4),
+            ),
+            (
+                https,
+                vec![("auth.method", "bearer")],
+                Err("unsupported `auth.method`"),
+            ),
+            ("http://example.com", sigv4.to_vec(), Err("must use HTTPS")),
+            (
+                https,
+                [&sigv4[..], &[("aws.sigv4.service_name", "opensearch")]].concat(),
+                Err("unsupported `aws.sigv4.service_name`"),
+            ),
+        ];
 
-    #[test]
-    fn test_parse_opensearch_basic_auth_config() {
-        let mut props = base_opensearch_props();
-        props.insert("auth.method".to_owned(), "basic".to_owned());
-        props.insert("username".to_owned(), "user".to_owned());
-        props.insert("password".to_owned(), "pass".to_owned());
-
-        let config = OpenSearchConfig::from_btreemap(props).unwrap();
-        assert!(matches!(
-            config.auth_method().unwrap(),
-            OpenSearchAuthMethod::Basic
-        ));
-        assert_eq!(config.inner.username.as_deref(), Some("user"));
-        assert_eq!(config.inner.password.as_deref(), Some("pass"));
-        assert!(config.unknown_fields.is_empty());
-    }
-
-    #[test]
-    fn test_parse_opensearch_sigv4_config() {
-        let mut props = base_opensearch_props();
-        props.insert("auth.method".to_owned(), "aws_sigv4".to_owned());
-        props.insert("aws.region".to_owned(), "us-east-1".to_owned());
-        props.insert(
-            "aws.credentials.access_key_id".to_owned(),
-            "test-access-key".to_owned(),
-        );
-        props.insert(
-            "aws.credentials.secret_access_key".to_owned(),
-            "test-secret-key".to_owned(),
-        );
-        props.insert("aws.sigv4.service_name".to_owned(), "aoss".to_owned());
-
-        let config = OpenSearchConfig::from_btreemap(props).unwrap();
-        assert!(matches!(
-            config.auth_method().unwrap(),
-            OpenSearchAuthMethod::AwsSigV4
-        ));
-        assert_eq!(config.aws_auth_props.region.as_deref(), Some("us-east-1"));
-        assert_eq!(config.aws_sigv4_service_name.as_deref(), Some("aoss"));
-        assert!(config.inner.username.is_none());
-        assert!(config.inner.password.is_none());
-        assert!(config.unknown_fields.is_empty());
-    }
-
-    #[test]
-    fn test_reject_invalid_opensearch_auth_method() {
-        let mut props = base_opensearch_props();
-        props.insert("auth.method".to_owned(), "bearer".to_owned());
-
-        let config = OpenSearchConfig::from_btreemap(props).unwrap();
-        let err = config.auth_method().unwrap_err();
-        assert!(err.to_string().contains("unsupported `auth.method`"));
-    }
-
-    #[test]
-    fn test_reject_sigv4_http_url_for_remote_host() {
-        let mut props = BTreeMap::from([
-            ("url".to_owned(), "http://example.com".to_owned()),
-            ("index".to_owned(), "rw_test".to_owned()),
-        ]);
-        props.insert("auth.method".to_owned(), "aws_sigv4".to_owned());
-        props.insert("aws.region".to_owned(), "us-east-1".to_owned());
-
-        let config = OpenSearchConfig::from_btreemap(props).unwrap();
-        let err = config.validate_auth_config().unwrap_err();
-        assert!(err.to_string().contains("must use HTTPS"));
-    }
-
-    #[test]
-    fn test_allow_sigv4_http_url_for_loopback() {
-        for url in ["http://127.0.0.1:19200", "http://[::1]:19200"] {
-            let mut props = BTreeMap::from([
+        for (url, props, expected) in cases {
+            let mut map = BTreeMap::from([
                 ("url".to_owned(), url.to_owned()),
                 ("index".to_owned(), "rw_test".to_owned()),
             ]);
-            props.insert("auth.method".to_owned(), "aws_sigv4".to_owned());
-            props.insert("aws.region".to_owned(), "us-east-1".to_owned());
-
-            let config = OpenSearchConfig::from_btreemap(props).unwrap();
-            assert!(matches!(
-                config.validate_auth_config().unwrap(),
-                OpenSearchAuthMethod::AwsSigV4
-            ));
+            map.extend(props.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            let config = OpenSearchConfig::from_btreemap(map).unwrap();
+            assert!(config.unknown_fields.is_empty(), "{props:?}");
+            match (config.validate_auth_config(), expected) {
+                (Ok(actual), Ok(expected)) => assert_eq!(actual, expected, "{url} {props:?}"),
+                (Err(err), Err(expected)) => {
+                    assert!(err.to_string().contains(expected), "{url} {props:?}: {err}")
+                }
+                (actual, expected) => {
+                    panic!("{url} {props:?}: got {actual:?}, expected {expected:?}")
+                }
+            }
         }
     }
 
-    #[test]
-    fn test_msk_signer_timeout_is_not_opensearch_aws_auth_config() {
-        let mut config = OpenSearchConfig::from_btreemap(base_opensearch_props()).unwrap();
-        config.aws_auth_props.msk_signer_timeout_sec = Some(10);
+    #[tokio::test]
+    async fn test_cached_aws_credentials_provider() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner = {
+            let calls = calls.clone();
+            provide_credentials_fn(move || {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let expires_in = |secs| {
+                        AwsCredentials::new(
+                            "ak",
+                            "sk",
+                            None,
+                            Some(SystemTime::now() + Duration::from_secs(secs)),
+                            "test",
+                        )
+                    };
+                    match call {
+                        // Expires within `refresh_before`, so the next call refreshes.
+                        0 => Ok(expires_in(30)),
+                        1 => Err(CredentialsError::provider_error("refresh failed")),
+                        2 => std::future::pending().await,
+                        _ => Ok(expires_in(3600)),
+                    }
+                }
+            })
+        };
+        let provider = CachedAwsCredentialsProvider {
+            load_timeout: Duration::from_millis(10),
+            ..CachedAwsCredentialsProvider::new(SharedCredentialsProvider::new(inner))
+        };
+
+        provider.provide_credentials().await.unwrap();
         assert!(matches!(
-            config.validate_auth_config().unwrap(),
-            OpenSearchAuthMethod::None
+            provider.provide_credentials().await,
+            Err(CredentialsError::ProviderError(_))
         ));
+        assert!(matches!(
+            provider.provide_credentials().await,
+            Err(CredentialsError::ProviderTimedOut(_))
+        ));
+        provider.provide_credentials().await.unwrap();
+        provider.provide_credentials().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 }

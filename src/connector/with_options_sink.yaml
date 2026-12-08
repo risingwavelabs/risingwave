@@ -1679,7 +1679,9 @@ OpenSearchConfig:
     required: false
   - name: aws.sigv4.service_name
     field_type: String
-    comments: AWS `SigV4` signing service name. Use `es` for Amazon `OpenSearch` Service and `aoss` for `OpenSearch` Serverless.
+    comments: |-
+      AWS `SigV4` signing service name: `es` (default) for Amazon `OpenSearch` Service, or `aoss` for `OpenSearch` Serverless.
+      With `aoss`, only search collections are supported: the sink writes documents with custom IDs, which time series and vector search collections reject.
     required: false
   - name: aws.region
     field_type: String

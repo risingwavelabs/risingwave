@@ -73,9 +73,7 @@ def _verify_sigv4(handler, body):
             raise ValueError(f"missing signed header: {name}")
         canonical_headers.append(f"{name}:{_normalize_header(value)}\n")
 
-    payload_hash = handler.headers.get("x-amz-content-sha256")
-    if not payload_hash:
-        payload_hash = hashlib.sha256(body).hexdigest()
+    payload_hash = hashlib.sha256(body).hexdigest()
 
     canonical_request = "\n".join([
         handler.command,
