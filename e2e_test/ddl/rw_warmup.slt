@@ -48,6 +48,57 @@ SELECT rw_warmup(0);
 query error table id not found
 SELECT rw_warmup(2147483647);
 
+# An ordinary table scan must not send rw_warmup to compute, even in explicit
+# distributed mode. Reaching the meta client's missing-table error proves that
+# both frontend authentication context and META_CLIENT were available.
+statement ok
+CREATE TABLE warmup_requests (table_id int);
+
+statement ok
+INSERT INTO warmup_requests VALUES (2147483647);
+
+statement ok
+FLUSH;
+
+statement ok
+SET query_mode = auto;
+
+query error table id not found
+SELECT rw_warmup(table_id) FROM warmup_requests;
+
+statement ok
+SET query_mode = local;
+
+query error table id not found
+SELECT rw_warmup(table_id) FROM warmup_requests;
+
+statement ok
+SET query_mode = distributed;
+
+query error table id not found
+SELECT rw_warmup(table_id) FROM warmup_requests;
+
+query error table id not found
+SELECT table_id FROM warmup_requests WHERE rw_warmup(table_id) > 0;
+
+query error table id not found
+SELECT array_transform(ARRAY[table_id], |id| rw_warmup(2147483647)) FROM warmup_requests;
+
+query error table id not found
+SELECT rw_warmup(2147483647);
+
+# Preserve lazy evaluation instead of extracting the unselected warmup call.
+query I
+SELECT CASE WHEN table_id > 0 THEN 7 ELSE rw_warmup(-1) END FROM warmup_requests;
+----
+7
+
+statement ok
+SET query_mode = auto;
+
+statement ok
+DROP TABLE warmup_requests;
+
 # Planning a lambda must not execute its volatile body, even with constant array input.
 # Use a literal argument to keep the separate lambda-reference display bug out of this regression.
 statement ok

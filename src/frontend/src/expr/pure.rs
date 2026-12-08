@@ -492,7 +492,9 @@ mod tests {
     use risingwave_common::types::DataType;
     use risingwave_pb::expr::expr_node::Type;
 
-    use crate::expr::{ExprImpl, FunctionCall, InputRef, is_impure, is_pure};
+    use crate::expr::{
+        ExprImpl, FunctionCall, FunctionCallWithLambda, InputRef, is_impure, is_pure,
+    };
 
     fn expect_pure(expr: &ExprImpl) {
         assert!(is_pure(expr));
@@ -502,6 +504,31 @@ mod tests {
     fn expect_impure(expr: &ExprImpl) {
         assert!(!is_pure(expr));
         assert!(is_impure(expr));
+    }
+
+    #[test]
+    fn test_frontend_context_lambda_is_not_constant() {
+        let array = FunctionCall::new_unchecked(
+            Type::Array,
+            vec![ExprImpl::literal_int(1)],
+            DataType::Int32.list(),
+        )
+        .into();
+        let body = FunctionCall::new_unchecked(
+            Type::PgGetUserbyid,
+            vec![ExprImpl::literal_int(1)],
+            DataType::Varchar,
+        )
+        .into();
+        let expr: ExprImpl = FunctionCallWithLambda::new_unchecked(
+            Type::ArrayTransform,
+            vec![array],
+            body,
+            DataType::Varchar.list(),
+        )
+        .into();
+        expect_impure(&expr);
+        assert!(!expr.is_const());
     }
 
     #[test]

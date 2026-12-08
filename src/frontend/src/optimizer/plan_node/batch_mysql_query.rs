@@ -19,8 +19,8 @@ use risingwave_pb::batch_plan::plan_node::NodeBody;
 use super::batch::prelude::*;
 use super::utils::{Distill, childless_record, column_names_pretty};
 use super::{
-    BatchPlanRef as PlanRef, ExprRewritable, PlanBase, ToBatchPb, ToDistributedBatch, ToLocalBatch,
-    generic,
+    BatchPlanRef as PlanRef, ExprRewritable, LocalModeLocation, LocalPlan, PlanBase, ToBatchPb,
+    ToDistributedBatch, ToLocalBatch, generic,
 };
 use crate::error::Result;
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
@@ -62,8 +62,11 @@ impl Distill for BatchMySqlQuery {
 }
 
 impl ToLocalBatch for BatchMySqlQuery {
-    fn to_local(&self) -> Result<PlanRef> {
-        Ok(self.clone_with_dist().into())
+    fn to_local(&self) -> Result<LocalPlan> {
+        Ok(LocalPlan {
+            plan: self.clone_with_dist().into(),
+            location: LocalModeLocation::Either,
+        })
     }
 }
 

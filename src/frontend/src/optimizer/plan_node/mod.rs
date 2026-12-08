@@ -982,6 +982,9 @@ mod expr_visitable;
 
 mod convert;
 pub use convert::*;
+mod local;
+pub use local::{LocalModeLocation, LocalPlan};
+pub(crate) use local::{enforce_frontend_single, is_frontend_only};
 mod eq_join_predicate;
 pub use eq_join_predicate::*;
 mod to_prost;

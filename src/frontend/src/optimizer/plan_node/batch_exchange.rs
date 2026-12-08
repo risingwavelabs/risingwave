@@ -19,7 +19,7 @@ use risingwave_pb::batch_plan::{ExchangeNode, MergeSortExchangeNode};
 use super::batch::prelude::*;
 use super::utils::{Distill, childless_record};
 use super::{
-    BatchPlanRef as PlanRef, ExprRewritable, PlanBase, PlanTreeNodeUnary, ToBatchPb,
+    BatchPlanRef as PlanRef, ExprRewritable, LocalPlan, PlanBase, PlanTreeNodeUnary, ToBatchPb,
     ToDistributedBatch,
 };
 use crate::error::Result;
@@ -125,7 +125,7 @@ impl ToBatchPb for BatchExchange {
 }
 
 impl ToLocalBatch for BatchExchange {
-    fn to_local(&self) -> Result<PlanRef> {
+    fn to_local(&self) -> Result<LocalPlan> {
         unreachable!()
     }
 }

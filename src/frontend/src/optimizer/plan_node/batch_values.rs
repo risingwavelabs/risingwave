@@ -20,8 +20,8 @@ use risingwave_pb::batch_plan::values_node::ExprTuple;
 use super::batch::prelude::*;
 use super::utils::{Distill, childless_record};
 use super::{
-    BatchPlanRef as PlanRef, ExprRewritable, PlanBase, PlanTreeNodeLeaf, ToBatchPb,
-    ToDistributedBatch, generic,
+    BatchPlanRef as PlanRef, ExprRewritable, LocalModeLocation, LocalPlan, PlanBase,
+    PlanTreeNodeLeaf, ToBatchPb, ToDistributedBatch, generic,
 };
 use crate::error::Result;
 use crate::expr::{Expr, ExprImpl, ExprRewriter, ExprVisitor};
@@ -88,8 +88,15 @@ impl ToBatchPb for BatchValues {
 }
 
 impl ToLocalBatch for BatchValues {
-    fn to_local(&self) -> Result<PlanRef> {
-        Ok(Self::with_dist(self.core.clone(), Distribution::Single).into())
+    fn to_local(&self) -> Result<LocalPlan> {
+        Ok(LocalPlan {
+            plan: Self::with_dist(self.core.clone(), Distribution::Single).into(),
+            location: if self.requires_frontend_context() {
+                LocalModeLocation::Frontend
+            } else {
+                LocalModeLocation::Either
+            },
+        })
     }
 }
 
