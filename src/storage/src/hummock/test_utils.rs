@@ -36,7 +36,8 @@ use risingwave_hummock_sdk::{
 
 use super::iterator::test_utils::iterator_test_table_key_of;
 use super::{
-    DEFAULT_RESTART_INTERVAL, HummockResult, InMemWriter, SstableMeta, SstableWriterOptions,
+    DEFAULT_RESTART_INTERVAL, HummockResult, InMemWriter, SstableMeta, SstableWriteTail,
+    SstableWriterOptions,
 };
 use crate::StateStore;
 use crate::compaction_catalog_manager::{
@@ -238,7 +239,7 @@ pub async fn put_sst(
         ..Default::default()
     }
     .into();
-    let writer_output = writer.finish(meta).await?;
+    let writer_output = writer.finish(SstableWriteTail::from_v2(meta)).await?;
     writer_output.await.unwrap()?;
     Ok(sst)
 }

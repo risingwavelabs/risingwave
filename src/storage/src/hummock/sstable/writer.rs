@@ -30,7 +30,7 @@ use super::{Block, BlockMeta};
 use crate::hummock::utils::MemoryTracker;
 use crate::hummock::{
     CachePolicy, HummockResult, RecentFilterTrait, SstableBlockIndex, SstableBuilderOptions,
-    SstableMeta, SstableStore, SstableStoreRef,
+    SstableMeta, SstableStore, SstableStoreRef, SstableWriteTail,
 };
 
 /// A consumer of SST data.
@@ -51,7 +51,10 @@ pub trait SstableWriter: Send {
     ) -> impl Future<Output = HummockResult<()>> + Send;
 
     /// Finish writing the SST.
-    fn finish(self, meta: SstableMeta) -> impl Future<Output = HummockResult<Self::Output>> + Send;
+    fn finish(
+        self,
+        tail: SstableWriteTail,
+    ) -> impl Future<Output = HummockResult<Self::Output>> + Send;
 
     /// Get the length of data that has already been written.
     fn data_len(&self) -> usize;
@@ -97,9 +100,9 @@ impl SstableWriter for InMemWriter {
         ready(Ok(()))
     }
 
-    async fn finish(mut self, meta: SstableMeta) -> HummockResult<Self::Output> {
-        meta.encode_to(&mut self.buf);
-        Ok((Bytes::from(self.buf), meta))
+    async fn finish(mut self, tail: SstableWriteTail) -> HummockResult<Self::Output> {
+        tail.append_to(&mut self.buf);
+        Ok((Bytes::from(self.buf), tail.into_v2()))
     }
 
     fn data_len(&self) -> usize {
@@ -228,10 +231,10 @@ impl SstableWriter for BatchUploadWriter {
         ready(result)
     }
 
-    async fn finish(mut self, meta: SstableMeta) -> HummockResult<Self::Output> {
+    async fn finish(mut self, tail: SstableWriteTail) -> HummockResult<Self::Output> {
         fail_point!("data_upload_err");
         let join_handle = tokio::spawn(async move {
-            meta.encode_to(&mut self.buf);
+            tail.append_to(&mut self.buf);
             let data = Bytes::from(self.buf);
             let _tracker = self.tracker.map(|mut t| {
                 if !t.try_increase_memory(data.capacity() as u64) {
@@ -246,7 +249,7 @@ impl SstableWriter for BatchUploadWriter {
                 .clone()
                 .put_sst_data(self.object_id, data)
                 .await?;
-            self.sstable_store.insert_meta_cache(self.object_id, meta);
+            self.sstable_store.insert_meta_cache(self.object_id, tail);
 
             // Only update recent filter with sst obj id is okay here, for l0 is only filter by sst obj id with recent filter.
             self.sstable_store
@@ -346,8 +349,8 @@ impl SstableWriter for StreamingUploadWriter {
         self.upload_block(block, meta)
     }
 
-    async fn finish(mut self, meta: SstableMeta) -> HummockResult<UploadJoinHandle> {
-        let metadata = Bytes::from(meta.encode_to_bytes());
+    async fn finish(mut self, tail: SstableWriteTail) -> HummockResult<UploadJoinHandle> {
+        let metadata = tail.encode();
 
         self.object_uploader.write_bytes(metadata).await?;
         let join_handle = tokio::spawn(async move {
@@ -360,12 +363,12 @@ impl SstableWriter for StreamingUploadWriter {
                     t
                 });
 
-            assert!(!meta.block_metas.is_empty());
+            assert!(tail.has_blocks());
 
             // Upload data to object store.
             self.object_uploader.finish().await?;
             // Add meta cache.
-            self.sstable_store.insert_meta_cache(self.object_id, meta);
+            self.sstable_store.insert_meta_cache(self.object_id, tail);
 
             // Add block cache.
             if let CachePolicy::Fill(hint) = self.policy
@@ -430,8 +433,8 @@ mod tests {
     use rand::{Rng, SeedableRng};
     use risingwave_common::util::iter_util::ZipEqFast;
 
-    use crate::hummock::sstable::VERSION;
-    use crate::hummock::{BlockMeta, InMemWriter, SstableMeta, SstableWriter};
+    use crate::hummock::sstable::format::v2::VERSION;
+    use crate::hummock::{BlockMeta, InMemWriter, SstableMeta, SstableWriteTail, SstableWriter};
 
     fn get_sst() -> (Bytes, Vec<Bytes>, SstableMeta) {
         let mut rng = rand::rngs::StdRng::seed_from_u64(0);
@@ -476,7 +479,10 @@ mod tests {
         }
 
         let meta_offset = meta.meta_offset as usize;
-        let (output_data, _) = writer.finish(meta).await.unwrap();
+        let (output_data, _) = writer
+            .finish(SstableWriteTail::from_v2(meta))
+            .await
+            .unwrap();
         assert_eq!(output_data.slice(0..meta_offset), data);
     }
 }

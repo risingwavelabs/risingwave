@@ -44,7 +44,7 @@ use thiserror_ext::AsReport;
 use tokio::time::Instant;
 
 use super::{
-    BatchUploadWriter, Block, BlockMeta, BlockResponse, RecentFilter, Sstable, SstableMeta,
+    BatchUploadWriter, Block, BlockMeta, BlockResponse, RecentFilter, Sstable, SstableWriteTail,
     SstableWriterOptions,
 };
 use crate::hummock::block_stream::{BlockDataStream, MemoryUsageTracker, PrefetchBlockStream};
@@ -842,8 +842,8 @@ impl SstableStore {
         BatchUploadWriter::new(object_id, self, options)
     }
 
-    pub fn insert_meta_cache(&self, object_id: HummockSstableObjectId, meta: SstableMeta) {
-        let sst = Sstable::new(object_id, meta, self.skip_bloom_filter_in_serde);
+    pub fn insert_meta_cache(&self, object_id: HummockSstableObjectId, tail: SstableWriteTail) {
+        let sst = tail.into_sstable(object_id, self.skip_bloom_filter_in_serde);
         self.meta_cache
             .insert(object_id, SstableMetaCacheValue::from(sst));
     }
@@ -906,6 +906,7 @@ mod tests {
     use std::ops::Range;
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use risingwave_hummock_sdk::HummockObjectId;
     use risingwave_hummock_sdk::sstable_info::SstableInfo;
 
@@ -953,6 +954,190 @@ mod tests {
             assert_eq!(value, get_hummock_value(i).as_slice());
             iter.next().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn test_v2_metadata_tail_compatibility() {
+        use risingwave_common::config::ObjectStoreConfig;
+        use risingwave_common::hash::VirtualNode;
+        use risingwave_hummock_sdk::sstable_info::SstableInfoInner;
+        use risingwave_object_store::object::{InMemObjectStore, ObjectStore, ObjectStoreImpl};
+
+        use crate::hummock::iterator::test_utils::mock_sstable_store_with_object_store;
+        use crate::hummock::multi_builder::UploadJoinHandle;
+        use crate::hummock::test_utils::test_value_of;
+        use crate::hummock::{
+            SstableBuilder, SstableWriter, SstableWriterFactory, StreamingSstableWriterFactory,
+        };
+        use crate::monitor::ObjectStoreMetrics;
+
+        async fn build(object_id: u64, writer: impl SstableWriter<Output = UploadJoinHandle>) {
+            let mut builder = SstableBuilder::for_test(
+                object_id,
+                writer,
+                default_builder_opt_for_test(),
+                [(0_u32, VirtualNode::COUNT_FOR_TEST)].into(),
+                [(0_u32, None)].into(),
+            );
+            for idx in 0..3 {
+                builder
+                    .add_for_test(
+                        test_key_of(idx).to_ref(),
+                        HummockValue::put(test_value_of(idx).as_slice()),
+                    )
+                    .await
+                    .unwrap();
+            }
+            builder
+                .finish()
+                .await
+                .unwrap()
+                .writer_output
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        // Written by upstream main (1e85e992e6) with test_key_of/test_value_of(0..3).
+        let fixture = include_bytes!("sstable/format/fixtures/v2.sst");
+        let info: SstableInfo = SstableInfoInner {
+            object_id: 42_u64.into(),
+            meta_offset: 90,
+            file_size: fixture.len() as u64,
+            ..Default::default()
+        }
+        .into();
+        let metrics = ObjectStoreMetrics {
+            operation_latency: prometheus::HistogramVec::new(
+                prometheus::HistogramOpts::new("test_sst_io", "Object I/O operations"),
+                &["media_type", "type"],
+            )
+            .unwrap(),
+            read_bytes: prometheus::IntCounter::new("test_sst_read_bytes", "Object read bytes")
+                .unwrap(),
+            ..ObjectStoreMetrics::unused()
+        };
+        let objects = Arc::new(ObjectStoreImpl::InMem(
+            InMemObjectStore::for_test().monitored(
+                Arc::new(metrics.clone()),
+                Arc::new(ObjectStoreConfig::default()),
+            ),
+        ));
+        let reads = metrics
+            .operation_latency
+            .with_label_values(&[objects.media_type(), "read"]);
+        let store = mock_sstable_store_with_object_store(objects).await;
+        store
+            .clone()
+            .put_sst_data(info.object_id, Bytes::from_static(fixture))
+            .await
+            .unwrap();
+        let mut stats = StoreLocalStatistic::default();
+        let holder = store.sstable(&info, &mut stats).await.unwrap();
+        assert_eq!(holder.meta.version, 2);
+        assert_eq!(holder.meta.key_count, 3);
+        assert_eq!(stats.cache_meta_block_miss, 1);
+        assert_eq!(reads.get_sample_count(), 1);
+        assert_eq!(metrics.read_bytes.get(), info.file_size - info.meta_offset);
+        stats.discard();
+
+        let batch = store
+            .clone()
+            .create_sst_writer(43_u64, SstableWriterOptions::default());
+        build(43, batch).await;
+        let streaming = StreamingSstableWriterFactory::new(store.clone())
+            .create_sst_writer(44_u64, SstableWriterOptions::default())
+            .await
+            .unwrap();
+        build(44, streaming).await;
+        for object_id in [43_u64, 44] {
+            let path = store.get_sst_data_path(object_id);
+            assert_eq!(
+                store.store().read(&path, ..).await.unwrap().as_ref(),
+                fixture
+            );
+            let entry = store
+                .sstable_cached(object_id.into())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(entry.meta, holder.meta);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_v1_metadata_tail_point_read() {
+        use bytes::BufMut;
+        use risingwave_hummock_sdk::key_range::KeyRange;
+        use risingwave_hummock_sdk::sstable_info::SstableInfoInner;
+
+        use crate::hummock::{
+            BlockBuilder, BlockBuilderOptions, get_from_sstable_info, xxhash64_checksum,
+        };
+        use crate::store::ReadOptions;
+
+        let store = mock_sstable_store().await;
+        let key = test_key_of(3);
+        let encoded_key = key.encode();
+        let value = HummockValue::put(b"legacy".as_slice());
+        let mut encoded_value = Vec::new();
+        value.encode(&mut encoded_value);
+        let mut block = BlockBuilder::new(BlockBuilderOptions::default());
+        block.add_for_test(key.to_ref(), &encoded_value);
+        let uncompressed_size = block.uncompressed_block_size() as u32;
+        let mut data = block.build().to_vec();
+        let meta_offset = data.len() as u64;
+
+        // V1 block metadata has no total or stale key counters.
+        let mut tail = Vec::new();
+        tail.put_u32_le(1); // Block count.
+        tail.put_u32_le(0); // Block offset.
+        tail.put_u32_le(meta_offset as u32); // Block length.
+        tail.put_u32_le(uncompressed_size);
+        tail.put_u32_le(encoded_key.len() as u32);
+        tail.extend_from_slice(&encoded_key);
+        tail.put_u32_le(0); // Filter length.
+        let size_field = tail.len();
+        tail.put_u32_le(0); // File size, filled after encoding the tail.
+        tail.put_u32_le(1); // Key count.
+        for _ in 0..2 {
+            tail.put_u32_le(encoded_key.len() as u32);
+            tail.extend_from_slice(&encoded_key);
+        }
+        tail.put_u32_le(0); // Tombstone count.
+        tail.put_u64_le(meta_offset);
+        let file_size = meta_offset + tail.len() as u64 + 16;
+        tail[size_field..size_field + 4].copy_from_slice(&(file_size as u32).to_le_bytes());
+        tail.put_u64_le(xxhash64_checksum(&tail));
+        tail.put_u32_le(1);
+        tail.put_u32_le(0x5785ab73);
+        data.extend_from_slice(&tail);
+
+        let info: SstableInfo = SstableInfoInner {
+            object_id: 3_u64.into(),
+            sst_id: 3_u64.into(),
+            meta_offset,
+            file_size,
+            key_range: KeyRange::new(Bytes::copy_from_slice(&encoded_key), encoded_key.into()),
+            table_ids: vec![0_u32.into()],
+            ..Default::default()
+        }
+        .into();
+        store
+            .clone()
+            .put_sst_data(info.object_id, data.into())
+            .await
+            .unwrap();
+        let mut stats = StoreLocalStatistic::default();
+        let options = ReadOptions::default();
+        let found = get_from_sstable_info(store, &info, key.to_ref(), &options, None, &mut stats)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.key(), key.to_ref());
+        assert_eq!(found.value(), value);
+        drop(found);
+        stats.discard();
     }
 
     #[tokio::test]

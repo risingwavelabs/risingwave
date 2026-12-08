@@ -29,10 +29,11 @@ use risingwave_hummock_sdk::table_stats::{TableStats, TableStatsMap};
 use risingwave_hummock_sdk::{HummockEpoch, HummockSstableObjectId, LocalSstableInfo};
 use risingwave_pb::hummock::{PbSstableFilterLayout, PbSstableFilterType};
 
+use super::format::SstableMetadataInput;
 use super::utils::CompressionAlgorithm;
 use super::{
     BlockBuilder, BlockBuilderOptions, BlockMeta, DEFAULT_BLOCK_SIZE, DEFAULT_ENTRY_SIZE,
-    DEFAULT_RESTART_INTERVAL, SstableMeta, SstableWriter, VERSION,
+    DEFAULT_RESTART_INTERVAL, SstableWriteTail, SstableWriter,
 };
 use crate::compaction_catalog_manager::{
     CompactionCatalogAgent, CompactionCatalogAgentRef, FilterKeyExtractorImpl,
@@ -555,46 +556,6 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
             .map(|block_meta| block_meta.uncompressed_size as u64)
             .sum::<u64>();
 
-        #[expect(deprecated)]
-        let mut meta = SstableMeta {
-            block_metas: self.block_metas,
-            bloom_filter: filter_data.unwrap_or_default(),
-            estimated_size: 0,
-            key_count: utils::checked_into_u32(total_key_count).unwrap_or_else(|_| {
-                panic!(
-                    "WARN overflow can't convert total_key_count {} into u32 tables {:?}",
-                    total_key_count, self.table_ids,
-                )
-            }),
-            smallest_key,
-            largest_key,
-            version: VERSION,
-            meta_offset,
-            monotonic_tombstone_events: vec![],
-        };
-
-        let meta_encode_size = meta.encoded_size();
-        let encoded_size_u32 = utils::checked_into_u32(meta_encode_size).unwrap_or_else(|_| {
-            panic!(
-                "WARN overflow can't convert meta_encoded_size {} into u32 tables {:?}",
-                meta_encode_size, self.table_ids,
-            )
-        });
-        let meta_offset_u32 = utils::checked_into_u32(meta_offset).unwrap_or_else(|_| {
-            panic!(
-                "WARN overflow can't convert meta_offset {} into u32 tables {:?}",
-                meta_offset, self.table_ids,
-            )
-        });
-        meta.estimated_size = encoded_size_u32
-            .checked_add(meta_offset_u32)
-            .unwrap_or_else(|| {
-                panic!(
-                    "WARN overflow encoded_size_u32 {} meta_offset_u32 {} table_id {:?} table_ids {:?}",
-                    encoded_size_u32, meta_offset_u32, self.last_table_id, self.table_ids
-                )
-            });
-
         let (avg_key_size, avg_value_size) = if self.table_stats.is_empty() {
             (0, 0)
         } else {
@@ -638,49 +599,11 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
             .take()
             .and_then(|collector| collector.finish(&self.last_full_key));
 
-        let sst_info: SstableInfo = SstableInfoInner {
-            object_id: self.sst_object_id,
-            // use the same sst_id as object_id for initial sst
-            sst_id: self.sst_object_id.as_raw_id().into(),
-            key_range: KeyRange {
-                left: Bytes::from(meta.smallest_key.clone()),
-                right: Bytes::from(meta.largest_key.clone()),
-                right_exclusive,
-            },
-            file_size: meta.estimated_size as u64,
-            table_ids: self.table_ids.into_iter().collect(),
-            meta_offset: meta.meta_offset,
-            stale_key_count,
-            total_key_count,
-            uncompressed_file_size: uncompressed_file_size + meta.encoded_size() as u64,
-            min_epoch,
-            max_epoch,
-            range_tombstone_count: 0,
-            sst_size: meta.estimated_size as u64,
-            filter_type,
-            filter_layout,
-            vnode_statistics: vnode_user_key_ranges,
-        }
-        .into();
-
-        tracing::trace!(
-            "meta_size {} filter_size {} add_key_counts {} stale_key_count {} min_epoch {} max_epoch {} epoch_count {}",
-            meta.encoded_size(),
-            meta.bloom_filter.len(),
-            total_key_count,
-            stale_key_count,
-            min_epoch,
-            max_epoch,
-            self.epoch_set.len()
-        );
-        let filter_size = meta.bloom_filter.len();
-        let sstable_file_size = sst_info.file_size as usize;
-
-        if !meta.block_metas.is_empty() {
+        if !self.block_metas.is_empty() {
             // fill total_compressed_size
-            let mut last_table_id = meta.block_metas[0].table_id();
+            let mut last_table_id = self.block_metas[0].table_id();
             let mut last_table_stats = self.table_stats.get_mut(&last_table_id).unwrap();
-            for block_meta in &meta.block_metas {
+            for block_meta in &self.block_metas {
                 let block_table_id = block_meta.table_id();
                 if last_table_id != block_table_id {
                     last_table_id = block_table_id;
@@ -691,8 +614,58 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
             }
         }
 
+        let key_range = KeyRange {
+            left: Bytes::copy_from_slice(&smallest_key),
+            right: Bytes::copy_from_slice(&largest_key),
+            right_exclusive,
+        };
+        let tail = SstableWriteTail::build(SstableMetadataInput {
+            block_metas: self.block_metas,
+            filter: filter_data,
+            total_key_count,
+            smallest_key,
+            largest_key,
+            meta_offset,
+            last_table_id: self.last_table_id,
+            table_ids: &self.table_ids,
+        });
+        let metadata_size = tail.encoded_size();
+        let sst_info: SstableInfo = SstableInfoInner {
+            object_id: self.sst_object_id,
+            // use the same sst_id as object_id for initial sst
+            sst_id: self.sst_object_id.as_raw_id().into(),
+            key_range,
+            file_size: tail.file_size(),
+            table_ids: self.table_ids.into_iter().collect(),
+            meta_offset,
+            stale_key_count,
+            total_key_count,
+            uncompressed_file_size: uncompressed_file_size + metadata_size as u64,
+            min_epoch,
+            max_epoch,
+            range_tombstone_count: 0,
+            sst_size: tail.file_size(),
+            filter_type,
+            filter_layout,
+            vnode_statistics: vnode_user_key_ranges,
+        }
+        .into();
+
+        tracing::trace!(
+            "meta_size {} filter_size {} add_key_counts {} stale_key_count {} min_epoch {} max_epoch {} epoch_count {}",
+            metadata_size,
+            tail.filter_size(),
+            total_key_count,
+            stale_key_count,
+            min_epoch,
+            max_epoch,
+            self.epoch_set.len()
+        );
+        let filter_size = tail.filter_size();
+        let sstable_file_size = sst_info.file_size as usize;
+
         // Boxed so that the writer's finish future does not inflate the builder future.
-        let writer_output = Box::pin(self.writer.finish(meta))
+        let writer_output = Box::pin(self.writer.finish(tail))
             .instrument_await("sstable_writer_finish".verbose())
             .await?;
         // The timestamp is only used during full GC.
@@ -989,7 +962,9 @@ pub(super) mod tests {
         TEST_KEYS_COUNT, default_builder_opt_for_test, gen_test_sstable_impl, mock_sst_writer,
         test_key_of, test_value_of,
     };
-    use crate::hummock::{CachePolicy, Sstable, SstableWriterOptions, Xor8FilterBuilder};
+    use crate::hummock::{
+        CachePolicy, Sstable, SstableMeta, SstableWriterOptions, Xor8FilterBuilder,
+    };
     use crate::monitor::StoreLocalStatistic;
 
     #[tokio::test]
