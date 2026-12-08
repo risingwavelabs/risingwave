@@ -69,7 +69,7 @@ enum ManagerRequest {
     DrainAndStopCoordinator {
         sink_id: SinkId,
         target_epoch: u64,
-        reply: Sender<anyhow::Result<()>>,
+        reply_tx: Sender<anyhow::Result<()>>,
     },
     StopCoordinator {
         notifier: Notifier,
@@ -241,18 +241,18 @@ impl SinkCoordinatorManager {
         sink_id: SinkId,
         schema_change: PbSinkSchemaChange,
     ) -> anyhow::Result<()> {
-        let (reply, result) = oneshot::channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
         self.request_tx
             .send(ManagerRequest::CoordinatorRequest {
                 sink_id,
                 request: CoordinatorRequest::CheckSchemaChange {
                     schema_change,
-                    reply,
+                    reply_tx,
                 },
             })
             .await
             .map_err(|_| anyhow!("sink coordinator manager has stopped"))?;
-        result
+        reply_rx
             .await
             .context("sink coordinator exited before replying to schema change precheck")?
     }
@@ -271,7 +271,7 @@ impl SinkCoordinatorManager {
             .send(ManagerRequest::DrainAndStopCoordinator {
                 sink_id,
                 target_epoch,
-                reply: tx,
+                reply_tx: tx,
             })
             .await
             .map_err(|_| {
@@ -332,11 +332,11 @@ impl SinkCoordinatorManager {
 
 struct CoordinatorWorkerHandle {
     /// Writer registrations are kept independent of coordinator control requests.
-    new_writer_sender: UnboundedSender<SinkWriterCoordinationHandle>,
-    control_sender: UnboundedSender<CoordinatorRequest>,
+    new_writer_tx: UnboundedSender<SinkWriterCoordinationHandle>,
+    control_tx: UnboundedSender<CoordinatorRequest>,
     /// Sender of the terminal stop request. Taken once the worker is asked to stop, after which
     /// new sink writers are rejected.
-    stop_sender: Option<oneshot::Sender<CoordinatorStopRequest>>,
+    stop_tx: Option<oneshot::Sender<CoordinatorStopRequest>>,
     /// Notify when the coordinator worker stops
     finish_notifiers: Vec<CollectionNotifier>,
 }
@@ -393,8 +393,8 @@ impl ManagerWorker {
                     ManagerRequest::DrainAndStopCoordinator {
                         sink_id,
                         target_epoch,
-                        reply,
-                    } => self.handle_drain_and_stop_coordinator(sink_id, target_epoch, reply),
+                        reply_tx,
+                    } => self.handle_drain_and_stop_coordinator(sink_id, target_epoch, reply_tx),
                     ManagerRequest::StopCoordinator { notifier, job_ids } => {
                         let mut notifier = notifier.start();
                         for job_id in job_ids {
@@ -476,9 +476,9 @@ impl ManagerWorker {
         notifier: &mut NotifierStarter,
     ) {
         worker_handle.finish_notifiers.push(notifier.add_notify());
-        if let Some(stop_sender) = worker_handle.stop_sender.take() {
+        if let Some(stop_tx) = worker_handle.stop_tx.take() {
             // A worker that has already exited is reported by its join handle.
-            let _ = stop_sender.send(CoordinatorStopRequest::Stop);
+            let _ = stop_tx.send(CoordinatorStopRequest::Stop);
         }
     }
 
@@ -542,8 +542,8 @@ impl ManagerWorker {
     async fn clean_up(&mut self) {
         info!("sink manager worker start cleaning up");
         for worker_handle in self.running_coordinator_worker.values_mut() {
-            if let Some(stop_sender) = worker_handle.stop_sender.take() {
-                let _ = stop_sender.send(CoordinatorStopRequest::Stop);
+            if let Some(stop_tx) = worker_handle.stop_tx.take() {
+                let _ = stop_tx.send(CoordinatorStopRequest::Stop);
             }
         }
         while let Some((sink_id, join_result)) =
@@ -583,7 +583,7 @@ impl ManagerWorker {
         let worker = self
             .running_coordinator_worker
             .get(&sink_id)
-            .filter(|worker| worker.stop_sender.is_some() && !self.is_sink_fenced(sink_id));
+            .filter(|worker| worker.stop_tx.is_some() && !self.is_sink_fenced(sink_id));
         let Some(worker) = worker else {
             request.reject(anyhow!(
                 "sink coordinator is not ready for schema change: sink_id={}",
@@ -591,7 +591,7 @@ impl ManagerWorker {
             ));
             return;
         };
-        if let Err(error) = worker.control_sender.send(request) {
+        if let Err(error) = worker.control_tx.send(request) {
             error
                 .0
                 .reject(anyhow!("sink coordinator has stopped: sink_id={}", sink_id));
@@ -602,7 +602,7 @@ impl ManagerWorker {
         &mut self,
         sink_id: SinkId,
         target_epoch: u64,
-        reply: Sender<anyhow::Result<()>>,
+        reply_tx: Sender<anyhow::Result<()>>,
     ) {
         // For a sink that commits through a coordinator, the worker is expected to exist here. The
         // cutover epoch has just completed, so the old writers have initialized the coordinator and
@@ -611,12 +611,12 @@ impl ManagerWorker {
         // the worker has exited on an error, the caller's final check of `pending_sink_state`
         // catches any epoch left uncommitted.
         let Some(worker_handle) = self.running_coordinator_worker.get_mut(&sink_id) else {
-            send_with_err_check!(reply, Ok(()));
+            send_with_err_check!(reply_tx, Ok(()));
             return;
         };
-        let Some(stop_sender) = worker_handle.stop_sender.take() else {
+        let Some(stop_tx) = worker_handle.stop_tx.take() else {
             send_with_err_check!(
-                reply,
+                reply_tx,
                 Err(anyhow!(
                     "sink coordinator is already being stopped: sink_id={}",
                     sink_id
@@ -624,15 +624,15 @@ impl ManagerWorker {
             );
             return;
         };
-        if let Err(request) = stop_sender.send(CoordinatorStopRequest::DrainAndStop {
+        if let Err(request) = stop_tx.send(CoordinatorStopRequest::DrainAndStop {
             target_epoch,
-            reply,
+            reply_tx,
         }) {
-            let CoordinatorStopRequest::DrainAndStop { reply, .. } = request else {
+            let CoordinatorStopRequest::DrainAndStop { reply_tx, .. } = request else {
                 unreachable!("returned the request that was sent");
             };
             send_with_err_check!(
-                reply,
+                reply_tx,
                 Err(anyhow!(
                     "sink coordinator exited before accepting the drain request: sink_id={}",
                     sink_id
@@ -673,15 +673,15 @@ impl ManagerWorker {
                         .boxed(),
                 );
                 CoordinatorWorkerHandle {
-                    new_writer_sender: new_writer_tx,
-                    control_sender: control_tx,
-                    stop_sender: Some(stop_tx),
+                    new_writer_tx,
+                    control_tx,
+                    stop_tx: Some(stop_tx),
                     finish_notifiers: Vec::new(),
                 }
             });
 
-        if handle.stop_sender.is_some() {
-            send_with_err_check!(handle.new_writer_sender, new_writer);
+        if handle.stop_tx.is_some() {
+            send_with_err_check!(handle.new_writer_tx, new_writer);
         } else {
             warn!(
                 "handle a new request while the sink coordinator is being stopped: {:?}",
@@ -750,11 +750,11 @@ mod tests {
         let mut worker = ManagerWorker::new(rx, stop_rx);
         let sink_id = SinkId::new(1);
         let request = || {
-            let (reply, result) = tokio::sync::oneshot::channel();
+            let (reply_tx, result) = tokio::sync::oneshot::channel();
             (
                 CoordinatorRequest::CheckSchemaChange {
                     schema_change: PbSinkSchemaChange::default(),
-                    reply,
+                    reply_tx,
                 },
                 result,
             )
@@ -769,9 +769,9 @@ mod tests {
         worker.running_coordinator_worker.insert(
             sink_id,
             CoordinatorWorkerHandle {
-                new_writer_sender: writer_tx,
-                control_sender: control_tx,
-                stop_sender: Some(stop_tx),
+                new_writer_tx: writer_tx,
+                control_tx,
+                stop_tx: Some(stop_tx),
                 finish_notifiers: vec![],
             },
         );
@@ -784,14 +784,15 @@ mod tests {
         let (check, result) = request();
         worker.handle_coordinator_request(sink_id, check);
         assert!(writer_rx.try_recv().is_err());
-        let CoordinatorRequest::CheckSchemaChange { reply, .. } = control_rx.recv().await.unwrap();
-        reply.send(Ok(())).unwrap();
+        let CoordinatorRequest::CheckSchemaChange { reply_tx, .. } =
+            control_rx.recv().await.unwrap();
+        reply_tx.send(Ok(())).unwrap();
         result.await.unwrap().unwrap();
         worker
             .running_coordinator_worker
             .get_mut(&sink_id)
             .unwrap()
-            .stop_sender
+            .stop_tx
             .take();
         let (check, result) = request();
         worker.handle_coordinator_request(sink_id, check);

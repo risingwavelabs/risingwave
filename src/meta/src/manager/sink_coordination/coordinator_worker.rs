@@ -83,15 +83,15 @@ type HandleId = usize;
 pub(crate) enum CoordinatorRequest {
     CheckSchemaChange {
         schema_change: PbSinkSchemaChange,
-        reply: oneshot::Sender<anyhow::Result<()>>,
+        reply_tx: oneshot::Sender<anyhow::Result<()>>,
     },
 }
 
 impl CoordinatorRequest {
     pub(super) fn reject(self, error: anyhow::Error) {
         match self {
-            Self::CheckSchemaChange { reply, .. } => {
-                let _ = reply.send(Err(error));
+            Self::CheckSchemaChange { reply_tx, .. } => {
+                let _ = reply_tx.send(Err(error));
             }
         }
     }
@@ -110,11 +110,11 @@ pub(super) enum CoordinatorStopRequest {
     /// Commit every pending epoch of the sink, which must not exceed `target_epoch`, then stop.
     ///
     /// Used for the old sink of `REPLACE SINK` after the cutover barrier has been committed to
-    /// Hummock. If `reply` is dropped before the drain finishes, the worker abandons the drain and
+    /// Hummock. If `reply_tx` is dropped before the drain finishes, the worker abandons the drain and
     /// stops.
     DrainAndStop {
         target_epoch: u64,
-        reply: oneshot::Sender<anyhow::Result<()>>,
+        reply_tx: oneshot::Sender<anyhow::Result<()>>,
     },
 }
 
@@ -717,7 +717,7 @@ impl CoordinatorWorker {
             }
             CoordinatorStopRequest::DrainAndStop {
                 target_epoch,
-                mut reply,
+                mut reply_tx,
             } => {
                 // The caller gives up after a timeout, which fails the replacement and triggers
                 // recovery, and recovery waits for this worker to exit. Abandon the drain once the
@@ -728,7 +728,7 @@ impl CoordinatorWorker {
                 let sink_id = self.handle_manager.param.sink_id;
                 let result = select! {
                     result = self.drain_and_stop(db, coordinator, target_epoch) => result,
-                    _ = reply.closed() => {
+                    _ = reply_tx.closed() => {
                         warn!(
                             %sink_id,
                             target_epoch,
@@ -745,7 +745,7 @@ impl CoordinatorWorker {
                         "failed to drain sink commits before stopping the coordinator"
                     );
                 }
-                let _ = reply.send(result);
+                let _ = reply_tx.send(result);
             }
         }
     }
@@ -810,6 +810,9 @@ impl CoordinatorWorker {
         metadata: Option<Vec<u8>>,
         schema_change: Option<PbSinkSchemaChange>,
     ) -> Result<(), SinkError> {
+        if schema_change.is_some() {
+            fail::fail_point!("sink_schema_change_apply");
+        }
         match coordinator {
             SinkCommitCoordinator::SinglePhase(coordinator) => {
                 assert!(metadata.is_none());
@@ -995,11 +998,8 @@ impl CoordinatorWorker {
             let (handle_id, epoch, commit_request) = match event {
                 CoordinatorWorkerEvent::Request(CoordinatorRequest::CheckSchemaChange {
                     schema_change,
-                    reply,
+                    reply_tx,
                 }) => {
-                    if reply.is_closed() {
-                        continue;
-                    }
                     let result = if pending_new_handles.is_empty() {
                         self.check_schema_change(
                             coordinator,
@@ -1011,7 +1011,7 @@ impl CoordinatorWorker {
                         Err(anyhow!("sink coordinator is waiting for writer alignment"))
                     };
                     // A negative precheck result fails only the DDL, not the running sink.
-                    let _ = reply.send(result);
+                    let _ = reply_tx.send(result);
                     continue;
                 }
                 CoordinatorWorkerEvent::HandleManagerEvent(handle_id, event) => match event {
@@ -1504,11 +1504,11 @@ mod precheck_tests {
         let handle = worker.handle_manager.writer_handles.remove(&0).unwrap();
         let (control_tx, control_rx) = unbounded_channel();
         worker.control_rx = control_rx;
-        let (reply, _result) = oneshot::channel();
+        let (reply_tx, _result) = oneshot::channel();
         control_tx
             .send(CoordinatorRequest::CheckSchemaChange {
                 schema_change: PbSinkSchemaChange::default(),
-                reply,
+                reply_tx,
             })
             .unwrap();
         writer_tx.send(handle).unwrap();

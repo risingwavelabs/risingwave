@@ -18,11 +18,11 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
+use iceberg::Catalog;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{DataFile, Operation, SerializedDataFile, TableMetadata};
 use iceberg::table::Table;
 use iceberg::transaction::{AddColumn, ApplyTransactionAction, FastAppendAction, Transaction};
-use iceberg::{Catalog, TableIdent};
 use itertools::Itertools;
 use risingwave_common::array::arrow::arrow_schema_iceberg::{
     DataType as ArrowDataType, Field as ArrowField, Fields as ArrowFields,
@@ -309,13 +309,7 @@ impl IcebergSinkCommitter {
 #[async_trait]
 impl SinglePhaseCommitCoordinator for IcebergSinkCommitter {
     async fn check_schema_change(&mut self, schema_change: &PbSinkSchemaChange) -> Result<()> {
-        Self::prepare_schema_change(
-            self.catalog.as_ref(),
-            self.table.identifier(),
-            schema_change,
-        )
-        .await
-        .map(|_| ())
+        self.check_schema_change_impl(schema_change).await
     }
 
     async fn init(&mut self) -> Result<()> {
@@ -396,13 +390,7 @@ impl SinglePhaseCommitCoordinator for IcebergSinkCommitter {
 #[async_trait]
 impl TwoPhaseCommitCoordinator for IcebergSinkCommitter {
     async fn check_schema_change(&mut self, schema_change: &PbSinkSchemaChange) -> Result<()> {
-        Self::prepare_schema_change(
-            self.catalog.as_ref(),
-            self.table.identifier(),
-            schema_change,
-        )
-        .await
-        .map(|_| ())
+        self.check_schema_change_impl(schema_change).await
     }
 
     async fn init(&mut self) -> Result<()> {
@@ -937,26 +925,14 @@ impl IcebergSinkCommitter {
         )))
     }
 
-    /// Reload and prepare the same read-only transaction for precheck and actual application.
-    async fn prepare_schema_change(
-        catalog: &dyn Catalog,
-        table_id: &TableIdent,
-        schema_change: &PbSinkSchemaChange,
-    ) -> Result<Transaction> {
-        let table = catalog
-            .load_table(table_id)
+    /// Inspect fresh metadata and prepare a schema transaction without committing it.
+    async fn check_schema_change_impl(&self, schema_change: &PbSinkSchemaChange) -> Result<()> {
+        let table = self
+            .catalog
+            .load_table(self.table.identifier())
             .await
-            .context("Failed to load Iceberg table for schema change preparation")
+            .context("Failed to load Iceberg table for schema change precheck")
             .map_err(SinkError::Iceberg)?;
-        Self::prepare_schema_change_on_table(&table, schema_change)
-    }
-
-    /// Validate the locally checkable constraints and prepare an in-memory schema transaction.
-    /// External catalog updates happen only when the caller commits the returned transaction.
-    fn prepare_schema_change_on_table(
-        table: &Table,
-        schema_change: &PbSinkSchemaChange,
-    ) -> Result<Transaction> {
         let original_schema = RwSchema::new(
             schema_change
                 .original_schema
@@ -968,21 +944,11 @@ impl IcebergSinkCommitter {
             .context("Failed to convert Iceberg schema")
             .map_err(SinkError::Iceberg)?;
         try_matches_arrow_schema(&original_schema, &external_schema)?;
-        // Step 1: Build new fields to add
-        let iceberg_create_table_arrow_convert = IcebergCreateTableArrowConvert::default();
-        let mut new_fields = Vec::new();
-
-        let mut drop_column_names = Vec::new();
         let base_schema = table.metadata().current_schema();
         match schema_change.op.as_ref() {
-            Some(risingwave_pb::stream_plan::sink_schema_change::Op::AddColumns(
-                add_columns_op,
-            )) => {
-                let add_columns = add_columns_op.fields.iter().map(Field::from).collect_vec();
+            Some(risingwave_pb::stream_plan::sink_schema_change::Op::AddColumns(op)) => {
                 let mut added_names = HashSet::new();
-                for field in &add_columns {
-                    // The Iceberg action defers these checks until commit. Check them here too,
-                    // so preparing a precheck never needs to call the external catalog's commit.
+                for field in &op.fields {
                     if field.name.contains('.')
                         || base_schema.field_by_name(&field.name).is_some()
                         || !added_names.insert(&field.name)
@@ -992,6 +958,49 @@ impl IcebergSinkCommitter {
                             field.name
                         );
                     }
+                }
+            }
+            Some(risingwave_pb::stream_plan::sink_schema_change::Op::DropColumns(
+                drop_columns_op,
+            )) => {
+                for name in &drop_columns_op.column_names {
+                    let field = base_schema.field_by_name(name).ok_or_else(|| {
+                        SinkError::Iceberg(anyhow!(
+                            "Cannot delete missing Iceberg column: {}",
+                            name
+                        ))
+                    })?;
+                    if base_schema.identifier_field_ids().any(|id| id == field.id) {
+                        bail!("Cannot delete Iceberg identifier field: {}", name);
+                    }
+                }
+            }
+            _ => bail!(
+                "Unsupported sink schema change op in iceberg sink: {:?}",
+                schema_change.op
+            ),
+        }
+        Self::prepare_schema_change_on_table(&table, schema_change)?;
+        Ok(())
+    }
+
+    /// Prepare the existing schema update without introducing precheck-only constraints.
+    /// Only committing the returned transaction changes the external catalog.
+    fn prepare_schema_change_on_table(
+        table: &Table,
+        schema_change: &PbSinkSchemaChange,
+    ) -> Result<Transaction> {
+        // Step 1: Build new fields to add
+        let iceberg_create_table_arrow_convert = IcebergCreateTableArrowConvert::default();
+        let mut new_fields = Vec::new();
+
+        let mut drop_column_names = Vec::new();
+        match schema_change.op.as_ref() {
+            Some(risingwave_pb::stream_plan::sink_schema_change::Op::AddColumns(
+                add_columns_op,
+            )) => {
+                let add_columns = add_columns_op.fields.iter().map(Field::from).collect_vec();
+                for field in &add_columns {
                     // Convert RisingWave Field to Arrow Field using IcebergCreateTableArrowConvert
                     let arrow_field = iceberg_create_table_arrow_convert
                         .to_arrow_field(&field.name, &field.data_type)
@@ -1016,17 +1025,6 @@ impl IcebergSinkCommitter {
             Some(risingwave_pb::stream_plan::sink_schema_change::Op::DropColumns(
                 drop_columns_op,
             )) => {
-                for name in &drop_columns_op.column_names {
-                    let field = base_schema.field_by_name(name).ok_or_else(|| {
-                        SinkError::Iceberg(anyhow!(
-                            "Cannot delete missing Iceberg column: {}",
-                            name
-                        ))
-                    })?;
-                    if base_schema.identifier_field_ids().any(|id| id == field.id) {
-                        bail!("Cannot delete Iceberg identifier field: {}", name);
-                    }
-                }
                 drop_column_names = drop_columns_op.column_names.clone();
             }
             _ => {
@@ -1057,16 +1055,11 @@ impl IcebergSinkCommitter {
             "Committing schema change to catalog for table {}",
             self.table.identifier()
         );
-        let updated_table = Self::prepare_schema_change(
-            self.catalog.as_ref(),
-            self.table.identifier(),
-            &schema_change,
-        )
-        .await?
-        .commit(self.catalog.as_ref())
-        .await
-        .context("Failed to commit table schema change")
-        .map_err(SinkError::Iceberg)?;
+        let updated_table = Self::prepare_schema_change_on_table(&self.table, &schema_change)?
+            .commit(self.catalog.as_ref())
+            .await
+            .context("Failed to commit table schema change")
+            .map_err(SinkError::Iceberg)?;
         self.table = updated_table;
         tracing::info!(
             ?schema_change,
@@ -1171,7 +1164,7 @@ mod tests {
 
     use super::*;
 
-    async fn precheck_table() -> (iceberg::MemoryCatalog, Table) {
+    async fn precheck_table() -> (Arc<iceberg::MemoryCatalog>, Table) {
         use iceberg::memory::MemoryCatalogBuilder;
         use iceberg::{CatalogBuilder, NamespaceIdent, TableCreation};
         let catalog = MemoryCatalogBuilder::default()
@@ -1204,7 +1197,7 @@ mod tests {
             )
             .await
             .unwrap();
-        (catalog, table)
+        (Arc::new(catalog), table)
     }
 
     fn precheck_change() -> PbSinkSchemaChange {
@@ -1222,11 +1215,51 @@ mod tests {
         }
     }
 
+    fn precheck_committer(
+        catalog: Arc<iceberg::MemoryCatalog>,
+        table: Table,
+    ) -> IcebergSinkCommitter {
+        let properties = [
+            ("connector", "iceberg"),
+            ("type", "append-only"),
+            ("catalog.type", "mock"),
+            ("database.name", "db"),
+            ("table.name", "table"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+        let param = SinkParam {
+            sink_id: SinkId::from(1),
+            sink_name: "precheck".to_owned(),
+            properties,
+            columns: vec![],
+            downstream_pk: None,
+            sink_type: crate::sink::catalog::SinkType::AppendOnly,
+            ignore_delete: false,
+            format_desc: None,
+            db_name: "db".to_owned(),
+            sink_from_name: "table".to_owned(),
+        };
+        let config = IcebergConfig::from_btreemap(param.properties.clone()).unwrap();
+        IcebergSinkCommitter {
+            catalog,
+            table,
+            last_commit_epoch: 0,
+            sink_id: param.sink_id,
+            config,
+            param,
+            commit_retry_num: 0,
+            iceberg_compact_stat_sender: None,
+        }
+    }
+
     #[tokio::test]
     async fn test_schema_precheck_is_read_only_and_reloads_external_schema() {
         let (catalog, table) = precheck_table().await;
         let change = precheck_change();
-        IcebergSinkCommitter::prepare_schema_change(&catalog, table.identifier(), &change)
+        let mut committer = precheck_committer(catalog.clone(), table.clone());
+        SinglePhaseCommitCoordinator::check_schema_change(&mut committer, &change)
             .await
             .unwrap();
         let after = catalog.load_table(table.identifier()).await.unwrap();
@@ -1242,14 +1275,13 @@ mod tests {
             .delete_column("payload")
             .apply(txn)
             .unwrap()
-            .commit(&catalog)
+            .commit(catalog.as_ref())
             .await
             .unwrap();
-        let error =
-            IcebergSinkCommitter::prepare_schema_change(&catalog, table.identifier(), &change)
-                .await
-                .err()
-                .unwrap();
+        let error = SinglePhaseCommitCoordinator::check_schema_change(&mut committer, &change)
+            .await
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("Schema length mismatch"));
         assert_eq!(
             table.metadata().current_schema().as_struct().fields().len(),
@@ -1258,7 +1290,7 @@ mod tests {
 
         catalog.drop_table(table.identifier()).await.unwrap();
         assert!(
-            IcebergSinkCommitter::prepare_schema_change(&catalog, table.identifier(), &change)
+            SinglePhaseCommitCoordinator::check_schema_change(&mut committer, &change)
                 .await
                 .is_err()
         );
@@ -1269,10 +1301,12 @@ mod tests {
     async fn test_schema_precheck_preparation_can_be_applied() {
         let (catalog, table) = precheck_table().await;
         let change = precheck_change();
+        let mut committer = precheck_committer(catalog.clone(), table.clone());
+        TwoPhaseCommitCoordinator::check_schema_change(&mut committer, &change)
+            .await
+            .unwrap();
         let prepared =
-            IcebergSinkCommitter::prepare_schema_change(&catalog, table.identifier(), &change)
-                .await
-                .unwrap();
+            IcebergSinkCommitter::prepare_schema_change_on_table(&table, &change).unwrap();
         // Preparation is read-only; only application writes the proposed schema.
         let before = catalog.load_table(table.identifier()).await.unwrap();
         assert!(
@@ -1282,7 +1316,7 @@ mod tests {
                 .field_by_name("extra")
                 .is_none()
         );
-        let applied = prepared.commit(&catalog).await.unwrap();
+        let applied = prepared.commit(catalog.as_ref()).await.unwrap();
         assert!(
             applied
                 .metadata()
@@ -1290,9 +1324,9 @@ mod tests {
                 .field_by_name("extra")
                 .is_some()
         );
-        // A fresh preparation checks external metadata again, rather than reusing the earlier result.
+        // Precheck reloads metadata instead of validating against the cached original table.
         assert!(
-            IcebergSinkCommitter::prepare_schema_change(&catalog, table.identifier(), &change,)
+            TwoPhaseCommitCoordinator::check_schema_change(&mut committer, &change)
                 .await
                 .is_err()
         );
@@ -1305,6 +1339,7 @@ mod tests {
         use risingwave_pb::stream_plan::{PbSinkAddColumnsOp, PbSinkDropColumnsOp};
         let (catalog, table) = precheck_table().await;
         let mut change = precheck_change();
+        let committer = precheck_committer(catalog.clone(), table.clone());
         for op in [
             Op::AddColumns(PbSinkAddColumnsOp {
                 fields: vec![Field::new("id", DataType::Int64).to_prost()],
@@ -1320,14 +1355,16 @@ mod tests {
             }),
         ] {
             change.op = Some(op);
-            assert!(IcebergSinkCommitter::prepare_schema_change_on_table(&table, &change).is_err());
+            assert!(committer.check_schema_change_impl(&change).await.is_err());
         }
         change.op = Some(Op::DropColumns(PbSinkDropColumnsOp {
             column_names: vec!["payload".to_owned()],
         }));
         IcebergSinkCommitter::prepare_schema_change_on_table(&table, &change).unwrap();
         change.original_schema.swap(0, 1);
-        assert!(IcebergSinkCommitter::prepare_schema_change_on_table(&table, &change).is_err());
+        assert!(committer.check_schema_change_impl(&change).await.is_err());
+        // Recovery/application keeps its existing behavior; strict matching is precheck-only.
+        IcebergSinkCommitter::prepare_schema_change_on_table(&table, &change).unwrap();
         assert_eq!(
             catalog
                 .load_table(table.identifier())
