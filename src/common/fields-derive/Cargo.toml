@@ -2,6 +2,7 @@
 name = "risingwave-fields-derive"
 version = { workspace = true }
 edition = { workspace = true }
+homepage = { workspace = true }
 keywords = { workspace = true }
 license = { workspace = true }
 repository = { workspace = true }

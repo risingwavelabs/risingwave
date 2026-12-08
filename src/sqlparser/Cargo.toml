@@ -4,6 +4,7 @@ license = "Apache-2.0"
 include = ["src/**/*.rs", "Cargo.toml"]
 version = { workspace = true }
 edition = { workspace = true }
+homepage = { workspace = true }
 keywords = { workspace = true }
 repository = { workspace = true }
 

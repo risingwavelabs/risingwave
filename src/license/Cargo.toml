@@ -3,6 +3,7 @@ name = "risingwave_license"
 description = "License validation and feature gating for RisingWave"
 version = { workspace = true }
 edition = { workspace = true }
+homepage = { workspace = true }
 keywords = { workspace = true }
 license = { workspace = true }
 repository = { workspace = true }
