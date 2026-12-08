@@ -1,4 +1,4 @@
-# Infer scalar and array enum columns even when their type schema is outside search_path.
+# Infer enum and extension types defined outside the upstream role's search_path.
 
 control substitution on
 
@@ -6,29 +6,34 @@ statement ok
 drop source if exists pg_cross_schema_enum_source cascade;
 
 system ok
-PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
-    SELECT pg_terminate_backend(active_pid)
+PGDATABASE=postgres psql -v ON_ERROR_STOP=1 -c "
+    SELECT pg_terminate_backend(active_pid, 5000)
     FROM pg_replication_slots
     WHERE slot_name = 'pg_cross_schema_enum_slot' AND active_pid IS NOT NULL;
-    SELECT pg_sleep(1);
+" -c "
     SELECT pg_drop_replication_slot(slot_name)
     FROM pg_replication_slots
     WHERE slot_name = 'pg_cross_schema_enum_slot';
-    DROP PUBLICATION IF EXISTS pg_cross_schema_enum_pub;
-    DROP TABLE IF EXISTS public.pg_cross_schema_enum;
-    DROP TYPE IF EXISTS cdc_cross_schema_types.cdc_mood;
-    DROP SCHEMA IF EXISTS cdc_cross_schema_types;
+" -c "DROP DATABASE IF EXISTS cdc_cross_schema_types_test" -c "CREATE DATABASE cdc_cross_schema_types_test"
+
+system ok
+PGDATABASE=cdc_cross_schema_types_test psql -v ON_ERROR_STOP=1 -c "
     CREATE SCHEMA cdc_cross_schema_types;
+    CREATE EXTENSION vector WITH SCHEMA cdc_cross_schema_types;
+    CREATE EXTENSION postgis WITH SCHEMA cdc_cross_schema_types;
     CREATE TYPE cdc_cross_schema_types.cdc_mood AS ENUM ('happy', 'neutral');
     CREATE TABLE public.pg_cross_schema_enum (
         id int PRIMARY KEY,
         mood cdc_cross_schema_types.cdc_mood NOT NULL,
         moods cdc_cross_schema_types.cdc_mood[] NOT NULL,
-        scores int[] NOT NULL
+        scores int[] NOT NULL,
+        embedding cdc_cross_schema_types.vector(3),
+        shapes cdc_cross_schema_types.geometry[]
     );
     CREATE PUBLICATION pg_cross_schema_enum_pub FOR TABLE public.pg_cross_schema_enum;
     INSERT INTO public.pg_cross_schema_enum
-    VALUES (1, 'happy', '{happy,neutral}', '{10,20}');
+    VALUES (1, 'happy', '{happy,neutral}', '{10,20}', '[1,2,3]',
+        ARRAY['SRID=4326;POINT(1 2)'::cdc_cross_schema_types.geometry]);
 "
 
 statement ok
@@ -38,7 +43,7 @@ create source pg_cross_schema_enum_source with (
     port = '${PGPORT:5432}',
     username = '${PGUSER:$USER}',
     password = '${PGPASSWORD:}',
-    database.name = '${PGDATABASE:postgres}',
+    database.name = 'cdc_cross_schema_types_test',
     schema.name = 'public',
     publication.name = 'pg_cross_schema_enum_pub',
     publication.create.enable = 'false',
@@ -56,31 +61,26 @@ id integer false NULL
 mood character varying false NULL
 moods character varying[] false NULL
 scores integer[] false NULL
+embedding vector(3) false NULL
+shapes bytea[] false NULL
 _rw_timestamp timestamp with time zone true NULL
 _rw_vnode smallint true NULL
 primary key id NULL NULL
 distribution key id NULL NULL
 table description pg_cross_schema_enum NULL NULL
 
-query ITTT retry 6 backoff 1s
-select id, mood, moods, scores from pg_cross_schema_enum;
+query ITTTTII retry 6 backoff 1s
+select id, mood, moods, scores, embedding::varchar, cardinality(shapes), octet_length(shapes[1])
+from pg_cross_schema_enum;
 ----
-1 happy {happy,neutral} {10,20}
+1 happy {happy,neutral} {10,20} [1,2,3] 1 25
 
 statement ok
 drop source pg_cross_schema_enum_source cascade;
 
 system ok
-PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
-    SELECT pg_terminate_backend(active_pid)
+PGDATABASE=postgres psql -v ON_ERROR_STOP=1 -c "
+    SELECT pg_terminate_backend(active_pid, 5000)
     FROM pg_replication_slots
     WHERE slot_name = 'pg_cross_schema_enum_slot' AND active_pid IS NOT NULL;
-    SELECT pg_sleep(1);
-    SELECT pg_drop_replication_slot(slot_name)
-    FROM pg_replication_slots
-    WHERE slot_name = 'pg_cross_schema_enum_slot';
-    DROP PUBLICATION IF EXISTS pg_cross_schema_enum_pub;
-    DROP TABLE IF EXISTS public.pg_cross_schema_enum;
-    DROP TYPE cdc_cross_schema_types.cdc_mood;
-    DROP SCHEMA cdc_cross_schema_types;
-"
+" -c "DROP DATABASE cdc_cross_schema_types_test"

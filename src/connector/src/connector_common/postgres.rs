@@ -38,17 +38,22 @@ use crate::error::ConnectorResult;
 /// The SELECT list follows sea-schema's positional `ColumnQueryResult` decoder.
 /// Resolve the array type by its catalog identity to avoid a type name lookup
 /// through the connection's `search_path`.
+/// Use bare names for spatial elements, matching how scalar columns are decoded.
 const DISCOVER_COLUMNS_QUERY: &str = r#"
     SELECT c.column_name, c.data_type, c.column_default, c.generation_expression,
            c.is_nullable, c.is_identity, c.numeric_precision, c.numeric_precision_radix,
            c.numeric_scale, c.character_maximum_length, c.character_octet_length,
            c.datetime_precision, c.interval_type, c.interval_precision, c.udt_name,
-           t.oid::pg_catalog.regtype::text
+           CASE WHEN e.typname IN ('geometry', 'geography') THEN e.typname || '[]'
+                ELSE t.oid::pg_catalog.regtype::text
+           END
     FROM information_schema.columns c
     LEFT JOIN pg_catalog.pg_namespace n
       ON c.data_type = 'ARRAY' AND n.nspname = c.udt_schema
     LEFT JOIN pg_catalog.pg_type t
       ON t.typnamespace = n.oid AND t.typname = c.udt_name
+    LEFT JOIN pg_catalog.pg_type e
+      ON e.oid = t.typelem
     WHERE c.table_schema = $1 AND c.table_name = $2
     ORDER BY c.ordinal_position
 "#;
@@ -74,14 +79,16 @@ const DISCOVER_PRIMARY_KEY_QUERY: &str = r#"
     ORDER BY key.ordinality
 "#;
 
-/// Discover pgvector columns with both `atttypmod` (dimension) and `format_type` text.
+/// Discover pgvector columns with both the dimension and an unqualified type name.
 /// `vector(n)` is stored as `atttypmod = n`, while dimension-less `vector` uses `-1`.
 /// We rely on this to keep user-defined type modifiers that are not preserved by sea-schema.
 const DISCOVER_PGVECTOR_COLUMNS_QUERY: &str = r#"
     SELECT
       a.attname as column_name,
       a.atttypmod as atttypmod,
-      format_type(a.atttypid, a.atttypmod) as formatted_type
+      CASE WHEN a.atttypmod > 0 THEN 'vector(' || a.atttypmod || ')'
+           ELSE 'vector'
+      END as formatted_type
     FROM pg_attribute a
     JOIN pg_class c ON c.oid = a.attrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -325,7 +332,7 @@ impl PostgresExternalTable {
         }
 
         // sea-schema reports pgvector as `Unknown("vector")` and drops the dimension.
-        // Patch it with PostgreSQL's formatted type text so we can derive vector(n).
+        // Patch it with the catalog dimension so we can derive vector(n).
         for col in &mut columns {
             if let SeaType::Unknown(name) = &col.col_type
                 && name.eq_ignore_ascii_case("vector")
