@@ -31,7 +31,7 @@ sink-bigquery = [
     "dep:gcloud-googleapis",
 ]
 sink-deltalake = ["dep:deltalake"]
-sink-lancedb = ["dep:lancedb", "dep:lance", "dep:lance-table"]
+sink-lancedb = ["dep:lancedb", "dep:lance"]
 # TODO: pubsub source is not feature-gated, thus `gcloud-pubsub` cannot be optional.
 sink-google_pubsub = ["dep:gcloud-googleapis"]
 sink-clickhouse = ["dep:clickhouse", "dep:clickhouse-types"]
@@ -103,7 +103,6 @@ itertools = { workspace = true }
 jni = { workspace = true }
 jsonbb = { workspace = true }
 lance = { workspace = true, optional = true }
-lance-table = { workspace = true, optional = true }
 lancedb = { workspace = true, optional = true }
 maplit = "1.0.2"
 moka = { version = "0.12.10", features = ["future"] }
@@ -228,7 +227,6 @@ deltalake = { workspace = true }
 expect-test = "1"
 fs-err = "3"
 lance = { workspace = true }
-lance-table = { workspace = true }
 lancedb = { workspace = true }
 mysql_async = { workspace = true, features = ["binlog"] }
 paste = "1"
