@@ -251,7 +251,7 @@ verify_iceberg_source iceberg_s3 <<'EOF'
 3 30
 4 40 100
 5 50 200
-6 60 600
+6 60 600 10
 7 70 700 700
 EOF
 echo "✅ PostgreSQL CDC with Iceberg sink schema change test completed successfully!"

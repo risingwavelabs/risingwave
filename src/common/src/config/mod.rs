@@ -141,6 +141,11 @@ pub struct RpcClientConfig {
 pub use risingwave_common_metrics::MetricLevel;
 
 impl RwConfig {
+    /// Validate configuration constraints after loading and applying CLI overrides.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.streaming.validate()
+    }
+
     pub const fn default_connection_pool_size(&self) -> u16 {
         self.server.connection_pool_size
     }

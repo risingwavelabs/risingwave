@@ -434,9 +434,9 @@ impl<M: MeasureDistanceBuilder, R: Rng> HnswBuilder<InMemoryVectorStore, HnswGra
         );
         for (i, node) in graph.nodes.iter().enumerate() {
             println!("node {} has {} levels", i, node.num_levels());
-            for level in 0..node.num_levels() {
+            for (level, neighbours) in node.level_neighbours.iter().enumerate() {
                 print!("level {}: ", level);
-                for (_, &neighbor) in &node.level_neighbours[level] {
+                for (_, &neighbor) in neighbours {
                     print!("{} ", neighbor);
                 }
                 println!()

@@ -74,7 +74,9 @@ pub trait HashKeyDispatcher: Sized {
         if self.data_types().len() <= MAX_GROUP_KEYS_ON_STACK {
             self.dispatch_by_key_size::<StackNullBitmap>()
         } else {
-            self.dispatch_by_key_size::<HeapNullBitmap>()
+            // Keys that need a heap bitmap already exceed the fixed-size key's column limit.
+            // Dispatch directly to avoid instantiating executors for impossible combinations.
+            self.dispatch_impl::<hash::KeySerialized<HeapNullBitmap>>()
         }
     }
 
@@ -104,6 +106,7 @@ fn hash_key_size(data_type: &DataType) -> HashKeySize {
 }
 
 const MAX_FIXED_SIZE_KEY_ELEMENTS: usize = 8;
+const _: () = assert!(MAX_FIXED_SIZE_KEY_ELEMENTS <= MAX_GROUP_KEYS_ON_STACK);
 
 /// Calculate what kind of hash key should be used given the key data types.
 ///
@@ -142,9 +145,9 @@ pub fn calc_hash_key_kind(data_types: &[DataType]) -> HashKeyKind {
 
 #[cfg(test)]
 mod tests {
+    use std::any::TypeId;
 
-    use super::{HashKeyKind, calc_hash_key_kind};
-    use crate::types::DataType;
+    use super::*;
 
     fn all_data_types() -> Vec<DataType> {
         vec![
@@ -183,5 +186,39 @@ mod tests {
         compare_key_kinds(&[3, 4, 6], HashKeyKind::Key256);
         compare_key_kinds(&[7], HashKeyKind::KeySerialized);
         compare_key_kinds(&[1, 7], HashKeyKind::KeySerialized);
+    }
+
+    #[test]
+    fn test_dispatch_key_type_at_column_limits() {
+        struct KeyType<'a>(&'a [DataType]);
+
+        impl HashKeyDispatcher for KeyType<'_> {
+            type Output = TypeId;
+
+            fn dispatch_impl<K: HashKey>(self) -> Self::Output {
+                TypeId::of::<K>()
+            }
+
+            fn data_types(&self) -> &[DataType] {
+                self.0
+            }
+        }
+
+        let columns = vec![DataType::Boolean; MAX_GROUP_KEYS_ON_STACK + 1];
+        let key_type = |width| KeyType(&columns[..width]).dispatch();
+
+        assert_eq!(key_type(8), TypeId::of::<hash::Key64<StackNullBitmap>>());
+        assert_eq!(
+            key_type(9),
+            TypeId::of::<hash::KeySerialized<StackNullBitmap>>()
+        );
+        assert_eq!(
+            key_type(MAX_GROUP_KEYS_ON_STACK),
+            TypeId::of::<hash::KeySerialized<StackNullBitmap>>()
+        );
+        assert_eq!(
+            key_type(MAX_GROUP_KEYS_ON_STACK + 1),
+            TypeId::of::<hash::KeySerialized<HeapNullBitmap>>()
+        );
     }
 }
