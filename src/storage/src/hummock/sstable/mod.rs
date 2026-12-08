@@ -50,7 +50,10 @@ pub use filter::{
     DEFAULT_FILTER_HASH_PREALLOC_KEY_COUNT_CAP, FilterBuilder, FilterBuilderOptions,
     NoneFilterBuilder,
 };
-pub use format::{MonotonicDeleteEvent, SstableMeta, SstableWriteTail};
+pub use format::{
+    BlockWindow, MonotonicDeleteEvent, SstableFormatBuilder, SstableMeta, SstableMetadataInput,
+    SstableReadFormat, SstableWriteTail, SstableWrittenMetadata, V2FormatBuilder,
+};
 pub use utils::{CompressionAlgorithm, xxhash64_checksum, xxhash64_verify};
 use xxhash_rust::xxh64;
 
@@ -149,11 +152,7 @@ impl Sstable {
     }
 
     pub fn calculate_block_info(&self, block_index: usize) -> (Range<usize>, usize) {
-        let block_meta = &self.meta.block_metas[block_index];
-        let range =
-            block_meta.offset as usize..block_meta.offset as usize + block_meta.len as usize;
-        let uncompressed_capacity = block_meta.uncompressed_size as usize;
-        (range, uncompressed_capacity)
+        self.block_window().block_info(block_index)
     }
 
     #[inline(always)]
@@ -165,8 +164,7 @@ impl Sstable {
 
     #[inline(always)]
     pub fn may_match_hash(&self, user_key_range: &UserKeyRangeRef<'_>, hash: u64) -> bool {
-        self.filter_reader
-            .may_match(&self.meta.block_metas, user_key_range, hash)
+        SstableReadFormat::may_match_hash(self, user_key_range, hash)
     }
 
     #[inline(always)]

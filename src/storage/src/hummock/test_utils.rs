@@ -276,7 +276,7 @@ pub async fn gen_test_sstable_impl<B: AsRef<[u8]> + Clone + Default + Eq, F: Fil
         HashMap::default(),
     ));
 
-    let mut b = SstableBuilder::<_, F>::new(
+    let mut b = SstableBuilder::new(
         object_id,
         writer,
         F::create(opts.filter_builder_options()),

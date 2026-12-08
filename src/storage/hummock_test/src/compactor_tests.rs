@@ -1175,7 +1175,7 @@ pub(crate) mod tests {
         sstable_store: SstableStoreRef,
         compaction_catalog_agent_ref: CompactionCatalogAgentRef,
     ) -> SstableInfo {
-        let mut builder = SstableBuilder::<_, BlockedXor16FilterBuilder>::new(
+        let mut builder = SstableBuilder::new(
             object_id,
             sstable_store
                 .clone()
@@ -1774,7 +1774,7 @@ pub(crate) mod tests {
         let mut sst_infos = vec![];
         let mut max_sst_file_size = 0;
         for object_id in 1..3 {
-            let mut builder = SstableBuilder::<_, BlockedXor16FilterBuilder>::new(
+            let mut builder = SstableBuilder::new(
                 object_id,
                 sstable_store
                     .clone()
@@ -1865,7 +1865,7 @@ pub(crate) mod tests {
         let mut sst_infos = vec![];
         let mut max_sst_file_size = 0;
         for object_id in 1..3 {
-            let mut builder = SstableBuilder::<_, BlockedXor16FilterBuilder>::new(
+            let mut builder = SstableBuilder::new(
                 object_id,
                 sstable_store
                     .clone()

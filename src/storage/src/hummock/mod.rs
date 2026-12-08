@@ -172,7 +172,7 @@ pub async fn get_from_sstable_info(
 }
 
 pub fn hit_sstable_filter(
-    sstable_ref: &Sstable,
+    sstable_ref: &impl SstableReadFormat,
     user_key_range: &UserKeyRangeRef<'_>,
     prefix_hash: u64,
     local_stats: &mut StoreLocalStatistic,

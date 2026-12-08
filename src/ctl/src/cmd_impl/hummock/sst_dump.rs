@@ -37,7 +37,7 @@ use risingwave_pb::id::TableId;
 use risingwave_rpc_client::MetaClient;
 use risingwave_storage::hummock::value::HummockValue;
 use risingwave_storage::hummock::{
-    Block, BlockHolder, BlockIterator, CompressionAlgorithm, Sstable, SstableStore,
+    Block, BlockHolder, BlockIterator, CompressionAlgorithm, SstableReadFormat, SstableStore,
 };
 use risingwave_storage::monitor::StoreLocalStatistic;
 use risingwave_storage::row_serde::value_serde::ValueRowSerdeNew;
@@ -295,15 +295,16 @@ async fn print_block(
     block_idx: usize,
     table_data: &TableData,
     sstable_store: &SstableStore,
-    sst: &Sstable,
+    sst: &impl SstableReadFormat,
     args: &SstDumpArgs,
 ) -> anyhow::Result<()> {
     println!("\tBlock {}", block_idx);
     println!("\t-----------");
 
-    let block_meta = &sst.meta.block_metas[block_idx];
+    let window = sst.block_window();
+    let block_meta = &window.blocks_in(block_idx..block_idx + 1)[0];
     let smallest_key = FullKey::decode(&block_meta.smallest_key);
-    let data_path = sstable_store.get_sst_data_path(sst.id);
+    let data_path = sstable_store.get_sst_data_path(window.object_id);
 
     // Retrieve encoded block data in bytes
     let store = sstable_store.store();

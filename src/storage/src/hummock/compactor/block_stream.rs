@@ -21,12 +21,12 @@ use risingwave_hummock_sdk::sstable_info::SstableInfo;
 
 use crate::hummock::block_stream::BlockDataStream;
 use crate::hummock::sstable_store::SstableStoreRef;
-use crate::hummock::{HummockResult, TableHolder};
+use crate::hummock::{HummockResult, SstableReadFormat, TableHolder};
 
 /// Streams a caller-selected range of physical SST blocks, resuming at block boundaries on I/O
 /// errors. Decoding and deciding which blocks may be copied belong to the consuming iterator.
-pub(super) struct SstableBlockStream {
-    pub(super) sstable: TableHolder,
+pub(super) struct SstableBlockStream<R = TableHolder> {
+    pub(super) sstable: R,
     pub(super) sstable_info: SstableInfo,
     sstable_store: SstableStoreRef,
     block_stream: Option<BlockDataStream>,
@@ -36,9 +36,9 @@ pub(super) struct SstableBlockStream {
     max_io_retry_times: usize,
 }
 
-impl SstableBlockStream {
+impl<R: SstableReadFormat> SstableBlockStream<R> {
     pub(super) fn new(
-        sstable: TableHolder,
+        sstable: R,
         block_metas_range: Range<usize>,
         sstable_info: SstableInfo,
         sstable_store: SstableStoreRef,
@@ -72,7 +72,9 @@ impl SstableBlockStream {
                     self.sstable_store
                         .get_stream_for_blocks(
                             self.sstable_info.object_id,
-                            &self.sstable.meta.block_metas[self.remaining_blocks.clone()],
+                            self.sstable
+                                .block_window()
+                                .blocks_in(self.remaining_blocks.clone()),
                         )
                         .instrument_await("stream_iter_get_stream".verbose())
                         .await?,

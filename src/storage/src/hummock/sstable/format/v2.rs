@@ -17,17 +17,22 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use bytes::{Buf, BufMut};
 use risingwave_hummock_sdk::HummockEpoch;
 use risingwave_hummock_sdk::key::FullKey;
+use risingwave_pb::hummock::{PbSstableFilterLayout, PbSstableFilterType};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use super::SstableMetadataInput;
+use super::{
+    BlockWindow, SstableFormatBuilder, SstableMetadataInput, SstableReadFormat, SstableWriteTail,
+    SstableWrittenMetadata,
+};
 use crate::hummock::sstable::utils::{self, get_length_prefixed_slice, put_length_prefixed_slice};
 use crate::hummock::sstable::{BlockMeta, xxhash64_checksum, xxhash64_verify};
-use crate::hummock::{HummockError, HummockResult};
+use crate::hummock::{FilterBuilder, HummockError, HummockResult, MemoryLimiter, Sstable};
 
 const MAGIC: u32 = 0x5785ab73;
 const OLD_VERSION: u32 = 1;
@@ -366,14 +371,13 @@ pub(in crate::hummock::sstable) fn decode_metadata<F>(
 }
 
 /// Finalize the native metadata after the common builder writes its last data block.
-pub(super) fn finish(input: SstableMetadataInput<'_>) -> SstableMeta {
+fn build_metadata(input: SstableMetadataInput<'_>, filter: Option<Vec<u8>>) -> SstableMeta {
     let SstableMetadataInput {
         block_metas,
-        filter,
         total_key_count,
         smallest_key,
         largest_key,
-        meta_offset,
+        data_len: meta_offset,
         last_table_id,
         table_ids,
     } = input;
@@ -417,4 +421,77 @@ pub(super) fn finish(input: SstableMetadataInput<'_>) -> SstableMeta {
             )
         });
     meta
+}
+
+impl SstableReadFormat for Sstable {
+    fn block_window(&self) -> BlockWindow<'_> {
+        BlockWindow {
+            object_id: self.id,
+            file_size: self.meta.estimated_size as u64,
+            first_block: 0,
+            blocks: &self.meta.block_metas,
+        }
+    }
+
+    fn may_match_hash(
+        &self,
+        range: &risingwave_hummock_sdk::key::UserKeyRangeRef<'_>,
+        hash: u64,
+    ) -> bool {
+        self.filter_reader
+            .may_match(&self.meta.block_metas, range, hash)
+    }
+}
+
+pub struct V2FormatBuilder<F>(pub F);
+
+impl<F: FilterBuilder> SstableFormatBuilder for V2FormatBuilder<F> {
+    // The existing fast compactor chooses physical compatibility and provides reusable filters.
+    fn accepts_raw_blocks(&self) -> bool {
+        self.0.support_blocked_raw_data()
+    }
+
+    fn add_filter_key(&mut self, key: &[u8], table_id: u32) {
+        self.0.add_key(key, table_id);
+    }
+
+    fn finish_block(&mut self, _block: &BlockMeta, limiter: Option<Arc<MemoryLimiter>>) {
+        self.0.switch_block(limiter);
+    }
+
+    fn estimated_metadata_size(&self) -> usize {
+        self.0.approximate_len()
+    }
+
+    fn add_raw_block_filter(&mut self, filter: Vec<u8>) {
+        self.0.add_raw_data(filter);
+    }
+
+    fn finish_metadata(
+        mut self,
+        input: SstableMetadataInput<'_>,
+        limiter: Option<Arc<MemoryLimiter>>,
+    ) -> HummockResult<SstableWrittenMetadata> {
+        let filter = self.0.finish(limiter);
+        let (filter_type, filter_layout) = if filter.is_none() {
+            (
+                PbSstableFilterType::SstableFilterNone,
+                PbSstableFilterLayout::Unspecified,
+            )
+        } else if self.0.support_blocked_raw_data() {
+            (self.0.filter_type(), PbSstableFilterLayout::Blocked)
+        } else {
+            (self.0.filter_type(), PbSstableFilterLayout::Plain)
+        };
+        let meta = build_metadata(input, filter);
+        Ok(SstableWrittenMetadata {
+            meta_offset: meta.meta_offset,
+            file_size: meta.estimated_size as u64,
+            metadata_size: meta.encoded_size(),
+            filter_size: meta.bloom_filter.len(),
+            filter_type,
+            filter_layout,
+            tail: SstableWriteTail::from_v2(meta),
+        })
+    }
 }

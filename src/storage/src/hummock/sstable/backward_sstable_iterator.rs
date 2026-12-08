@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::cmp::Ordering::{Equal, Less};
+use std::ops::Range;
 use std::sync::Arc;
 
 use foyer::Hint;
@@ -23,12 +24,13 @@ use crate::hummock::iterator::{Backward, HummockIterator, ValueMeta};
 use crate::hummock::sstable::SstableIteratorReadOptions;
 use crate::hummock::value::HummockValue;
 use crate::hummock::{
-    BlockIterator, HummockResult, SstableIteratorType, SstableStoreRef, TableHolder,
+    BlockIterator, HummockResult, SstableIteratorType, SstableReadFormat, SstableStoreRef,
+    TableHolder,
 };
 use crate::monitor::StoreLocalStatistic;
 
 /// Iterates backwards on a sstable.
-pub struct BackwardSstableIterator {
+pub struct BackwardSstableIterator<R = TableHolder> {
     /// The iterator of the current block.
     block_iter: Option<BlockIterator>,
 
@@ -36,24 +38,18 @@ pub struct BackwardSstableIterator {
     cur_idx: usize,
 
     /// Reference to the sstable
-    sst: TableHolder,
+    sst: R,
 
     sstable_store: SstableStoreRef,
 
     stats: StoreLocalStatistic,
 
     // used for checking if the block is valid, filter out the block that is not in the table-id range
-    read_block_meta_range: (usize, usize),
+    read_block_meta_range: Range<usize>,
 }
 
-impl BackwardSstableIterator {
-    pub fn new(
-        sstable: TableHolder,
-        sstable_store: SstableStoreRef,
-        sstable_info_ref: &SstableInfo,
-    ) -> Self {
-        let mut start_idx = 0;
-        let mut end_idx = sstable.meta.block_metas.len() - 1;
+impl<R: SstableReadFormat> BackwardSstableIterator<R> {
+    pub fn new(sstable: R, sstable_store: SstableStoreRef, sstable_info_ref: &SstableInfo) -> Self {
         assert!(
             !sstable_info_ref.table_ids.is_empty(),
             "BackwardSstableIterator: SST {} (object {}) has empty table_ids",
@@ -70,69 +66,16 @@ impl BackwardSstableIterator {
             read_table_id_range.0,
             read_table_id_range.1
         );
-        let block_meta_count = sstable.meta.block_metas.len();
-        assert!(block_meta_count > 0);
-        assert!(
-            sstable.meta.block_metas[0].table_id() <= read_table_id_range.0,
-            "table id {} not found table_ids in block_meta {:?}",
-            read_table_id_range.0,
-            sstable
-                .meta
-                .block_metas
-                .iter()
-                .map(|meta| meta.table_id())
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            sstable.meta.block_metas[block_meta_count - 1].table_id() >= read_table_id_range.1,
-            "table id {} not found table_ids in block_meta {:?}",
-            read_table_id_range.1,
-            sstable
-                .meta
-                .block_metas
-                .iter()
-                .map(|meta| meta.table_id())
-                .collect::<Vec<_>>()
-        );
-
-        while start_idx < block_meta_count
-            && sstable.meta.block_metas[start_idx].table_id() < read_table_id_range.0
-        {
-            start_idx += 1;
-        }
-        // We assume that the table id read must exist in the sstable, otherwise it is a fatal error.
-        assert!(
-            start_idx < block_meta_count,
-            "table id {} not found table_ids in block_meta {:?}",
-            read_table_id_range.0,
-            sstable
-                .meta
-                .block_metas
-                .iter()
-                .map(|meta| meta.table_id())
-                .collect::<Vec<_>>()
-        );
-
-        while end_idx > start_idx
-            && sstable.meta.block_metas[end_idx].table_id() > read_table_id_range.1
-        {
-            end_idx -= 1;
-        }
-        assert!(
-            end_idx >= start_idx,
-            "end_idx {} < start_idx {} block_meta_count {}",
-            end_idx,
-            start_idx,
-            block_meta_count
-        );
-
+        let read_block_meta_range = sstable
+            .block_window()
+            .blocks_for_tables(read_table_id_range.0, read_table_id_range.1);
         Self {
             block_iter: None,
-            cur_idx: end_idx,
+            cur_idx: read_block_meta_range.end.saturating_sub(1),
             sst: sstable,
             sstable_store,
             stats: StoreLocalStatistic::default(),
-            read_block_meta_range: (start_idx, end_idx),
+            read_block_meta_range,
         }
     }
 
@@ -142,7 +85,9 @@ impl BackwardSstableIterator {
         idx: isize,
         seek_key: Option<FullKey<&[u8]>>,
     ) -> HummockResult<()> {
-        if idx >= self.sst.block_count() as isize || idx < self.read_block_meta_range.0 as isize {
+        if idx >= self.read_block_meta_range.end as isize
+            || idx < self.read_block_meta_range.start as isize
+        {
             self.block_iter = None;
         } else {
             let block = self
@@ -169,7 +114,7 @@ impl BackwardSstableIterator {
     }
 }
 
-impl HummockIterator for BackwardSstableIterator {
+impl<R: SstableReadFormat> HummockIterator for BackwardSstableIterator<R> {
     type Direction = Backward;
 
     async fn next(&mut self) -> HummockResult<()> {
@@ -200,15 +145,19 @@ impl HummockIterator for BackwardSstableIterator {
     /// Instead of setting idx to 0th block, a `BackwardSstableIterator` rewinds to the last block
     /// in the sstable.
     async fn rewind(&mut self) -> HummockResult<()> {
-        self.seek_idx(self.read_block_meta_range.1 as isize, None)
+        self.seek_idx(self.read_block_meta_range.end as isize - 1, None)
             .await
     }
 
     async fn seek<'a>(&'a mut self, key: FullKey<&'a [u8]>) -> HummockResult<()> {
+        if self.read_block_meta_range.is_empty() {
+            self.block_iter = None;
+            return Ok(());
+        }
         let block_idx = self
             .sst
-            .meta
-            .block_metas
+            .block_window()
+            .blocks_in(self.read_block_meta_range.clone())
             .partition_point(|block_meta| {
                 // Compare by version comparator
                 // Note: we are comparing against the `smallest_key` of the `block`, thus the
@@ -217,7 +166,7 @@ impl HummockIterator for BackwardSstableIterator {
                 ord == Less || ord == Equal
             })
             .saturating_sub(1); // considering the boundary of 0
-        let block_idx = block_idx as isize;
+        let block_idx = (self.read_block_meta_range.start + block_idx) as isize;
 
         self.seek_idx(block_idx, Some(key)).await?;
         if !self.is_valid() {
@@ -234,7 +183,7 @@ impl HummockIterator for BackwardSstableIterator {
 
     fn value_meta(&self) -> ValueMeta {
         ValueMeta {
-            object_id: Some(self.sst.id),
+            object_id: Some(self.sst.block_window().object_id),
             block_id: Some(self.cur_idx as _),
         }
     }

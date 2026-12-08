@@ -25,7 +25,7 @@ use super::super::{HummockResult, HummockValue};
 use crate::hummock::block_stream::{PrefetchBlockStream, PrefetchLookup};
 use crate::hummock::iterator::{Forward, HummockIterator, ValueMeta};
 use crate::hummock::sstable::SstableIteratorReadOptions;
-use crate::hummock::{BlockIterator, SstableStoreRef, TableHolder};
+use crate::hummock::{BlockIterator, SstableReadFormat, SstableStoreRef, TableHolder};
 use crate::monitor::StoreLocalStatistic;
 
 pub trait SstableIteratorType: HummockIterator + 'static {
@@ -38,7 +38,7 @@ pub trait SstableIteratorType: HummockIterator + 'static {
 }
 
 /// Iterates on a sstable.
-pub struct SstableIterator {
+pub struct SstableIterator<R = TableHolder> {
     /// The iterator of the current block.
     block_iter: Option<BlockIterator>,
 
@@ -47,7 +47,7 @@ pub struct SstableIterator {
 
     preload_stream: Option<Box<PrefetchBlockStream>>,
     /// Reference to the sst
-    pub sst: TableHolder,
+    pub sst: R,
     preload_end_block_idx: usize,
 
     sstable_store: SstableStoreRef,
@@ -61,9 +61,9 @@ pub struct SstableIterator {
     block_end_idx_exclusive: usize,
 }
 
-impl SstableIterator {
+impl<R: SstableReadFormat> SstableIterator<R> {
     pub fn new(
-        sstable: TableHolder,
+        sstable: R,
         sstable_store: SstableStoreRef,
         options: Arc<SstableIteratorReadOptions>,
         sstable_info_ref: &SstableInfo,
@@ -93,62 +93,13 @@ impl SstableIterator {
             read_table_id_range.0,
             read_table_id_range.1
         );
-        let block_metas = &sstable.meta.block_metas;
-        let block_meta_count = block_metas.len();
-        assert!(block_meta_count > 0);
-        let first_table_id = block_metas[0].table_id();
-        let last_table_id = block_metas[block_meta_count - 1].table_id();
-        assert!(
-            first_table_id <= read_table_id_range.0,
-            "table id {} not found table_ids in block_meta {:?}",
-            read_table_id_range.0,
-            block_metas
-                .iter()
-                .map(|meta| meta.table_id())
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            last_table_id >= read_table_id_range.1,
-            "table id {} not found table_ids in block_meta {:?}",
-            read_table_id_range.1,
-            block_metas
-                .iter()
-                .map(|meta| meta.table_id())
-                .collect::<Vec<_>>()
-        );
-
-        // Block table IDs follow key order. Full-range reads need neither search.
-        let block_start_idx_inclusive = if first_table_id == read_table_id_range.0 {
-            0
-        } else {
-            block_metas.partition_point(|meta| meta.table_id() < read_table_id_range.0)
-        };
-        // We assume that the table id read must exist in the sstable, otherwise it is a fatal error.
-        assert!(
-            block_start_idx_inclusive < block_meta_count,
-            "table id {} not found table_ids in block_meta {:?}",
-            read_table_id_range.0,
-            block_metas
-                .iter()
-                .map(|meta| meta.table_id())
-                .collect::<Vec<_>>()
-        );
-
-        let mut block_end_idx_exclusive = if last_table_id == read_table_id_range.1 {
-            block_meta_count
-        } else {
-            block_metas.partition_point(|meta| meta.table_id() <= read_table_id_range.1)
-        };
-        assert!(
-            block_end_idx_exclusive > block_start_idx_inclusive,
-            "block_end_idx_exclusive {} <= block_start_idx_inclusive {} block_meta_count {}",
-            block_end_idx_exclusive,
-            block_start_idx_inclusive,
-            block_meta_count
-        );
+        let window = sstable.block_window();
+        let table_blocks = window.blocks_for_tables(read_table_id_range.0, read_table_id_range.1);
+        let block_start_idx_inclusive = table_blocks.start;
+        let mut block_end_idx_exclusive = table_blocks.end;
 
         if let Some(end_bound) = options.scan_end_user_key.as_ref() {
-            let block_metas = &block_metas[block_start_idx_inclusive..block_end_idx_exclusive];
+            let block_metas = window.blocks_in(table_blocks);
             let range_end_idx_exclusive = match end_bound {
                 Unbounded => block_metas.len(),
                 Included(end_key) => block_metas.partition_point(|block_meta| {
@@ -200,7 +151,7 @@ impl SstableIterator {
         tracing::debug!(
             target: "events::storage::sstable::block_seek",
             "table iterator seek: sstable_object_id = {}, block_id = {}",
-            self.sst.id,
+            self.sst.block_window().object_id,
             idx,
         );
 
@@ -281,8 +232,10 @@ impl SstableIterator {
 
     fn calculate_block_idx_by_key(&self, key: FullKey<&[u8]>) -> usize {
         self.block_start_idx_inclusive
-            + self.sst.meta.block_metas
-                [self.block_start_idx_inclusive..self.block_end_idx_exclusive]
+            + self
+                .sst
+                .block_window()
+                .blocks_in(self.block_start_idx_inclusive..self.block_end_idx_exclusive)
                 .partition_point(|block_meta| {
                     // compare by version comparator
                     // Note: we are comparing against the `smallest_key` of the `block`, thus the
@@ -293,7 +246,7 @@ impl SstableIterator {
     }
 }
 
-impl HummockIterator for SstableIterator {
+impl<R: SstableReadFormat> HummockIterator for SstableIterator<R> {
     type Direction = Forward;
 
     async fn next(&mut self) -> HummockResult<()> {
@@ -355,7 +308,7 @@ impl HummockIterator for SstableIterator {
 
     fn value_meta(&self) -> ValueMeta {
         ValueMeta {
-            object_id: Some(self.sst.id),
+            object_id: Some(self.sst.block_window().object_id),
             block_id: Some(self.cur_idx as _),
         }
     }

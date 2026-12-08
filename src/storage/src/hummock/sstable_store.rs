@@ -44,8 +44,8 @@ use thiserror_ext::AsReport;
 use tokio::time::Instant;
 
 use super::{
-    BatchUploadWriter, Block, BlockMeta, BlockResponse, RecentFilter, Sstable, SstableWriteTail,
-    SstableWriterOptions,
+    BatchUploadWriter, Block, BlockMeta, BlockResponse, BlockWindow, RecentFilter, Sstable,
+    SstableReadFormat, SstableWriteTail, SstableWriterOptions,
 };
 use crate::hummock::block_stream::{BlockDataStream, MemoryUsageTracker, PrefetchBlockStream};
 use crate::hummock::none::NoneRecentFilter;
@@ -154,6 +154,20 @@ impl foyer::Code for SstableMetaCacheValue {
 }
 
 pub type TableHolder = HybridCacheEntry<HummockSstableObjectId, SstableMetaCacheValue>;
+
+impl SstableReadFormat for TableHolder {
+    fn block_window(&self) -> BlockWindow<'_> {
+        self.value().as_ref().block_window()
+    }
+
+    fn may_match_hash(
+        &self,
+        range: &risingwave_hummock_sdk::key::UserKeyRangeRef<'_>,
+        hash: u64,
+    ) -> bool {
+        self.value().as_ref().may_match_hash(range, hash)
+    }
+}
 
 pub type VectorBlockHolder = CacheEntry<(HummockVectorFileId, usize), Box<VectorBlock>>;
 
@@ -380,13 +394,14 @@ impl SstableStore {
     /// All I/O and decoding errors are returned here, before the buffered blocks are consumed.
     pub async fn prefetch_blocks(
         &self,
-        sst: &Sstable,
+        sst: &impl SstableReadFormat,
         block_index: usize,
         end_index: usize,
         policy: CachePolicy,
         stats: &mut StoreLocalStatistic,
     ) -> HummockResult<Box<PrefetchBlockStream>> {
-        let object_id = sst.id;
+        let window = sst.block_window();
+        let object_id = window.object_id;
         if self.prefetch_buffer_usage.load(Ordering::Acquire) > self.prefetch_buffer_capacity {
             let block = self.get(sst, block_index, policy, stats).await?;
             return Ok(Box::new(PrefetchBlockStream::new(
@@ -420,8 +435,8 @@ impl SstableStore {
             end_index,
             block_index.saturating_add(self.max_prefetch_block_number),
         );
-        let mut end_index = std::cmp::min(end_index, sst.meta.block_metas.len());
-        let start_offset = sst.meta.block_metas[block_index].offset as usize;
+        let mut end_index = std::cmp::min(end_index, window.end_block());
+        let start_offset = window.blocks[block_index - window.first_block].offset as usize;
         if policy != CachePolicy::Disable {
             let mut min_hit_index = end_index;
             let mut hit_count = 0;
@@ -445,8 +460,9 @@ impl SstableStore {
         }
         stats.cache_data_prefetch_count += 1;
         stats.cache_data_prefetch_block_count += (end_index - block_index) as u64;
+        let blocks_to_read = window.blocks_in(block_index..end_index);
         let end_offset = start_offset
-            + sst.meta.block_metas[block_index..end_index]
+            + blocks_to_read
                 .iter()
                 .map(|meta| meta.len as usize)
                 .sum::<usize>();
@@ -469,7 +485,7 @@ impl SstableStore {
                     start_offset,
                     end_offset,
                     object_id,
-                    sst.meta.estimated_size,
+                    window.file_size,
                 );
                 return Err(e.into());
             }
@@ -479,10 +495,7 @@ impl SstableStore {
         };
         let mut offset = 0;
         let mut blocks = VecDeque::default();
-        for (relative_index, block_meta) in sst.meta.block_metas[block_index..end_index]
-            .iter()
-            .enumerate()
-        {
+        for (relative_index, block_meta) in blocks_to_read.iter().enumerate() {
             let idx = block_index + relative_index;
             let end = offset + block_meta.len as usize;
             if end > buf.len() {
@@ -521,15 +534,16 @@ impl SstableStore {
 
     pub async fn get_block_response(
         &self,
-        sst: &Sstable,
+        sst: &impl SstableReadFormat,
         block_index: usize,
         policy: CachePolicy,
     ) -> HummockResult<BlockResponse> {
-        let object_id = sst.id;
-        let (range, uncompressed_capacity) = sst.calculate_block_info(block_index);
+        let window = sst.block_window();
+        let object_id = window.object_id;
+        let (range, uncompressed_capacity) = window.block_info(block_index);
         let store = self.store.clone();
 
-        let file_size = sst.meta.estimated_size;
+        let file_size = window.file_size;
         let data_path = self.get_sst_data_path(object_id);
 
         let disable_cache: fn() -> bool = || {
@@ -606,7 +620,7 @@ impl SstableStore {
 
     pub async fn get(
         &self,
-        sst: &Sstable,
+        sst: &impl SstableReadFormat,
         block_index: usize,
         policy: CachePolicy,
         stats: &mut StoreLocalStatistic,
@@ -843,9 +857,10 @@ impl SstableStore {
     }
 
     pub fn insert_meta_cache(&self, object_id: HummockSstableObjectId, tail: SstableWriteTail) {
-        let sst = tail.into_sstable(object_id, self.skip_bloom_filter_in_serde);
-        self.meta_cache
-            .insert(object_id, SstableMetaCacheValue::from(sst));
+        if let Some(sst) = tail.into_sstable(object_id, self.skip_bloom_filter_in_serde) {
+            self.meta_cache
+                .insert(object_id, SstableMetaCacheValue::from(sst));
+        }
     }
 
     pub fn get_prefetch_memory_usage(&self) -> usize {
@@ -1137,6 +1152,190 @@ mod tests {
         assert_eq!(found.key(), key.to_ref());
         assert_eq!(found.value(), value);
         drop(found);
+        stats.discard();
+    }
+
+    #[tokio::test]
+    async fn test_format_contract_upload_and_read_window() {
+        use std::sync::Mutex;
+
+        use risingwave_common::catalog::TableId;
+        use risingwave_pb::hummock::{PbSstableFilterLayout, PbSstableFilterType};
+
+        use super::{BlockMeta, BlockWindow, SstableReadFormat};
+        use crate::compaction_catalog_manager::CompactionCatalogAgent;
+        use crate::hummock::compactor::{SstableStreamIterator, TaskProgress};
+        use crate::hummock::test_utils::test_value_of;
+        use crate::hummock::{
+            BackwardSstableIterator, HummockResult, MemoryLimiter, SstableBuilder,
+            SstableFormatBuilder, SstableMetadataInput, SstableWriteTail, SstableWrittenMetadata,
+        };
+
+        // Keep metadata in the test. The object contains only real Hummock data blocks.
+        struct TestFormat(Arc<Mutex<Vec<BlockMeta>>>);
+        impl SstableFormatBuilder for TestFormat {
+            fn add_filter_key(&mut self, _key: &[u8], _table_id: u32) {}
+
+            fn finish_block(&mut self, _block: &BlockMeta, _limiter: Option<Arc<MemoryLimiter>>) {}
+
+            fn estimated_metadata_size(&self) -> usize {
+                0
+            }
+
+            fn finish_metadata(
+                self,
+                input: SstableMetadataInput<'_>,
+                _limiter: Option<Arc<MemoryLimiter>>,
+            ) -> HummockResult<SstableWrittenMetadata> {
+                *self.0.lock().unwrap() = input.block_metas;
+                Ok(SstableWrittenMetadata {
+                    tail: SstableWriteTail::from_encoded(Bytes::new()),
+                    meta_offset: input.data_len,
+                    file_size: input.data_len,
+                    metadata_size: 0,
+                    filter_size: 0,
+                    filter_type: PbSstableFilterType::SstableFilterNone,
+                    filter_layout: PbSstableFilterLayout::Unspecified,
+                })
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct TestReader<'a>(BlockWindow<'a>);
+        impl SstableReadFormat for TestReader<'_> {
+            fn block_window(&self) -> BlockWindow<'_> {
+                self.0
+            }
+        }
+
+        let key_of = |row| {
+            let mut key = test_key_of(row);
+            key.user_key.table_id = TableId::new(u32::from(row != 0));
+            key
+        };
+        let store = mock_sstable_store().await;
+        let metadata = Arc::new(Mutex::new(Vec::new()));
+        let writer = store
+            .clone()
+            .create_sst_writer(45_u64, SstableWriterOptions::default());
+        let mut builder = SstableBuilder::with_format(
+            45_u64,
+            writer,
+            TestFormat(metadata.clone()),
+            default_builder_opt_for_test(),
+            CompactionCatalogAgent::for_test(vec![0_u32, 1]),
+            None,
+        );
+        for row in 0..3 {
+            builder
+                .add_for_test(
+                    key_of(row).to_ref(),
+                    HummockValue::put(test_value_of(row).as_slice()),
+                )
+                .await
+                .unwrap();
+            builder.build_block().await.unwrap();
+        }
+        let out = builder.finish().await.unwrap();
+        out.writer_output.await.unwrap().unwrap();
+        let info = out.sst_info.sst_info;
+        assert!(
+            store
+                .sstable_cached(info.object_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let blocks = Arc::try_unwrap(metadata).unwrap().into_inner().unwrap();
+        assert_eq!(blocks.len(), 3);
+        let window = TestReader(BlockWindow {
+            object_id: info.object_id,
+            file_size: info.file_size,
+            first_block: 1,
+            blocks: &blocks[1..],
+        });
+        let mut forward = SstableIterator::new(
+            window,
+            store.clone(),
+            Arc::new(SstableIteratorReadOptions {
+                prefetch: true,
+                ..Default::default()
+            }),
+            &info,
+        );
+        forward.rewind().await.unwrap();
+        for row in 1..3 {
+            assert_eq!(forward.key(), key_of(row).to_ref());
+            assert_eq!(
+                forward.value(),
+                HummockValue::put(test_value_of(row).as_slice())
+            );
+            assert_eq!(forward.value_meta().block_id, Some(row as u64));
+            forward.next().await.unwrap();
+        }
+        assert!(!forward.is_valid());
+        let mut stats = StoreLocalStatistic::default();
+        forward.collect_local_statistic(&mut stats);
+        assert_eq!(stats.cache_data_prefetch_block_count, 2);
+        stats.discard();
+
+        let mut backward = BackwardSstableIterator::new(window, store.clone(), &info);
+        backward.seek(key_of(2).to_ref()).await.unwrap();
+        for row in (1..3).rev() {
+            assert_eq!(backward.key(), key_of(row).to_ref());
+            assert_eq!(backward.value_meta().block_id, Some(row as u64));
+            backward.next().await.unwrap();
+        }
+        assert!(!backward.is_valid());
+
+        let mut disjoint = SstableIterator::new(
+            window,
+            store.clone(),
+            Arc::new(SstableIteratorReadOptions {
+                read_table_id: Some(TableId::new(0)),
+                ..Default::default()
+            }),
+            &info,
+        );
+        disjoint.rewind().await.unwrap();
+        assert!(!disjoint.is_valid());
+        let mut table_zero_info = info.clone();
+        let mut inner = table_zero_info.get_inner();
+        inner.table_ids = vec![TableId::new(0)];
+        table_zero_info.set_inner(inner);
+        let mut reverse_disjoint =
+            BackwardSstableIterator::new(window, store.clone(), &table_zero_info);
+        reverse_disjoint.seek(key_of(2).to_ref()).await.unwrap();
+        assert!(!reverse_disjoint.is_valid());
+        reverse_disjoint.rewind().await.unwrap();
+        assert!(!reverse_disjoint.is_valid());
+        let whole = TestReader(BlockWindow {
+            first_block: 0,
+            blocks: &blocks,
+            ..window.0
+        });
+        let mut reverse_clipped =
+            BackwardSstableIterator::new(whole, store.clone(), &table_zero_info);
+        reverse_clipped.seek(key_of(2).to_ref()).await.unwrap();
+        assert_eq!(reverse_clipped.key(), key_of(0).to_ref());
+
+        let stats = StoreLocalStatistic::default();
+        let mut streaming = SstableStreamIterator::new(
+            window,
+            1..3,
+            info,
+            &stats,
+            Arc::new(TaskProgress::default()),
+            store,
+            0,
+        );
+        streaming.seek(None).await.unwrap();
+        for row in 1..3 {
+            assert_eq!(streaming.key(), key_of(row).to_ref());
+            streaming.next().await.unwrap();
+        }
+        assert!(!streaming.is_valid());
         stats.discard();
     }
 

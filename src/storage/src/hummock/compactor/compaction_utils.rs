@@ -49,7 +49,7 @@ use crate::hummock::iterator::{
 use crate::hummock::multi_builder::TableBuilderFactory;
 use crate::hummock::{
     CachePolicy, FilterBuilder, GetObjectId, HummockResult, MemoryLimiter, SstableBuilder,
-    SstableBuilderOptions, SstableWriterFactory, SstableWriterOptions,
+    SstableBuilderOptions, SstableWriterFactory, SstableWriterOptions, V2FormatBuilder,
 };
 use crate::monitor::StoreLocalStatistic;
 
@@ -66,10 +66,10 @@ pub struct RemoteBuilderFactory<W: SstableWriterFactory, F: FilterBuilder> {
 
 #[async_trait::async_trait]
 impl<W: SstableWriterFactory, F: FilterBuilder> TableBuilderFactory for RemoteBuilderFactory<W, F> {
-    type Filter = F;
+    type Format = V2FormatBuilder<F>;
     type Writer = W::Writer;
 
-    async fn open_builder(&mut self) -> HummockResult<SstableBuilder<Self::Writer, Self::Filter>> {
+    async fn open_builder(&mut self) -> HummockResult<SstableBuilder<Self::Writer, Self::Format>> {
         let timer = Instant::now();
         let table_id = self
             .object_id_getter
@@ -91,7 +91,7 @@ impl<W: SstableWriterFactory, F: FilterBuilder> TableBuilderFactory for RemoteBu
         let builder = SstableBuilder::new(
             table_id,
             writer,
-            Self::Filter::create(self.options.filter_builder_options()),
+            F::create(self.options.filter_builder_options()),
             self.options.clone(),
             self.compaction_catalog_agent_ref.clone(),
             Some(self.limiter.clone()),

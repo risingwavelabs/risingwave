@@ -31,14 +31,16 @@ use crate::hummock::compactor::task_progress::TaskProgress;
 use crate::hummock::iterator::{Forward, HummockIterator, ValueMeta};
 use crate::hummock::sstable_store::SstableStoreRef;
 use crate::hummock::value::HummockValue;
-use crate::hummock::{Block, BlockHolder, BlockIterator, BlockMeta, HummockResult, TableHolder};
+use crate::hummock::{
+    Block, BlockHolder, BlockIterator, BlockMeta, HummockResult, SstableReadFormat, TableHolder,
+};
 use crate::monitor::StoreLocalStatistic;
 
 const PROGRESS_KEY_INTERVAL: usize = 100;
 
 /// Iterates over the KV-pairs in a selected range of an SST while downloading its blocks.
-pub struct SstableStreamIterator {
-    block_stream: SstableBlockStream,
+pub struct SstableStreamIterator<R = TableHolder> {
+    block_stream: SstableBlockStream<R>,
     /// Iterates over the KV-pairs of the current block.
     block_iter: Option<BlockIterator>,
     /// Counts the time used for IO.
@@ -54,10 +56,10 @@ pub struct SstableStreamIterator {
     key_range_right_exclusive: bool,
 }
 
-impl SstableStreamIterator {
+impl<R: SstableReadFormat> SstableStreamIterator<R> {
     /// Restricts the selected blocks to the virtual SST's key range before streaming them.
     pub fn new(
-        sstable: TableHolder,
+        sstable: R,
         block_metas_range: Range<usize>,
         sstable_info: SstableInfo,
         stats: &StoreLocalStatistic,
@@ -69,7 +71,8 @@ impl SstableStreamIterator {
         // Further filter the block_metas_range with sstable_info.key_range
         // This is necessary when the SST is split into multiple SstableInfo with different key ranges
         let block_metas_range = {
-            let block_metas = &sstable.meta.block_metas[block_metas_range.clone()];
+            let window = sstable.block_window();
+            let block_metas = window.blocks_in(block_metas_range.clone());
             let inner_range =
                 filter_block_metas(block_metas, &read_table_ids, sstable_info.key_range.clone());
             // Adjust the range to be relative to the original block_metas
@@ -266,7 +269,7 @@ impl SstableStreamIterator {
     }
 }
 
-impl Drop for SstableStreamIterator {
+impl<R> Drop for SstableStreamIterator<R> {
     fn drop(&mut self) {
         self.task_progress.dec_num_pending_read_io()
     }
@@ -373,8 +376,10 @@ impl ConcatSstableIterator {
                 None => self.key_range.clone(),
             };
 
+            let window = sstable.block_window();
+            let selected = filter_block_metas(window.blocks, &read_table_ids, filter_key_range);
             let block_metas_range =
-                filter_block_metas(&sstable.meta.block_metas, &read_table_ids, filter_key_range);
+                (window.first_block + selected.start)..(window.first_block + selected.end);
 
             if !block_metas_range.is_empty() {
                 let mut sstable_iter = SstableStreamIterator::new(

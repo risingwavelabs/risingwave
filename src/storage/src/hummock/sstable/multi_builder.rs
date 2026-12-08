@@ -30,12 +30,12 @@ use tokio::task::JoinHandle;
 
 use crate::compaction_catalog_manager::CompactionCatalogAgentRef;
 use crate::hummock::compactor::task_progress::TaskProgress;
-use crate::hummock::sstable::filter::FilterBuilder;
 use crate::hummock::sstable_store::SstableStoreRef;
 use crate::hummock::value::HummockValue;
 use crate::hummock::{
     BatchUploadWriter, BlockMeta, CachePolicy, HummockError, HummockResult, MemoryLimiter,
-    SstableBuilder, SstableBuilderOptions, SstableWriter, SstableWriterOptions, Xor16FilterBuilder,
+    SstableBuilder, SstableBuilderOptions, SstableFormatBuilder, SstableWriter,
+    SstableWriterOptions, V2FormatBuilder, Xor16FilterBuilder,
 };
 use crate::monitor::CompactorMetrics;
 
@@ -44,8 +44,8 @@ pub type UploadJoinHandle = JoinHandle<HummockResult<()>>;
 #[async_trait::async_trait]
 pub trait TableBuilderFactory {
     type Writer: SstableWriter<Output = UploadJoinHandle>;
-    type Filter: FilterBuilder;
-    async fn open_builder(&mut self) -> HummockResult<SstableBuilder<Self::Writer, Self::Filter>>;
+    type Format: SstableFormatBuilder;
+    async fn open_builder(&mut self) -> HummockResult<SstableBuilder<Self::Writer, Self::Format>>;
 }
 
 /// A wrapper for [`SstableBuilder`] which automatically split key-value pairs into multiple tables,
@@ -61,7 +61,7 @@ where
 
     sst_outputs: Vec<LocalSstableInfo>,
 
-    current_builder: Option<SstableBuilder<F::Writer, F::Filter>>,
+    current_builder: Option<SstableBuilder<F::Writer, F::Format>>,
 
     /// Statistics.
     pub compactor_metrics: Arc<CompactorMetrics>,
@@ -393,12 +393,12 @@ impl LocalTableBuilderFactory {
 
 #[async_trait::async_trait]
 impl TableBuilderFactory for LocalTableBuilderFactory {
-    type Filter = Xor16FilterBuilder;
+    type Format = V2FormatBuilder<Xor16FilterBuilder>;
     type Writer = BatchUploadWriter;
 
     async fn open_builder(
         &mut self,
-    ) -> HummockResult<SstableBuilder<BatchUploadWriter, Xor16FilterBuilder>> {
+    ) -> HummockResult<SstableBuilder<BatchUploadWriter, Self::Format>> {
         let id = self.next_id.fetch_add(1, SeqCst);
         let tracker = self
             .limiter

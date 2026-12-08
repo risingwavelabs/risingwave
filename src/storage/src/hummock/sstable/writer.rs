@@ -29,8 +29,8 @@ use super::multi_builder::UploadJoinHandle;
 use super::{Block, BlockMeta};
 use crate::hummock::utils::MemoryTracker;
 use crate::hummock::{
-    CachePolicy, HummockResult, RecentFilterTrait, SstableBlockIndex, SstableBuilderOptions,
-    SstableMeta, SstableStore, SstableStoreRef, SstableWriteTail,
+    CachePolicy, HummockError, HummockResult, RecentFilterTrait, SstableBlockIndex,
+    SstableBuilderOptions, SstableMeta, SstableStore, SstableStoreRef, SstableWriteTail,
 };
 
 /// A consumer of SST data.
@@ -102,7 +102,10 @@ impl SstableWriter for InMemWriter {
 
     async fn finish(mut self, tail: SstableWriteTail) -> HummockResult<Self::Output> {
         tail.append_to(&mut self.buf);
-        Ok((Bytes::from(self.buf), tail.into_v2()))
+        let meta = tail.into_v2().ok_or_else(|| {
+            HummockError::encode_error("the in-memory fixture writer expects V2 metadata")
+        })?;
+        Ok((Bytes::from(self.buf), meta))
     }
 
     fn data_len(&self) -> usize {
@@ -363,7 +366,7 @@ impl SstableWriter for StreamingUploadWriter {
                     t
                 });
 
-            assert!(tail.has_blocks());
+            tail.validate_streaming();
 
             // Upload data to object store.
             self.object_uploader.finish().await?;
