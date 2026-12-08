@@ -70,7 +70,8 @@ impl SqlServerCdcTimeouts {
     }
 }
 
-type SqlServerCatalogColumn = (String, String, bool, Option<String>);
+// max_length is the declared byte length, including for SQL alias types.
+type SqlServerCatalogColumn = (String, String, bool, Option<String>, i16);
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SqlServerOffset {
@@ -383,7 +384,7 @@ impl SqlServerExternalTableReader {
             let mut query = Query::new(
                 "SELECT col.name, COALESCE(base_schema.name, type_schema.name), \
                     COALESCE(base_typ.name, typ.name), typ.is_assembly_type, \
-                    col.collation_name \
+                    col.collation_name, col.max_length \
              FROM sys.columns col \
              JOIN sys.tables tbl ON tbl.object_id = col.object_id \
              JOIN sys.schemas table_schema ON table_schema.schema_id = tbl.schema_id \
@@ -413,6 +414,20 @@ impl SqlServerExternalTableReader {
                         .context("SQL Server system catalog returned a type without a name")?;
                     let is_assembly_type: bool = row.try_get(3)?.unwrap_or(false);
                     let collation_name: Option<&str> = row.try_get(4)?;
+                    let max_length: i16 = row
+                        .try_get(5)?
+                        .context("SQL Server system catalog returned a column without a length")?;
+                    // Snapshot cursors must use bounded VARCHAR to retain index seeks.
+                    // Reject invalid lengths even when ordering validation is bypassed.
+                    if !is_assembly_type
+                        && (type_name == "text"
+                            || (matches!(type_name, "char" | "varchar")
+                                && !(1..=8000).contains(&max_length)))
+                    {
+                        return Err(anyhow!(
+                            "SQL Server snapshot key `{primary_key}` requires a bounded character type; got {type_name} with max_length {max_length}"
+                        ).into());
+                    }
                     // COLLATE requires an unquoted collation name in SQL Server. Only
                     // interpolate the identifier characters used by its built-in collations.
                     if let Some(name) = collation_name
@@ -431,6 +446,7 @@ impl SqlServerExternalTableReader {
                                 type_name.to_owned(),
                                 is_assembly_type,
                                 collation_name.map(str::to_owned),
+                                max_length,
                             ),
                         )
                         .is_some()
@@ -454,7 +470,7 @@ impl SqlServerExternalTableReader {
         primary_keys: &[String],
     ) -> ConnectorResult<()> {
         for column_name in primary_keys {
-            let (type_schema, type_name, is_assembly_type, collation_name) =
+            let (type_schema, type_name, is_assembly_type, collation_name, _) =
                 column_types.get(column_name).ok_or_else(|| {
                     anyhow!(
                         "SQL Server system catalog did not return primary-key column \
@@ -619,13 +635,15 @@ impl SqlServerExternalTableReader {
             .enumerate()
             .map(|(i, column)| {
                 let parameter = format!("@P{}", i + 1);
-                if let Some((_, type_name, false, Some(collation))) = column_types.get(column)
-                    && matches!(type_name.as_str(), "char" | "varchar" | "text")
+                if let Some((_, type_name, false, Some(collation), max_length)) =
+                    column_types.get(column)
+                    && matches!(type_name.as_str(), "char" | "varchar")
                 {
                     // Tiberius binds strings as NVARCHAR. Without this conversion, type
                     // precedence converts the column to UTF-16 and changes the range order.
-                    // Apply the column's code page BEFORE converting, and do not truncate.
-                    format!("CAST({parameter} COLLATE {collation} AS VARCHAR(MAX))")
+                    // Apply the column's code page BEFORE converting. A cursor from
+                    // this column fits its byte length; MAX can turn seeks into scans.
+                    format!("CAST({parameter} COLLATE {collation} AS VARCHAR({max_length}))")
                 } else {
                     parameter
                 }
@@ -716,6 +734,10 @@ mod tests {
         for ddl in [
             format!("CREATE TYPE [{schema}].[text_key] FROM nvarchar(40) NOT NULL"),
             format!("CREATE TYPE [{schema}].[integer_key] FROM int NOT NULL"),
+            format!("CREATE TYPE [{schema}].[varchar_key] FROM varchar(123) NOT NULL"),
+            format!(
+                "CREATE TABLE [{schema}].[varchar_alias] ([Id] [{schema}].[varchar_key] PRIMARY KEY)"
+            ),
             format!("CREATE TABLE [{schema}].[names] ([Id] int PRIMARY KEY)"),
             format!("CREATE TABLE [{schema}].[bad_alias] ([Id] [{schema}].[text_key] PRIMARY KEY)"),
             format!(
@@ -792,13 +814,31 @@ mod tests {
         )
         .await;
 
+        let varchar_alias = SqlServerExternalTableReader::discover_pk_columns(
+            &mut client,
+            &schema,
+            "varchar_alias",
+            &["Id".into()],
+            true,
+        )
+        .await?;
+        assert_eq!(varchar_alias["Id"].1, "varchar");
+        assert_eq!(varchar_alias["Id"].4, 123);
+        assert!(
+            SqlServerExternalTableReader::filter_expression(&["Id".into()], &varchar_alias,)
+                .contains("AS VARCHAR(123)")
+        );
+        let utf8_text = utf8_text?;
+        assert_eq!(utf8_text["Id"].4, 200);
+
         // Exercise actual NVARCHAR parameter binding against a VARCHAR column, regardless
         // of the database code page. The long key catches accidental CAST length truncation.
         client
             .inner_client
             .simple_query(format!(
                 "INSERT INTO [{schema}].[utf8_text] VALUES (REPLICATE('a', 80)),
-             (NCHAR(57344)), (CONVERT(NVARCHAR(2), 0x00D800DC))",
+             (NCHAR(57344)), (CONVERT(NVARCHAR(2), 0x00D800DC)),
+             (REPLICATE(CONVERT(NVARCHAR(2), 0x00D800DC), 50))",
             ))
             .await?
             .into_results()
@@ -809,13 +849,14 @@ mod tests {
             },
             pk_indices: vec![0],
             field_names: "\"Id\"".into(),
-            pk_column_types: utf8_text?,
+            pk_column_types: utf8_text,
             client: tokio::sync::Mutex::new(client),
         };
         let expected = [
             "a".repeat(80),
             "\u{e000}".to_owned(),
             "\u{10000}".to_owned(),
+            "\u{10000}".repeat(50),
         ]
         .into_iter()
         .map(|s| OwnedRow::new(vec![Some(ScalarImpl::from(s))]))
@@ -847,7 +888,8 @@ mod tests {
             .inner_client
             .simple_query(format!(
                 "DROP TABLE [{schema}].[names], [{schema}].[bad_alias],
-                 [{schema}].[utf8_text], [{schema}].[numeric_alias];
+                 [{schema}].[utf8_text], [{schema}].[numeric_alias], [{schema}].[varchar_alias];
+                 DROP TYPE [{schema}].[varchar_key];
              DROP TYPE [{schema}].[text_key]; DROP TYPE [{schema}].[integer_key];
              DROP SCHEMA [{schema}];"
             ))
@@ -933,6 +975,7 @@ mod tests {
                     "varchar".to_owned(),
                     false,
                     Some("Latin1_General_100_BIN2_UTF8".to_owned()),
+                    200,
                 ),
             ),
             (
@@ -942,6 +985,7 @@ mod tests {
                     "varchar".to_owned(),
                     false,
                     Some("Latin1_General_100_CI_AS_SC".to_owned()),
+                    200,
                 ),
             ),
         ]);
