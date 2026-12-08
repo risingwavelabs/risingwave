@@ -12397,8 +12397,8 @@ dependencies = [
 
 [[package]]
 name = "rdkafka-sys"
-version = "4.9.0+2.10.0"
-source = "git+https://github.com/risingwavelabs/rust-rdkafka?branch=downgrade-zstd#8e17e2ed9eb65973337f3c7d76281f9e6145d3fc"
+version = "4.9.0+2.10.1"
+source = "git+https://github.com/risingwavelabs/rust-rdkafka?rev=03314eb4ddb5b9757320123439593ddd20685317#03314eb4ddb5b9757320123439593ddd20685317"
 dependencies = [
  "cmake",
  "curl-sys",
@@ -13599,7 +13599,6 @@ dependencies = [
  "jni 0.21.1",
  "jsonbb",
  "lance",
- "lance-table",
  "lancedb",
  "madsim-rdkafka",
  "madsim-tokio",
