@@ -75,7 +75,7 @@ async fn test_recovery_reclaims_rejected_files_across_shards() {
     let expected_sizes = ids.into_iter().map(|id| (id, 4)).collect();
     let stats = cache
         .recover_local_files(
-            Ok(stream::iter(files.into_iter().map(Ok)).boxed()),
+            stream::iter(files.into_iter().map(Ok)).boxed(),
             &expected_sizes,
         )
         .await
@@ -157,7 +157,7 @@ async fn test_incomplete_recovery_preserves_files() {
         if cancel {
             let objects = prefix.chain(stream::pending()).boxed();
             tokio::task::yield_now().await;
-            let mut recovery = Box::pin(cache.recover_local_files(Ok(objects), &expected_sizes));
+            let mut recovery = Box::pin(cache.recover_local_files(objects, &expected_sizes));
             assert!(futures::poll!(&mut recovery).is_pending());
             drop(recovery);
         } else {
@@ -167,7 +167,7 @@ async fn test_incomplete_recovery_preserves_files() {
                 }))
                 .boxed();
             let error = cache
-                .recover_local_files(Ok(objects), &expected_sizes)
+                .recover_local_files(objects, &expected_sizes)
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("injected scan error"));

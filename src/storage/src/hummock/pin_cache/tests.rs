@@ -20,7 +20,6 @@ use futures::TryStreamExt;
 use risingwave_common::config::{RwConfig, extract_storage_memory_config};
 use risingwave_common::system_param::system_params_for_test;
 use risingwave_hummock_sdk::HummockSstableObjectId;
-use risingwave_object_store::object::ObjectError;
 
 use super::PinCache;
 use super::test_utils::{
@@ -442,27 +441,6 @@ fn test_parse_finalized_object_path() {
     assert_eq!(PinCache::parse_object_id("1001-recovered.sst"), None);
     assert_eq!(PinCache::parse_object_id("1001-42.tmp"), None);
     assert_eq!(PinCache::parse_object_id("nested/1001.sst"), None);
-}
-
-#[tokio::test]
-async fn test_recovery_rejects_inventory_initialization_error() {
-    let local_store = in_memory_object_store();
-    let mut cache = PinCache::new(local_store.clone(), 1, []).await.unwrap();
-    local_store
-        .upload("1001.sst", Bytes::from_static(b"complete"))
-        .await
-        .unwrap();
-    let error = Arc::get_mut(&mut cache)
-        .unwrap()
-        .recover_local_files(
-            Err(ObjectError::internal("injected inventory failure")),
-            &Default::default(),
-        )
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("injected inventory failure"));
-    assert!(cache.get(1001.into()).is_none());
-    assert!(local_store.metadata("1001.sst").await.is_ok());
 }
 
 #[cfg_attr(madsim, ignore = "OpenDAL FS requires a native Tokio runtime")]

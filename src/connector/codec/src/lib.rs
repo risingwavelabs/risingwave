@@ -14,7 +14,6 @@
 
 //! Encoding and decoding between external data formats and RisingWave datum (i.e., type mappings).
 
-#![feature(proc_macro_hygiene)]
 #![feature(stmt_expr_attributes)]
 #![feature(error_generic_member_access)]
 #![feature(register_tool)]
