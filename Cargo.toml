@@ -498,6 +498,9 @@ chrono-tz = { git = "https://github.com/risingwavelabs/chrono-tz.git", tag = "v0
 # why this patch work with zstd-sys < 2.0.15?
 # in the last release v4.8.0+2.3.0, the zstd-sys requirement is 2.0.6 < 2.0.13, and the release does not contain zstd related changes
 rdkafka-sys = { git = "https://github.com/risingwavelabs/rust-rdkafka", package = "rdkafka-sys", branch = "downgrade-zstd" }
+# Define `HAVE_POLL` so the bundled curl >= 8.11 waits with poll(), not select(), which fails on fds >= 1024.
+# Remove once a curl-sys release defines it.
+curl-sys = { git = "https://github.com/risingwavelabs/curl-rust", rev = "34bd2b01bdb84adc7fc4c95d5e82c8d014233e98" }
 
 # Keep prost aligned with tonic-build 0.14.x used by madsim-tonic-build.
 prost = { git = "https://github.com/risingwavelabs/prost.git", package = "prost", rev = "040a192409e45069158300baec4f402ad1fe101a" }
