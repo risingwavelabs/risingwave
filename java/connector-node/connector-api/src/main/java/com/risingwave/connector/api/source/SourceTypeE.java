@@ -21,9 +21,9 @@ import com.risingwave.proto.ConnectorServiceProto;
 public enum SourceTypeE {
     MYSQL,
     POSTGRES,
-    CITUS,
     MONGODB,
     SQL_SERVER,
+    ORACLE,
     INVALID;
 
     public static SourceTypeE valueOf(ConnectorServiceProto.SourceType type) {
@@ -32,12 +32,12 @@ public enum SourceTypeE {
                 return SourceTypeE.MYSQL;
             case POSTGRES:
                 return SourceTypeE.POSTGRES;
-            case CITUS:
-                return SourceTypeE.CITUS;
             case MONGODB:
                 return SourceTypeE.MONGODB;
             case SQL_SERVER:
                 return SourceTypeE.SQL_SERVER;
+            case ORACLE:
+                return SourceTypeE.ORACLE;
             default:
                 return SourceTypeE.INVALID;
         }

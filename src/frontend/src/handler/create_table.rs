@@ -931,7 +931,10 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
     };
 
     tracing::debug!(?cdc_table_desc, "create cdc table");
-    let options = build_cdc_scan_options_with_options(context.with_options(), &cdc_table_type)?;
+    let options = build_cdc_scan_options_with_options(
+        context.with_options(),
+        cdc_table_desc.connect_properties.cdc_source_type(),
+    )?;
 
     let logical_scan = LogicalCdcScan::create(
         external_table_name.clone(),
@@ -998,12 +1001,16 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
 /// - For SQL Server: Normalizes 'db.schema.table' (3 parts) to 'schema.table' (2 parts),
 ///   because users can optionally include database name for verification, but it needs to be
 ///   stripped to match the format returned by Debezium's `extract_table_name()`.
+/// - For Oracle: Returns `schema.table` with both parts exactly as written, without case folding,
+///   to match Oracle catalog names and Debezium's `schema.table` topic suffix.
 /// - For MySQL/Postgres: Returns the original `external_table_name` unchanged.
 fn derive_with_options_for_cdc_table(
     source_with_properties: &WithOptionsSecResolved,
     external_table_name: String,
 ) -> Result<(WithOptionsSecResolved, String)> {
-    use source::cdc::{MYSQL_CDC_CONNECTOR, POSTGRES_CDC_CONNECTOR, SQL_SERVER_CDC_CONNECTOR};
+    use source::cdc::{
+        MYSQL_CDC_CONNECTOR, ORACLE_CDC_CONNECTOR, POSTGRES_CDC_CONNECTOR, SQL_SERVER_CDC_CONNECTOR,
+    };
     // we should remove the prefix from `full_table_name`
     let source_database_name: &str = source_with_properties
         .get("database.name")
@@ -1044,6 +1051,13 @@ fn derive_with_options_for_cdc_table(
                 with_options.insert(TABLE_NAME_KEY.into(), table_name);
                 // Return original external_table_name unchanged for Postgres
                 return Ok((with_options, external_table_name));
+            }
+            ORACLE_CDC_CONNECTOR => {
+                let (schema_name, table_name) =
+                    parse_oracle_cdc_external_table_name(&external_table_name)?;
+                with_options.insert(SCHEMA_NAME_KEY.into(), schema_name.clone());
+                with_options.insert(TABLE_NAME_KEY.into(), table_name.clone());
+                return Ok((with_options, format!("{schema_name}.{table_name}")));
             }
             SQL_SERVER_CDC_CONNECTOR => {
                 // SQL Server external table name must be in one of two formats:
@@ -1118,6 +1132,25 @@ fn derive_with_options_for_cdc_table(
         };
     }
     unreachable!("All valid CDC connectors should have returned by now")
+}
+
+/// Both parts are exact Oracle names, like `schema.name` and `table.name`. Oracle stores
+/// unquoted names in upper case, so `app.orders` does not match a table created as `APP.ORDERS`.
+/// Names containing dots are not supported.
+fn parse_oracle_cdc_external_table_name(external_table_name: &str) -> Result<(String, String)> {
+    match external_table_name
+        .split('.')
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [schema, table] if !schema.is_empty() && !table.is_empty() => {
+            Ok(((*schema).to_owned(), (*table).to_owned()))
+        }
+        _ => Err(anyhow!(
+            "Invalid Oracle CDC table name '{external_table_name}': expected schema.table"
+        )
+        .into()),
+    }
 }
 
 /// Parse the schema/table name from the CDC `TABLE` clause.
