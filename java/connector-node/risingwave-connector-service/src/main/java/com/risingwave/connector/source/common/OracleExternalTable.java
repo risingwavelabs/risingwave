@@ -522,7 +522,16 @@ final class OracleExternalTable {
         return Data.DataType.newBuilder().setTypeName(typeName).build();
     }
 
-    private static TypeName oracleNumberType(Integer precision, Integer scale) {
+    private static TypeName oracleNumberType(Integer precision, Integer scale) throws SQLException {
+        if (precision != null && scale != null && precision - scale > 28) {
+            throw new SQLException(
+                    String.format(
+                            "Unsupported Oracle data type: NUMBER(%d,%d) can hold more than 28 "
+                                    + "integer digits, which exceeds the range of RisingWave's "
+                                    + "decimal type.\nHint: Declare the columns explicitly and "
+                                    + "leave this column out.",
+                            precision, scale));
+        }
         if (precision == null || precision <= 0 || scale == null || scale > 0) {
             return TypeName.DECIMAL;
         }
