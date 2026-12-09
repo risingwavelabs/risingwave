@@ -631,6 +631,27 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
                 }
             }
         }
+        try (var stmt =
+                jdbcConnection.prepareStatement(
+                        "SELECT COUNT(*) FROM ALL_TAB_COLS "
+                                + "WHERE OWNER = ? AND TABLE_NAME = ? AND COLUMN_NAME = ? "
+                                + "AND VIRTUAL_COLUMN = 'YES'")) {
+            stmt.setString(1, heartbeatTable.owner());
+            stmt.setString(2, heartbeatTable.table());
+            stmt.setString(3, OracleHeartbeatTable.HEARTBEAT_COLUMN);
+            try (var result = stmt.executeQuery()) {
+                result.next();
+                if (result.getInt(1) != 0) {
+                    throw ValidatorUtils.invalidArgument(
+                            String.format(
+                                    "Oracle heartbeat table '%s' column '%s' must be a regular "
+                                            + "column, but it is a virtual column%s",
+                                    heartbeatTable.qualifiedName(),
+                                    OracleHeartbeatTable.HEARTBEAT_COLUMN,
+                                    incompatibleHeartbeatTableHint(heartbeatTable, sessionUser)));
+                }
+            }
+        }
     }
 
     private void validateHeartbeatPrimaryKey(
