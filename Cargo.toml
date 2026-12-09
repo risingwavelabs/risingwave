@@ -191,7 +191,7 @@ jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
 lance = { version = "=9.0.0", default-features = false }
 lancedb = { version = "=0.33.0", default-features = false }
 linkme = { version = "0.3.32", features = ["used_linker"] }
-lru = "0.18"
+lru = "0.19"
 madsim = { git = "https://github.com/risingwavelabs/madsim.git", rev = "445ad746e7aef82764f60e95882ade730d3d5d68" }
 mixtrics = { version = "0.2", features = ["prometheus"] }
 # For mysql_common, prefer using re-exports from mysql_async so the versions are always aligned.
