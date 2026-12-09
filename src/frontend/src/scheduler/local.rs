@@ -83,12 +83,8 @@ impl LocalQueryExecution {
         }
     }
 
-    fn shutdown_rx(&self) -> ShutdownToken {
-        self.session.reset_cancel_query_flag()
-    }
-
     #[try_stream(ok = DataChunk, error = RwError)]
-    pub async fn run_inner(self) {
+    async fn run_inner(self, shutdown_rx: ShutdownToken) {
         debug!(
             query_id = %self.query.query_id,
             "Starting to run query"
@@ -103,7 +99,7 @@ impl LocalQueryExecution {
         let plan_fragment = self.create_plan_fragment()?;
         let plan_node = plan_fragment.root.unwrap();
 
-        let executor = ExecutorBuilder::new(&plan_node, &task_id, context, self.shutdown_rx());
+        let executor = ExecutorBuilder::new(&plan_node, &task_id, context, shutdown_rx);
         let executor = executor.build().await?;
         // The following loop can be slow.
         // Release potential large object in Query and PlanNode early.
@@ -116,15 +112,16 @@ impl LocalQueryExecution {
         }
     }
 
-    fn run(self) -> BoxStream<'static, Result<DataChunk, RwError>> {
+    fn run(self, shutdown_rx: ShutdownToken) -> BoxStream<'static, Result<DataChunk, RwError>> {
         let span = tracing::info_span!("local_execute", query_id = self.query.query_id.id,);
-        Box::pin(self.run_inner().instrument(span))
+        Box::pin(self.run_inner(shutdown_rx).instrument(span))
     }
 
     pub fn stream_rows(self) -> LocalQueryStream {
         let compute_runtime = self.front_env.compute_runtime();
         let (sender, receiver) = mpsc::channel(10);
-        let shutdown_rx = self.shutdown_rx();
+        // Register before spawning so the producer cannot overwrite a later FETCH's flag.
+        let shutdown_rx = self.session.reset_cancel_query_flag();
 
         let catalog_reader = self.front_env.catalog_reader().clone();
         let user_info_reader = self.front_env.user_info_reader().clone();
@@ -136,20 +133,29 @@ impl LocalQueryExecution {
         let timeout = self.timeout;
         let meta_client = self.front_env.meta_client_ref();
 
-        let sender1 = sender.clone();
+        let output = sender.clone();
         let exec = async move {
-            let mut data_stream = self.run().map(|r| r.map_err(|e| Box::new(e) as BoxedError));
-            while let Some(mut r) = data_stream.next().await {
-                // append a query cancelled error if the query is cancelled.
-                if r.is_err() && shutdown_rx.is_cancelled() {
-                    r = Err(Box::new(SchedulerError::QueryCancelled(
-                        "Cancelled by user".to_owned(),
-                    )) as BoxedError);
+            let produce = async {
+                let mut data_stream = self
+                    .run(shutdown_rx.clone())
+                    .map(|r| r.map_err(|e| Box::new(e) as BoxedError));
+                while let Some(mut r) = data_stream.next().await {
+                    // append a query cancelled error if the query is cancelled.
+                    if r.is_err() && shutdown_rx.is_cancelled() {
+                        r = Err(Box::new(SchedulerError::QueryCancelled(
+                            "Cancelled by user".to_owned(),
+                        )) as BoxedError);
+                    }
+                    if output.send(r).await.is_err() {
+                        return;
+                    }
                 }
-                if sender1.send(r).await.is_err() {
-                    tracing::info!("Receiver closed.");
-                    return;
-                }
+            };
+            // An interrupted FETCH drops its receiver even if the executor has no chunk ready.
+            tokio::select! {
+                biased;
+                _ = output.closed() => tracing::info!("Receiver closed."),
+                _ = produce => (),
             }
         };
 
@@ -689,5 +695,82 @@ impl LocalQueryExecution {
             }
             Ok(workers)
         }
+    }
+}
+
+#[cfg(all(test, not(madsim)))]
+mod tests {
+    use std::pin::pin;
+    use std::time::Duration;
+
+    use futures::{StreamExt, poll};
+    use tokio::time::{sleep, timeout};
+
+    use crate::test_utils::LocalFrontend;
+
+    #[tokio::test]
+    async fn test_cancel_local_cursor_fetch_stops_producer() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        let session = frontend.session_ref();
+        let metrics = session.env().compute_runtime().metrics();
+        let run = |sql| frontend.run_sql_with_session(session.clone(), sql);
+        run("SET query_mode = local").await.unwrap();
+        run("DECLARE slow CURSOR FOR SELECT pg_sleep(30::float8)")
+            .await
+            .unwrap();
+
+        // Make sure the local producer has been polled before FETCH registers its own flag.
+        let deadline = Duration::from_secs(5);
+        timeout(deadline, async {
+            while !(0..metrics.num_workers()).any(|worker| metrics.worker_poll_count(worker) > 0) {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("local producer did not start");
+        assert_eq!(metrics.num_alive_tasks(), 1);
+
+        let mut fetch = pin!(run("FETCH 1 FROM slow"));
+        assert!(poll!(&mut fetch).is_pending());
+        session.cancel_current_query();
+        let Err(err) = timeout(deadline, fetch)
+            .await
+            .expect("FETCH did not finish")
+        else {
+            panic!("FETCH was not cancelled");
+        };
+        assert!(err.to_string().contains("Cancelled by user"), "{err}");
+
+        timeout(deadline, async {
+            while metrics.num_alive_tasks() != 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("local producer did not stop after FETCH was cancelled");
+    }
+
+    #[tokio::test]
+    async fn test_local_cursor_remains_fetchable_after_success() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        let session = frontend.session_ref();
+        let run = |sql| frontend.run_sql_with_session(session.clone(), sql);
+        run("SET query_mode = local").await.unwrap();
+        run("DECLARE numbers CURSOR FOR SELECT generate_series(1, 20000)")
+            .await
+            .unwrap();
+
+        let mut first = run("FETCH 1 FROM numbers").await.unwrap();
+        let rows = first.values_stream().next().await.unwrap().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values()[0].as_deref(), Some(b"1".as_slice()));
+
+        // Read past the chunks that could have been buffered before the first FETCH.
+        let mut rest = run("FETCH 19999 FROM numbers").await.unwrap();
+        let rows = rest.values_stream().next().await.unwrap().unwrap();
+        assert_eq!(rows.len(), 19999);
+        assert_eq!(rows[0].values()[0].as_deref(), Some(b"2".as_slice()));
+        let last = rows.last().unwrap();
+        assert_eq!(last.values()[0].as_deref(), Some(b"20000".as_slice()));
     }
 }
