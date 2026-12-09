@@ -33,7 +33,7 @@ jobs:
       pr_number: ${{ steps.filter-release-branches.outputs.pr_number }}
       pr_sha: ${{ steps.filter-release-branches.outputs.pr_sha }}
       debezium_change: ${{ steps.filter-release-branches.outputs.debezium_change }}
-      legacy_branches: ${{ steps.filter-release-branches.outputs.legacy_branches }}
+      debezium_pointer_change_unsupported_branches: ${{ steps.filter-release-branches.outputs.debezium_pointer_change_unsupported_branches }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -93,7 +93,7 @@ jobs:
           echo "Branches: $branches"
 
           target_branches=()
-          legacy_branches=()
+          debezium_pointer_change_unsupported_branches=()
 
           while IFS= read -r version; do
             version=$(echo "$version" | xargs)
@@ -106,14 +106,14 @@ jobs:
             if [[ -n "$version" ]] && [[ "$version" == "$(printf "%s\n%s" "$base_version" "$version" | sort -V | tail -n1)" ]]; then
               if [[ "$pointer_changed" == true ]] &&
                  [[ "$(git ls-tree "origin/release-$version" -- java/debezium | awk '{print $1}')" != 160000 ]]; then
-                legacy_branches+=("release-$version")
+                debezium_pointer_change_unsupported_branches+=("release-$version")
                 continue
               fi
               target_branches+=("release-$version")
             fi
           done <<< "$branches"
 
-          echo "legacy_branches=${legacy_branches[*]}" >> "$GITHUB_OUTPUT"
+          echo "debezium_pointer_change_unsupported_branches=${debezium_pointer_change_unsupported_branches[*]}" >> "$GITHUB_OUTPUT"
           if [ ${#target_branches[@]} -eq 0 ]; then
             echo "No matching release branches found."
             echo "branches=[]" >> "$GITHUB_OUTPUT"
@@ -169,7 +169,7 @@ jobs:
       always() && needs.get-target-release-branches.result == 'success' &&
       (needs.get-target-release-branches.outputs.branches != '[]' ||
        needs.get-target-release-branches.outputs.debezium_change == 'upstream-bump' ||
-       needs.get-target-release-branches.outputs.legacy_branches != '')
+       needs.get-target-release-branches.outputs.debezium_pointer_change_unsupported_branches != '')
     runs-on: ubuntu-latest
     steps:
       - name: Report final status
@@ -178,7 +178,8 @@ jobs:
           JOB_STATUS: ${{ needs.release_pull_request.result }}
           PR_NUMBER: ${{ needs.get-target-release-branches.outputs.pr_number }}
           DEBEZIUM_CHANGE: ${{ needs.get-target-release-branches.outputs.debezium_change }}
-          LEGACY_BRANCHES: ${{ needs.get-target-release-branches.outputs.legacy_branches }}
+          TARGET_BRANCHES: ${{ needs.get-target-release-branches.outputs.branches }}
+          DEBEZIUM_POINTER_CHANGE_UNSUPPORTED_BRANCHES: ${{ needs.get-target-release-branches.outputs.debezium_pointer_change_unsupported_branches }}
         with:
           github-token: ${{ secrets.RISINGWAVE_CI_GITHUB_TOKEN }}
           script: |
@@ -186,11 +187,18 @@ jobs:
             if (process.env.DEBEZIUM_CHANGE === 'upstream-bump') {
               lines.push('Skipped automatic cherry-picking because release branches retain the Debezium upstream version they shipped with.');
             }
-            if (process.env.LEGACY_BRANCHES) {
-              lines.push(`Manual backport required for ${process.env.LEGACY_BRANCHES}. These branches do not use the Debezium submodule.`);
+            if (process.env.DEBEZIUM_POINTER_CHANGE_UNSUPPORTED_BRANCHES) {
+              lines.push(`This PR changes the Debezium submodule pointer. Port the whole change manually to ${process.env.DEBEZIUM_POINTER_CHANGE_UNSUPPORTED_BRANCHES}, including the fix to their vendored Debezium classes.`);
+            }
+            if (process.env.DEBEZIUM_CHANGE === 'pointer') {
+              const forkBranches = JSON.parse(process.env.TARGET_BRANCHES)
+                .map((branch) => `\`release-risingwave-${branch.replace(/^release-/, '')}\``);
+              if (forkBranches.length) {
+                lines.push(`This PR changes the Debezium submodule pointer. Backport the Debezium fix to ${forkBranches.join(', ')} in risingwavelabs/debezium, then update each RisingWave backport to pin the corresponding merged fork commit before merging.`);
+              }
             }
             if (process.env.JOB_STATUS === 'success') {
-              lines.push('✅ Cherry-pick completed for all eligible target branches. A conflict is reported as an issue.');
+              lines.push('✅ The cherry-pick automation finished for all eligible target branches. Conflicts are reported as issues.');
             } else if (process.env.JOB_STATUS === 'failure') {
               const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
               lines.push(`❌ Cherry-pick failed for one or more branches. See the [workflow run logs](${runUrl}).`);

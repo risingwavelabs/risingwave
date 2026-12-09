@@ -26,7 +26,7 @@ resolve_source() {
         *) fail "Unsupported event: $GITHUB_EVENT_NAME" ;;
     esac
 
-    if [[ "$source_ref" =~ ^release-($stable_version\.$stable_version(-[a-zA-Z0-9._-]+)?)$ && "$GITHUB_EVENT_NAME" != release ]]; then
+    if [[ "$source_ref" =~ ^release-($stable_version\.$stable_version)$ && "$GITHUB_EVENT_NAME" != release ]]; then
         target_ref="heads/release-risingwave-${BASH_REMATCH[1]}"
         target_branch="$source_ref"
         source_sha="$GITHUB_SHA"

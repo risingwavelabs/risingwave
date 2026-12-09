@@ -5,7 +5,7 @@ permissions:
 
 on:
   pull_request:
-    branches: [ main, 'release-*' ]
+    branches: [ main, 'release-[0-9]+.[0-9]+' ]
   merge_group:
     types: [ checks_requested ]
 
@@ -21,10 +21,15 @@ jobs:
         run: |
           set -euo pipefail
 
+          base="${BASE_REF#refs/heads/}"
+          if [[ "$base" != main && ! "$base" =~ ^release-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Skipping Debezium submodule validation for $base"
+            exit 0
+          fi
+
           url="$(git config -f .gitmodules submodule.java/debezium.url)"
           branch="$(git config -f .gitmodules submodule.java/debezium.branch)"
           commit="$(git ls-tree HEAD java/debezium | awk '{print $3}')"
-          base="${BASE_REF#refs/heads/}"
 
           if [[ "${base}" == release-* ]]; then
             expected="release-risingwave-${base#release-}"
