@@ -32,13 +32,10 @@ rustflags = [
 
 # Flags for all targets.
 [target.'cfg(all())']
-rustflags = ["--cfg", "tokio_unstable", "-Zhigher-ranked-assumptions"]
+rustflags = ["--cfg", "tokio_unstable", "-Zhigher-ranked-assumptions", "-Znext-solver=coherence"]
 
 [build]
-rustdocflags = ["-Zhigher-ranked-assumptions"]
-
-[unstable]
-min-publish-age = true
+rustdocflags = ["-Zhigher-ranked-assumptions", "-Znext-solver=coherence"]
 
 [registry]
 global-min-publish-age = "14 days"

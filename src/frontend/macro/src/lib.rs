@@ -65,8 +65,8 @@ impl Parse for Attr {
         };
         Ok(Attr {
             kind,
-            schema_name: schema_name.to_string(),
-            table_name: table_name.to_string(),
+            schema_name: schema_name.to_owned(),
+            table_name: table_name.to_owned(),
             sql,
         })
     }

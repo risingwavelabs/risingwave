@@ -43,7 +43,7 @@ impl MigrationTrait for Migration {
                     .add_column(
                         ColumnDef::new(Database::ResourceGroup)
                             .string()
-                            .default(DEFAULT_RESOURCE_GROUP.to_string())
+                            .default(DEFAULT_RESOURCE_GROUP.to_owned())
                             .not_null(),
                     )
                     .to_owned(),
