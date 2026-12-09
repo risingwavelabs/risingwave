@@ -132,6 +132,7 @@ impl SplitReader for KafkaSplitReader {
                 )
                 .await?;
             tracing::info!("fetch kafka watermarks: low: {low}, high: {high}, split: {split:?}");
+            split.validate_high_watermark(high)?;
             // note: low is inclusive, high is exclusive, start_offset is exclusive
             let has_data_to_backfill =
                 low != high && split.start_offset.is_none_or(|offset| offset + 1 < high);
@@ -255,14 +256,14 @@ impl KafkaSplitReader {
     /// Return the inclusive offset reached within the scan and retire a split at its bound.
     /// A missing entry means that the split has already finished.
     fn advance_split(
-        remaining_splits: &mut HashMap<i32, Option<i64>>,
+        remaining_splits: &mut HashMap<i32, &KafkaSplit>,
         partition: i32,
         offset: i64,
     ) -> Option<i64> {
         let Entry::Occupied(entry) = remaining_splits.entry(partition) else {
             return None;
         };
-        if let Some(stop) = *entry.get()
+        if let Some(stop) = entry.get().stop_offset
             && offset >= stop - 1
         {
             tracing::debug!(
@@ -309,12 +310,8 @@ impl KafkaSplitReader {
         let mut remaining_splits: HashMap<_, _> = self
             .splits
             .iter()
-            .filter(|split| {
-                split.stop_offset.is_none_or(|stop| {
-                    stop > 0 && split.start_offset.is_none_or(|start| start < stop - 1)
-                })
-            })
-            .map(|split| (split.partition, split.stop_offset))
+            .filter(|split| !split.is_empty())
+            .map(|split| (split.partition, split))
             .collect();
         if remaining_splits.is_empty() {
             yield SourceMessageEvent::Data(Vec::new());
@@ -384,6 +381,18 @@ impl KafkaSplitReader {
                                     ])
                             })
                             .inc();
+                        // The log can shrink after reader startup. Confirm a short EOF against
+                        // the broker before waiting for more records in a bounded scan.
+                        if is_bounded
+                            && let Some(split) = remaining_splits.get(&partition)
+                            && split.stop_offset.is_some_and(|stop| offset < stop)
+                        {
+                            let (_, high) = self
+                                .consumer
+                                .fetch_watermarks(&split.topic, partition, self.sync_call_timeout)
+                                .await?;
+                            split.validate_high_watermark(high)?;
+                        }
                         if let Some(inclusive) = Self::offset_before(offset) {
                             eof_offsets.insert(partition, inclusive);
                             if let Some(progress) =
@@ -498,23 +507,23 @@ mod tests {
 
     use super::KafkaSplitReader;
     use crate::source::SplitId;
+    use crate::source::kafka::KafkaSplit;
 
     #[cfg(not(madsim))]
     async fn mock_reader(
         topic: &str,
         record_count: usize,
-        stop_offset: i64,
+        stop_offset: Option<i64>,
         fetch_offset: i64,
-    ) -> (
+    ) -> crate::error::ConnectorResult<(
         rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
         KafkaSplitReader,
-    ) {
+    )> {
         use rdkafka::consumer::Consumer;
         use rdkafka::mocking::MockCluster;
         use rdkafka::producer::{FutureProducer, FutureRecord};
         use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 
-        use crate::source::kafka::KafkaSplit;
         use crate::source::{SourceContext, SplitReader};
 
         let cluster = MockCluster::new(1).unwrap();
@@ -545,18 +554,12 @@ mod tests {
         .unwrap();
         let reader = KafkaSplitReader::new(
             properties,
-            vec![KafkaSplit::new(
-                0,
-                None,
-                Some(stop_offset),
-                topic.to_owned(),
-            )],
+            vec![KafkaSplit::new(0, None, stop_offset, topic.to_owned())],
             Default::default(),
             SourceContext::dummy().into(),
             None,
         )
-        .await
-        .unwrap();
+        .await?;
 
         // Assign the fetch offset independently to model gaps in the records visible to the reader.
         let mut assignment = TopicPartitionList::new();
@@ -564,7 +567,7 @@ mod tests {
             .add_partition_offset(topic, 0, Offset::Offset(fetch_offset))
             .unwrap();
         reader.consumer.assign(&assignment).unwrap();
-        (cluster, reader)
+        Ok((cluster, reader))
     }
 
     #[cfg(not(madsim))]
@@ -576,8 +579,7 @@ mod tests {
 
         use crate::source::SourceMessageEvent;
 
-        // The requested stop is ahead of the only record. EOF must leave this split active.
-        let (_cluster, reader) = mock_reader("eof_progress", 1, 10, 0).await;
+        let (_cluster, reader) = mock_reader("eof_progress", 1, None, 0).await.unwrap();
         tokio::time::timeout(Duration::from_secs(15), async {
             let events = reader.into_data_event_stream();
             pin_mut!(events);
@@ -608,7 +610,7 @@ mod tests {
 
         use crate::source::SourceMessageEvent;
 
-        let (_cluster, reader) = mock_reader("bounded_scan", 3, 2, 2).await;
+        let (_cluster, reader) = mock_reader("bounded_scan", 3, Some(2), 2).await.unwrap();
         tokio::time::timeout(Duration::from_secs(15), async {
             let events = reader.into_data_event_stream();
             pin_mut!(events);
@@ -632,7 +634,7 @@ mod tests {
         use crate::source::SourceMessageEvent;
 
         // Fetch from the end of the log. EOF at 3 proves the scan reached its stop at 2.
-        let (_cluster, reader) = mock_reader("bounded_eof", 3, 2, 3).await;
+        let (_cluster, reader) = mock_reader("bounded_eof", 3, Some(2), 3).await.unwrap();
         tokio::time::timeout(Duration::from_secs(15), async {
             let events = reader.into_data_event_stream();
             pin_mut!(events);
@@ -645,6 +647,43 @@ mod tests {
         })
         .await
         .expect("EOF should finish the bounded scan");
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn test_bounded_scan_rejects_stale_stop_at_startup() {
+        let Err(err) = mock_reader("truncated_topic", 1, Some(10), 0).await else {
+            panic!("a planned stop beyond the current high watermark should fail");
+        };
+        assert_eq!(
+            err.to_string(),
+            "Kafka topic truncated_topic partition 0 has high watermark 1 below the planned stop offset 10"
+        );
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn test_bounded_scan_rechecks_stale_stop_at_eof() {
+        use std::time::Duration;
+
+        use futures::{StreamExt, pin_mut};
+
+        let topic = "truncated_during_scan";
+        let (_original, mut reader) = mock_reader(topic, 10, Some(10), 0).await.unwrap();
+        // Switch to an empty log for the same topic after validating the original stop.
+        let (_replacement, empty_reader) = mock_reader(topic, 0, None, 0).await.unwrap();
+        reader.consumer = empty_reader.consumer;
+        let events = reader.into_data_event_stream();
+        pin_mut!(events);
+        let err = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .expect("the bounded scan should fail at EOF")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Kafka topic truncated_during_scan partition 0 has high watermark 0 below the planned stop offset 10"
+        );
     }
 
     #[test]
@@ -674,7 +713,8 @@ mod tests {
 
     #[test]
     fn test_bounded_eof_followed_by_newer_data() {
-        let mut remaining = HashMap::from([(0, Some(5))]);
+        let split = KafkaSplit::new(0, None, Some(5), "topic".into());
+        let mut remaining = HashMap::from([(0, &split)]);
         // Offset 4 is a control record. EOF at 5 closes the split before the
         // next visible record at offset 5 in the same ready chunk.
         let eof = KafkaSplitReader::offset_before(5).unwrap();
@@ -688,7 +728,15 @@ mod tests {
 
     #[test]
     fn test_bounded_split_skips_offsets_past_stop() {
-        let mut remaining = HashMap::from([(0, Some(10)), (1, Some(20)), (2, None)]);
+        let splits = [
+            KafkaSplit::new(0, None, Some(10), "topic".into()),
+            KafkaSplit::new(1, None, Some(20), "topic".into()),
+            KafkaSplit::new(2, None, None, "topic".into()),
+        ];
+        let mut remaining = splits
+            .iter()
+            .map(|split| (split.partition, split))
+            .collect();
         assert_eq!(
             KafkaSplitReader::advance_split(&mut remaining, 0, 8),
             Some(8)
@@ -709,6 +757,6 @@ mod tests {
             KafkaSplitReader::advance_split(&mut remaining, 2, 20),
             Some(20)
         );
-        assert_eq!(remaining, HashMap::from([(2, None)]));
+        assert_eq!(remaining, HashMap::from([(2, &splits[2])]));
     }
 }
