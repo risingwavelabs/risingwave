@@ -19,6 +19,9 @@ statement ok
 DROP SOURCE IF EXISTS unenforced_pk_oracle_hb CASCADE;
 
 statement ok
+DROP SOURCE IF EXISTS temporary_oracle_hb CASCADE;
+
+statement ok
 DROP SOURCE IF EXISTS seed_conflict_oracle_hb CASCADE;
 
 # Initialization must not create the Oracle user that owns a missing schema.
@@ -261,6 +264,35 @@ CREATE SOURCE unenforced_pk_oracle_hb WITH (
             "after_error_check_hook_kwargs": {"owner": "$TEST_ORACLE_USER"},
         },
     )
+PY
+
+# Initialization must reject a global temporary table. Its rows are private to each session, and
+# validation and Debezium use different sessions, created one after the other: validation first,
+# then Debezium. So Debezium would not see the seed row inserted here and its heartbeats would
+# update nothing.
+system ok
+PYTHONPATH=e2e_test/source_inline/cdc/oracle python3 - <<'PY'
+from oracle_test_utils import execute_oracle_sqls, execute_sqls, prepare
+from oracle_test_hooks import check_heartbeat_creation_error, no_op
+prepare(create_heartbeat_tables_hook=no_op)
+execute_oracle_sqls([
+    "CREATE GLOBAL TEMPORARY TABLE $TEST_ORACLE_USER.$TEST_ORACLE_HEARTBEAT_TABLE "
+    "(ID NUMBER(1) PRIMARY KEY, HEARTBEAT NUMBER(1) NOT NULL) ON COMMIT PRESERVE ROWS",
+])
+execute_sqls(["""
+CREATE SOURCE temporary_oracle_hb WITH (
+    $TEST_ORACLE_WITH_OPTIONS_COMMON,
+    schema.name = '$TEST_ORACLE_SOURCE_SCHEMA',
+    heartbeat.table.name = '$TEST_ORACLE_USER.$TEST_ORACLE_HEARTBEAT_TABLE',
+    heartbeat.table.auto.initialize = 'true'
+) FORMAT PLAIN ENCODE JSON;
+"""],
+    after_sqls_hook=check_heartbeat_creation_error,
+    after_sqls_hook_kwargs={
+        "owner": "$TEST_ORACLE_USER",
+        "expected_message": "must be a permanent table, but it is a global temporary table",
+    },
+)
 PY
 
 # A seed failure that is not a lost race must report the original Oracle error.
