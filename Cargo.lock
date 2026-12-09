@@ -13610,7 +13610,6 @@ dependencies = [
  "moka",
  "mongodb",
  "mysql_async",
- "mysql_common",
  "nexmark",
  "num-bigint 0.4.6",
  "opendal",

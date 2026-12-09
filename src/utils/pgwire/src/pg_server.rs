@@ -448,7 +448,7 @@ pub(crate) mod tests {
     use risingwave_common::id::DatabaseId;
     use risingwave_common::types::DataType;
     use risingwave_common::util::tokio_util::sync::CancellationToken;
-    use risingwave_sqlparser::ast::Statement;
+    use risingwave_sqlparser::ast::{SqlOptionRedaction, Statement};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_postgres::NoTls;
@@ -471,6 +471,7 @@ pub(crate) mod tests {
         authenticator: UserAuthenticator,
         session_id: SessionId,
         cancelled: Arc<Mutex<Vec<SessionId>>>,
+        running_sqls: Arc<Mutex<Vec<Arc<str>>>>,
     }
 
     impl Default for MockSessionManager {
@@ -479,6 +480,7 @@ pub(crate) mod tests {
                 authenticator: UserAuthenticator::None,
                 session_id: (0, 0),
                 cancelled: Arc::new(Mutex::new(Vec::new())),
+                running_sqls: Arc::new(Mutex::new(Vec::new())),
             }
         }
     }
@@ -486,6 +488,7 @@ pub(crate) mod tests {
     pub(crate) struct MockSession {
         authenticator: UserAuthenticator,
         id: SessionId,
+        running_sqls: Arc<Mutex<Vec<Arc<str>>>>,
     }
 
     const STREAMING_TEST_QUERY: &str = "SELECT 'pgwire_streaming_test'";
@@ -510,6 +513,7 @@ pub(crate) mod tests {
             Ok(Arc::new(MockSession {
                 authenticator: self.authenticator.clone(),
                 id: self.session_id,
+                running_sqls: self.running_sqls.clone(),
             }))
         }
 
@@ -644,6 +648,7 @@ pub(crate) mod tests {
         }
 
         fn init_exec_context(&self, sql: Arc<str>) -> ExecContextGuard {
+            self.running_sqls.lock().unwrap().push(sql.clone());
             let exec_context = Arc::new(ExecContext {
                 running_sql: sql,
                 last_instant: Instant::now(),
@@ -718,6 +723,7 @@ pub(crate) mod tests {
             authenticator: UserAuthenticator::ClearText(b"pw".to_vec()),
             session_id,
             cancelled: cancelled.clone(),
+            ..Default::default()
         };
 
         tokio::spawn(async move {
@@ -914,6 +920,56 @@ pub(crate) mod tests {
         drop(client);
         cancellation.cancel();
         connection_handle.abort();
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn test_extended_query_running_sql_is_redacted() {
+        let port: i16 = 10003;
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join(format!(".s.PGSQL.{port}"));
+        let bind_addr = format!("unix:{}", sock.to_str().unwrap());
+        let pg_config = format!("host={} port={port}", dir.path().to_str().unwrap());
+        let session_mgr = MockSessionManager::default();
+        let running_sqls = session_mgr.running_sqls.clone();
+
+        tokio::spawn(async move {
+            pg_serve(
+                &bind_addr,
+                socket2::TcpKeepalive::new(),
+                Arc::new(session_mgr),
+                ConnectionContext {
+                    tls_config: None,
+                    sql_option_redaction: Some(Arc::new(SqlOptionRedaction::new(
+                        ["token".to_owned()],
+                        Vec::new(),
+                    ))),
+                    message_memory_manager: MessageMemoryManager::new(u64::MAX, u64::MAX, u64::MAX)
+                        .into(),
+                    stream_flush_threshold_bytes: 64 * 1024,
+                },
+                CancellationToken::new(), // dummy
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let (client, connection) = tokio_postgres::connect(&pg_config, NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client
+            .query(
+                "ALTER SECRET s WITH (backend = 'hashicorp_vault', auth_token = 'hvs.x') AS NULL",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            running_sqls.lock().unwrap().as_slice(),
+            &[Arc::<str>::from(
+                "ALTER SECRET s WITH (backend = 'hashicorp_vault', auth_token = [REDACTED]) AS [REDACTED]"
+            )]
+        );
     }
 
     mod jwt_validation_tests {

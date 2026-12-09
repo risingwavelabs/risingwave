@@ -21,12 +21,13 @@ use risingwave_hummock_sdk::key::{FullKey, FullKeyTracker, UserKey, UserKeyRange
 use risingwave_hummock_sdk::{EpochWithGap, HummockEpoch};
 
 use crate::hummock::HummockResult;
-use crate::hummock::iterator::{Forward, HummockIterator};
+use crate::hummock::iterator::{Forward, HummockIterator, is_epoch_visible};
 use crate::hummock::local_version::pinned_version::PinnedVersion;
 use crate::hummock::value::HummockValue;
 use crate::monitor::StoreLocalStatistic;
 
 /// [`UserIterator`] can be used by user directly.
+/// Epoch eligibility is `min_epoch <= epoch <= read_epoch`, matching reverse scans and point reads.
 pub struct UserIterator<I: HummockIterator<Direction = Forward>> {
     /// Inner table iterator.
     iterator: I,
@@ -40,7 +41,7 @@ pub struct UserIterator<I: HummockIterator<Direction = Forward>> {
     /// Only reads values if `ts <= self.read_epoch`.
     read_epoch: HummockEpoch,
 
-    /// Only reads values if `ts > self.min_epoch`. use for ttl
+    /// Only reads values if `epoch >= self.min_epoch`; used for TTL.
     min_epoch: HummockEpoch,
 
     /// Ensures the SSTs needed by `iterator` won't be vacuumed.
@@ -202,10 +203,9 @@ impl<I: HummockIterator<Direction = Forward>> UserIterator<I> {
             }
 
             let full_key = self.iterator.key();
-            let epoch = full_key.epoch_with_gap.pure_epoch();
 
             // Handle epoch visibility
-            if epoch < self.min_epoch || epoch > self.read_epoch {
+            if !is_epoch_visible(full_key.epoch_with_gap, self.min_epoch, self.read_epoch) {
                 self.iterator.next().await?;
                 continue;
             }

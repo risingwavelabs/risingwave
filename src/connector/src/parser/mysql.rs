@@ -281,6 +281,25 @@ pub fn mysql_row_to_owned_row_with_strict_pk(
     )
 }
 
+/// `mysql_async` neither re-exports `mysql_common::row::new_row` nor its row
+/// deserializers, and a `mysql_common` of a different version than the one
+/// `mysql_async` pins produces a distinct `Row` type. `BinlogRow`, behind the
+/// `binlog` feature, is the only public constructor of a `mysql_async::Row`.
+#[cfg(test)]
+pub fn mysql_new_row(
+    values: Vec<mysql_async::Value>,
+    columns: std::sync::Arc<[mysql_async::Column]>,
+) -> MysqlRow {
+    use mysql_async::binlog::row::BinlogRow;
+    use mysql_async::binlog::value::BinlogValue;
+
+    let values = values
+        .into_iter()
+        .map(|value| Some(BinlogValue::Value(value)))
+        .collect();
+    BinlogRow::new(values, columns).try_into().unwrap()
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -295,29 +314,16 @@ mod tests {
     use risingwave_common::types::DataType;
     use tokio_stream::StreamExt;
 
-    use crate::parser::{mysql_row_to_owned_row, mysql_row_to_owned_row_with_strict_pk};
-
-    /// `mysql_async` neither re-exports `mysql_common::row::new_row` nor its row
-    /// deserializers, and a `mysql_common` of a different version than the one
-    /// `mysql_async` pins produces a distinct `Row` type. `BinlogRow`, behind the
-    /// `binlog` feature, is the only public constructor of a `mysql_async::Row`.
-    fn new_row(values: Vec<Value>, columns: Arc<[Column]>) -> MySqlRow {
-        use mysql_async::binlog::row::BinlogRow;
-        use mysql_async::binlog::value::BinlogValue;
-
-        let values = values
-            .into_iter()
-            .map(|value| Some(BinlogValue::Value(value)))
-            .collect();
-        BinlogRow::new(values, columns).try_into().unwrap()
-    }
+    use crate::parser::{
+        mysql_new_row, mysql_row_to_owned_row, mysql_row_to_owned_row_with_strict_pk,
+    };
 
     fn mysql_row(values: Vec<Value>, names: &[&str]) -> MySqlRow {
         let columns = names
             .iter()
             .map(|name| Column::new(ColumnType::MYSQL_TYPE_VAR_STRING).with_name(name.as_bytes()))
             .collect::<Vec<_>>();
-        new_row(values, Arc::from(columns))
+        mysql_new_row(values, Arc::from(columns))
     }
 
     #[test]

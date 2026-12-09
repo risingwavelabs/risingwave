@@ -246,7 +246,8 @@
     LINE 1: create user tmp with encrypted password null
                                                     ^
 - input: CREATE SECRET secret1 WITH (backend = 'meta') AS 'demo-secret'
-  formatted_sql: CREATE SECRET secret1 WITH (backend = 'meta') AS 'demo-secret'
+  formatted_sql: CREATE SECRET secret1 WITH (backend = 'meta') AS [REDACTED]
+  formatted_ast: 'CreateSecret { stmt: CreateSecretStatement { if_not_exists: false, secret_name: ObjectName([Ident { value: "secret1", quote_style: None }]), credential: [REDACTED], with_properties: WithProperties([SqlOption { name: ObjectName([Ident { value: "backend", quote_style: None }]), value: Value(SingleQuotedString("meta")) }]) } }'
 - input: CREATE SECRET IF NOT EXISTS secret2 WITH (backend = 'meta') AS 'demo-secret
   error_msg: |-
     sql parser error: Unterminated string literal at line 1, column 76

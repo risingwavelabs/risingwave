@@ -1591,8 +1591,13 @@ pub async fn handle(
                 with_options,
                 new_credential,
             } => {
-                alter_secret::handle_alter_secret(handler_args, name, with_options, new_credential)
-                    .await
+                alter_secret::handle_alter_secret(
+                    handler_args,
+                    name,
+                    with_options,
+                    new_credential.into_inner(),
+                )
+                .await
             }
             AlterSecretOperation::ChangeOwner { new_owner_name } => {
                 alter_owner::handle_alter_owner(
