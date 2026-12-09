@@ -697,15 +697,6 @@ impl IcebergCommon {
             iceberg_configs.insert("gcp.auth.scopes".to_owned(), scopes.clone());
         }
 
-        if self.vended_credentials.unwrap_or(false)
-            && (self.s3_access_key.is_some() || self.s3_secret_key.is_some())
-        {
-            bail!(
-                "Cannot specify `s3.access.key` or `s3.secret.key` when Iceberg `vended_credentials` is enabled"
-            );
-        }
-
-        // check gcs credential or s3 access key and secret key
         if let Some(gcs_credential) = &self.gcs_credential {
             iceberg_configs.insert(GCS_CREDENTIALS_JSON.to_owned(), gcs_credential.clone());
         } else {
@@ -715,11 +706,15 @@ impl IcebergCommon {
             if let Some(endpoint) = &self.s3_endpoint {
                 iceberg_configs.insert(S3_ENDPOINT.to_owned(), endpoint.clone());
             }
-            if let Some(access_key) = &self.s3_access_key {
-                iceberg_configs.insert(S3_ACCESS_KEY_ID.to_owned(), access_key.clone());
-            }
-            if let Some(secret_key) = &self.s3_secret_key {
-                iceberg_configs.insert(S3_SECRET_ACCESS_KEY.to_owned(), secret_key.clone());
+            // Persisted configurations may contain static keys. Ignore them rather than
+            // rejecting the catalog during recovery or mixing them with vended credentials.
+            if !self.vended_credentials() {
+                if let Some(access_key) = &self.s3_access_key {
+                    iceberg_configs.insert(S3_ACCESS_KEY_ID.to_owned(), access_key.clone());
+                }
+                if let Some(secret_key) = &self.s3_secret_key {
+                    iceberg_configs.insert(S3_SECRET_ACCESS_KEY.to_owned(), secret_key.clone());
+                }
             }
             if let Some(path_style_access) = &self.s3_path_style_access {
                 iceberg_configs.insert(
@@ -1355,19 +1350,38 @@ mod tests {
     }
 
     #[test]
-    fn test_vended_rest_rejects_static_s3_credentials() {
-        let common = IcebergCommon {
-            vended_credentials: Some(true),
-            s3_access_key: Some("access_key".to_owned()),
-            s3_secret_key: Some("secret_key".to_owned()),
-            ..test_common("rest")
-        };
+    fn test_native_rest_static_s3_credentials() {
+        for (catalog_type, vended_credentials) in [("rest", true), ("rest_rust", false)] {
+            let common = IcebergCommon {
+                catalog_uri: Some("https://catalog.example".to_owned()),
+                vended_credentials: Some(vended_credentials),
+                s3_access_key: Some("access_key".to_owned()),
+                s3_secret_key: Some("secret_key".to_owned()),
+                ..test_common(catalog_type)
+            };
 
-        let err = match common.build_native_rest_catalog_props() {
-            Ok(_) => panic!("expected error when static S3 keys are used with vended_credentials"),
-            Err(err) => err.to_string(),
-        };
-        assert!(err.contains("Cannot specify `s3.access.key` or `s3.secret.key`"));
+            let config = common.resolve_catalog_config(HashMap::new()).unwrap();
+            let CatalogBuildPlan::NativeRest(props) = config.build_plan().unwrap() else {
+                panic!("expected native REST catalog");
+            };
+            assert_eq!(props[S3_REGION], "ap-southeast-2");
+            let expected_access_key = (!vended_credentials).then_some("access_key");
+            let expected_secret_key = (!vended_credentials).then_some("secret_key");
+            assert_eq!(
+                props.get(S3_ACCESS_KEY_ID).map(String::as_str),
+                expected_access_key
+            );
+            assert_eq!(
+                props.get(S3_SECRET_ACCESS_KEY).map(String::as_str),
+                expected_secret_key
+            );
+            assert_eq!(
+                props
+                    .get("header.X-Iceberg-Access-Delegation")
+                    .map(String::as_str),
+                vended_credentials.then_some("vended-credentials")
+            );
+        }
     }
 
     #[test]

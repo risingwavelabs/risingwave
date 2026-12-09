@@ -179,6 +179,14 @@ impl Connection for IcebergConnection {
     async fn validate_connection(&self) -> ConnectorResult<()> {
         let common = &self.common;
         let is_rest_catalog = common.is_rest_catalog()?;
+        if is_rest_catalog
+            && common.vended_credentials()
+            && (common.s3_access_key.is_some() || common.s3_secret_key.is_some())
+        {
+            bail!(
+                "Cannot specify `s3.access.key` or `s3.secret.key` when Iceberg `vended_credentials` is enabled"
+            );
+        }
 
         let info = match &common.warehouse_path {
             Some(warehouse_path) => {
@@ -210,15 +218,6 @@ impl Connection for IcebergConnection {
                 }
             }
         };
-
-        if is_rest_catalog
-            && common.vended_credentials.unwrap_or(false)
-            && (common.s3_access_key.is_some() || common.s3_secret_key.is_some())
-        {
-            bail!(
-                "Cannot specify `s3.access.key` or `s3.secret.key` when Iceberg `vended_credentials` is enabled"
-            );
-        }
 
         // Test warehouse
         if let Some((scheme, bucket, root)) = info {
