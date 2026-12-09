@@ -523,6 +523,12 @@ final class OracleExternalTable {
     }
 
     private static TypeName oracleNumberType(Integer precision, Integer scale) throws SQLException {
+        // This only covers a NUMBER with a declared precision. A NUMBER declared without one,
+        // such as NUMBER, NUMBER(*,s) or INTEGER, reports a null precision and is accepted,
+        // although it can also hold up to 38 significant digits. Rejecting it would block most
+        // Oracle tables, so it stays DECIMAL, and a value beyond RisingWave's decimal range
+        // still fails the snapshot when it is read. No other RisingWave type fits such a column:
+        // rw_int256 has the range but holds integers only, and the column may hold fractions.
         if (precision != null && scale != null && precision - scale > 28) {
             throw new SQLException(
                     String.format(
