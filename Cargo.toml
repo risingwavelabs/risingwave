@@ -194,6 +194,7 @@ linkme = { version = "0.3.32", features = ["used_linker"] }
 lru = "0.18"
 madsim = { git = "https://github.com/risingwavelabs/madsim.git", rev = "445ad746e7aef82764f60e95882ade730d3d5d68" }
 mixtrics = { version = "0.2", features = ["prometheus"] }
+# For mysql_common, prefer using re-exports from mysql_async so the versions are always aligned.
 mysql_async = { version = "0.37", features = [
     "chrono",
     "native-tls-tls",
