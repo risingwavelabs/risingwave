@@ -15,6 +15,7 @@ regex = { workspace = true }
 risingwave_rt = { workspace = true }
 serde = { workspace = true }
 serde_with = "3"
+thiserror-ext = { workspace = true }
 tokio = { workspace = true }
 tokio-postgres = "0.7"
 tokio-stream = { workspace = true }
