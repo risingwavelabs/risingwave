@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::mem::swap;
 use std::time::Duration;
 
@@ -46,9 +46,6 @@ pub struct KafkaSplitReader {
     consumer: StreamConsumer<RwConsumerContext>,
     offsets: HashMap<SplitId, (Option<i64>, Option<i64>)>,
     backfill_info: HashMap<SplitId, BackfillInfo>,
-    /// The furthest inclusive offset that is known to exist when the reader observes EOF for a
-    /// split, even if that offset does not correspond to a visible data record.
-    known_eof_offsets: HashMap<SplitId, i64>,
     splits: Vec<KafkaSplit>,
     sync_call_timeout: Duration,
     bytes_per_second: usize,
@@ -118,7 +115,6 @@ impl SplitReader for KafkaSplitReader {
 
         let mut offsets = HashMap::new();
         let mut backfill_info = HashMap::new();
-        let mut known_eof_offsets = HashMap::new();
         for split in splits.clone() {
             offsets.insert(split.id(), (split.start_offset, split.stop_offset));
 
@@ -143,12 +139,6 @@ impl SplitReader for KafkaSplitReader {
             // note: low is inclusive, high is exclusive, start_offset is exclusive
             let has_data_to_backfill =
                 low != high && split.start_offset.is_none_or(|offset| offset + 1 < high);
-            let watermark_offset = if has_data_to_backfill {
-                debug_assert!(high > 0);
-                Some(high - 1)
-            } else {
-                None
-            };
             if !has_data_to_backfill {
                 backfill_info.insert(split.id(), BackfillInfo::NoDataToBackfill);
             } else {
@@ -158,11 +148,6 @@ impl SplitReader for KafkaSplitReader {
                         latest_offset: (high - 1).to_string(),
                     },
                 );
-            }
-
-            let stop_offset = split.stop_offset.and_then(Self::offset_before);
-            if let Some(known_eof_offset) = Self::max_known_offset(watermark_offset, stop_offset) {
-                known_eof_offsets.insert(split.id(), known_eof_offset);
             }
         }
         tracing::info!(
@@ -197,7 +182,6 @@ impl SplitReader for KafkaSplitReader {
             offsets,
             splits,
             backfill_info,
-            known_eof_offsets,
             bytes_per_second,
             sync_call_timeout: properties.common.sync_call_timeout,
             max_num_messages,
@@ -258,17 +242,6 @@ impl KafkaSplitReader {
         next_offset.checked_sub(1).filter(|offset| *offset >= 0)
     }
 
-    fn max_known_offset(current_offset: Option<i64>, candidate_offset: Option<i64>) -> Option<i64> {
-        match (current_offset, candidate_offset) {
-            (Some(current_offset), Some(candidate_offset)) => {
-                Some(current_offset.max(candidate_offset))
-            }
-            (Some(current_offset), None) => Some(current_offset),
-            (None, Some(candidate_offset)) => Some(candidate_offset),
-            (None, None) => None,
-        }
-    }
-
     fn record_split_progress(
         progress: &mut HashMap<SplitId, String>,
         latest_progress_offsets: &mut HashMap<SplitId, i64>,
@@ -321,49 +294,30 @@ impl KafkaSplitReader {
     }
 
     fn snapshot_split_progress(
-        eof_offsets: &HashMap<SplitId, i64>,
+        eof_offsets: &HashMap<i32, i64>,
+        batch_message_offsets: &HashMap<i32, i64>,
         latest_progress_offsets: &mut HashMap<SplitId, i64>,
     ) -> Option<HashMap<SplitId, String>> {
         let mut progress = HashMap::new();
 
-        for (split_id, inclusive_offset) in eof_offsets {
+        for (partition, inclusive_offset) in eof_offsets {
+            // Progress follows the data batch. An EOF can precede a newer record
+            // in the same ready chunk, in which case it would rewind the split.
+            if batch_message_offsets
+                .get(partition)
+                .is_some_and(|offset| offset > inclusive_offset)
+            {
+                continue;
+            }
             Self::record_split_progress(
                 &mut progress,
                 latest_progress_offsets,
-                split_id,
+                &partition.to_string().into(),
                 *inclusive_offset,
             );
         }
 
         (!progress.is_empty()).then_some(progress)
-    }
-
-    fn resolve_eof_offsets(&self, eof_partitions: &HashSet<i32>) -> Result<HashMap<SplitId, i64>> {
-        let positions = self.consumer.position()?;
-        let mut eof_offsets = HashMap::new();
-
-        for split in &self.splits {
-            if !eof_partitions.contains(&split.partition) {
-                continue;
-            }
-
-            let split_id = split.id();
-            let position_offset = positions
-                .find_partition(split.topic.as_str(), split.partition)
-                .and_then(|position| match position.offset() {
-                    Offset::Offset(next_offset) => Self::offset_before(next_offset),
-                    _ => None,
-                });
-            let Some(inclusive_offset) = Self::max_known_offset(
-                position_offset,
-                self.known_eof_offsets.get(&split_id).copied(),
-            ) else {
-                continue;
-            };
-            eof_offsets.insert(split_id, inclusive_offset);
-        }
-
-        Ok(eof_offsets)
     }
 
     fn apply_split_progress(
@@ -430,12 +384,16 @@ impl KafkaSplitReader {
 
         #[for_await]
         'for_outer_loop: for raw_msgs in self.consumer.stream().ready_chunks(max_chunk_size) {
-            let mut eof_partitions = HashSet::new();
+            let mut eof_offsets = HashMap::new();
+            let mut split_msg_offsets = HashMap::new();
             let mut msgs = Vec::with_capacity(max_chunk_size);
             for msg in raw_msgs {
                 match msg {
-                    Ok(msg) => msgs.push(msg),
-                    Err(KafkaError::PartitionEOF(partition)) => {
+                    Ok(msg) => {
+                        split_msg_offsets.insert(msg.partition(), msg.offset());
+                        msgs.push(msg);
+                    }
+                    Err(KafkaError::PartitionEOF { partition, offset }) => {
                         let split_id = partition.to_string();
                         partition_eof_count_metrics
                             .entry(split_id.clone())
@@ -451,19 +409,16 @@ impl KafkaSplitReader {
                                     ])
                             })
                             .inc();
-                        eof_partitions.insert(partition);
+                        if let Some(inclusive) = Self::offset_before(offset) {
+                            eof_offsets.insert(partition, inclusive);
+                        }
                     }
                     Err(err) => return Err(err.into()),
                 }
             }
 
-            let eof_offsets = if eof_partitions.is_empty() {
-                HashMap::new()
-            } else {
-                self.resolve_eof_offsets(&eof_partitions)?
-            };
-            for (split_id, eof_offset) in &eof_offsets {
-                let split_id_label = split_id.as_ref().to_owned();
+            for (partition, eof_offset) in &eof_offsets {
+                let split_id_label = partition.to_string();
                 partition_eof_offset_metrics
                     .entry(split_id_label.clone())
                     .or_insert_with(|| {
@@ -483,35 +438,16 @@ impl KafkaSplitReader {
                     source_id = %self.source_ctx.source_id,
                     source_name = self.source_ctx.source_name,
                     fragment_id = %self.source_ctx.fragment_id,
-                    split_id = %split_id,
+                    split_id = partition,
                     eof_offset,
                     "received kafka partition EOF"
                 );
             }
-            let split_progress =
-                Self::snapshot_split_progress(&eof_offsets, &mut latest_progress_offsets);
-            let split_progress =
-                Self::apply_split_progress(&mut stop_offsets, split_progress, is_bounded);
-
-            if msgs.is_empty() {
-                if let Some(progress) = split_progress {
-                    yield SourceMessageEvent::SplitProgress(progress);
-                }
-                if is_bounded && stop_offsets.is_empty() {
-                    if !res.is_empty() {
-                        yield SourceMessageEvent::Data(res);
-                    }
-                    break 'for_outer_loop;
-                }
-                continue;
-            }
-
-            let mut split_msg_offsets = HashMap::new();
-
-            for msg in &msgs {
-                split_msg_offsets.insert(msg.partition(), msg.offset());
-            }
-
+            let split_progress = Self::snapshot_split_progress(
+                &eof_offsets,
+                &split_msg_offsets,
+                &mut latest_progress_offsets,
+            );
             for (partition, offset) in split_msg_offsets {
                 let split_id = partition.to_string();
                 latest_message_id_metrics
@@ -528,6 +464,22 @@ impl KafkaSplitReader {
                             ])
                     })
                     .set(offset);
+            }
+
+            let split_progress =
+                Self::apply_split_progress(&mut stop_offsets, split_progress, is_bounded);
+
+            if msgs.is_empty() {
+                if let Some(progress) = split_progress {
+                    yield SourceMessageEvent::SplitProgress(progress);
+                }
+                if is_bounded && stop_offsets.is_empty() {
+                    if !res.is_empty() {
+                        yield SourceMessageEvent::Data(res);
+                    }
+                    break 'for_outer_loop;
+                }
+                continue;
             }
 
             for msg in msgs {
@@ -632,18 +584,99 @@ mod tests {
         assert!(stop_offsets.is_empty());
     }
 
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn test_eof_progress_follows_data_and_stops_at_fetch_position() {
+        use std::time::Duration;
+
+        use futures::{StreamExt, pin_mut};
+        use rdkafka::ClientConfig;
+        use rdkafka::mocking::MockCluster;
+        use rdkafka::producer::{FutureProducer, FutureRecord};
+
+        use crate::source::kafka::KafkaSplit;
+        use crate::source::{SourceContext, SourceMessageEvent, SplitReader};
+
+        let cluster = MockCluster::new(1).unwrap();
+        let topic = "eof_progress";
+        cluster.create_topic(topic, 1, 1).unwrap();
+        let brokers = cluster.bootstrap_servers();
+        let producer: FutureProducer = ClientConfig::new()
+            .set("bootstrap.servers", &brokers)
+            .create()
+            .await
+            .unwrap();
+        let record = FutureRecord::to(topic)
+            .partition(0)
+            .key("key")
+            .payload("value");
+        producer
+            .send_result(record)
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+
+        let properties = serde_json::from_value(serde_json::json!({
+            "properties.bootstrap.server": brokers,
+            "topic": topic,
+        }))
+        .unwrap();
+        // The requested stop is ahead of the only record. EOF must leave this split active.
+        let reader = KafkaSplitReader::new(
+            properties,
+            vec![KafkaSplit::new(0, None, Some(10), topic.to_owned())],
+            Default::default(),
+            SourceContext::dummy().into(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let events = reader.into_data_event_stream();
+            pin_mut!(events);
+            let SourceMessageEvent::Data(batch) = events.next().await.unwrap().unwrap() else {
+                panic!("expected data before EOF");
+            };
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].offset, "0");
+            let SourceMessageEvent::SplitProgress(progress) = events.next().await.unwrap().unwrap()
+            else {
+                panic!("expected EOF progress");
+            };
+            assert_eq!(
+                progress,
+                HashMap::from([(SplitId::from("0"), "0".to_owned())])
+            );
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
-    fn test_max_known_offset_prefers_larger_offset() {
+    fn test_eof_overtaken_by_data_in_same_batch() {
+        let eof_offsets = HashMap::from([(0, 4), (1, 8)]);
+        let data_offsets = HashMap::from([(0, 5), (1, 6)]);
+        let mut latest = HashMap::new();
+        let progress =
+            KafkaSplitReader::snapshot_split_progress(&eof_offsets, &data_offsets, &mut latest);
         assert_eq!(
-            KafkaSplitReader::max_known_offset(Some(3), Some(4)),
-            Some(4)
+            progress,
+            Some(HashMap::from([(SplitId::from("1"), "8".to_owned())]))
         );
-        assert_eq!(
-            KafkaSplitReader::max_known_offset(Some(7), Some(4)),
-            Some(7)
+        assert!(
+            KafkaSplitReader::snapshot_split_progress(&eof_offsets, &data_offsets, &mut latest)
+                .is_none()
         );
-        assert_eq!(KafkaSplitReader::max_known_offset(None, Some(4)), Some(4));
-        assert_eq!(KafkaSplitReader::max_known_offset(Some(4), None), Some(4));
+    }
+
+    #[test]
+    fn test_exclusive_eof_offset() {
+        assert_eq!(KafkaSplitReader::offset_before(7), Some(6));
+        assert_eq!(KafkaSplitReader::offset_before(1), Some(0));
+        assert_eq!(KafkaSplitReader::offset_before(0), None);
+        assert_eq!(KafkaSplitReader::offset_before(-1), None);
     }
 
     #[test]
