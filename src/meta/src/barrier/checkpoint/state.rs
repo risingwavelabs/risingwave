@@ -259,6 +259,8 @@ pub(crate) fn resolve_no_shuffle_ensembles(
 /// This determines the parallelism for each no-shuffle ensemble (either from an existing
 /// inflight upstream or computed fresh), and produces `StreamActor` instances with worker
 /// placements and actor-level no-shuffle mappings.
+/// `assignment_job_id` is the stable logical job ID, which can differ from the
+/// temporary catalog model's ID when replacing a job.
 ///
 /// The process follows three steps:
 /// 1. For each ensemble, resolve `EnsembleActorTemplate` (from existing or fresh).
@@ -270,6 +272,7 @@ pub(super) fn render_actors(
     definition: &str,
     ctx: &StreamContext,
     streaming_job_model: &streaming_job::Model,
+    assignment_job_id: JobId,
     actor_id_counter: &AtomicU32,
     worker_map: &HashMap<WorkerId, WorkerNode>,
     ensembles: &[NoShuffleEnsemble],
@@ -332,6 +335,7 @@ pub(super) fn render_actors(
 
             EnsembleActorTemplate::render_new(
                 streaming_job_model,
+                assignment_job_id,
                 worker_map,
                 None,
                 database_resource_group.to_owned(),
@@ -564,6 +568,7 @@ impl DatabaseCheckpointControl {
                     &info.definition,
                     &info.stream_job_fragments.inner.ctx,
                     &info.streaming_job_model,
+                    info.streaming_job_model.job_id,
                     partial_graph_manager
                         .control_stream_manager()
                         .env
@@ -1019,6 +1024,7 @@ impl DatabaseCheckpointControl {
                     &info.definition,
                     &info.stream_job_fragments.inner.ctx,
                     &info.streaming_job_model,
+                    info.streaming_job_model.job_id,
                     partial_graph_manager
                         .control_stream_manager()
                         .env
@@ -1338,6 +1344,7 @@ impl DatabaseCheckpointControl {
                     "", // replace jobs don't need mview definition
                     &plan.new_fragments.inner.ctx,
                     &plan.streaming_job_model,
+                    plan.streaming_job.id(),
                     partial_graph_manager
                         .control_stream_manager()
                         .env
@@ -1612,7 +1619,7 @@ impl DatabaseCheckpointControl {
                 staging_table_id,
                 trigger_time,
             }) => {
-                let mutation = Some(Command::refresh_to_mutation(table_id, associated_source_id));
+                let mutation = Some(Command::start_load_mutation(associated_source_id));
                 let actors = RefreshCycleActors::from_fragments(
                     self.database_info.job_fragment_infos(table_id.as_job_id()),
                 );
@@ -1633,11 +1640,8 @@ impl DatabaseCheckpointControl {
                 )
             }
 
-            Some(Command::ListFinish {
-                table_id: _,
-                associated_source_id,
-            }) => {
-                let mutation = Some(Command::list_finish_to_mutation(associated_source_id));
+            Some(Command::ListFinish { source_id }) => {
+                let mutation = Some(Command::list_finish_mutation(source_id));
                 self.apply_simple_command(mutation, "ListFinish")
             }
 
@@ -2075,5 +2079,166 @@ impl DatabaseCheckpointControl {
         Ok(ApplyCommandInfo {
             jobs_to_wait: finished_snapshot_backfill_jobs,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use risingwave_meta_model::{
+        CreateType, DatabaseId, JobStatus, StreamingParallelism, database,
+    };
+    use risingwave_pb::common::{WorkerType, worker_node};
+    use risingwave_pb::meta::table_fragments::fragment::PbFragmentDistributionType;
+
+    use super::*;
+    use crate::controller::scale::{LoadedFragmentContext, preview_actor_assignments};
+    use crate::manager::MetaSrvEnv;
+    use crate::model::{Fragment, StreamJobFragments};
+    use crate::stream::rendered_layout_matches_current;
+
+    #[tokio::test]
+    async fn replacement_layout_matches_reschedule_preview() {
+        let env = MetaSrvEnv::for_test().await;
+        let database_id = DatabaseId::new(1);
+        let original_job_id = JobId::new(87);
+        let tmp_job_id = JobId::new(100);
+        let fragment_id = FragmentId::new(1);
+        let vnode_count = 256;
+        let database_info =
+            InflightDatabaseInfo::empty(database_id, env.shared_actor_infos().clone());
+        let worker_map = (1..=3)
+            .map(|id| {
+                let worker = WorkerNode {
+                    id: WorkerId::new(id),
+                    r#type: WorkerType::ComputeNode as i32,
+                    property: Some(worker_node::Property {
+                        is_streaming: true,
+                        parallelism: 2,
+                        resource_group: Some("replacement".to_owned()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                (worker.id, worker)
+            })
+            .collect();
+        let tmp_job = streaming_job::Model {
+            job_id: tmp_job_id,
+            job_status: JobStatus::Creating,
+            create_type: CreateType::Foreground,
+            timezone: None,
+            config_override: None,
+            adaptive_parallelism_strategy: None,
+            parallelism: StreamingParallelism::Fixed(4),
+            backfill_parallelism: None,
+            backfill_adaptive_parallelism_strategy: None,
+            backfill_orders: None,
+            max_parallelism: vnode_count as i32,
+            specific_resource_group: Some("replacement".to_owned()),
+            is_serverless_backfill: false,
+            refresh_interval_sec: None,
+        };
+        let fragments = StreamJobFragmentsToCreate {
+            inner: StreamJobFragments::new(
+                tmp_job_id,
+                BTreeMap::from([(
+                    fragment_id,
+                    Fragment {
+                        fragment_id,
+                        distribution_type: PbFragmentDistributionType::Hash,
+                        maybe_vnode_count: Some(vnode_count as u32),
+                        ..Default::default()
+                    },
+                )]),
+                StreamContext::default(),
+                vnode_count,
+            ),
+            downstreams: HashMap::new(),
+        };
+        let ensembles = vec![NoShuffleEnsemble::singleton(fragment_id)];
+        let actor_id_counter = AtomicU32::new(100);
+        let render_replacement = |assignment_job_id| {
+            let rendered = render_actors(
+                &fragments,
+                &database_info,
+                "",
+                &fragments.ctx,
+                &tmp_job,
+                assignment_job_id,
+                &actor_id_counter,
+                &worker_map,
+                &ensembles,
+                "default",
+            )
+            .unwrap();
+            let actors = rendered.stream_actors[&fragment_id]
+                .iter()
+                .map(|actor| {
+                    (
+                        actor.actor_id,
+                        InflightActorInfo {
+                            worker_id: rendered.actor_location[&actor.actor_id],
+                            vnode_bitmap: actor.vnode_bitmap.clone(),
+                            splits: vec![],
+                        },
+                    )
+                })
+                .collect();
+            InflightFragmentInfo {
+                fragment_id,
+                distribution_type: DistributionType::Hash,
+                fragment_type_mask: fragments.fragments[&fragment_id].fragment_type_mask,
+                vnode_count,
+                nodes: Default::default(),
+                actors,
+                state_table_ids: HashSet::new(),
+            }
+        };
+        let current = render_replacement(original_job_id);
+        assert_eq!(current.actors.len(), 4);
+
+        // Completion transfers fragment ownership to the original job without moving actors.
+        let mut completed_job = tmp_job.clone();
+        completed_job.job_id = original_job_id;
+        completed_job.job_status = JobStatus::Created;
+        let mut loaded_fragments = load_independent_job_fragments(&fragments);
+        loaded_fragments.get_mut(&fragment_id).unwrap().job_id = original_job_id;
+        let loaded = LoadedFragmentContext {
+            ensembles: ensembles.clone(),
+            job_fragments: HashMap::from([(original_job_id, loaded_fragments)]),
+            job_map: HashMap::from([(original_job_id, completed_job)]),
+            streaming_job_databases: HashMap::from([(original_job_id, database_id)]),
+            database_map: HashMap::from([(
+                database_id,
+                database::Model {
+                    database_id,
+                    name: "test_db".to_owned(),
+                    resource_group: "default".to_owned(),
+                    barrier_interval_ms: None,
+                    checkpoint_frequency: None,
+                },
+            )]),
+            ..Default::default()
+        };
+        let preview = preview_actor_assignments(&worker_map, &loaded).unwrap();
+        assert!(
+            rendered_layout_matches_current(
+                &preview.fragments,
+                &HashMap::from([(fragment_id, &current)]),
+            )
+            .unwrap()
+        );
+
+        // The old temporary-ID salt must be distinguishable with this worker/vnode fixture.
+        let temporary_id_layout = render_replacement(tmp_job_id);
+        assert!(
+            !rendered_layout_matches_current(
+                &preview.fragments,
+                &HashMap::from([(fragment_id, &temporary_id_layout)]),
+            )
+            .unwrap()
+        );
     }
 }

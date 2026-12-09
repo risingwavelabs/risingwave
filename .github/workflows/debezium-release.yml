@@ -1,0 +1,73 @@
+name: Sync Debezium release refs
+
+on:
+  create:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "RisingWave release branch (release-X.Y) or published tag (vX.Y.Z)"
+        required: true
+        type: string
+      cut_sha:
+        description: "Original RisingWave cut commit SHA (required for release branches)"
+        type: string
+
+concurrency:
+  group: debezium-release-${{ inputs.source_ref || github.event.release.tag_name || github.event.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: >-
+      github.repository == 'risingwavelabs/risingwave' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'create' && github.event.ref_type == 'branch' &&
+        startsWith(github.event.ref, 'release-')) ||
+       (github.event_name == 'release' && !github.event.release.prerelease))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/heads/main
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Resolve the RisingWave release commit
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.source_ref }}
+          CUT_SHA: ${{ inputs.cut_sha }}
+        run: bash .github/scripts/sync-debezium-release.sh resolve
+
+      - name: Get a token for the Debezium fork
+        if: steps.source.outputs.fork_ref != ''
+        id: fork-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.DEBEZIUM_RELEASE_APP_ID }}
+          private-key: ${{ secrets.DEBEZIUM_RELEASE_APP_PRIVATE_KEY }}
+          owner: risingwavelabs
+          repositories: debezium
+          permission-contents: write
+
+      - name: Create the Debezium branch or tag
+        if: steps.source.outputs.fork_ref != ''
+        env:
+          GH_TOKEN: ${{ steps.fork-token.outputs.token }}
+          FORK_REF: ${{ steps.source.outputs.fork_ref }}
+          DEBEZIUM_SHA: ${{ steps.source.outputs.debezium_sha }}
+        run: bash .github/scripts/sync-debezium-release.sh create-fork-ref
+
+      - name: Open the release branch configuration PR
+        if: steps.source.outputs.release_branch != ''
+        env:
+          GH_TOKEN: ${{ secrets.RISINGWAVE_CI_GITHUB_TOKEN }}
+          RELEASE_BRANCH: ${{ steps.source.outputs.release_branch }}
+          FORK_REF: ${{ steps.source.outputs.fork_ref }}
+        run: bash .github/scripts/sync-debezium-release.sh configure-branch

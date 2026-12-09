@@ -361,8 +361,8 @@ mod tests {
         let columns = InputColumns::new(&df_schema, &rw_schema);
 
         // Test accessing different columns
-        for i in 0..3 {
-            let expr = ExprImpl::from(InputRef::new(i, rw_schema.fields[i].data_type()));
+        for (i, field) in rw_schema.fields.iter().enumerate() {
+            let expr = ExprImpl::from(InputRef::new(i, field.data_type()));
             let result = convert_expr(&expr, &columns).unwrap();
 
             match result {

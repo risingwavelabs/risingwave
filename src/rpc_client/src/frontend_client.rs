@@ -96,14 +96,10 @@ impl FrontendRetryClient {
     }
 
     fn should_retry(status: &tonic::Status) -> bool {
-        if status.code() == tonic::Code::Unavailable
+        status.code() == tonic::Code::Unavailable
             || status.code() == tonic::Code::Unknown
             || status.code() == tonic::Code::Unauthenticated
             || status.code() == tonic::Code::Aborted
-        {
-            return true;
-        }
-        false
     }
 
     pub async fn get_table_replace_plan(
