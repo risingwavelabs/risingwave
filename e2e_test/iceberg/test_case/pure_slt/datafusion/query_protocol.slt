@@ -34,9 +34,8 @@ insert into df_protocol_t values (1, 'a'), (2, 'b'), (3, 'c');
 statement ok
 flush;
 
-sleep 5s
-
-query IT
+# FLUSH does not wait for the Iceberg snapshot to become visible.
+query IT retry 6 backoff 1s
 select * from df_protocol_t order by id;
 ----
 1 a
