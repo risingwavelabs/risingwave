@@ -127,7 +127,7 @@ pub async fn build_datafusion_physical_plan(
 }
 
 /// Start producing chunks on the compute runtime. Cursors enforce cancellation and the
-/// statement timeout during each FETCH, not while the producer is waiting between FETCHes.
+/// statement timeout during each `FETCH` command, not while the producer waits between commands.
 pub(crate) async fn stream_datafusion_plan(
     session: &SessionImpl,
     plan: &DfBatchQueryPlanResult,
