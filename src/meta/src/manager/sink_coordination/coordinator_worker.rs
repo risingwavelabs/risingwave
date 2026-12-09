@@ -78,6 +78,7 @@ async fn run_future_with_periodic_fn<F: Future>(
 }
 
 type HandleId = usize;
+type CommitRequest = (SinkMetadata, Option<PbSinkSchemaChange>);
 
 /// Requests handled between commits; terminal stop requests keep their separate channel.
 pub(crate) enum CoordinatorRequest {
@@ -938,9 +939,13 @@ impl CoordinatorWorker {
         &mut self,
         coordinator: &mut SinkCommitCoordinator,
         two_phase_handler: &mut TwoPhaseCommitHandler,
+        pending_epochs: &BTreeMap<u64, AligningRequests<CommitRequest>>,
         schema_change: &PbSinkSchemaChange,
     ) -> anyhow::Result<()> {
         if !matches!(self.curr_state, CoordinatorWorkerState::Running)
+            || pending_epochs
+                .values()
+                .any(|epoch| epoch.requests.iter().any(|(_, change)| change.is_some()))
             || two_phase_handler.has_uncommitted_schema_change()
             || two_phase_handler.backoff_state.is_some()
         {
@@ -1004,6 +1009,7 @@ impl CoordinatorWorker {
                         self.check_schema_change(
                             coordinator,
                             &mut two_phase_handler,
+                            &pending_epochs,
                             &schema_change,
                         )
                         .await
@@ -1408,6 +1414,7 @@ mod precheck_tests {
                 .check_schema_change(
                     &mut coordinator,
                     &mut handler,
+                    &BTreeMap::new(),
                     &PbSinkSchemaChange::default(),
                 )
                 .await;
@@ -1422,6 +1429,7 @@ mod precheck_tests {
                 .check_schema_change(
                     &mut coordinator,
                     &mut handler,
+                    &BTreeMap::new(),
                     &PbSinkSchemaChange::default(),
                 )
                 .await;
@@ -1451,13 +1459,14 @@ mod precheck_tests {
             ..Default::default()
         };
         let result = worker
-            .check_schema_change(&mut coordinator, &mut handler, &check)
+            .check_schema_change(&mut coordinator, &mut handler, &BTreeMap::new(), &check)
             .await;
         result.unwrap();
         let result = worker
             .check_schema_change(
                 &mut coordinator,
                 &mut handler,
+                &BTreeMap::new(),
                 &PbSinkSchemaChange::default(),
             )
             .await;
@@ -1478,6 +1487,7 @@ mod precheck_tests {
             .check_schema_change(
                 &mut coordinator,
                 &mut handler,
+                &BTreeMap::new(),
                 &PbSinkSchemaChange::default(),
             )
             .await;
@@ -1489,11 +1499,74 @@ mod precheck_tests {
             .check_schema_change(
                 &mut coordinator,
                 &mut handler,
+                &BTreeMap::new(),
                 &PbSinkSchemaChange::default(),
             )
             .await;
         assert!(result.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn precheck_rejects_schema_change_still_aligning_across_writers() {
+        for two_phase in [false, true] {
+            let (mut worker, mut handler, _tx, _stop) = fixture();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let probe = ProbeCoordinator {
+                calls: calls.clone(),
+                fail: Arc::new(AtomicBool::new(false)),
+            };
+            let mut coordinator = if two_phase {
+                SinkCommitCoordinator::TwoPhase(Box::new(probe))
+            } else {
+                SinkCommitCoordinator::SinglePhase(Box::new(probe))
+            };
+            let mut requests = AligningRequests::default();
+            requests
+                .add_new_request(
+                    0,
+                    (SinkMetadata::default(), None),
+                    &Bitmap::from_bool_slice(&[true, false, false]),
+                )
+                .unwrap();
+            requests
+                .add_new_request(
+                    1,
+                    (SinkMetadata::default(), Some(PbSinkSchemaChange::default())),
+                    &Bitmap::from_bool_slice(&[false, true, false]),
+                )
+                .unwrap();
+            assert!(!requests.aligned());
+            let mut pending_epochs = BTreeMap::from([(2, requests)]);
+            let result = worker
+                .check_schema_change(
+                    &mut coordinator,
+                    &mut handler,
+                    &pending_epochs,
+                    &PbSinkSchemaChange::default(),
+                )
+                .await;
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("pending schema change")
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+            // Ordinary data alignment does not prevent a read-only schema check.
+            pending_epochs.get_mut(&2).unwrap().requests[1].1 = None;
+            worker
+                .check_schema_change(
+                    &mut coordinator,
+                    &mut handler,
+                    &pending_epochs,
+                    &PbSinkSchemaChange::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[tokio::test]

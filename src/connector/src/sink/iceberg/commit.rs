@@ -410,7 +410,7 @@ impl TwoPhaseCommitCoordinator for IcebergSinkCommitter {
         &mut self,
         epoch: u64,
         metadata: Vec<SinkMetadata>,
-        _schema_change: Option<PbSinkSchemaChange>,
+        schema_change: Option<PbSinkSchemaChange>,
     ) -> Result<Option<Vec<u8>>> {
         tracing::debug!(
             iceberg_component = "sink_committer",
@@ -422,6 +422,12 @@ impl TwoPhaseCommitCoordinator for IcebergSinkCommitter {
             metadata_count = metadata.len(),
             "iceberg_sink_pre_commit_started",
         );
+
+        // Reject invalid schema changes before the coordinator persists them and acknowledges
+        // writers. A schema-only epoch still needs validation when there is no data to commit.
+        if let Some(schema_change) = &schema_change {
+            self.check_schema_change_impl(schema_change).await?;
+        }
 
         let (write_results, snapshot_id) = match self.pre_commit_inner(epoch, metadata)? {
             Some((write_results, snapshot_id)) => (write_results, snapshot_id),
@@ -925,13 +931,13 @@ impl IcebergSinkCommitter {
         )))
     }
 
-    /// Inspect fresh metadata and prepare a schema transaction without committing it.
+    /// Validate fresh metadata for precheck or pre-commit without committing a schema transaction.
     async fn check_schema_change_impl(&self, schema_change: &PbSinkSchemaChange) -> Result<()> {
         let table = self
             .catalog
             .load_table(self.table.identifier())
             .await
-            .context("Failed to load Iceberg table for schema change precheck")
+            .context("Failed to load Iceberg table for schema change validation")
             .map_err(SinkError::Iceberg)?;
         let original_schema = RwSchema::new(
             schema_change
@@ -964,14 +970,20 @@ impl IcebergSinkCommitter {
                 drop_columns_op,
             )) => {
                 for name in &drop_columns_op.column_names {
-                    let field = base_schema.field_by_name(name).ok_or_else(|| {
-                        SinkError::Iceberg(anyhow!(
-                            "Cannot delete missing Iceberg column: {}",
-                            name
-                        ))
-                    })?;
+                    let Some(field) = base_schema.field_by_name(name) else {
+                        bail!("Cannot delete missing Iceberg column: {}", name);
+                    };
                     if base_schema.identifier_field_ids().any(|id| id == field.id) {
                         bail!("Cannot delete Iceberg identifier field: {}", name);
+                    }
+                    if table
+                        .metadata()
+                        .default_partition_spec()
+                        .fields()
+                        .iter()
+                        .any(|partition| partition.source_id == field.id)
+                    {
+                        bail!("Cannot delete Iceberg partition source column: {}", name);
                     }
                 }
             }
@@ -984,7 +996,7 @@ impl IcebergSinkCommitter {
         Ok(())
     }
 
-    /// Prepare the existing schema update without introducing precheck-only constraints.
+    /// Prepare the existing schema update without introducing validation-only constraints.
     /// Only committing the returned transaction changes the external catalog.
     fn prepare_schema_change_on_table(
         table: &Table,
@@ -1283,6 +1295,13 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("Schema length mismatch"));
+        // Pre-commit must revalidate an external edit made after the successful precheck,
+        // including when the epoch has no data files.
+        let error =
+            TwoPhaseCommitCoordinator::pre_commit(&mut committer, 1, vec![], Some(change.clone()))
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("Schema length mismatch"));
         assert_eq!(
             table.metadata().current_schema().as_struct().fields().len(),
             2
@@ -1295,6 +1314,115 @@ mod tests {
                 .is_err()
         );
         assert!(!catalog.table_exists(table.identifier()).await.unwrap());
+        // Ordinary epochs do not run schema validation or load catalog metadata.
+        assert!(
+            TwoPhaseCommitCoordinator::pre_commit(&mut committer, 2, vec![], None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_schema_precheck_and_precommit_reject_partition_source_drops() {
+        use iceberg::{NamespaceIdent, TableCreation};
+        use risingwave_common::types::DataType;
+        use risingwave_pb::stream_plan::PbSinkDropColumnsOp;
+        use risingwave_pb::stream_plan::sink_schema_change::Op;
+
+        for transform in ["year", "month", "day", "hour"] {
+            let (catalog, _) = precheck_table().await;
+            let schema = Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(
+                        2,
+                        "event_time",
+                        Type::Primitive(PrimitiveType::Timestamp),
+                    )
+                    .into(),
+                    NestedField::optional(3, "payload", Type::Primitive(PrimitiveType::String))
+                        .into(),
+                ])
+                .with_identifier_field_ids([1])
+                .build()
+                .unwrap();
+            let spec: UnboundPartitionSpec = serde_json::from_value(serde_json::json!({
+                "fields": [{
+                    "source-id": 2,
+                    "field-id": 1000,
+                    "name": "event_partition",
+                    "transform": transform,
+                }]
+            }))
+            .unwrap();
+            let table = catalog
+                .create_table(
+                    &NamespaceIdent::new("db".to_owned()),
+                    TableCreation::builder()
+                        .name("partitioned".to_owned())
+                        .schema(schema)
+                        .partition_spec(spec)
+                        .build(),
+                )
+                .await
+                .unwrap();
+            let mut change = PbSinkSchemaChange {
+                original_schema: vec![
+                    Field::new("id", DataType::Int64).to_prost(),
+                    Field::new("event_time", DataType::Timestamp).to_prost(),
+                    Field::new("payload", DataType::Varchar).to_prost(),
+                ],
+                op: Some(Op::DropColumns(PbSinkDropColumnsOp {
+                    column_names: vec!["event_time".to_owned()],
+                })),
+            };
+            let mut committer = precheck_committer(catalog.clone(), table.clone());
+            for two_phase in [false, true] {
+                let error = if two_phase {
+                    TwoPhaseCommitCoordinator::check_schema_change(&mut committer, &change).await
+                } else {
+                    SinglePhaseCommitCoordinator::check_schema_change(&mut committer, &change).await
+                }
+                .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("partition source column: event_time")
+                );
+            }
+            // A schema-only epoch must reject before the no-data early return.
+            let error = TwoPhaseCommitCoordinator::pre_commit(
+                &mut committer,
+                1,
+                vec![],
+                Some(change.clone()),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("partition source column: event_time")
+            );
+
+            change.op = Some(Op::DropColumns(PbSinkDropColumnsOp {
+                column_names: vec!["payload".to_owned()],
+            }));
+            TwoPhaseCommitCoordinator::check_schema_change(&mut committer, &change)
+                .await
+                .unwrap();
+            assert!(
+                TwoPhaseCommitCoordinator::pre_commit(&mut committer, 1, vec![], Some(change))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            // Both validation boundaries leave the external schema and partition spec unchanged.
+            let after = catalog.load_table(table.identifier()).await.unwrap();
+            assert_eq!(after.metadata(), table.metadata());
+            assert_eq!(after.metadata_location(), table.metadata_location());
+        }
     }
 
     #[tokio::test]
@@ -1339,7 +1467,7 @@ mod tests {
         use risingwave_pb::stream_plan::{PbSinkAddColumnsOp, PbSinkDropColumnsOp};
         let (catalog, table) = precheck_table().await;
         let mut change = precheck_change();
-        let committer = precheck_committer(catalog.clone(), table.clone());
+        let mut committer = precheck_committer(catalog.clone(), table.clone());
         for op in [
             Op::AddColumns(PbSinkAddColumnsOp {
                 fields: vec![Field::new("id", DataType::Int64).to_prost()],
@@ -1356,6 +1484,16 @@ mod tests {
         ] {
             change.op = Some(op);
             assert!(committer.check_schema_change_impl(&change).await.is_err());
+            assert!(
+                TwoPhaseCommitCoordinator::pre_commit(
+                    &mut committer,
+                    1,
+                    vec![],
+                    Some(change.clone()),
+                )
+                .await
+                .is_err()
+            );
         }
         change.op = Some(Op::DropColumns(PbSinkDropColumnsOp {
             column_names: vec!["payload".to_owned()],
@@ -1363,7 +1501,7 @@ mod tests {
         IcebergSinkCommitter::prepare_schema_change_on_table(&table, &change).unwrap();
         change.original_schema.swap(0, 1);
         assert!(committer.check_schema_change_impl(&change).await.is_err());
-        // Recovery/application keeps its existing behavior; strict matching is precheck-only.
+        // Recovery/application keeps its existing behavior; strict matching is validation-only.
         IcebergSinkCommitter::prepare_schema_change_on_table(&table, &change).unwrap();
         assert_eq!(
             catalog

@@ -15,6 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use futures::future::{BoxFuture, Either, select};
@@ -241,20 +242,25 @@ impl SinkCoordinatorManager {
         sink_id: SinkId,
         schema_change: PbSinkSchemaChange,
     ) -> anyhow::Result<()> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.request_tx
-            .send(ManagerRequest::CoordinatorRequest {
-                sink_id,
-                request: CoordinatorRequest::CheckSchemaChange {
-                    schema_change,
-                    reply_tx,
-                },
-            })
-            .await
-            .map_err(|_| anyhow!("sink coordinator manager has stopped"))?;
-        reply_rx
-            .await
-            .context("sink coordinator exited before replying to schema change precheck")?
+        // Include queueing: a worker blocked on an external commit cannot start the check.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            self.request_tx
+                .send(ManagerRequest::CoordinatorRequest {
+                    sink_id,
+                    request: CoordinatorRequest::CheckSchemaChange {
+                        schema_change,
+                        reply_tx,
+                    },
+                })
+                .await
+                .map_err(|_| anyhow!("sink coordinator manager has stopped"))?;
+            reply_rx
+                .await
+                .context("sink coordinator exited before replying to schema change precheck")?
+        })
+        .await
+        .with_context(|| format!("schema change precheck timed out for sink {sink_id}"))?
     }
 
     /// Commit the pending epochs of a sink up to `target_epoch` and stop its coordinator.
@@ -740,6 +746,67 @@ mod tests {
         CoordinatorStopRequest, CoordinatorWorker,
     };
     use crate::manager::sink_coordination::manager::SinkCommittedEpochSubscriber;
+
+    #[tokio::test]
+    async fn test_schema_precheck_closed_reply() {
+        let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(1);
+        let manager = SinkCoordinatorManager { request_tx };
+        let check = manager.check_schema_change(SinkId::new(1), PbSinkSchemaChange::default());
+        let close_reply = async {
+            drop(request_rx.recv().await.unwrap());
+        };
+        let (result, ()) = join(check, close_reply).await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("exited before replying")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_schema_precheck_reply_timeout() {
+        let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(1);
+        let manager = SinkCoordinatorManager { request_tx };
+        let check = tokio::spawn(async move {
+            manager
+                .check_schema_change(SinkId::new(1), PbSinkSchemaChange::default())
+                .await
+        });
+        // Keep the queued request alive, as a worker blocked on an external commit would.
+        let request = request_rx.recv().await.unwrap();
+        let error = check.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("precheck timed out for sink 1"));
+        let ManagerRequest::CoordinatorRequest { request, .. } = request else {
+            panic!("expected precheck request");
+        };
+        let super::CoordinatorRequest::CheckSchemaChange { reply_tx, .. } = request;
+        assert!(reply_tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_schema_precheck_queue_timeout() {
+        let (request_tx, _request_rx) = tokio::sync::mpsc::channel(1);
+        let manager = SinkCoordinatorManager { request_tx };
+        let sink_id = SinkId::new(1);
+        let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+        manager
+            .request_tx
+            .send(ManagerRequest::CoordinatorRequest {
+                sink_id,
+                request: super::CoordinatorRequest::CheckSchemaChange {
+                    schema_change: PbSinkSchemaChange::default(),
+                    reply_tx,
+                },
+            })
+            .await
+            .unwrap();
+        let error = manager
+            .check_schema_change(sink_id, PbSinkSchemaChange::default())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("precheck timed out for sink 1"));
+    }
 
     #[tokio::test]
     async fn test_schema_precheck_routes_control_channel_existing_worker_only() {
