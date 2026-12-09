@@ -871,15 +871,15 @@ steps:
       - ./ci/plugins/upload-failure-logs
     matrix:
       setup:
-        # Test the 4 latest versions against the latest main. Each matrix entry
-        # upgrades through the latest stable patch of every intermediate release line.
-        # e.g.
-        # 1: 2.0.0
-        # 2: 1.1.1
-        # 3: 1.0.1
-        # 4: 1.0.0
-        # It is ordered by the full version number, rather than minor / major version.
-        # We can change to just be on major version in the future.
+        # Test at most the two newest releases of the two newest release lines at or below
+        # the version in Cargo.toml (see `get_old_version`). Each matrix entry upgrades
+        # through the latest stable patch of every intermediate release line.
+        # e.g. for 3.3.0-alpha
+        # 1: 3.1.2
+        # 2: 3.1.1
+        # 3: 3.0.6
+        # 4: 3.0.5
+        # An entry is skipped when its release does not exist yet.
         version_offset:
           - "1"
           - "2"
