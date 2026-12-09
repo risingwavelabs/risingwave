@@ -41,7 +41,10 @@ Webhook and WebSocket tables. These writes use DML and do not contribute to the
 connector-specific **Source Throughput** panels.
 
 The `frontend_ingest_*` metrics use `protocol=webhook|websocket` and a catalog
-`table_id`. Table names are joined from `table_info` in the throughput panels.
+`table_id`. Table names are joined from meta's `table_info` in the throughput
+panels; traffic remains visible by ID when metadata is unavailable. Queries keep
+`cluster`, `namespace` and `risingwave_name` to distinguish deployment-local IDs
+in a shared data source.
 
 | Metric | Meaning |
 | --- | --- |
@@ -65,7 +68,7 @@ add input rows/bytes. Transport or initialization errors can occur without a
 batch. Framework-level rejections before the handler (for example, body limits
 or a failed WebSocket upgrade) are outside these metrics.
 
-Disconnects and cancelled handler tasks release inflight/connection gauges.
+WebSocket disconnects and cancelled handler tasks release inflight/connection gauges.
 `cancelled` means the frontend stopped waiting; an outstanding write may still
 commit. The **Push Target Table Processing** panel separately shows existing
 `stream_mview_input_row_count` for these tables, including other writers and
