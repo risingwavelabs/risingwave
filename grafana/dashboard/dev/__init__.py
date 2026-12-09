@@ -51,6 +51,7 @@ from . import streaming_barrier as _
 # Source
 add_section_header("Source")
 from . import source_general as _
+from . import push_ingest as _
 from . import refresh_manager as _
 from . import streaming_cdc as _
 from . import kinesis_metrics as _

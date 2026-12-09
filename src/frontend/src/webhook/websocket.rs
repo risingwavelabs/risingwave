@@ -45,9 +45,10 @@
 //! ```json
 //! {"fatal": "DML channel closed, please reconnect"}
 //! ```
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -76,6 +77,7 @@ use tower::ServiceBuilder;
 use tower_http::add_extension::AddExtensionLayer;
 
 use crate::session::SESSION_MANAGER;
+use crate::webhook::metrics::{AckMode, BatchGuard, ErrorKind, INGEST_METRICS, Protocol};
 use crate::webhook::payload::{build_json_access_builder, owned_row_from_payload_row};
 use crate::webhook::utils::{authenticate_webhook_payload, err, header_map_to_json};
 use crate::webhook::{PayloadSchema, acquire_table_info};
@@ -183,7 +185,8 @@ pub async fn ws_handler(
     headers: HeaderMap,
     Path((database, schema, table)): Path<(String, String, String)>,
 ) -> crate::webhook::utils::Result<impl IntoResponse> {
-    check_websocket_ingest_license()?;
+    check_websocket_ingest_license()
+        .inspect_err(|_| INGEST_METRICS.unresolved_error(Protocol::WebSocket, ErrorKind::Auth))?;
 
     let request_id = svc.counter.fetch_add(1, Ordering::Relaxed);
     let headers_jsonb = header_map_to_json(&headers);
@@ -239,7 +242,10 @@ async fn try_handle_connection(
 ) -> Result<(), String> {
     let table_info = acquire_table_info(request_id, &database, &schema, &table)
         .await
-        .map_err(|e| format!("table lookup failed: {}", e.as_report()))?;
+        .map_err(|e| {
+            INGEST_METRICS.unresolved_error(Protocol::WebSocket, ErrorKind::Lookup);
+            format!("table lookup failed: {}", e.as_report())
+        })?;
 
     let session_mgr = SESSION_MANAGER.get().expect("session manager initialized");
     let max_clock_skew_ms = session_mgr
@@ -252,168 +258,220 @@ async fn try_handle_connection(
     let row_id_index = table_info.row_id_index;
     let compute_client = table_info.compute_client;
     let payload_schema = table_info.payload_schema;
+    let metrics = INGEST_METRICS.for_table(Protocol::WebSocket, table_id, AckMode::Persisted);
+    let _connection = metrics.connection();
+    let mut connection_error = Some(ErrorKind::Transport);
 
-    let init_text = match timeout(WEBSOCKET_INIT_TIMEOUT, ws_rx.next()).await {
-        Ok(Some(Ok(Message::Text(text)))) => text,
-        Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return Ok(()),
-        Ok(Some(Ok(_))) => {
-            return Err("the first WebSocket frame must be a text `init` message".to_owned());
-        }
-        Ok(Some(Err(e))) => {
-            return Err(format!(
-                "failed to read WebSocket init message: {}",
-                e.as_report()
-            ));
-        }
-        Err(_) => {
-            return Err(format!(
-                "timed out waiting for WebSocket init message after {}s",
-                WEBSOCKET_INIT_TIMEOUT.as_secs()
-            ));
-        }
-    };
+    let result = async {
+        let init_text = match timeout(WEBSOCKET_INIT_TIMEOUT, ws_rx.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => text,
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return Ok(()),
+            Ok(Some(Ok(_))) => {
+                connection_error = Some(ErrorKind::Payload);
+                return Err("the first WebSocket frame must be a text `init` message".to_owned());
+            }
+            Ok(Some(Err(e))) => {
+                return Err(format!(
+                    "failed to read WebSocket init message: {}",
+                    e.as_report()
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "timed out waiting for WebSocket init message after {}s",
+                    WEBSOCKET_INIT_TIMEOUT.as_secs()
+                ));
+            }
+        };
 
-    if let Err(e) =
-        authenticate_webhook_payload(headers_jsonb, init_text.as_bytes(), &webhook_source_info)
+        connection_error = Some(ErrorKind::Auth);
+        if let Err(e) =
+            authenticate_webhook_payload(headers_jsonb, init_text.as_bytes(), &webhook_source_info)
+                .await
+        {
+            return Err(format!("{}", e.as_report()));
+        }
+
+        connection_error = Some(ErrorKind::Payload);
+        parse_and_validate_init_request(&init_text, max_clock_skew_ms)?;
+        connection_error = Some(ErrorKind::Write);
+
+        let (ingest_req_tx, ingest_req_rx) = tokio::sync::mpsc::channel(INGEST_DML_REQUEST_BUFFER_SIZE);
+        if ingest_req_tx
+            .send(IngestDmlRequest {
+                request: Some(ingest_dml_request::Request::Init(IngestDmlInitRequest {
+                    table_id,
+                    table_version_id,
+                    request_id,
+                    row_id_index,
+                })),
+            })
             .await
-    {
-        return Err(format!("{}", e.as_report()));
-    }
-
-    parse_and_validate_init_request(&init_text, max_clock_skew_ms)?;
-
-    let (ingest_req_tx, ingest_req_rx) = tokio::sync::mpsc::channel(INGEST_DML_REQUEST_BUFFER_SIZE);
-    if ingest_req_tx
-        .send(IngestDmlRequest {
-            request: Some(ingest_dml_request::Request::Init(IngestDmlInitRequest {
-                table_id,
-                table_version_id,
-                request_id,
-                row_id_index,
-            })),
-        })
-        .await
-        .is_err()
-    {
-        return Err("failed to enqueue init request for ingest stream".to_owned());
-    }
-
-    let mut ingest_resp_stream = compute_client
-        .ingest_dml(ReceiverStream::new(ingest_req_rx))
-        .await
-        .map_err(|e| format!("failed to open ingest stream: {}", e.as_report()))?;
-
-    match ingest_resp_stream.message().await {
-        Ok(Some(resp)) => match resp.response {
-            Some(ingest_dml_response::Response::Init(_)) => {}
-            _ => {
-                return Err("unexpected init response from ingest stream".to_owned());
-            }
-        },
-        Ok(None) => return Err("ingest stream closed during init".to_owned()),
-        Err(e) => {
-            return Err(format!("ingest stream init error: {}", e.as_report()));
+            .is_err()
+        {
+            return Err("failed to enqueue init request for ingest stream".to_owned());
         }
-    }
 
-    let mut last_seen_dml_batch_id = 0_u64;
-    let mut last_forwarded_dml_batch_id = 0_u64;
-    let mut last_acked_dml_batch_id = 0_u64;
+        let mut ingest_resp_stream = compute_client
+            .ingest_dml(ReceiverStream::new(ingest_req_rx))
+            .await
+            .map_err(|e| format!("failed to open ingest stream: {}", e.as_report()))?;
 
-    loop {
-        tokio::select! {
-            biased;
-            ingest_resp = ingest_resp_stream.message() => {
-                match ingest_resp {
-                    Ok(Some(resp)) => match resp.response {
-                        Some(ingest_dml_response::Response::Ack(ack)) => {
-                            if ack.dml_batch_id <= last_acked_dml_batch_id
-                                || ack.dml_batch_id > last_forwarded_dml_batch_id
-                            {
-                                return Err(format!(
-                                    "received an unexpected ack for dml_batch_id {}",
-                                    ack.dml_batch_id
-                                ));
+        match ingest_resp_stream.message().await {
+            Ok(Some(resp)) => match resp.response {
+                Some(ingest_dml_response::Response::Init(_)) => {}
+                _ => {
+                    return Err("unexpected init response from ingest stream".to_owned());
+                }
+            },
+            Ok(None) => return Err("ingest stream closed during init".to_owned()),
+            Err(e) => {
+                return Err(format!("ingest stream init error: {}", e.as_report()));
+            }
+        }
+
+        // Batch ids can have gaps, and empty batches are acked locally. Track the actual batches.
+        let mut pending_batches: BTreeMap<u64, BatchGuard> = BTreeMap::new();
+        let mut last_seen_dml_batch_id = 0_u64;
+        let mut last_forwarded_dml_batch_id = 0_u64;
+        let mut last_acked_dml_batch_id = 0_u64;
+
+        loop {
+            tokio::select! {
+                biased;
+                ingest_resp = ingest_resp_stream.message() => {
+                    connection_error = Some(ErrorKind::Write);
+                    match ingest_resp {
+                        Ok(Some(resp)) => match resp.response {
+                            Some(ingest_dml_response::Response::Ack(ack)) => {
+                                if ack.dml_batch_id <= last_acked_dml_batch_id
+                                    || ack.dml_batch_id > last_forwarded_dml_batch_id
+                                {
+                                    return Err(format!(
+                                        "received an unexpected ack for dml_batch_id {}",
+                                        ack.dml_batch_id
+                                    ));
+                                }
+                                last_acked_dml_batch_id = ack.dml_batch_id;
+                                if let Some(batch) = pending_batches.remove(&ack.dml_batch_id) {
+                                    // Compute has confirmed persistence, even if sending the client ACK fails.
+                                    batch.complete();
+                                }
+                                connection_error = Some(ErrorKind::Transport);
+                                send_server_message(
+                                    ws_tx,
+                                    ServerMessage::Ack {
+                                        ack: ack.dml_batch_id,
+                                    },
+                                )
+                                .await
+                                .map_err(|_| "WebSocket connection closed while sending an ack".to_owned())?;
                             }
-                            last_acked_dml_batch_id = ack.dml_batch_id;
-                            send_server_message(
-                                ws_tx,
-                                ServerMessage::Ack {
-                                    ack: ack.dml_batch_id,
-                                },
-                            )
-                            .await
-                            .map_err(|_| "WebSocket connection closed while sending an ack".to_owned())?;
-                        }
-                        Some(ingest_dml_response::Response::Init(_)) => {
-                            return Err("unexpected extra init response from ingest stream".to_owned());
-                        }
-                        None => return Err("empty response from ingest stream".to_owned()),
-                    },
-                    Ok(None) => return Err("ingest stream closed".to_owned()),
-                    Err(e) => return Err(format!("ingest stream error: {}", e.as_report())),
-                }
-            }
-
-            ws_msg = ws_rx.next() => {
-                let text = match ws_msg {
-                    Some(Ok(Message::Text(text))) => text,
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(_)) => continue,
-                    Some(Err(e)) => {
-                        return Err(format!(
-                            "failed to read WebSocket message: {}",
-                            e.as_report()
-                        ));
-                    }
-                };
-
-                let raw_dml_batch = match serde_json::from_str::<RawDmlBatchRequest>(&text) {
-                    Ok(batch) => batch,
-                    Err(e) => return Err(format!("malformed payload: {}", e.as_report())),
-                };
-
-                last_seen_dml_batch_id = validate_monotonic_dml_batch_id(
-                    raw_dml_batch.dml_batch_id,
-                    last_seen_dml_batch_id,
-                )?;
-
-                if raw_dml_batch.items.is_empty() {
-                    send_server_message(
-                        ws_tx,
-                        ServerMessage::Ack {
-                            ack: raw_dml_batch.dml_batch_id,
+                            Some(ingest_dml_response::Response::Init(_)) => {
+                                return Err("unexpected extra init response from ingest stream".to_owned());
+                            }
+                            None => return Err("empty response from ingest stream".to_owned()),
                         },
-                    )
-                    .await
-                    .map_err(|_| "WebSocket connection closed while sending an ack".to_owned())?;
-                    continue;
+                        Ok(None) => return Err("ingest stream closed".to_owned()),
+                        Err(e) => return Err(format!("ingest stream error: {}", e.as_report())),
+                    }
                 }
 
-                let prepared_batch = prepare_dml_batch_payload(
-                    &headers,
-                    raw_dml_batch,
-                    &payload_schema,
-                )
-                .map_err(|e| format!("failed to prepare DML batch: {e}"))?;
+                ws_msg = ws_rx.next() => {
+                    connection_error = Some(ErrorKind::Transport);
+                    let text = match ws_msg {
+                        Some(Ok(Message::Text(text))) => text,
+                        Some(Ok(Message::Close(_))) | None => break,
+                        Some(Ok(_)) => continue,
+                        Some(Err(e)) => {
+                            return Err(format!(
+                                "failed to read WebSocket message: {}",
+                                e.as_report()
+                            ));
+                        }
+                    };
 
-                let PreparedDmlBatch {
-                    dml_batch_id,
-                    payload,
-                } = prepared_batch;
+                    let mut batch_metrics = metrics.start_batch(Instant::now());
+                    // Batch failures are counted by the guard, not again as connection failures.
+                    connection_error = None;
+                    let raw_dml_batch = match serde_json::from_str::<RawDmlBatchRequest>(&text) {
+                        Ok(batch) => batch,
+                        Err(e) => {
+                            batch_metrics.fail();
+                            return Err(format!("malformed payload: {}", e.as_report()));
+                        }
+                    };
 
-                ingest_req_tx
-                    .send(IngestDmlRequest {
-                        request: Some(ingest_dml_request::Request::Payload(payload)),
-                    })
-                    .await
-                    .map_err(|_| "ingest stream request channel closed".to_owned())?;
-                last_forwarded_dml_batch_id = dml_batch_id;
+                    last_seen_dml_batch_id = match validate_monotonic_dml_batch_id(
+                        raw_dml_batch.dml_batch_id,
+                        last_seen_dml_batch_id,
+                    ) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            batch_metrics.fail();
+                            return Err(e);
+                        }
+                    };
+
+                    if raw_dml_batch.items.is_empty() {
+                        batch_metrics.accept(0, text.len());
+                        batch_metrics.complete();
+                        connection_error = Some(ErrorKind::Transport);
+                        send_server_message(
+                            ws_tx,
+                            ServerMessage::Ack {
+                                ack: raw_dml_batch.dml_batch_id,
+                            },
+                        )
+                        .await
+                        .map_err(|_| "WebSocket connection closed while sending an ack".to_owned())?;
+                        continue;
+                    }
+
+                    let row_count = raw_dml_batch.items.len();
+                    let prepared_batch = match prepare_dml_batch_payload(
+                        &headers,
+                        raw_dml_batch,
+                        &payload_schema,
+                    ) {
+                        Ok(prepared) => prepared,
+                        Err(e) => {
+                            batch_metrics.fail();
+                            return Err(format!("failed to prepare DML batch: {e}"));
+                        }
+                    };
+                    batch_metrics.accept(row_count, text.len());
+                    batch_metrics.stage(ErrorKind::Write);
+
+                    let PreparedDmlBatch {
+                        dml_batch_id,
+                        payload,
+                    } = prepared_batch;
+
+                    if ingest_req_tx
+                        .send(IngestDmlRequest {
+                            request: Some(ingest_dml_request::Request::Payload(payload)),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        batch_metrics.fail();
+                        return Err("ingest stream request channel closed".to_owned());
+                    }
+                    pending_batches.insert(dml_batch_id, batch_metrics);
+                    last_forwarded_dml_batch_id = dml_batch_id;
+                }
             }
         }
-    }
 
-    Ok(())
+        Ok(())
+    }.await;
+    if result.is_err()
+        && let Some(kind) = connection_error
+    {
+        metrics.error(kind);
+    }
+    result
 }
 
 fn parse_and_validate_init_request(
