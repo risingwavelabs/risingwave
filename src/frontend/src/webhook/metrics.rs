@@ -172,7 +172,7 @@ impl IngestMetrics {
     }
 }
 
-/// table_id is obtained from the catalog, never from an unvalidated request path.
+/// `table_id` is obtained from the catalog, never from an unvalidated request path.
 pub(super) struct TableMetrics {
     metrics: IngestMetrics,
     protocol: Protocol,
