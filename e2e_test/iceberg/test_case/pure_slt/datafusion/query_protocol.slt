@@ -1,0 +1,87 @@
+# Queries on Iceberg tables that are planned for DataFusion must work through both the simple and
+# the extended query protocol. CI runs this file with both `postgres` and `postgres-extended`.
+# Query cursors cannot run DataFusion plans and must fall back to RisingWave's batch engine.
+
+statement ok
+set enable_datafusion_engine = true;
+
+statement ok
+create secret df_protocol_secret with (
+  backend = 'meta'
+) as 'hummockadmin';
+
+statement ok
+create connection df_protocol_conn
+with (
+    type = 'iceberg',
+    warehouse.path = 's3://hummock001/iceberg_df_protocol',
+    s3.access.key = secret df_protocol_secret,
+    s3.secret.key = secret df_protocol_secret,
+    s3.endpoint = 'http://127.0.0.1:9301',
+    s3.region = 'us-west-2',
+    catalog.type = 'storage',
+);
+
+statement ok
+set iceberg_engine_connection = 'public.df_protocol_conn';
+
+statement ok
+create table df_protocol_t(id int primary key, name varchar) with(commit_checkpoint_interval = 1) engine = iceberg;
+
+statement ok
+insert into df_protocol_t values (1, 'a'), (2, 'b'), (3, 'c');
+
+statement ok
+flush;
+
+sleep 5s
+
+query IT
+select * from df_protocol_t order by id;
+----
+1 a
+2 b
+3 c
+
+query IT
+select id, upper(name) from df_protocol_t where id >= 2 order by id;
+----
+2 B
+3 C
+
+query I
+select count(*) from df_protocol_t;
+----
+3
+
+statement ok
+declare df_protocol_cur cursor for select * from df_protocol_t order by id;
+
+query IT
+fetch 2 from df_protocol_cur;
+----
+1 a
+2 b
+
+query IT
+fetch 2 from df_protocol_cur;
+----
+3 c
+
+statement ok
+close df_protocol_cur;
+
+statement ok
+drop table df_protocol_t;
+
+statement ok
+drop connection df_protocol_conn;
+
+statement ok
+drop secret df_protocol_secret;
+
+statement ok
+set iceberg_engine_connection to default;
+
+statement ok
+set enable_datafusion_engine to default;
