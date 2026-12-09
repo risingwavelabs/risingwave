@@ -148,9 +148,22 @@ impl Cursor {
                 .await
                 .inspect_err(|_| cursor.cursor_metrics.subscription_cursor_error_count.inc()),
             Cursor::Query(cursor) => {
-                cursor
-                    .next(count, formats, handler_args, timeout_seconds)
-                    .await
+                let statement_timeout = handler_args.session.statement_timeout();
+                cancel_handle.register(&handler_args.session);
+                let reason = tokio::select! {
+                    _ = cancel_handle.cancelled() => "Cancelled by user".to_owned(),
+                    _ = tokio::time::sleep(statement_timeout), if !cfg!(madsim) => {
+                        format!("timeout after {} ms", statement_timeout.as_millis())
+                    }
+                    result = cursor.next(count, formats, handler_args, timeout_seconds) => {
+                        return result;
+                    }
+                };
+                // The interrupted FETCH may already have consumed rows. Do not resume from
+                // that position, and release the producer even if the cursor is not closed.
+                cursor.chunk_stream = None;
+                cursor.remaining_rows.clear();
+                Err(SchedulerError::QueryCancelled(reason).into())
             }
         }
     }
@@ -164,7 +177,7 @@ impl Cursor {
 }
 
 pub struct QueryCursor {
-    chunk_stream: CursorDataChunkStream,
+    chunk_stream: Option<CursorDataChunkStream>,
     fields: Vec<Field>,
     remaining_rows: VecDeque<Row>,
 }
@@ -172,23 +185,10 @@ pub struct QueryCursor {
 impl QueryCursor {
     pub fn new(chunk_stream: CursorDataChunkStream, fields: Vec<Field>) -> Result<Self> {
         Ok(Self {
-            chunk_stream,
+            chunk_stream: Some(chunk_stream),
             fields,
             remaining_rows: VecDeque::<Row>::new(),
         })
-    }
-
-    pub async fn next_once(&mut self) -> Result<Option<Row>> {
-        while self.remaining_rows.is_empty() {
-            let rows = self.chunk_stream.next().await?;
-            let rows = match rows {
-                None => return Ok(None),
-                Some(row) => row?,
-            };
-            self.remaining_rows = rows.into_iter().collect();
-        }
-        let row = self.remaining_rows.pop_front().unwrap();
-        Ok(Some(row))
     }
 
     pub async fn next(
@@ -203,14 +203,19 @@ impl QueryCursor {
         let timeout_instant = timeout_seconds.map(|s| Instant::now() + Duration::from_secs(s));
         let session = handler_args.session;
         let mut ans = Vec::with_capacity(std::cmp::min(100, count) as usize);
-        let mut cur = 0;
         let desc = self.fields.iter().map(to_pg_field).collect();
-        self.chunk_stream
-            .init_row_stream(&self.fields, formats, session);
-        while cur < count
-            && let Some(row) = self.next_once().await?
-        {
-            cur += 1;
+        let chunk_stream = self.chunk_stream.as_mut().ok_or_else(|| {
+            ErrorCode::InvalidInputSyntax("Cannot fetch from a cancelled query cursor".into())
+        })?;
+        chunk_stream.init_row_stream(&self.fields, formats, session);
+        while ans.len() < count as usize {
+            while self.remaining_rows.is_empty() {
+                let Some(rows) = chunk_stream.next().await? else {
+                    return Ok((ans, desc));
+                };
+                self.remaining_rows = rows?.into();
+            }
+            let row = self.remaining_rows.pop_front().unwrap();
             ans.push(row);
             if let Some(timeout_instant) = timeout_instant
                 && Instant::now() > timeout_instant

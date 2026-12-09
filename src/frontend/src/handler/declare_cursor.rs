@@ -24,7 +24,8 @@ use risingwave_sqlparser::ast::{
 
 use super::RwPgResponse;
 use super::query::{
-    BatchPlanFragmenterResult, gen_batch_plan_fragmenter, gen_rw_batch_plan_by_statement,
+    BatchPlanChoice, BatchPlanFragmenterResult, gen_batch_plan_by_statement,
+    gen_batch_plan_fragmenter,
 };
 use super::util::convert_unix_millis_to_logstore_u64;
 use crate::error::{ErrorCode, Result};
@@ -148,44 +149,56 @@ async fn handle_declare_query_cursor(
     cursor_name: Ident,
     query: Box<Query>,
 ) -> Result<RwPgResponse> {
-    let (chunk_stream, fields) =
-        create_stream_for_cursor_stmt(handler_args.clone(), Statement::Query(query)).await?;
-    handler_args
-        .session
-        .get_cursor_manager()
-        .add_query_cursor(cursor_name.real_value(), chunk_stream, fields)
-        .await?;
-    Ok(PgResponse::empty_result(StatementType::DECLARE_CURSOR))
+    let session = handler_args.session.clone();
+    let context = OptimizerContext::from_handler_args(handler_args)?;
+    let declare = declare_query_cursor(
+        session.clone(),
+        cursor_name,
+        gen_batch_plan_by_statement(&session, context.into(), Statement::Query(query))?,
+    )?;
+    declare.await
 }
 
-pub async fn handle_bound_declare_query_cursor(
-    handler_args: HandlerArgs,
+// Consume the non-Send batch plan before returning the future, as for ordinary batch queries.
+pub(super) fn declare_query_cursor(
+    session: Arc<SessionImpl>,
     cursor_name: Ident,
-    plan_fragmenter_result: BatchPlanFragmenterResult,
-) -> Result<RwPgResponse> {
-    let session = handler_args.session.clone();
-    let (chunk_stream, fields) =
-        create_chunk_stream_for_cursor(session, plan_fragmenter_result).await?;
+    plan: BatchPlanChoice,
+) -> Result<impl Future<Output = Result<RwPgResponse>> + Send> {
+    #[cfg(feature = "datafusion")]
+    use futures::FutureExt;
 
-    handler_args
-        .session
-        .get_cursor_manager()
-        .add_query_cursor(cursor_name.real_value(), chunk_stream, fields)
-        .await?;
-    Ok(PgResponse::empty_result(StatementType::DECLARE_CURSOR))
-}
-
-pub async fn create_stream_for_cursor_stmt(
-    handler_args: HandlerArgs,
-    stmt: Statement,
-) -> Result<(CursorDataChunkStream, Vec<Field>)> {
-    let session = handler_args.session.clone();
-    let plan_fragmenter_result = {
-        let context = OptimizerContext::from_handler_args(handler_args)?;
-        let plan_result = gen_rw_batch_plan_by_statement(&session, context.into(), stmt)?;
-        gen_batch_plan_fragmenter(&session, plan_result)?
+    let stream = match plan {
+        BatchPlanChoice::Rw(plan) => {
+            let plan = gen_batch_plan_fragmenter(&session, plan)?;
+            let stream = create_chunk_stream_for_cursor(session.clone(), plan);
+            #[cfg(feature = "datafusion")]
+            let stream = stream.left_future();
+            stream
+        }
+        #[cfg(feature = "datafusion")]
+        BatchPlanChoice::Df(plan) => {
+            let session = session.clone();
+            async move {
+                let chunks =
+                    crate::datafusion::stream_datafusion_plan(&session, &plan, false).await?;
+                Ok((
+                    CursorDataChunkStream::LocalDataChunk(Some(chunks)),
+                    plan.schema.fields,
+                ))
+            }
+            .right_future()
+        }
     };
-    create_chunk_stream_for_cursor(session, plan_fragmenter_result).await
+
+    Ok(async move {
+        let (chunk_stream, fields) = stream.await?;
+        session
+            .get_cursor_manager()
+            .add_query_cursor(cursor_name.real_value(), chunk_stream, fields)
+            .await?;
+        Ok(PgResponse::empty_result(StatementType::DECLARE_CURSOR))
+    })
 }
 
 pub async fn create_chunk_stream_for_cursor(
