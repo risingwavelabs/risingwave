@@ -1534,16 +1534,16 @@ mod tests {
     fn test_mysql_pk_catalog_nullable_metadata() {
         use std::sync::Arc;
 
-        use mysql_common::constants::ColumnType as MySqlColumnType;
-        use mysql_common::packets::Column;
-        use mysql_common::row::new_row;
-        use mysql_common::value::Value;
+        use mysql_async::consts::ColumnType as MySqlColumnType;
+        use mysql_async::{Column, Value};
+
+        use crate::parser::mysql_new_row;
 
         let decode = |values: Vec<Value>| {
             let columns = (0..values.len())
                 .map(|_| Column::new(MySqlColumnType::MYSQL_TYPE_VAR_STRING))
                 .collect::<Vec<_>>();
-            MysqlExternalTableReader::decode_pk_info(new_row(values, Arc::from(columns)))
+            MysqlExternalTableReader::decode_pk_info(mysql_new_row(values, Arc::from(columns)))
         };
         for key_type in [
             "int",

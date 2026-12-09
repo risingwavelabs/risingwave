@@ -226,7 +226,6 @@ criterion = { workspace = true, features = ["async_tokio", "async"] }
 expect-test = "1"
 fs-err = "3"
 mysql_async = { workspace = true, features = ["binlog"] }
-mysql_common = { version = "0.38", default-features = false }
 paste = "1"
 pretty_assertions = "1"
 proc-macro2 = "1.0"
