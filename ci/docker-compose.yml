@@ -225,13 +225,25 @@ services:
   source-cdc-test-env:
     image: public.ecr.aws/w1p7b4n3/rw-build-env:${BUILD_ENV_VERSION:?}
     depends_on:
-      - mysql
-      - sqlserver-server
-      - db
-      - mongodb
-      - mongodb-setup
+      mysql:
+        condition: service_started
+      sqlserver-server:
+        condition: service_started
+      db:
+        condition: service_started
+      mongodb:
+        condition: service_started
+      mongodb-setup:
+        condition: service_started
+      mongodb-auth-setup:
+        condition: service_completed_successfully
+      mongodb-tls-setup:
+        condition: service_completed_successfully
+      mongodb-mtls-setup:
+        condition: service_completed_successfully
     volumes:
       - ..:/risingwave
+      - mongodb-tls-certs:/mongodb-tls:ro
     stop_grace_period: 30s
 
   source-pulsar-test-env:
