@@ -422,7 +422,7 @@ pub async fn start_service_as_election_leader(
         env.clone(),
         hummock_manager.clone(),
         meta_metrics.clone(),
-        system_params_reader.backup_storage_url(),
+        system_params_reader.backup_storage_url().expose(),
         system_params_reader.backup_storage_directory(),
     )
     .await?;

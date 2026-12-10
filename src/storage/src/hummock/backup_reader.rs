@@ -268,7 +268,7 @@ impl BackupReader {
             }
             let p = rx.borrow().load();
             let config = (
-                p.backup_storage_url().to_owned(),
+                p.backup_storage_url().expose().to_owned(),
                 p.backup_storage_directory().to_owned(),
             );
             if config == self.store.load().1 {

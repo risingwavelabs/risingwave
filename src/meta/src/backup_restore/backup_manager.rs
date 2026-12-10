@@ -123,7 +123,7 @@ impl BackupManager {
                     Some(notification) => {
                         if let LocalNotification::SystemParamsChange(p) = notification {
                             let new_config = (
-                                p.backup_storage_url().to_owned(),
+                                p.backup_storage_url().expose().to_owned(),
                                 p.backup_storage_directory().to_owned(),
                             );
                             this.handle_new_config(new_config).await;
