@@ -327,6 +327,8 @@ services:
 
   backward-compatibility-test-env:
     image: public.ecr.aws/w1p7b4n3/rw-build-env:${BUILD_ENV_VERSION:?}
+    cpus: 4
+    mem_limit: 16g
     depends_on:
       - mysql
       - mysql-meta
