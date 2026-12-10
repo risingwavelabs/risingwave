@@ -66,6 +66,11 @@ function pushGchr() {
 
 # push images to dockerhub
 function pushDockerhub() {
+  if [[ "${PUSH_DOCKERHUB:-true}" != "true" ]]; then
+    echo "skip dockerhub image because PUSH_DOCKERHUB=${PUSH_DOCKERHUB:-true}"
+    return
+  fi
+
   DOCKERTAG="${dockerhubaddr}:$1"
   echo "push to dockerhub, image tag: ${DOCKERTAG}"
   args=()
@@ -101,8 +106,10 @@ function isLatestVersion() {
 echo "--- ghcr login"
 echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
 
-echo "--- dockerhub login"
-echo "$DOCKER_TOKEN" | docker login -u "risingwavelabs" --password-stdin
+if [[ "${PUSH_DOCKERHUB:-true}" == "true" ]]; then
+  echo "--- dockerhub login"
+  echo "$DOCKER_TOKEN" | docker login -u "risingwavelabs" --password-stdin
+fi
 
 if [[ -n "${ORIGINAL_IMAGE_TAG+x}" ]] && [[ -n "${NEW_IMAGE_TAG+x}" ]]; then
   echo "--- retag docker image"
@@ -172,11 +179,15 @@ if [[ -n "${BUILDKITE_TAG}" ]]; then
   fi
 fi
 
-echo "--- delete the manifest images from dockerhub"
-args=()
-for arch in "${arches[@]}"
-do
-  args+=( "${dockerhubaddr}:${BUILDKITE_COMMIT}-${arch}" )
-done
-docker run --rm lumir/remove-dockerhub-tag \
-  --user "risingwavelabs" --password "$DOCKER_TOKEN" "${args[@]}"
+if [[ "${PUSH_DOCKERHUB:-true}" == "true" ]]; then
+  echo "--- delete the manifest images from dockerhub"
+  args=()
+  for arch in "${arches[@]}"
+  do
+    args+=( "${dockerhubaddr}:${BUILDKITE_COMMIT}-${arch}" )
+  done
+  docker run --rm lumir/remove-dockerhub-tag \
+    --user "risingwavelabs" --password "$DOCKER_TOKEN" "${args[@]}"
+else
+  echo "--- skip dockerhub manifest cleanup because PUSH_DOCKERHUB=${PUSH_DOCKERHUB:-true}"
+fi
