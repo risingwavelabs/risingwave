@@ -147,8 +147,17 @@ impl ColumnSelfEqualRewriter {
         let e2 = inputs[1].clone();
 
         if e1 == e2 {
+            if e1.is_impure() {
+                return expr;
+            }
             if columns.is_empty() {
-                return ExprImpl::literal_bool(true);
+                if matches!(&e1, ExprImpl::FunctionCall(fc) if Self::is_not_null(fc.func_type())) {
+                    return ExprImpl::literal_bool(true);
+                }
+                return expr;
+            }
+            if !matches!(e1, ExprImpl::InputRef(_)) {
+                return expr;
             }
             let Ok(ret) = FunctionCall::new(ExprType::IsNotNull, vec![columns[0].clone()]) else {
                 return expr;

@@ -1399,4 +1399,40 @@ mod tests {
         assert_eq!(res.1.conjunctions, vec![right]);
         assert_eq!(res.2.conjunctions, vec![other]);
     }
+
+    #[test]
+    fn test_self_eq_null_not_folded_to_true() {
+        let null_int = ExprImpl::literal_null(DataType::Int32);
+        let null_eq_null: ExprImpl =
+            FunctionCall::new(ExprType::Equal, vec![null_int.clone(), null_int])
+                .unwrap()
+                .into();
+
+        let cond = Condition::with_expr(null_eq_null.clone());
+        assert!(!cond.always_true());
+        assert_eq!(cond.conjunctions, vec![null_eq_null]);
+
+        // `(x IS NULL) = (x IS NULL)` is guaranteed non-null and can fold to true.
+        let x: ExprImpl = InputRef::new(0, DataType::Int32).into();
+        let x_is_null: ExprImpl = FunctionCall::new(ExprType::IsNull, vec![x.clone()])
+            .unwrap()
+            .into();
+        let is_null_eq: ExprImpl =
+            FunctionCall::new(ExprType::Equal, vec![x_is_null.clone(), x_is_null])
+                .unwrap()
+                .into();
+        assert!(Condition::with_expr(is_null_eq).always_true());
+
+        // `(x + NULL) = (x + NULL)` must not fold to `x IS NOT NULL`.
+        let null_lit = ExprImpl::literal_null(DataType::Int32);
+        let x_plus_null: ExprImpl = FunctionCall::new(ExprType::Add, vec![x, null_lit])
+            .unwrap()
+            .into();
+        let add_self_eq: ExprImpl =
+            FunctionCall::new(ExprType::Equal, vec![x_plus_null.clone(), x_plus_null])
+                .unwrap()
+                .into();
+        let add_cond = Condition::with_expr(add_self_eq.clone());
+        assert_eq!(add_cond.conjunctions, vec![add_self_eq]);
+    }
 }
