@@ -239,6 +239,7 @@ public class OracleExternalTableTest extends OracleSourceTestBase {
         assertTrue(plan, run.operations().contains(expectedIndexAccess));
         assertFalse(plan, run.operations().contains("SORT ORDER BY"));
         assertFalse(plan, run.operations().contains("TABLE ACCESS FULL"));
+        assertTrue("no buffer gets were recorded: " + plan, run.bufferGets() > 0);
     }
 
     private static ConnectorServiceProto.OracleSnapshotReadRequest slowRowsRequest() {
