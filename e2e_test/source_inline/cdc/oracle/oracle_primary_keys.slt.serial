@@ -204,7 +204,7 @@ CREATE TABLE oracle_pk_unbounded ("ID" NUMERIC PRIMARY KEY, "VALUE" VARCHAR)
 FROM oracle_pk_source TABLE 'APP.RW_PK_UNBOUNDED';
 
 # invalid upstream primary key (NUMBER precision exceeds 28 digits)
-statement error (?s).*NUMBER\(29,0\) can hold more than 28 integer digits.*
+statement error (?s).*NUMBER\(29,0\) can hold more than 28 digits or decimal places.*
 CREATE TABLE oracle_pk_wide (*)
 FROM oracle_pk_source TABLE 'APP.RW_PK_WIDE';
 
@@ -223,12 +223,12 @@ CREATE TABLE oracle_pk_nchar (*)
 FROM oracle_pk_source TABLE 'APP.RW_PK_NCHAR';
 
 # invalid upstream primary key (NUMBER scale exceeds 28 digits)
-statement error (?s).*requires a declared NUMBER precision.*
+statement error (?s).*NUMBER\(28,29\) can hold more than 28 digits or decimal places.*
 CREATE TABLE oracle_pk_scale_exceeded (*)
 FROM oracle_pk_source TABLE 'APP.RW_PK_SCALE_EXCEEDED';
 
 # invalid upstream primary key (a negative scale needs 29 integer digits)
-statement error (?s).*NUMBER\(28,-1\) can hold more than 28 integer digits.*
+statement error (?s).*NUMBER\(28,-1\) can hold more than 28 digits or decimal places.*
 CREATE TABLE oracle_pk_negative_scale_wide (*)
 FROM oracle_pk_source TABLE 'APP.RW_PK_NEGATIVE_SCALE_WIDE';
 
