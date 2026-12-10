@@ -822,7 +822,6 @@ impl LocalBarrierWorker {
             cdc_table_backfill_progress,
             cdc_source_offset_updated,
             iceberg_pk_index_sink_metadata,
-            refresh_finished_actors,
         } = event;
         let create_mview_progress = create_mview_progress
             .into_iter()
@@ -893,7 +892,6 @@ impl LocalBarrierWorker {
                             })
                             .collect(),
                         cdc_table_backfill_progress,
-                        refresh_finished_actors,
                         iceberg_pk_index_sink_metadata,
                     },
                 )

@@ -151,23 +151,14 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
         unreachable!()
     }
 
-    async fn handle_refresh_load_progress(
+    async fn apply_load_update(
         &self,
-        _refresh_load_progress: Vec<crate::barrier::load_progress::LoadReport>,
+        _update: crate::barrier::load_tracker::LoadUpdate,
     ) -> MetaResult<()> {
         unimplemented!()
     }
 
     async fn finish_cdc_table_backfill(&self, _job_id: JobId) -> MetaResult<()> {
-        unimplemented!()
-    }
-
-    async fn handle_refresh_finished_actors(
-        &self,
-        _refresh_finished_actors: Vec<
-            risingwave_pb::stream_service::barrier_complete_response::PbRefreshFinishedActor,
-        >,
-    ) -> MetaResult<()> {
         unimplemented!()
     }
 
@@ -374,6 +365,7 @@ async fn test_barrier_manager_worker_crash_no_early_commit() {
         state_table_log_epochs: HashMap::new(),
         mv_depended_subscriptions: HashMap::new(),
         creating_jobs: HashSet::new(),
+        active_bounded_loads: HashMap::new(),
         hummock_version_stats: HummockVersionStats::default(),
         database_infos: vec![Database {
             id: database_id,

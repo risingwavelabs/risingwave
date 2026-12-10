@@ -977,10 +977,6 @@ for_all_wrapped_id_fields! (
         BarrierCompleteResponse.LocalSstableInfo {
             table_stats_map: TableId,
         }
-        BarrierCompleteResponse.RefreshFinishedActor {
-            reporter_actor_id: ActorId,
-            table_id: TableId,
-        }
         BarrierCompleteResponse.TableChangeLogProgress {
             fragment_id: FragmentId,
             upstream_table_id: TableId,

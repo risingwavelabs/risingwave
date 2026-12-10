@@ -19,10 +19,9 @@ use std::time::{Duration, Instant};
 use anyhow::anyhow;
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDateTime, Utc};
 use parking_lot::Mutex;
-use risingwave_common::catalog::{DatabaseId, FragmentTypeFlag, TableId};
+use risingwave_common::catalog::{DatabaseId, TableId};
 use risingwave_common::metrics::{LabelGuardedIntCounter, LabelGuardedUintGauge};
 use risingwave_common::util::epoch::Epoch;
-use risingwave_meta_model::ActorId;
 use risingwave_meta_model::refresh_job::{self, RefreshState};
 use risingwave_pb::catalog::table::OptionalAssociatedSourceId;
 use risingwave_pb::id::SourceId;
@@ -32,8 +31,8 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
 use super::ScaleControllerRef;
+use crate::barrier::load_tracker::{LoadOwner, LoadSpec, LoadStep, LoadUpdate, RefreshCycle};
 use crate::barrier::{BarrierScheduler, Command};
-use crate::controller::fragment::InflightFragmentInfo;
 use crate::manager::MetadataManager;
 use crate::rpc::metrics::GLOBAL_META_METRICS;
 use crate::{MetaError, MetaResult};
@@ -47,50 +46,11 @@ enum TriggerReason {
     RetryAfterAbort,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RefreshStage {
-    List,
-    Fetch,
-    Mview,
-}
-
-/// The actors of a refreshable table's job, grouped by the stage they report.
-#[derive(Debug, Default)]
-pub struct RefreshCycleActors {
-    pub list: HashSet<ActorId>,
-    pub fetch: HashSet<ActorId>,
-    pub mview: HashSet<ActorId>,
-}
-
-impl RefreshCycleActors {
-    pub fn from_fragments<'a>(fragments: impl Iterator<Item = &'a InflightFragmentInfo>) -> Self {
-        let mut actors = Self::default();
-        for fragment in fragments {
-            let mask = fragment.fragment_type_mask;
-            let stage = if mask.contains(FragmentTypeFlag::Mview) {
-                &mut actors.mview
-            } else if mask.contains(FragmentTypeFlag::Source)
-                && !mask.contains(FragmentTypeFlag::Dml)
-            {
-                &mut actors.list
-            } else if mask.contains(FragmentTypeFlag::FsFetch) {
-                &mut actors.fetch
-            } else {
-                continue;
-            };
-            stage.extend(fragment.actors.keys().map(|actor_id| *actor_id as ActorId));
-        }
-        actors
-    }
-}
-
 /// Owns the refresh cycles. The `refresh_job` row is the source of truth: a cycle is its
 /// `last_trigger_time`, and both transitions are the post-collect of a barrier (`RefreshStart` moves
 /// the job to `Refreshing`, `FinishRefresh` back to `Idle`). A recovery kills every cycle of the
 /// databases it re-initializes and moves their rows back to `Idle` before those databases accept
-/// commands again (`abandon_cycles`), so nothing has to infer an abandoned cycle afterwards. The
-/// in-memory tracker of a cycle is installed by the same barrier that started it, before the row
-/// moves.
+/// commands again (`abandon_cycles`), so nothing has to infer an abandoned cycle afterwards.
 pub struct GlobalRefreshManager {
     metadata_manager: MetadataManager,
     barrier_scheduler: BarrierScheduler,
@@ -101,9 +61,9 @@ pub struct GlobalRefreshManager {
 
 #[derive(Default)]
 struct Cycles {
-    trackers: HashMap<TableId, CycleTracker>,
+    running: HashMap<TableId, RunningCycle>,
     /// Tables whose `RefreshStart` barrier is being scheduled.
-    starting: HashSet<TableId>,
+    starting: HashMap<TableId, TriggerReason>,
     retry: HashMap<TableId, RetryState>,
     metrics: HashMap<TableId, RefreshJobMetrics>,
 }
@@ -164,19 +124,25 @@ impl GlobalRefreshManager {
     ) -> MetaResult<()> {
         {
             let mut cycles = self.cycles.lock();
-            if cycles.trackers.contains_key(&table_id) || !cycles.starting.insert(table_id) {
+
+            if cycles.running.contains_key(&table_id) || cycles.starting.contains_key(&table_id) {
                 return Err(MetaError::invalid_parameter(format!(
                     "Table {} is not in idle state: a refresh cycle is in progress",
                     table_id
                 )));
             }
+
+            cycles.starting.insert(table_id, reason);
         }
+
         let this = self.clone();
         let result = tokio::spawn(async move {
             let result = this
                 .start_cycle(table_id, associated_source_id, reason)
                 .await;
+
             this.cycles.lock().starting.remove(&table_id);
+
             result
         })
         .await;
@@ -232,6 +198,7 @@ impl GlobalRefreshManager {
 
         let trigger_time = now_millis();
         tracing::info!(%table_id, %trigger_time, ?reason, "scheduling refresh cycle");
+
         self.barrier_scheduler
             .schedule_command(
                 database_id,
@@ -245,152 +212,109 @@ impl GlobalRefreshManager {
             .await?;
 
         let mut cycles = self.cycles.lock();
-        if !cycles
-            .trackers
-            .get(&table_id)
-            .is_some_and(|tracker| tracker.trigger_time == trigger_time)
-        {
+        if !cycles.is_running(table_id, trigger_time) {
             return Err(anyhow!(
                 "refresh of table {} is not running: the table was dropped or a recovery abandoned the cycle",
                 table_id
             )
             .into());
         }
+
         match reason {
-            TriggerReason::Manual => {}
             TriggerReason::Cron => cycles.job_metrics(table_id).cron_trigger_count.inc(),
-            TriggerReason::RetryAfterAbort => {
-                cycles.retry.insert(table_id, RetryState::Used);
-            }
+            TriggerReason::Manual | TriggerReason::RetryAfterAbort => {}
         }
+
         Ok(())
     }
 
     /// Post-collect of the `RefreshStart` barrier.
-    pub async fn cycle_started(
+    pub(crate) async fn cycle_started(
         &self,
         table_id: TableId,
         database_id: DatabaseId,
-        associated_source_id: SourceId,
-        staging_table_id: TableId,
         trigger_time: NaiveDateTime,
-        actors: RefreshCycleActors,
     ) -> MetaResult<()> {
-        // Installed before the row moves, so the row never says `Refreshing` without it.
-        self.cycles.lock().trackers.insert(
-            table_id,
-            CycleTracker::new(
-                database_id,
-                associated_source_id,
-                staging_table_id,
-                trigger_time,
-                actors,
-            ),
-        );
         if !self
             .metadata_manager
             .begin_refresh_job(table_id, trigger_time)
             .await?
         {
-            let mut cycles = self.cycles.lock();
-            if cycles
-                .trackers
-                .get(&table_id)
-                .is_some_and(|tracker| tracker.trigger_time == trigger_time)
-            {
-                cycles.trackers.remove(&table_id);
-            }
             tracing::warn!(%table_id, %trigger_time, "RefreshStart collected for a table that is not idle, the cycle is not tracked");
             return Ok(());
         }
+
+        let mut cycles = self.cycles.lock();
+
+        cycles.running.insert(
+            table_id,
+            RunningCycle {
+                database_id,
+                trigger_time,
+                start_time: Instant::now(),
+            },
+        );
+
+        if cycles.starting.get(&table_id) == Some(&TriggerReason::RetryAfterAbort) {
+            cycles.retry.insert(table_id, RetryState::Used);
+        }
+
         tracing::info!(%table_id, %trigger_time, "refresh cycle started");
         Ok(())
     }
 
-    pub fn report_source_stage(
-        &self,
-        source_id: SourceId,
-        stage: RefreshStage,
-        actors: HashSet<ActorId>,
-    ) -> MetaResult<()> {
-        let table_id = self
-            .cycles
-            .lock()
-            .trackers
-            .iter()
-            .find(|(_, tracker)| tracker.associated_source_id == source_id)
-            .map(|(table_id, _)| *table_id);
-
-        let Some(table_id) = table_id else {
-            // The cycle was abandoned or the table dropped meanwhile.
-            tracing::warn!(%source_id, ?stage, ?actors, "ignore refresh stage report without tracker");
-            return Ok(());
+    pub(crate) fn apply_load_update(&self, update: LoadUpdate) -> MetaResult<()> {
+        let LoadUpdate { spec, step } = update;
+        let LoadSpec {
+            database_id,
+            job_id,
+            source_id,
+            owner,
+        } = spec;
+        let LoadOwner::Refresh(RefreshCycle {
+            staging_table_id,
+            trigger_time,
+        }) = owner
+        else {
+            unreachable!("not a refresh load: {owner:?}");
         };
+        let table_id = job_id.as_mv_table_id();
 
-        self.report_stage(table_id, stage, actors)
-    }
-
-    /// Schedules the next stage once every actor of the stage reported; an unexpected reporter
-    /// fails the barrier, which abandons the cycle through a recovery.
-    pub fn report_stage(
-        &self,
-        table_id: TableId,
-        stage: RefreshStage,
-        actors: HashSet<ActorId>,
-    ) -> MetaResult<()> {
-        let mut cycles = self.cycles.lock();
-        let Some(tracker) = cycles.trackers.get_mut(&table_id) else {
-            // The cycle was abandoned or the table dropped meanwhile.
-            tracing::warn!(%table_id, ?stage, ?actors, "ignore refresh stage report without tracker");
-            return Ok(());
-        };
-        if !tracker.stage_mut(stage).report(stage, &actors)? {
+        if !self.cycles.lock().is_running(table_id, trigger_time) {
+            tracing::warn!(%table_id, %trigger_time, ?step, "ignore a load step of a refresh cycle that is not running");
             return Ok(());
         }
-        let (database_id, associated_source_id, staging_table_id, trigger_time) = (
-            tracker.database_id,
-            tracker.associated_source_id,
-            tracker.staging_table_id,
-            tracker.trigger_time,
-        );
-        let command = match stage {
-            RefreshStage::List => Command::ListFinish {
-                source_id: associated_source_id,
-            },
-            RefreshStage::Fetch => Command::LoadFinish {
+
+        let command = match step {
+            LoadStep::ListFinish => Command::ListFinish { source_id },
+            LoadStep::ReadFinish => Command::LoadFinish {
                 table_id,
-                associated_source_id,
+                associated_source_id: source_id,
             },
-            RefreshStage::Mview => {
-                let command = Command::FinishRefresh {
-                    table_id,
-                    staging_table_id,
-                    trigger_time,
-                };
-                // The queue only refuses a command while the database is recovering, and that
-                // recovery abandons the cycle itself.
-                match self
-                    .barrier_scheduler
-                    .run_command_no_wait(database_id, command)
-                {
-                    Ok(()) => {
-                        tracing::info!(%table_id, %trigger_time, "FinishRefresh command scheduled")
-                    }
-                    Err(err) => {
-                        tracing::warn!(%table_id, error = %err.as_report(), "failed to schedule FinishRefresh, the recovery in progress abandons the cycle")
-                    }
-                }
-                return Ok(());
+            LoadStep::Complete => Command::FinishRefresh {
+                table_id,
+                staging_table_id,
+                trigger_time,
+            },
+            LoadStep::Fail => {
+                return Err(
+                    anyhow!("refresh cycle {trigger_time} of table {table_id} failed").into(),
+                );
             }
         };
-        self.barrier_scheduler
+
+        // The queue only refuses a command while the database is recovering, and that
+        // recovery abandons the cycle itself.
+        match self
+            .barrier_scheduler
             .run_command_no_wait(database_id, command)
-            .map_err(|err| {
-                anyhow!(err).context(format!(
-                    "failed to schedule the next refresh stage of table {table_id}"
-                ))
-            })?;
-        tracing::info!(%table_id, ?stage, "refresh stage finished");
+        {
+            Ok(()) => tracing::info!(%table_id, ?step, "refresh step scheduled"),
+            Err(err) => {
+                tracing::warn!(%table_id, ?step, error = %err.as_report(), "failed to schedule the refresh step, the recovery in progress abandons the cycle")
+            }
+        }
+
         Ok(())
     }
 
@@ -405,11 +329,9 @@ impl GlobalRefreshManager {
             .finish_refresh_job(table_id, trigger_time, true)
             .await?;
         let mut cycles = self.cycles.lock();
-        let tracker = cycles
-            .trackers
-            .get(&table_id)
-            .is_some_and(|tracker| tracker.trigger_time == trigger_time)
-            .then(|| cycles.trackers.remove(&table_id))
+        let cycle = cycles
+            .is_running(table_id, trigger_time)
+            .then(|| cycles.running.remove(&table_id))
             .flatten();
         if !finished {
             tracing::warn!(%table_id, %trigger_time, "FinishRefresh collected for a cycle that is no longer current");
@@ -419,7 +341,7 @@ impl GlobalRefreshManager {
         cycles.record_finished(
             table_id,
             "success",
-            cycle_duration_secs(tracker.as_ref(), trigger_time),
+            cycle_duration_secs(cycle.as_ref(), trigger_time),
         );
         cycles.retry.remove(&table_id);
         Ok(())
@@ -432,28 +354,28 @@ impl GlobalRefreshManager {
             .metadata_manager
             .list_refreshing_jobs(database_id)
             .await?;
-        let mut abandoned = Vec::with_capacity(jobs.len());
         for job in jobs {
+            let table_id = job.table_id;
             let Some(trigger_time) = job.last_trigger_time.map(millis_to_datetime) else {
-                tracing::error!(table_id = %job.table_id, status = ?job.current_status, "refresh job is not idle but has no trigger time");
+                tracing::error!(%table_id, status = ?job.current_status, "refresh job is not idle but has no trigger time");
                 continue;
             };
-            if self
+
+            if !self
                 .metadata_manager
-                .finish_refresh_job(job.table_id, trigger_time, false)
+                .finish_refresh_job(table_id, trigger_time, false)
                 .await?
             {
-                abandoned.push((job.table_id, trigger_time));
+                continue;
             }
-        }
-        let mut cycles = self.cycles.lock();
-        for (table_id, trigger_time) in abandoned {
-            let tracker = cycles.trackers.remove(&table_id);
+
+            let mut cycles = self.cycles.lock();
+            let cycle = cycles.running.remove(&table_id);
             tracing::info!(%table_id, %trigger_time, aborted = true, "refresh cycle finished");
             cycles.record_finished(
                 table_id,
                 "aborted",
-                cycle_duration_secs(tracker.as_ref(), trigger_time),
+                cycle_duration_secs(cycle.as_ref(), trigger_time),
             );
             if cycles.retry.get(&table_id) == Some(&RetryState::Used) {
                 tracing::warn!(%table_id, "abandoned refresh was already re-run once, waiting for the next trigger");
@@ -461,20 +383,24 @@ impl GlobalRefreshManager {
                 cycles.retry.insert(table_id, RetryState::Owed);
             }
         }
+
+        let mut cycles = self.cycles.lock();
+
         match database_id {
-            None => cycles.trackers.clear(),
+            None => cycles.running.clear(),
             Some(database_id) => cycles
-                .trackers
-                .retain(|_, tracker| tracker.database_id != database_id),
+                .running
+                .retain(|_, cycle| cycle.database_id != database_id),
         }
+
         Ok(())
     }
 
     /// Called when the table is dropped; `status` labels the metrics of an interrupted cycle.
-    pub fn remove_progress_tracker(&self, table_id: TableId, status: &str) {
+    pub fn remove_cycle(&self, table_id: TableId, status: &str) {
         let mut cycles = self.cycles.lock();
-        if let Some(tracker) = cycles.trackers.remove(&table_id) {
-            cycles.record_finished(table_id, status, tracker.start_time.elapsed().as_secs());
+        if let Some(cycle) = cycles.running.remove(&table_id) {
+            cycles.record_finished(table_id, status, cycle.start_time.elapsed().as_secs());
         }
         cycles.retry.remove(&table_id);
     }
@@ -544,7 +470,7 @@ impl GlobalRefreshManager {
             }
             let reason = {
                 let cycles = self.cycles.lock();
-                if cycles.starting.contains(&table_id) {
+                if cycles.starting.contains_key(&table_id) {
                     continue;
                 }
                 if cycles.retry.get(&table_id) == Some(&RetryState::Owed) {
@@ -588,6 +514,12 @@ impl GlobalRefreshManager {
 }
 
 impl Cycles {
+    fn is_running(&self, table_id: TableId, trigger_time: NaiveDateTime) -> bool {
+        self.running
+            .get(&table_id)
+            .is_some_and(|cycle| cycle.trigger_time == trigger_time)
+    }
+
     fn record_finished(&mut self, table_id: TableId, status: &str, duration_secs: u64) {
         let finished = self
             .job_metrics(table_id)
@@ -630,12 +562,12 @@ fn now_millis() -> NaiveDateTime {
     millis_to_datetime(Utc::now().timestamp_millis())
 }
 
-/// Wall-clock length of a cycle; falls back to the trigger time when the tracker did not survive a
+/// Wall-clock length of a cycle; falls back to the trigger time when the cycle did not survive a
 /// meta restart.
-fn cycle_duration_secs(tracker: Option<&CycleTracker>, trigger_time: NaiveDateTime) -> u64 {
-    tracker.map_or_else(
+fn cycle_duration_secs(cycle: Option<&RunningCycle>, trigger_time: NaiveDateTime) -> u64 {
+    cycle.map_or_else(
         || u64::try_from((Utc::now().naive_utc() - trigger_time).num_seconds()).unwrap_or(0),
-        |tracker| tracker.start_time.elapsed().as_secs(),
+        |cycle| cycle.start_time.elapsed().as_secs(),
     )
 }
 
@@ -685,76 +617,8 @@ impl RefreshFinishedMetrics {
     }
 }
 
-#[derive(Debug)]
-struct CycleTracker {
+struct RunningCycle {
     database_id: DatabaseId,
-    associated_source_id: SourceId,
-    staging_table_id: TableId,
     trigger_time: NaiveDateTime,
-    list: StageProgress,
-    fetch: StageProgress,
-    mview: StageProgress,
     start_time: Instant,
-}
-
-impl CycleTracker {
-    fn new(
-        database_id: DatabaseId,
-        associated_source_id: SourceId,
-        staging_table_id: TableId,
-        trigger_time: NaiveDateTime,
-        actors: RefreshCycleActors,
-    ) -> Self {
-        Self {
-            database_id,
-            associated_source_id,
-            staging_table_id,
-            trigger_time,
-            list: StageProgress::new(actors.list),
-            fetch: StageProgress::new(actors.fetch),
-            mview: StageProgress::new(actors.mview),
-            start_time: Instant::now(),
-        }
-    }
-
-    fn stage_mut(&mut self, stage: RefreshStage) -> &mut StageProgress {
-        match stage {
-            RefreshStage::List => &mut self.list,
-            RefreshStage::Fetch => &mut self.fetch,
-            RefreshStage::Mview => &mut self.mview,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct StageProgress {
-    expected: HashSet<ActorId>,
-    finished: HashSet<ActorId>,
-}
-
-impl StageProgress {
-    fn new(expected: HashSet<ActorId>) -> Self {
-        Self {
-            expected,
-            finished: HashSet::new(),
-        }
-    }
-
-    /// True once every expected actor reported; an unexpected reporter is an error.
-    fn report(&mut self, stage: RefreshStage, actors: &HashSet<ActorId>) -> MetaResult<bool> {
-        self.finished.extend(actors);
-        if self.finished.len() < self.expected.len() {
-            return Ok(false);
-        }
-        if self.finished == self.expected {
-            Ok(true)
-        } else {
-            Err(anyhow!(
-                "{stage:?} finished actors mismatch: expected: {:?}, actual: {:?}",
-                self.expected,
-                self.finished
-            )
-            .into())
-        }
-    }
 }

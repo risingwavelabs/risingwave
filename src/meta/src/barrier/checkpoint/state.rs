@@ -69,7 +69,7 @@ use crate::model::{
 use crate::notification::NotifierStarter;
 use crate::stream::cdc::parallel_cdc_table_backfill_fragment;
 use crate::stream::{
-    GlobalActorIdGen, RefreshCycleActors, ReplaceJobSplitPlan, SourceManager, SplitAssignment,
+    GlobalActorIdGen, ReplaceJobSplitPlan, SourceManager, SplitAssignment,
     fill_snapshot_backfill_epoch,
 };
 use crate::{MetaError, MetaResult};
@@ -536,6 +536,13 @@ impl DatabaseCheckpointControl {
         // directly. Remember that job so the common forwarding loop does not inject the original
         // upstream barrier into the same partial graph a second time.
         let mut skip_forward_to_iceberg_job = None;
+
+        if let Some(Command::CreateStreamingJob { info, .. }) = &command
+            && let Some(source_id) = info.bounded_load_source
+        {
+            self.database_info
+                .register_bounded_load(info.streaming_job.id(), source_id);
+        }
 
         // Each variant handles its own pre-apply, edge building, mutation generation,
         // collect base info, and post-apply. The match produces values consumed by the
@@ -1620,9 +1627,6 @@ impl DatabaseCheckpointControl {
                 trigger_time,
             }) => {
                 let mutation = Some(Command::start_load_mutation(associated_source_id));
-                let actors = RefreshCycleActors::from_fragments(
-                    self.database_info.job_fragment_infos(table_id.as_job_id()),
-                );
                 let (table_ids, node_actors) = self.collect_base_info();
                 (
                     mutation,
@@ -1632,10 +1636,8 @@ impl DatabaseCheckpointControl {
                     PostCollectCommand::RefreshStarted {
                         table_id,
                         database_id: self.database_info.database_id,
-                        associated_source_id,
                         staging_table_id,
                         trigger_time,
-                        actors,
                     },
                 )
             }
@@ -1972,17 +1974,22 @@ impl DatabaseCheckpointControl {
                     }
                 }
 
+                self.database_info.retain_loads(|spec| {
+                    self.independent_checkpoint_job_controls
+                        .contains_key(&spec.job_id)
+                });
+
                 if let Some(mutation) = update_mutation {
                     Some(PbMutation::Update(mutation))
+                } else if let Some(fragment_ids) = self.database_info.take_pending_backfill_nodes()
+                {
+                    Some(PbMutation::StartFragmentBackfill(
+                        PbStartFragmentBackfillMutation { fragment_ids },
+                    ))
+                } else if let Some(source_id) = self.database_info.take_pending_bounded_load() {
+                    Some(Command::start_load_mutation(source_id))
                 } else {
-                    let fragment_ids = self.database_info.take_pending_backfill_nodes();
-                    if fragment_ids.is_empty() {
-                        None
-                    } else {
-                        Some(PbMutation::StartFragmentBackfill(
-                            PbStartFragmentBackfillMutation { fragment_ids },
-                        ))
-                    }
+                    None
                 }
             }
         };
