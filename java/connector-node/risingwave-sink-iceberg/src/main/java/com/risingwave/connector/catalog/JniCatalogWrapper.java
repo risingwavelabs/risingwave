@@ -19,9 +19,16 @@ package com.risingwave.connector.catalog;
 import static com.google.common.base.Preconditions.checkArgument;
 
 import java.io.Closeable;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Objects;
 import org.apache.iceberg.CatalogUtil;
+import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.MetadataUpdate;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
@@ -77,8 +84,50 @@ public class JniCatalogWrapper {
     public String updateTable(String updateTableRequest) throws Exception {
         UpdateTableRequest req =
                 RESTObjectMapper.mapper().readValue(updateTableRequest, UpdateTableRequest.class);
+        req = reuseExistingSchemas(req);
         LoadTableResponse resp = CatalogHandlers.updateTable(catalog, req.identifier(), req);
         return RESTObjectMapper.mapper().writer().writeValueAsString(resp);
+    }
+
+    /**
+     * iceberg-rust always sends {@code AddSchema} followed by {@code SetCurrentSchema(-1)}, even
+     * when the new schema equals an existing one, e.g. after dropping a column that was just added.
+     * Java's metadata builder reuses such a schema without marking it as last added, so the {@code
+     * -1} lookup fails. Like Java clients, select the existing schema by its ID instead.
+     */
+    private UpdateTableRequest reuseExistingSchemas(UpdateTableRequest req) {
+        List<MetadataUpdate> updates = req.updates();
+        if (updates.stream().noneMatch(MetadataUpdate.AddSchema.class::isInstance)) {
+            return req;
+        }
+        Table table = catalog.loadTable(req.identifier());
+        if (!(table instanceof HasTableOperations)) {
+            return req;
+        }
+        TableMetadata base = ((HasTableOperations) table).operations().current();
+        List<MetadataUpdate> rewritten = new ArrayList<>(updates.size());
+        Integer reusedSchemaId = null;
+        for (MetadataUpdate update : updates) {
+            if (update instanceof MetadataUpdate.AddSchema) {
+                Schema schema = ((MetadataUpdate.AddSchema) update).schema();
+                reusedSchemaId =
+                        base.schemas().stream()
+                                .filter(existing -> existing.sameSchema(schema))
+                                .map(Schema::schemaId)
+                                .findFirst()
+                                .orElse(null);
+                if (reusedSchemaId != null) {
+                    continue;
+                }
+            } else if (update instanceof MetadataUpdate.SetCurrentSchema
+                    && reusedSchemaId != null
+                    && ((MetadataUpdate.SetCurrentSchema) update).schemaId() == -1) {
+                rewritten.add(new MetadataUpdate.SetCurrentSchema(reusedSchemaId));
+                continue;
+            }
+            rewritten.add(update);
+        }
+        return UpdateTableRequest.create(req.identifier(), req.requirements(), rewritten);
     }
 
     /**
