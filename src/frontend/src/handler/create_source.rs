@@ -23,7 +23,6 @@ use external_schema::nexmark::check_nexmark_schema;
 use itertools::Itertools;
 use maplit::{convert_args, hashmap, hashset};
 use pgwire::pg_response::{PgResponse, StatementType};
-use rand::Rng;
 use risingwave_common::array::arrow::{IcebergArrowConvert, arrow_schema_iceberg};
 use risingwave_common::bail_not_implemented;
 use risingwave_common::catalog::{
@@ -36,8 +35,7 @@ use risingwave_common::system_param::reader::SystemParamsRead;
 use risingwave_common::types::DataType;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_connector::parser::additional_columns::{
-    build_additional_column_desc, get_supported_additional_columns,
-    source_add_partition_offset_cols,
+    build_additional_column_desc, source_add_partition_offset_cols,
 };
 use risingwave_connector::parser::{
     AvroParserConfig, DEBEZIUM_IGNORE_KEY, DebeziumAvroParserConfig, ProtobufParserConfig,
@@ -52,10 +50,9 @@ use risingwave_connector::schema::schema_registry::{
     name_strategy_from_str,
 };
 use risingwave_connector::source::cdc::{
-    CDC_MONGODB_STRONG_SCHEMA_KEY, CDC_SHARING_MODE_KEY, CDC_SNAPSHOT_BACKFILL,
-    CDC_SNAPSHOT_MODE_KEY, CDC_TRANSACTIONAL_KEY, CDC_WAIT_FOR_STREAMING_START_TIMEOUT,
-    CITUS_CDC_CONNECTOR, MONGODB_CDC_CONNECTOR, MYSQL_CDC_CONNECTOR, POSTGRES_CDC_CONNECTOR,
-    SQL_SERVER_CDC_CONNECTOR,
+    CDC_MONGODB_STRONG_SCHEMA_KEY, CDC_NEEDS_OFFSET_COMMIT_ON_CHECKPOINT_KEY, CDC_SHARING_MODE_KEY,
+    CDC_SNAPSHOT_BACKFILL, CDC_SNAPSHOT_MODE_KEY, CDC_TRANSACTIONAL_KEY,
+    CDC_WAIT_FOR_STREAMING_START_TIMEOUT, CdcSourceDdlValidator, CdcSourceRuntimeFlags,
 };
 use risingwave_connector::source::datagen::DATAGEN_CONNECTOR;
 use risingwave_connector::source::iceberg::ICEBERG_CONNECTOR;
@@ -69,7 +66,7 @@ use risingwave_connector::source::{
     KINESIS_CONNECTOR, LEGACY_S3_CONNECTOR, MQTT_CONNECTOR, NATS_CONNECTOR, NEXMARK_CONNECTOR,
     OPENDAL_S3_CONNECTOR, POSIX_FS_CONNECTOR, PULSAR_CONNECTOR,
 };
-use risingwave_connector::{AUTO_SCHEMA_CHANGE_KEY, WithPropertiesExt};
+use risingwave_connector::{AUTO_SCHEMA_CHANGE_KEY, WithPropertiesExt, dispatch_cdc_source_type};
 use risingwave_pb::catalog::connection_params::PbConnectionType;
 use risingwave_pb::catalog::{PbSchemaRegistryNameStrategy, StreamSourceInfo, WatermarkDesc};
 use risingwave_pb::plan_common::additional_column::ColumnType as AdditionalColumnType;
@@ -113,6 +110,7 @@ mod external_schema;
 pub use external_schema::{
     bind_columns_from_source, get_schema_location, schema_has_schema_registry,
 };
+use external_schema::{format_to_prost, row_encode_to_prost};
 mod validate;
 pub use validate::validate_compatibility;
 use validate::{SOURCE_ALLOWED_CONNECTION_CONNECTOR, SOURCE_ALLOWED_CONNECTION_SCHEMA_REGISTRY};
@@ -742,7 +740,10 @@ pub fn bind_connector_props(
     is_create_source: bool,
 ) -> Result<(WithOptions, SourceRefreshMode)> {
     let mut with_properties = handler_args.with_options.clone().into_connector_props();
-    validate_compatibility(format_encode, &mut with_properties)?;
+    let (_, secret_refs) =
+        resolve_secret_ref_in_with_options(with_properties.clone(), &handler_args.session)?
+            .into_parts();
+    validate_compatibility(format_encode, &mut with_properties, &secret_refs)?;
     let refresh_mode = {
         let refresh_mode = resolve_source_refresh_mode_in_with_option(&mut with_properties)?;
         if is_create_source && refresh_mode.is_some() {
@@ -764,7 +765,56 @@ pub fn bind_connector_props(
             with_properties.get_connector().unwrap(),
         ))));
     }
-    if is_create_source && create_cdc_source_job {
+    if with_properties.is_cdc_connector() {
+        if with_properties
+            .secret_ref()
+            .contains_key(CDC_TRANSACTIONAL_KEY)
+        {
+            return Err(RwError::from(ErrorCode::InvalidParameterValue(format!(
+                "'{}' cannot be provided as a SECRET; use a plaintext 'true' or 'false'",
+                CDC_TRANSACTIONAL_KEY
+            ))));
+        }
+        if let Some(value) = with_properties.get(CDC_TRANSACTIONAL_KEY)
+            && value.parse::<bool>().map_err(|_| {
+                ErrorCode::InvalidInputSyntax(format!(
+                    "invalid value of '{}' option",
+                    CDC_TRANSACTIONAL_KEY
+                ))
+            })?
+            && !with_properties.can_use_transaction_metadata()
+        {
+            return Err(ErrorCode::NotSupported(
+                format!(
+                    "transactional CDC for connector {}",
+                    with_properties.get_connector().unwrap()
+                ),
+                format!(
+                    "Remove the '{}' option or set it to false",
+                    CDC_TRANSACTIONAL_KEY
+                ),
+            )
+            .into());
+        }
+        if with_properties.contains_key(CDC_NEEDS_OFFSET_COMMIT_ON_CHECKPOINT_KEY)
+            || with_properties
+                .secret_ref()
+                .contains_key(CDC_NEEDS_OFFSET_COMMIT_ON_CHECKPOINT_KEY)
+        {
+            return Err(RwError::from(ErrorCode::InvalidInputSyntax(format!(
+                "'{}' cannot be set: RisingWave sets it itself for the connectors that commit offsets to the upstream database",
+                CDC_NEEDS_OFFSET_COMMIT_ON_CHECKPOINT_KEY
+            ))));
+        }
+        if with_properties
+            .secret_ref()
+            .contains_key(AUTO_SCHEMA_CHANGE_KEY)
+        {
+            return Err(RwError::from(ErrorCode::InvalidParameterValue(format!(
+                "'{}' cannot be provided as a SECRET; use a plaintext 'true' or 'false'",
+                AUTO_SCHEMA_CHANGE_KEY
+            ))));
+        }
         if let Some(value) = with_properties.get(AUTO_SCHEMA_CHANGE_KEY)
             && value.parse::<bool>().map_err(|_| {
                 ErrorCode::InvalidInputSyntax(format!(
@@ -773,15 +823,37 @@ pub fn bind_connector_props(
                 ))
             })?
         {
+            if !dispatch_cdc_source_type!(
+                with_properties.cdc_source_type(),
+                T,
+                T::CAN_AUTO_SCHEMA_CHANGE,
+                false
+            ) {
+                return Err(ErrorCode::NotSupported(
+                    format!(
+                        "auto schema change for connector {}",
+                        with_properties.get_connector().unwrap()
+                    ),
+                    format!(
+                        "Remove the '{}' option or set it to false",
+                        AUTO_SCHEMA_CHANGE_KEY
+                    ),
+                )
+                .into());
+            }
             Feature::CdcAutoSchemaChange.check_available()?;
         }
-
+    }
+    if is_create_source && create_cdc_source_job {
         // set connector to backfill mode
         with_properties.insert(CDC_SNAPSHOT_MODE_KEY.into(), CDC_SNAPSHOT_BACKFILL.into());
         // enable cdc sharing mode, which will capture all tables in the given `database.name`
         with_properties.insert(CDC_SHARING_MODE_KEY.into(), "true".into());
-        // enable transactional cdc
-        if with_properties.enable_transaction_metadata() {
+        // enable transactional cdc by default, only for the connectors that support transaction
+        // metadata and only if not already specified by user
+        if with_properties.can_use_transaction_metadata()
+            && !with_properties.contains_key(CDC_TRANSACTIONAL_KEY)
+        {
             with_properties.insert(CDC_TRANSACTIONAL_KEY.into(), "true".into());
         }
         // Only set CDC_WAIT_FOR_STREAMING_START_TIMEOUT if not already specified by user.
@@ -795,14 +867,6 @@ pub fn bind_connector_props(
                     .to_string(),
             );
         }
-    }
-    if with_properties.is_mysql_cdc_connector() {
-        // Generate a random server id for mysql cdc source if needed
-        // `server.id` (in the range from 1 to 2^32 - 1). This value MUST be unique across whole replication
-        // group (that is, different from any other server id being used by any master or slave)
-        with_properties
-            .entry("server.id".to_owned())
-            .or_insert(rand::rng().random_range(1..u32::MAX).to_string());
     }
     Ok((with_properties, refresh_mode))
 }

@@ -21,3 +21,22 @@ pub use {
     arrow_58_array as arrow_array, arrow_58_buffer as arrow_buffer, arrow_58_cast as arrow_cast,
     arrow_58_schema as arrow_schema,
 };
+
+use crate::array::{ArrayError, DataChunk};
+use crate::types::DataType;
+
+struct DefaultArrowConvert;
+
+impl FromArrow for DefaultArrowConvert {}
+
+/// Converts an Arrow 58 record batch to a [`DataChunk`] with the default conversion rules.
+pub fn from_arrow58_record_batch(
+    batch: &arrow_array::RecordBatch,
+) -> Result<DataChunk, ArrayError> {
+    DefaultArrowConvert.from_record_batch(batch)
+}
+
+/// Converts an Arrow 58 field to a [`DataType`] with the default conversion rules.
+pub fn from_arrow58_field(field: &arrow_schema::Field) -> Result<DataType, ArrayError> {
+    DefaultArrowConvert.from_field(field)
+}

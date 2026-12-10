@@ -54,7 +54,7 @@
             <groupId>io.debezium</groupId>
             <artifactId>debezium-connector-sqlserver</artifactId>
         </dependency>
-                <dependency>
+        <dependency>
             <groupId>com.risingwave</groupId>
             <artifactId>java-binding</artifactId>
         </dependency>
@@ -72,6 +72,11 @@
         <dependency>
             <groupId>org.postgresql</groupId>
             <artifactId>postgresql</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>junit</groupId>
+            <artifactId>junit</artifactId>
+            <scope>test</scope>
         </dependency>
     </dependencies>
 </project>
