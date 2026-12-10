@@ -14,11 +14,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
+use std::sync::{Arc, OnceLock};
 
 use chrono::NaiveDateTime;
 use itertools::Itertools;
 use risingwave_common::bitmap::Bitmap;
-use risingwave_common::catalog::{DatabaseId, TableId};
+use risingwave_common::catalog::{ColumnCatalog, DatabaseId, Field, TableId};
 use risingwave_common::hash::{ActorMapping, VnodeCountCompat};
 use risingwave_common::id::{JobId, SinkId, SourceId};
 use risingwave_common::must_match;
@@ -27,7 +28,7 @@ use risingwave_connector::source::{CdcTableSnapshotSplitRaw, SplitImpl};
 use risingwave_hummock_sdk::change_log::build_table_change_log_delta;
 use risingwave_hummock_sdk::vector_index::VectorIndexDelta;
 use risingwave_meta_model::{DispatcherType, WorkerId, fragment_relation, streaming_job};
-use risingwave_pb::catalog::CreateType;
+use risingwave_pb::catalog::{CreateType, PbSink};
 use risingwave_pb::common::PbActorInfo;
 use risingwave_pb::hummock::vector_index_delta::PbVectorIndexInit;
 use risingwave_pb::plan_common::{ColumnCatalog as PbColumnCatalog, PbField};
@@ -61,9 +62,13 @@ use crate::barrier::rpc::{ControlStreamManager, to_partial_graph_id};
 use crate::barrier::utils::{collect_new_vector_index_info, collect_resp_info};
 use crate::controller::fragment::{InflightActorInfo, InflightFragmentInfo};
 use crate::controller::scale::LoadedFragmentContext;
+use crate::controller::streaming_job::{
+    FinishAutoRefreshSchemaSinkContext, IcebergPkIndexSchemaChange, SinkIntoTableContext,
+};
 use crate::controller::utils::StreamingJobExtraInfo;
+use crate::error::MetaErrorInner;
 use crate::hummock::NewTableFragmentInfo;
-use crate::manager::{StreamingJob, StreamingJobType};
+use crate::manager::{NotificationVersion, StreamingJob, StreamingJobType};
 use crate::model::{
     ActorId, ActorUpstreams, DispatcherId, FragmentDownstreamRelation, FragmentId,
     FragmentReplaceUpstream, StreamActor, StreamActorWithDispatchers, StreamJobActorsToCreate,
@@ -328,6 +333,20 @@ pub struct ReplaceStreamJobPlan {
     /// The state table ids to be dropped.
     pub to_drop_state_table_ids: Vec<TableId>,
     pub auto_refresh_schema_sinks: Option<Vec<AutoRefreshSchemaSinkContext>>,
+    pub(crate) iceberg_schema_change: Option<Arc<FinishReplaceWithIcebergSchemaChange>>,
+}
+
+/// Finalize the table and sink catalogs after the independent Iceberg graph has
+/// checkpointed its old-schema data. The DDL waits for both graphs.
+#[derive(Debug)]
+pub(crate) struct FinishReplaceWithIcebergSchemaChange {
+    pub change: IcebergPkIndexSchemaChange,
+    pub tmp_id: JobId,
+    pub streaming_job: StreamingJob,
+    pub replace_upstream: FragmentReplaceUpstream,
+    pub sink_into_table: SinkIntoTableContext,
+    pub other_auto_refresh_sinks: Option<Vec<FinishAutoRefreshSchemaSinkContext>>,
+    pub outcome: OnceLock<(NotificationVersion, i32)>,
 }
 
 impl ReplaceStreamJobPlan {
@@ -615,6 +634,22 @@ pub struct IcebergPkIndexCompactionOverwrite {
     pub read_snapshot_id: i64,
 }
 
+/// The barrier worker rejected an `ApplyIcebergPkIndexCompaction` command before injecting
+/// any barrier for it, so the overwrite will never be applied and the caller may retry.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Iceberg PK-index sink {sink_id} is not ready to apply compaction; retry when the job is running and idle"
+)]
+pub struct IcebergPkIndexCompactionRejected {
+    pub sink_id: SinkId,
+}
+
+impl IcebergPkIndexCompactionRejected {
+    pub fn is_rejection(error: &MetaError) -> bool {
+        matches!(error.inner(), MetaErrorInner::Internal(error) if error.is::<Self>())
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum ResumeBackfillTarget {
     Job(JobId),
@@ -752,6 +787,7 @@ pub enum PostCollectCommand {
         plan: ReplaceStreamJobPlan,
         resolved_split_assignment: SplitAssignment,
     },
+    FinishReplaceWithIcebergSchemaChange(Arc<FinishReplaceWithIcebergSchemaChange>),
     SourceChangeSplit {
         split_assignment: SplitAssignment,
     },
@@ -790,6 +826,7 @@ impl PostCollectCommand {
             | PostCollectCommand::CreateStreamingJob { .. }
             | PostCollectCommand::Reschedule { .. }
             | PostCollectCommand::ReplaceStreamJob { .. }
+            | PostCollectCommand::FinishReplaceWithIcebergSchemaChange(_)
             | PostCollectCommand::SourceChangeSplit { .. }
             | PostCollectCommand::CreateSubscription { .. }
             | PostCollectCommand::ConnectorPropsChange(_)
@@ -807,6 +844,7 @@ impl PostCollectCommand {
             PostCollectCommand::CreateStreamingJob { .. } => "CreateStreamingJob",
             PostCollectCommand::Reschedule { .. } => "Reschedule",
             PostCollectCommand::ReplaceStreamJob { .. } => "ReplaceStreamJob",
+            PostCollectCommand::FinishReplaceWithIcebergSchemaChange(_) => "IcebergSchemaChange",
             PostCollectCommand::SourceChangeSplit { .. } => "SourceChangeSplit",
             PostCollectCommand::CreateSubscription { .. } => "CreateSubscription",
             PostCollectCommand::ConnectorPropsChange(_) => "ConnectorPropsChange",
@@ -857,27 +895,6 @@ impl BarrierKind {
     }
 }
 
-/// Build the same visible-schema transition for preflight and the replacement barrier.
-pub(crate) fn build_sink_schema_change(
-    columns: &[PbColumnCatalog],
-    added_fields: impl IntoIterator<Item = PbField>,
-    removed_column_names: &[String],
-) -> PbSinkSchemaChange {
-    let op = if !removed_column_names.is_empty() {
-        PbSinkSchemaChangeOp::DropColumns(PbSinkDropColumnsOp {
-            column_names: removed_column_names.to_vec(),
-        })
-    } else {
-        PbSinkSchemaChangeOp::AddColumns(PbSinkAddColumnsOp {
-            fields: added_fields.into_iter().collect(),
-        })
-    };
-    PbSinkSchemaChange {
-        original_schema: sink_original_schema_fields(columns),
-        op: Some(op),
-    }
-}
-
 fn sink_original_schema_fields(columns: &[PbColumnCatalog]) -> Vec<PbField> {
     columns
         .iter()
@@ -899,6 +916,37 @@ fn sink_original_schema_fields(columns: &[PbColumnCatalog]) -> Vec<PbField> {
             }
         })
         .collect()
+}
+
+/// The schema change sent to a sink that follows the schema of its upstream table. Returns
+/// `None` if no column is added or dropped.
+pub(crate) fn build_sink_schema_change(
+    sink: &PbSink,
+    added: &[ColumnCatalog],
+    removed: &[ColumnCatalog],
+) -> MetaResult<Option<PbSinkSchemaChange>> {
+    let op = match (added.is_empty(), removed.is_empty()) {
+        (true, true) => return Ok(None),
+        (false, true) => PbSinkSchemaChangeOp::AddColumns(PbSinkAddColumnsOp {
+            fields: added
+                .iter()
+                .map(|col| Field::from(&col.column_desc).to_prost())
+                .collect(),
+        }),
+        (true, false) => PbSinkSchemaChangeOp::DropColumns(PbSinkDropColumnsOp {
+            column_names: removed.iter().map(|col| col.name().to_owned()).collect(),
+        }),
+        (false, false) => {
+            return Err(MetaError::invalid_parameter(format!(
+                "sink `{}` does not support adding and dropping columns in one schema change",
+                sink.name
+            )));
+        }
+    };
+    Ok(Some(PbSinkSchemaChange {
+        original_schema: sink_original_schema_fields(&sink.columns),
+        op: Some(op),
+    }))
 }
 
 impl Command {
@@ -1689,19 +1737,11 @@ impl Command {
             actor_splits,
             actor_cdc_table_snapshot_splits: cdc_table_snapshot_split_assignment,
             sink_schema_change: auto_refresh_schema_sinks
-                .as_ref()
                 .into_iter()
-                .flat_map(|sinks| {
-                    sinks.iter().map(|sink| {
-                        (
-                            sink.original_sink.id,
-                            build_sink_schema_change(
-                                &sink.original_sink.columns,
-                                sink.newly_add_fields.iter().map(|field| field.to_prost()),
-                                &sink.removed_column_names,
-                            ),
-                        )
-                    })
+                .flatten()
+                .filter_map(|sink| {
+                    let change = sink.schema_change.clone()?;
+                    Some((sink.original_sink.id, change))
                 })
                 .collect(),
             ..Default::default()
@@ -1830,30 +1870,6 @@ mod tests {
     }
 
     #[test]
-    fn test_sink_schema_change_builder_matches_visible_schema() {
-        use super::{PbSinkSchemaChangeOp, build_sink_schema_change};
-        let columns = vec![
-            column("k", PbTypeName::Int32, false),
-            column("_row_id", PbTypeName::Serial, true),
-        ];
-        let fields = sink_original_schema_fields(&[column("v", PbTypeName::Varchar, false)]);
-        let change = build_sink_schema_change(&columns, fields.clone(), &[]);
-        assert_eq!(
-            change.original_schema,
-            sink_original_schema_fields(&columns)
-        );
-        let Some(PbSinkSchemaChangeOp::AddColumns(add)) = change.op else {
-            panic!("expected ADD")
-        };
-        assert_eq!(add.fields, fields);
-        let change = build_sink_schema_change(&columns, fields, &["k".to_owned()]);
-        let Some(PbSinkSchemaChangeOp::DropColumns(drop)) = change.op else {
-            panic!("expected DROP")
-        };
-        assert_eq!(drop.column_names, ["k"]);
-    }
-
-    #[test]
     fn test_sink_original_schema_fields_skips_hidden_columns() {
         let columns = vec![
             column("k", PbTypeName::Int32, false),
@@ -1868,5 +1884,48 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(field_names, ["k", "v"]);
+    }
+
+    #[test]
+    fn test_build_sink_schema_change() {
+        use risingwave_common::catalog::{ColumnCatalog, ColumnDesc, ColumnId};
+        use risingwave_common::types::DataType;
+        use risingwave_pb::catalog::PbSink;
+
+        use super::{PbSinkSchemaChangeOp, build_sink_schema_change};
+
+        let a = ColumnCatalog::visible(ColumnDesc::named("a", ColumnId::new(1), DataType::Int32));
+        let b = ColumnCatalog::visible(ColumnDesc::named("b", ColumnId::new(2), DataType::Int32));
+        let sink = PbSink {
+            name: "s".to_owned(),
+            columns: vec![a.to_protobuf()],
+            ..Default::default()
+        };
+
+        assert!(build_sink_schema_change(&sink, &[], &[]).unwrap().is_none());
+
+        let add = build_sink_schema_change(&sink, std::slice::from_ref(&b), &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(add.original_schema.len(), 1);
+        let Some(PbSinkSchemaChangeOp::AddColumns(add)) = add.op else {
+            panic!("expected AddColumns");
+        };
+        assert_eq!(add.fields[0].name, "b");
+
+        let drop = build_sink_schema_change(&sink, &[], std::slice::from_ref(&a))
+            .unwrap()
+            .unwrap();
+        let Some(PbSinkSchemaChangeOp::DropColumns(drop)) = drop.op else {
+            panic!("expected DropColumns");
+        };
+        assert_eq!(drop.column_names, ["a"]);
+
+        let err = build_sink_schema_change(&sink, &[b], &[a]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not support adding and dropping columns"),
+            "{err}"
+        );
     }
 }

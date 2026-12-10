@@ -718,7 +718,7 @@ impl SinkCreateMode {
     }
 }
 
-fn is_iceberg_pk_index_properties(properties: &BTreeMap<String, String>) -> bool {
+pub(super) fn is_iceberg_pk_index_properties(properties: &BTreeMap<String, String>) -> bool {
     properties
         .get(CONNECTOR_TYPE_KEY)
         .is_some_and(|connector| connector.eq_ignore_ascii_case(ICEBERG_SINK))

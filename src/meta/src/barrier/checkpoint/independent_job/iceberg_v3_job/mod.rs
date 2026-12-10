@@ -19,6 +19,7 @@ use std::cmp::max;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map};
 use std::mem::replace;
 use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
 use risingwave_common::catalog::TableId;
@@ -32,9 +33,11 @@ use risingwave_pb::common::WorkerNode;
 use risingwave_pb::ddl_service::PbBackfillType;
 use risingwave_pb::hummock::HummockVersionStats;
 use risingwave_pb::id::{ActorId, FragmentId, IcebergCompactionTaskId};
-use risingwave_pb::stream_plan::IcebergPkIndexCompactionContext;
 use risingwave_pb::stream_plan::barrier_mutation::Mutation;
 use risingwave_pb::stream_plan::iceberg_pk_index_compaction_context::{Phase, ResolverTaskInput};
+use risingwave_pb::stream_plan::{
+    IcebergPkIndexCompactionContext, PbDispatchOutputMapping, UpdateMutation,
+};
 use risingwave_pb::stream_service::BarrierCompleteResponse;
 use tracing::info;
 
@@ -51,10 +54,11 @@ use super::{
 };
 use crate::MetaResult;
 use crate::barrier::command::{
-    IcebergPkIndexCompactionOverwrite, PostCollectCommand, ThrottleConfigMap,
-    UpstreamTableLogEpochs, extract_throttle_config,
+    FinishReplaceWithIcebergSchemaChange, IcebergPkIndexCompactionOverwrite, PostCollectCommand,
+    ThrottleConfigMap, UpstreamTableLogEpochs, extract_throttle_config,
 };
 use crate::barrier::context::CreateIndependentStreamingJobCommandInfo;
+use crate::barrier::edge_builder::FragmentEdgeBuilder;
 use crate::barrier::info::BarrierInfo;
 use crate::barrier::partial_graph::{
     CollectedBarrier, PartialGraphBarrierInfo, PartialGraphManager, PartialGraphRecoverer,
@@ -69,7 +73,7 @@ use crate::manager::iceberg_pk_index_sink::CompactionOverwrite;
 use crate::model::{FragmentDownstreamRelation, StreamActor};
 use crate::notification::{CollectionNotifier, NotifierStarter};
 use crate::rpc::metrics::GLOBAL_META_METRICS;
-use crate::stream::ExtendedFragmentBackfillOrder;
+use crate::stream::{ExtendedFragmentBackfillOrder, GlobalActorIdGen};
 
 struct IcebergV3BarrierStats {
     consuming_snapshot_barrier_latency: LabelGuardedHistogram,
@@ -283,6 +287,8 @@ impl IcebergV3RenderResult {
 /// Independent control for an Iceberg V3 sink. It owns snapshot and log-store progress for the
 /// job's entire lifetime and retains the inactive resolver graph for future compaction commands.
 pub(crate) struct IcebergV3JobCheckpointControl {
+    schema_change: Option<(u64, Arc<FinishReplaceWithIcebergSchemaChange>)>,
+    schema_id_after_change: Option<i32>,
     control: IndependentJobControl,
     commit_checkpoint_interval: CommitCheckpointInterval,
     status: IcebergV3JobStatus,
@@ -388,6 +394,8 @@ impl IcebergV3JobCheckpointControl {
         )?;
 
         let iceberg_job = Self {
+            schema_change: None,
+            schema_id_after_change: None,
             commit_checkpoint_interval,
             control: IndependentJobControl::new(IndependentJobInfo::from_fragment_infos(
                 database_id,
@@ -602,6 +610,8 @@ impl IcebergV3JobCheckpointControl {
         );
         Ok(Self {
             control,
+            schema_change: None,
+            schema_id_after_change: None,
             commit_checkpoint_interval,
             status: IcebergV3JobStatus::Running(status),
             fragment_infos,
@@ -863,6 +873,174 @@ impl IcebergV3JobCheckpointControl {
         false
     }
 
+    pub(crate) fn can_apply_compaction(&self, schema_id: i32) -> bool {
+        self.schema_change.is_none()
+            && matches!(self.status, IcebergV3JobStatus::Running(_))
+            && self
+                .schema_id_after_change
+                .is_none_or(|current| current == schema_id)
+    }
+
+    pub(crate) fn schema_change_epoch(&self) -> Option<u64> {
+        self.schema_change.as_ref().map(|(epoch, _)| *epoch)
+    }
+
+    pub(crate) fn can_replace_schema(&self) -> bool {
+        self.schema_change_blocker().is_none()
+    }
+
+    /// Explains why the schema cannot be replaced now, or `None` if it can.
+    pub(crate) fn schema_change_blocker(&self) -> Option<&'static str> {
+        if self.schema_change.is_some() {
+            return Some("a previous schema change is still being applied");
+        }
+        let input = match &self.status {
+            IcebergV3JobStatus::Running(input) => input,
+            IcebergV3JobStatus::Compacting { .. } => {
+                return Some("a compaction is being applied to the table");
+            }
+        };
+        if !matches!(
+            input.phase,
+            IcebergV3InputPhase::LogStore { tracking_job: None }
+        ) || self.control.max_committed_epoch < Some(self.control.info.snapshot_epoch)
+        {
+            return Some("the table has not finished its initial commit to Iceberg");
+        }
+        None
+    }
+
+    pub(crate) fn replace_schema(
+        &mut self,
+        partial_graph_manager: &mut PartialGraphManager,
+        barrier: &BarrierInfo,
+        finish: Arc<FinishReplaceWithIcebergSchemaChange>,
+        notifier: &mut NotifierStarter,
+    ) -> MetaResult<()> {
+        assert!(self.can_replace_schema());
+        let IcebergV3JobStatus::Running(input) = &mut self.status else {
+            unreachable!()
+        };
+        let partial_graph_id = self.control.info.partial_graph_id;
+        // The independent graph can lag. Deliver every older epoch to the old actors,
+        // then swap all active actors at the table's exact replacement boundary.
+        for older in input.pending_upstream_barriers.drain(..) {
+            let older = self.commit_checkpoint_interval.transform(older, false);
+            partial_graph_manager.inject_barrier(
+                partial_graph_id,
+                None,
+                &self.node_actors,
+                self.control.info.state_table_ids.iter().copied(),
+                self.node_actors.keys().copied(),
+                None,
+                PartialGraphBarrierInfo::new(
+                    PostCollectCommand::barrier(),
+                    older,
+                    None,
+                    self.control.info.state_table_ids.clone(),
+                ),
+            )?;
+        }
+
+        let change = &finish.change;
+        let mut mutation = UpdateMutation {
+            dropped_actors: self.node_actors.values().flatten().copied().collect(),
+            sink_schema_change: [(change.sink_id, change.change.clone())].into(),
+            ..Default::default()
+        };
+        let mut node_actors = self.node_actors.clone();
+        let control_stream_manager = partial_graph_manager.control_stream_manager();
+        let actor_count = self
+            .active_stream_actors
+            .values()
+            .map(Vec::len)
+            .sum::<usize>();
+        let id_gen = GlobalActorIdGen::new(
+            control_stream_manager.env.actor_id_generator(),
+            actor_count as u64,
+        );
+        let mut next_id = 0;
+        for (fragment_id, info) in &mut self.fragment_infos {
+            info.nodes.clone_from(&change.fragments[fragment_id].nodes);
+            let mut old_actors = std::mem::take(&mut info.actors);
+            for actor in self.active_stream_actors.get_mut(fragment_id).unwrap() {
+                let actor_info = old_actors
+                    .remove(&actor.actor_id)
+                    .expect("actor layout must exist");
+                actor.actor_id = id_gen.to_global_id(next_id).as_global_id();
+                next_id += 1;
+                node_actors
+                    .entry(actor_info.worker_id)
+                    .or_default()
+                    .insert(actor.actor_id);
+                info.actors.insert(actor.actor_id, actor_info);
+            }
+            assert!(old_actors.is_empty());
+        }
+        self.resolver
+            .fragment_info
+            .nodes
+            .clone_from(&change.fragments[&self.resolver.fragment_info.fragment_id].nodes);
+        let relation = self
+            .active_downstreams
+            .get_mut(&change.scan_fragment_id)
+            .and_then(|relations| {
+                relations
+                    .iter_mut()
+                    .find(|r| r.downstream_fragment_id == change.writer_fragment_id)
+            })
+            .ok_or_else(|| anyhow::anyhow!("PK-index writer input relation not found"))?;
+        relation.output_mapping = PbDispatchOutputMapping::identical(change.output_indices().len());
+        if !relation.dist_key_indices.is_empty() {
+            relation
+                .dist_key_indices
+                .clone_from(&change.sink_desc().distribution_key);
+        }
+
+        let (mut edges, _) = FragmentEdgeBuilder::new()
+            .add_new_fragments(
+                self.fragment_infos.values(),
+                partial_graph_id,
+                control_stream_manager,
+            )
+            .finish_fragments()
+            .add_relations(&self.active_downstreams)?
+            .build();
+        let actors_to_create =
+            edges.collect_actors_to_create(self.fragment_infos.values().map(|fragment| {
+                (
+                    fragment.fragment_id,
+                    &fragment.nodes,
+                    self.active_stream_actors[&fragment.fragment_id]
+                        .iter()
+                        .map(|actor| (actor, fragment.actors[&actor.actor_id].worker_id)),
+                    [],
+                )
+            }));
+        edges.apply_to_update_mutation(&mut mutation);
+
+        let barrier = self
+            .commit_checkpoint_interval
+            .transform(barrier.clone(), true);
+        self.schema_change = Some((barrier.prev_epoch(), finish.clone()));
+        partial_graph_manager.inject_barrier(
+            partial_graph_id,
+            Some(Mutation::Update(mutation)),
+            &node_actors,
+            self.control.info.state_table_ids.iter().copied(),
+            self.node_actors.keys().copied(),
+            Some(actors_to_create),
+            PartialGraphBarrierInfo::new(
+                PostCollectCommand::FinishReplaceWithIcebergSchemaChange(finish),
+                barrier,
+                Some(notifier),
+                self.control.info.state_table_ids.clone(),
+            ),
+        )?;
+        self.node_actors = InflightFragmentInfo::actor_ids_to_collect(self.fragment_infos.values());
+        Ok(())
+    }
+
     pub(crate) fn start_apply_compaction(
         &mut self,
         partial_graph_manager: &mut PartialGraphManager,
@@ -1070,6 +1248,11 @@ impl IcebergV3JobCheckpointControl {
         partial_graph_manager: &mut PartialGraphManager,
         completed_epoch: u64,
     ) -> MetaResult<()> {
+        if self.schema_change_epoch() == Some(completed_epoch) {
+            let (_, finish) = self.schema_change.take().unwrap();
+            self.schema_id_after_change =
+                Some(finish.outcome.get().expect("schema change committed").1);
+        }
         match &mut self.status {
             IcebergV3JobStatus::Running(input) => {
                 partial_graph_manager

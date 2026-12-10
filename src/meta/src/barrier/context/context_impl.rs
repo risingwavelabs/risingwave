@@ -1022,6 +1022,29 @@ impl PostCollectCommand {
                 .await?;
             }
 
+            PostCollectCommand::FinishReplaceWithIcebergSchemaChange(finish) => {
+                let outcome = barrier_manager_context
+                    .metadata_manager
+                    .catalog_controller
+                    .finish_replace_streaming_job(
+                        finish.tmp_id,
+                        finish.streaming_job.clone(),
+                        finish.replace_upstream.clone(),
+                        finish.sink_into_table.clone(),
+                        None,
+                        finish.other_auto_refresh_sinks.clone(),
+                        Some((
+                            &finish.change,
+                            &barrier_manager_context.iceberg_pk_index_sink_manager,
+                        )),
+                    )
+                    .await?;
+                finish
+                    .outcome
+                    .set((outcome.0, outcome.1.expect("Iceberg schema ID")))
+                    .expect("schema change completed twice");
+            }
+
             PostCollectCommand::CreateSubscription { subscription_id } => {
                 barrier_manager_context
                     .metadata_manager

@@ -52,14 +52,17 @@ use risingwave_connector::connector_common::IcebergCommittedSnapshot;
 use risingwave_connector::sink::catalog::SinkId;
 use risingwave_connector::sink::iceberg::commit_retry::{self, CommitError, CommitRetryLogContext};
 use risingwave_connector::sink::iceberg::{
-    IcebergCommitResult, IcebergConfig, IcebergPositionDeleteCommitResult, commit_branch,
-    resolve_partition_type, serialize_data_files_default_spec,
+    IcebergCommitResult, IcebergConfig, IcebergPositionDeleteCommitResult,
+    apply_iceberg_schema_change, commit_branch, resolve_partition_type,
+    serialize_data_files_default_spec,
 };
+use risingwave_meta_model::pending_sink_state;
 use risingwave_meta_model::pending_sink_state::SinkState;
 use risingwave_pb::connector_service::PbIcebergPkIndexPreCommitState;
+use risingwave_pb::stream_plan::PbSinkSchemaChange;
 use risingwave_pb::stream_service::PbIcebergPkIndexSinkRole;
 use risingwave_pb::stream_service::barrier_complete_response::PbIcebergPkIndexSinkMetadata;
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, DatabaseTransaction, EntityTrait, Set};
 use serde::{Deserialize, Serialize};
 use thiserror_ext::AsReport;
 use tokio::time::timeout;
@@ -73,6 +76,27 @@ use crate::manager::exactly_once_util::{
 /// Bound the init phase so a register call can't hang forever if the iceberg endpoint is unreachable;
 /// on timeout `init` returns an error and registration fails (the caller surfaces it / retries).
 const INIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+// Schema intent is committed with the catalog, not a Hummock epoch. Keep it separate
+// from data checkpoints (which always use nonzero epochs and can be pruned).
+const SCHEMA_CHANGE_EPOCH: i64 = 0;
+
+pub(crate) async fn persist_schema_change(
+    txn: &DatabaseTransaction,
+    sink_id: SinkId,
+    change: &PbSinkSchemaChange,
+) -> Result<()> {
+    pending_sink_state::Entity::insert(pending_sink_state::ActiveModel {
+        sink_id: Set(sink_id),
+        epoch: Set(SCHEMA_CHANGE_EPOCH),
+        sink_state: Set(SinkState::Pending),
+        schema_change: Set(Some(change.into())),
+        metadata: Set(None),
+    })
+    .exec(txn)
+    .await?;
+    Ok(())
+}
 
 /// One epoch's worth of pre-committed state queued inside the coordinator. Holds the decoded merged file
 /// list and the pre-generated `snapshot_id`. The blob form ([`PbIcebergPkIndexPreCommitState`]) is only
@@ -180,8 +204,29 @@ impl IcebergPkIndexSinkCoordinator {
                 .await
                 .with_context(|| format!("drain recovered pending epoch for sink {}", sink_id))?;
         }
+        coordinator.commit_pending_schema_change().await?;
 
         Ok(coordinator)
+    }
+
+    pub(super) async fn commit_pending_schema_change(&mut self) -> Result<i32> {
+        let key = (self.sink_id, SCHEMA_CHANGE_EPOCH);
+        let Some(intent) = pending_sink_state::Entity::find_by_id(key)
+            .one(&self.db)
+            .await?
+        else {
+            return Ok(self.table.metadata().current_schema_id());
+        };
+        let change = intent
+            .schema_change
+            .context("missing Iceberg schema change intent")?;
+        self.table =
+            apply_iceberg_schema_change(self.catalog.as_ref(), &self.table, &change.to_protobuf())
+                .await?;
+        pending_sink_state::Entity::delete_by_id(key)
+            .exec(&self.db)
+            .await?;
+        Ok(self.table.metadata().current_schema_id())
     }
 
     pub async fn pre_commit(
@@ -694,6 +739,9 @@ async fn recovery(
     let mut pending = Vec::new();
     let mut aborted_epochs = Vec::new();
     for (epoch, state, metadata, _schema_change) in rows {
+        if epoch == SCHEMA_CHANGE_EPOCH as u64 {
+            continue;
+        }
         match state {
             SinkState::Committed => {
                 prev_committed_epoch = Some(epoch);

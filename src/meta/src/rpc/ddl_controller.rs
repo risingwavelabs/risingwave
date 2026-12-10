@@ -38,7 +38,7 @@ use risingwave_common::{bail, bail_not_implemented};
 use risingwave_connector::WithOptionsSecResolved;
 use risingwave_connector::connector_common::validate_connection;
 use risingwave_connector::sink::SinkParam;
-use risingwave_connector::sink::iceberg::IcebergSink;
+use risingwave_connector::sink::iceberg::{IcebergSink, validate_iceberg_schema_change};
 use risingwave_connector::source::cdc::CdcScanOptions;
 use risingwave_connector::source::{
     ConnectorProperties, SourceEnumeratorContext, UPSTREAM_SOURCE_KEY,
@@ -74,14 +74,20 @@ use tokio::sync::Semaphore;
 use tokio::time::sleep;
 use tracing::Instrument;
 
-use crate::barrier::{BarrierManagerRef, Command, build_sink_schema_change};
+use crate::barrier::{
+    BarrierManagerRef, Command, FinishReplaceWithIcebergSchemaChange, build_sink_schema_change,
+};
 use crate::controller::catalog::{
     CrossDbSubscriptionInfo, DropTableConnectorContext, ReleaseContext,
 };
-use crate::controller::streaming_job::{FinishAutoRefreshSchemaSinkContext, SinkIntoTableContext};
+use crate::controller::streaming_job::{
+    FinishAutoRefreshSchemaSinkContext, IcebergPkIndexSchemaChange, SinkIntoTableContext,
+};
 use crate::controller::utils::build_select_node_list;
 use crate::error::{MetaErrorInner, bail_invalid_parameter};
-use crate::manager::iceberg_pk_index_sink::IcebergPkIndexSinkManager;
+use crate::manager::iceberg_pk_index_sink::{
+    IcebergPkIndexSinkManager, build_iceberg_config, is_iceberg_pk_index_sink,
+};
 use crate::manager::{
     IGNORED_NOTIFICATION_VERSION, LocalNotification, MetaSrvEnv, MetadataManager,
     NotificationVersion, StreamingJob, StreamingJobType,
@@ -1625,13 +1631,24 @@ impl DdlController {
         // make it immutable
         let streaming_job = streaming_job;
 
+        let mut iceberg_pk_index = None;
         let auto_refresh_schema_sinks = if let StreamingJob::Table(_, table, _) = &streaming_job {
+            let pk_index_sink =
+                if table.engine() == risingwave_pb::catalog::table::PbEngine::Iceberg {
+                    self.metadata_manager
+                        .catalog_controller
+                        .get_iceberg_engine_sink(table)
+                        .await?
+                        .filter(|sink| is_iceberg_pk_index_sink(&sink.properties))
+                } else {
+                    None
+                };
             let auto_refresh_schema_sinks = self
                 .metadata_manager
                 .catalog_controller
                 .get_sink_auto_refresh_schema_from(table.id)
                 .await?;
-            if !auto_refresh_schema_sinks.is_empty() {
+            if !auto_refresh_schema_sinks.is_empty() || pk_index_sink.is_some() {
                 let original_table_columns = self
                     .metadata_manager
                     .catalog_controller
@@ -1686,6 +1703,7 @@ impl DdlController {
                 if let Some(variant_column) = first_variant_column(&newly_added_columns) {
                     let sink_names = auto_refresh_schema_sinks
                         .iter()
+                        .chain(pk_index_sink.iter())
                         .map(|sink| format!("`{}`", sink.name))
                         .join(", ");
                     return Err(MetaError::invalid_parameter(format!(
@@ -1694,26 +1712,38 @@ impl DdlController {
                         sink_names,
                     )));
                 }
-                // Reject before creating any temporary replacement catalogs or scheduling a barrier.
-                for sink in &auto_refresh_schema_sinks {
-                    let change = build_sink_schema_change(
-                        &sink.columns,
-                        newly_added_columns
-                            .iter()
-                            .map(|column| Field::from(&column.column_desc).to_prost()),
-                        &removed_columns
-                            .iter()
-                            .map(|column| column.name().to_owned())
-                            .collect_vec(),
-                    );
-                    check_sink_schema_change(&self.stream_manager.sink_manager, sink, &change)
-                        .await.with_context(|| format!(
-                            "schema change rejected before barrier scheduling for table {}: sink {} ({}) failed precheck",
-                            table.name, sink.name, sink.id
-                        ))?;
+                if let Some(sink) = pk_index_sink
+                    && let Some(change) =
+                        build_sink_schema_change(&sink, &newly_added_columns, &removed_columns)?
+                {
+                    let mut fragments = self
+                        .metadata_manager
+                        .get_job_fragments_by_id(sink.id.as_job_id())
+                        .await?
+                        .fragments;
+                    let (scan_fragment_id, writer_fragment_id) =
+                        crate::stream::rewrite_pk_index_schema(
+                            &mut fragments,
+                            &sink,
+                            &newly_added_columns,
+                            &removed_columns,
+                            table,
+                        )?;
+                    let config = build_iceberg_config(&sink)?;
+                    let iceberg_table = config.load_table().await?;
+                    validate_iceberg_schema_change(&config, &iceberg_table, &change).await?;
+                    iceberg_pk_index = Some(IcebergPkIndexSchemaChange {
+                        sink_id: sink.id,
+                        fragments,
+                        scan_fragment_id,
+                        writer_fragment_id,
+                        change,
+                    });
                 }
-                let mut sinks = Vec::with_capacity(auto_refresh_schema_sinks.len());
+                let mut rewritten_sinks = Vec::with_capacity(auto_refresh_schema_sinks.len());
                 for sink in auto_refresh_schema_sinks {
+                    let schema_change =
+                        build_sink_schema_change(&sink, &newly_added_columns, &removed_columns)?;
                     let sink_job_fragments = self
                         .metadata_manager
                         .get_job_fragments_by_id(sink.id.as_job_id())
@@ -1738,7 +1768,34 @@ impl DdlController {
                             fragment_graph.table_fragment_id(),
                             self.env.id_gen_manager(),
                         )?;
-
+                    if let Some(change) = &schema_change {
+                        check_sink_schema_change(&self.stream_manager.sink_manager, &sink, change)
+                            .await.with_context(|| format!(
+                                "schema change rejected before barrier scheduling for table {}: sink {} ({}) failed precheck",
+                                table.name, sink.name, sink.id
+                            ))?;
+                    }
+                    rewritten_sinks.push((
+                        sink,
+                        sink_ctx,
+                        original_sink_fragment,
+                        new_sink_fragment,
+                        new_log_store_table,
+                        schema_change,
+                    ));
+                }
+                // Create the temporary sink catalogs only after every sink accepts the change,
+                // so that a rejected ALTER leaves none behind.
+                let mut sinks = Vec::with_capacity(rewritten_sinks.len());
+                for (
+                    sink,
+                    sink_ctx,
+                    original_sink_fragment,
+                    new_sink_fragment,
+                    new_log_store_table,
+                    schema_change,
+                ) in rewritten_sinks
+                {
                     let streaming_job = StreamingJob::Sink(sink, None);
 
                     let tmp_sink_model = self
@@ -1755,20 +1812,13 @@ impl DdlController {
                         tmp_sink_id,
                         original_sink: sink,
                         original_fragment: original_sink_fragment,
-                        newly_add_fields: newly_added_columns
-                            .iter()
-                            .map(|col| Field::from(&col.column_desc))
-                            .collect(),
-                        removed_column_names: removed_columns
-                            .iter()
-                            .map(|col| col.name.clone())
-                            .collect(),
+                        schema_change,
                         new_fragment: new_sink_fragment,
                         new_log_store_table: new_log_store_table.map(Box::new),
                         ctx: sink_ctx,
                     });
                 }
-                Some(sinks)
+                (!sinks.is_empty()).then_some(sinks)
             } else {
                 None
             }
@@ -1807,6 +1857,7 @@ impl DdlController {
                     fragment_graph,
                     tmp_id,
                     auto_refresh_schema_sinks,
+                    iceberg_pk_index.as_ref(),
                     streaming_job_model,
                 )
                 .await?;
@@ -1846,8 +1897,6 @@ impl DdlController {
                 }
             }
 
-            let replace_upstream = ctx.replace_upstream.clone();
-
             if let Some(sinks) = &ctx.auto_refresh_schema_sinks {
                 let empty_downstreams = FragmentDownstreamRelation::default();
                 for sink in sinks {
@@ -1870,15 +1919,63 @@ impl DdlController {
                 .prepare_stream_job_fragments(&stream_job_fragments, &streaming_job, true, None)
                 .await?;
 
+            let iceberg_finish = if let Some(mut change) = iceberg_pk_index.take() {
+                let scan_id = change.scan_fragment_id;
+                // The table-to-scan edge is persisted for planning and recovery, but
+                // is not a live exchange. The scan reads Hummock in its own graph.
+                let upstream = ctx.replace_upstream.remove(&scan_id).ok_or_else(|| {
+                    MetaError::catalog_id_not_found("PK-index scan upstream", scan_id)
+                })?;
+                let scan = change
+                    .fragments
+                    .get_mut(&scan_id)
+                    .expect("rewritten PK-index scan");
+                visit_stream_node_cont_mut(&mut scan.nodes, |node| {
+                    if let Some(NodeBody::Merge(merge)) = &mut node.node_body
+                        && let Some(&new_id) = upstream.get(&merge.upstream_fragment_id)
+                    {
+                        merge.upstream_fragment_id = new_id;
+                    }
+                    true
+                });
+                stream_job_fragments.downstreams.retain(|_, relations| {
+                    relations.retain(|relation| relation.downstream_fragment_id != scan_id);
+                    !relations.is_empty()
+                });
+
+                Some(Arc::new(FinishReplaceWithIcebergSchemaChange {
+                    change,
+                    tmp_id,
+                    streaming_job: streaming_job.clone(),
+                    replace_upstream: ctx.replace_upstream.clone(),
+                    sink_into_table: SinkIntoTableContext {
+                        updated_sink_catalogs: updated_sink_catalogs.clone(),
+                    },
+                    other_auto_refresh_sinks: auto_refresh_schema_sink_finish_ctx.clone(),
+                    outcome: std::sync::OnceLock::new(),
+                }))
+            } else {
+                None
+            };
+            let replace_upstream = ctx.replace_upstream.clone();
             self.stream_manager
-                .replace_stream_job(stream_job_fragments, ctx)
+                .replace_stream_job(stream_job_fragments, ctx, iceberg_finish.clone())
                 .await?;
-            (replace_upstream, auto_refresh_schema_sink_finish_ctx)
+            (
+                replace_upstream,
+                auto_refresh_schema_sink_finish_ctx,
+                iceberg_finish,
+            )
         };
 
         match result {
-            Ok((replace_upstream, auto_refresh_schema_sink_finish_ctx)) => {
-                let version = self
+            Ok((_, _, Some(finish))) => Ok(finish
+                .outcome
+                .get()
+                .expect("Iceberg schema change has been applied before the command completes")
+                .0),
+            Ok((replace_upstream, auto_refresh_schema_sink_finish_ctx, None)) => {
+                let (version, _) = self
                     .metadata_manager
                     .catalog_controller
                     .finish_replace_streaming_job(
@@ -1890,6 +1987,7 @@ impl DdlController {
                         },
                         drop_table_connector_ctx.as_ref(),
                         auto_refresh_schema_sink_finish_ctx,
+                        None,
                     )
                     .await?;
                 if let Some(drop_table_connector_ctx) = &drop_table_connector_ctx {
@@ -2166,6 +2264,7 @@ impl DdlController {
         mut fragment_graph: StreamFragmentGraph,
         tmp_job_id: JobId,
         auto_refresh_schema_sinks: Option<Vec<AutoRefreshSchemaSinkContext>>,
+        iceberg_pk_index: Option<&IcebergPkIndexSchemaChange>,
         streaming_job_model: streaming_job::Model,
     ) -> MetaResult<(ReplaceStreamJobContext, StreamJobFragmentsToCreate)> {
         match &stream_job {
@@ -2245,6 +2344,15 @@ impl DdlController {
 
         // Extract the downstream fragments from the fragment graph.
         let mut downstream_fragments = self.metadata_manager.get_downstream_fragments(id).await?;
+
+        if let Some(change) = iceberg_pk_index {
+            let (_, scan) = downstream_fragments
+                .iter_mut()
+                .find(|(_, fragment)| fragment.fragment_id == change.scan_fragment_id)
+                .context("missing PK-index downstream scan")?;
+            scan.nodes
+                .clone_from(&change.fragments[&change.scan_fragment_id].nodes);
+        }
 
         if let Some(auto_refresh_schema_sinks) = &auto_refresh_schema_sinks {
             let mut remaining_fragment: HashSet<_> = auto_refresh_schema_sinks

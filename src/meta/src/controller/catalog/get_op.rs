@@ -271,6 +271,29 @@ impl CatalogController {
         inner.get_sink_by_id(sink_id).await
     }
 
+    /// Engine tables own an internal sink in the same schema, including PK-index sinks
+    /// created before they could follow table schema changes.
+    pub(crate) async fn get_iceberg_engine_sink(
+        &self,
+        table: &PbTable,
+    ) -> MetaResult<Option<PbSink>> {
+        use risingwave_common::catalog::ICEBERG_SINK_PREFIX;
+        let inner = self.inner.read().await;
+        let id = Sink::find()
+            .inner_join(Object)
+            .select_only()
+            .column(sink::Column::SinkId)
+            .filter(sink::Column::Name.eq(format!("{ICEBERG_SINK_PREFIX}{}", table.name)))
+            .filter(object::Column::SchemaId.eq(table.schema_id))
+            .into_tuple::<SinkId>()
+            .one(&inner.db)
+            .await?;
+        match id {
+            Some(id) => inner.get_sink_by_id(id).await,
+            None => Ok(None),
+        }
+    }
+
     pub async fn get_sink_auto_refresh_schema_from(
         &self,
         table_id: TableId,

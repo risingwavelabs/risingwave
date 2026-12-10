@@ -528,9 +528,8 @@ impl DatabaseCheckpointControl {
 
         let mut notify_database_graph = command.is_some();
         let mut throttle_config: Option<ThrottleConfigMap> = None;
-        // The compaction command injects its Begin barrier into the target Iceberg partial graph
-        // directly. Remember that job so the common forwarding loop does not inject the original
-        // upstream barrier into the same partial graph a second time.
+        // A PK-index compaction or schema change injects directly into the target partial graph.
+        // Do not forward the upstream barrier into the same partial graph a second time.
         let mut skip_forward_to_iceberg_job = None;
 
         // Each variant handles its own pre-apply, edge building, mutation generation,
@@ -1328,6 +1327,29 @@ impl DatabaseCheckpointControl {
             }
 
             Some(Command::ReplaceStreamJob(plan)) => {
+                if let Some(finish) = &plan.iceberg_schema_change {
+                    let job_id = finish.change.sink_id.as_job_id();
+                    let Some(IndependentCheckpointJob::IcebergV3(job)) = self
+                        .independent_checkpoint_job_controls
+                        .get_mut(&job_id)
+                        .and_then(IndependentCheckpointJobControl::running_mut)
+                    else {
+                        unreachable!("validated the PK-index job before advancing epochs")
+                    };
+                    job.replace_schema(
+                        partial_graph_manager,
+                        &barrier_info,
+                        finish.clone(),
+                        notifier.as_mut().expect("command has a notifier"),
+                    )?;
+                    self.database_info.shared_actor_infos.upsert(
+                        self.database_id,
+                        job.fragment_infos()
+                            .values()
+                            .map(|fragment| (fragment, job_id)),
+                    );
+                    skip_forward_to_iceberg_job = Some(job_id);
+                }
                 let ensembles = resolve_no_shuffle_ensembles(
                     &plan.new_fragments,
                     &plan.upstream_fragment_downstreams,

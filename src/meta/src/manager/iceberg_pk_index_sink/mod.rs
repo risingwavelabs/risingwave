@@ -27,6 +27,7 @@ mod manager;
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::anyhow;
+pub(crate) use coordinator::persist_schema_change;
 use iceberg::spec::SerializedDataFile;
 pub use manager::IcebergPkIndexSinkManager;
 pub(crate) use manager::IcebergPkIndexSinkRegistration;

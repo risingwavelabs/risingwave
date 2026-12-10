@@ -20,7 +20,7 @@ use await_tree::span;
 use futures::future::join_all;
 use itertools::Itertools;
 use risingwave_common::bail;
-use risingwave_common::catalog::{DatabaseId, Field, FragmentTypeFlag, FragmentTypeMask, TableId};
+use risingwave_common::catalog::{DatabaseId, FragmentTypeFlag, FragmentTypeMask, TableId};
 use risingwave_common::hash::VnodeCountCompat;
 use risingwave_common::id::{JobId, SinkId};
 use risingwave_connector::source::CdcTableSnapshotSplitRaw;
@@ -33,7 +33,7 @@ use risingwave_pb::plan_common::{PbColumnCatalog, PbField};
 use risingwave_pb::serverless_backfill_controller::{
     ProvisionRequest, node_group_controller_service_client,
 };
-use risingwave_pb::stream_plan::PbSinkDesc;
+use risingwave_pb::stream_plan::{PbSinkDesc, PbSinkSchemaChange};
 use risingwave_rpc_client::error::TonicStatusWrapper;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use thiserror_ext::AsReport;
@@ -47,7 +47,8 @@ use super::{
 };
 use crate::barrier::{
     BarrierScheduler, Command, CreateStreamingJobCommandInfo, CreateStreamingJobType,
-    IndependentStreamingJobType, ReplaceStreamJobPlan, SinceEpochInfo, SnapshotBackfillInfo,
+    FinishReplaceWithIcebergSchemaChange, IndependentStreamingJobType, ReplaceStreamJobPlan,
+    SinceEpochInfo, SnapshotBackfillInfo,
 };
 use crate::controller::catalog::DropTableConnectorContext;
 use crate::controller::fragment::{InflightActorInfo, InflightFragmentInfo};
@@ -274,8 +275,8 @@ pub struct AutoRefreshSchemaSinkContext {
     pub tmp_sink_id: SinkId,
     pub original_sink: PbSink,
     pub original_fragment: Fragment,
-    pub newly_add_fields: Vec<Field>,
-    pub removed_column_names: Vec<String>,
+    /// `None` if the upstream table adds or drops no column.
+    pub schema_change: Option<PbSinkSchemaChange>,
     pub new_fragment: Fragment,
     pub new_log_store_table: Option<Box<PbTable>>,
     /// The sink's own stream context (timezone, `config_override`).
@@ -822,7 +823,7 @@ impl GlobalStreamManager {
     }
 
     /// Send replace job command to barrier scheduler.
-    pub async fn replace_stream_job(
+    pub(crate) async fn replace_stream_job(
         &self,
         new_fragments: StreamJobFragmentsToCreate,
         ReplaceStreamJobContext {
@@ -836,6 +837,7 @@ impl GlobalStreamManager {
             streaming_job_model,
             database_resource_group,
         }: ReplaceStreamJobContext,
+        iceberg_schema_change: Option<Arc<FinishReplaceWithIcebergSchemaChange>>,
     ) -> MetaResult<()> {
         // Phase 1: Gather fragment-level split information.
         // For replace source with existing downstream, splits will be aligned
@@ -877,6 +879,7 @@ impl GlobalStreamManager {
                         }
                     },
                     auto_refresh_schema_sinks,
+                    iceberg_schema_change,
                 }),
             )
             .await?;

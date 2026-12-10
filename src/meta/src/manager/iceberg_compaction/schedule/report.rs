@@ -18,14 +18,26 @@ use risingwave_pb::iceberg_compaction::PkIndexCompactionResult;
 
 use super::*;
 use crate::MetaError;
-use crate::barrier::{Command, IcebergPkIndexCompactionOverwrite};
+use crate::barrier::{
+    Command, IcebergPkIndexCompactionOverwrite, IcebergPkIndexCompactionRejected,
+};
 use crate::manager::iceberg_pk_index_sink::is_iceberg_pk_index_sink;
 
-enum CommandApplicationError {
+pub(super) enum CommandApplicationError {
     /// Rejected before admission. The command cannot execute later.
     NotStarted(MetaError),
     /// Injection or collection may have happened. Recovery must settle it.
     Unknown(MetaError),
+}
+
+impl CommandApplicationError {
+    pub(super) fn from_completion(error: MetaError) -> Self {
+        if IcebergPkIndexCompactionRejected::is_rejection(&error) {
+            Self::NotStarted(error)
+        } else {
+            Self::Unknown(error)
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -60,28 +72,34 @@ fn decode_pk_index_result(
 
 impl IcebergCompactionManager {
     pub fn handle_report_task(self: &Arc<Self>, report: IcebergReportTask) {
-        if let Some(PkIndexCompactionApply {
-            mut report,
-            overwrite,
-        }) = self.prepare_report_task(report)
+        if let Some(PkIndexCompactionApply { report, overwrite }) = self.prepare_report_task(report)
         {
             let manager = self.clone();
             tokio::spawn(async move {
-                match manager.apply_pk_index_compaction(&report, overwrite).await {
-                    Ok(()) => manager.finish_report_task(report, true),
-                    Err(CommandApplicationError::NotStarted(error)) => {
-                        report.status = IcebergReportTaskStatus::Failed as i32;
-                        report.error_message = Some(format!(
-                            "failed to apply pk-index compaction: {}",
-                            error.as_report()
-                        ));
-                        manager.finish_report_task(report, true);
-                    }
-                    Err(CommandApplicationError::Unknown(error)) => {
-                        manager.mark_apply_unknown(report, error);
-                    }
-                }
+                let result = manager.apply_pk_index_compaction(&report, overwrite).await;
+                manager.finish_pk_index_apply(report, result);
             });
+        }
+    }
+
+    pub(super) fn finish_pk_index_apply(
+        &self,
+        mut report: IcebergReportTask,
+        result: Result<(), CommandApplicationError>,
+    ) {
+        match result {
+            Ok(()) => self.finish_report_task(report, true),
+            Err(CommandApplicationError::NotStarted(error)) => {
+                report.status = IcebergReportTaskStatus::Failed as i32;
+                report.error_message = Some(format!(
+                    "failed to apply pk-index compaction: {}",
+                    error.as_report()
+                ));
+                self.finish_report_task(report, true);
+            }
+            Err(CommandApplicationError::Unknown(error)) => {
+                self.mark_apply_unknown(report, error);
+            }
         }
     }
 
@@ -211,8 +229,11 @@ impl IcebergCompactionManager {
                 )
                 .map_err(CommandApplicationError::NotStarted)?
         };
-        // Only synchronous rejection proves the command was never admitted.
-        completion.await.map_err(CommandApplicationError::Unknown)
+        // Only synchronous rejection, or the barrier worker's typed rejection before
+        // injection, proves the command was never admitted.
+        completion
+            .await
+            .map_err(CommandApplicationError::from_completion)
     }
 
     async fn prepare_apply_sink(&self, report: &IcebergReportTask) -> anyhow::Result<SinkCatalog> {

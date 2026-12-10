@@ -2085,6 +2085,57 @@ fn pk_index_track(now: Instant, bounded: bool) -> CompactionTrack {
     track
 }
 
+#[tokio::test]
+async fn test_pk_index_compaction_rejected_before_injection_is_retryable() {
+    use super::report::CommandApplicationError;
+    use crate::barrier::IcebergPkIndexCompactionRejected;
+    use crate::notification::Notifier;
+
+    let manager = build_test_manager().await;
+    let sink_id = SinkId::new(42);
+    manager
+        .inner
+        .write()
+        .sink_schedules
+        .insert(sink_id, pk_index_track(Instant::now(), true));
+    let apply = manager
+        .prepare_report_task(pk_index_report(IcebergReportTaskStatus::Success))
+        .unwrap();
+
+    // The barrier worker reports the rejection as a start failure.
+    let (notifier, started_rx) = Notifier::new();
+    notifier.notify_start_failed(
+        anyhow::Error::new(IcebergPkIndexCompactionRejected { sink_id }).into(),
+    );
+    let error = started_rx.await.unwrap().unwrap_err();
+    let result = CommandApplicationError::from_completion(error);
+    assert!(matches!(result, CommandApplicationError::NotStarted(_)));
+    manager.finish_pk_index_apply(apply.report, Err(result));
+    {
+        let guard = manager.inner.read();
+        let track = &guard.sink_schedules[&sink_id];
+        assert!(matches!(track.state, CompactionTrackState::Idle { .. }));
+        assert!(track.active_attempt_gc_watermark_snapshot().is_none());
+    }
+
+    // Any other completion error leaves the outcome to recovery.
+    manager
+        .inner
+        .write()
+        .sink_schedules
+        .insert(sink_id, pk_index_track(Instant::now(), true));
+    let apply = manager
+        .prepare_report_task(pk_index_report(IcebergReportTaskStatus::Success))
+        .unwrap();
+    let result = CommandApplicationError::from_completion(anyhow!("lost collection").into());
+    assert!(matches!(result, CommandApplicationError::Unknown(_)));
+    manager.finish_pk_index_apply(apply.report, Err(result));
+    assert!(matches!(
+        manager.inner.read().sink_schedules[&sink_id].state,
+        CompactionTrackState::NeedsRecovery { .. }
+    ));
+}
+
 #[test]
 fn test_pk_index_commit_events_ignore_duplicates_and_maintenance() {
     let now = Instant::now();

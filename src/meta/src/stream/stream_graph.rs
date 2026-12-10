@@ -21,6 +21,7 @@ pub mod state_match;
 
 pub use actor::{ActorGraphBuildResult, ActorGraphBuilder};
 pub use assignment::*;
+pub(crate) use fragment::rewrite_pk_index_schema;
 pub use fragment::{
     CompleteStreamFragmentGraph, ExtendedFragmentBackfillOrder, FragmentGraphDownstreamContext,
     FragmentGraphUpstreamContext, StreamFragmentGraph, UserDefinedFragmentBackfillOrder,

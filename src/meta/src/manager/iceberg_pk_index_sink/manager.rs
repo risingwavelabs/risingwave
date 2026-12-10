@@ -289,6 +289,17 @@ impl IcebergPkIndexSinkManager {
         Ok(())
     }
 
+    pub(crate) async fn commit_pending_schema_change(
+        &self,
+        sink_id: SinkId,
+    ) -> anyhow::Result<i32> {
+        self.coordinator(sink_id)?
+            .lock()
+            .await
+            .commit_pending_schema_change()
+            .await
+    }
+
     fn notify_compaction_scheduler(
         &self,
         sink_id: SinkId,

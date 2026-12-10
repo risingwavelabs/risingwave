@@ -130,6 +130,113 @@ statement ok
 DROP TABLE t_v3;
 
 statement ok
+create table t_v3_schema_change(payload varchar, id int primary key)
+with (
+    commit_checkpoint_interval = 1,
+    format_version = 3,
+    partition_by = 'id',
+    enable_pk_index = 'true'
+) engine = iceberg;
+
+statement ok
+insert into t_v3_schema_change values ('old', 1);
+
+statement ok
+flush;
+
+# Schema changes are rejected until the initial Iceberg commit finishes.
+query I retry 6 backoff 1s
+select count(*) from t_v3_schema_change;
+----
+1
+
+# A periodic Iceberg commit never happens with this interval, so later writes become visible
+# only through the commit that each schema change forces before switching writers.
+statement ok
+ALTER TABLE t_v3_schema_change CONNECTOR WITH (commit_checkpoint_interval = '1000000');
+
+statement ok
+insert into t_v3_schema_change values ('keep', 2);
+
+statement ok
+flush;
+
+query TI
+select payload, id from t_v3_schema_change order by id;
+----
+old 1
+
+statement ok
+alter table t_v3_schema_change add column tag varchar;
+
+query TIT retry 6 backoff 1s
+select payload, id, tag from t_v3_schema_change order by id;
+----
+old 1 NULL
+keep 2 NULL
+
+query I
+select id from t_v3_schema_change where tag is null and id = 2;
+----
+2
+
+statement ok
+update t_v3_schema_change set tag = 'new' where id = 1;
+
+statement ok
+insert into t_v3_schema_change values ('inserted', 3, 'inserted');
+
+statement ok
+flush;
+
+# The writes are still pending under the old schema.
+query TIT
+select payload, id, tag from t_v3_schema_change order by id;
+----
+old 1 NULL
+keep 2 NULL
+
+# The schema change must commit the pending writes under the old schema before
+# removing the first column.
+statement ok
+alter table t_v3_schema_change drop column payload;
+
+query IT retry 6 backoff 1s
+select * from t_v3_schema_change order by id;
+----
+1 new
+2 NULL
+3 inserted
+
+# Commit the later writes. The new interval must also keep the dropped column dropped.
+statement ok
+ALTER TABLE t_v3_schema_change CONNECTOR WITH (commit_checkpoint_interval = '1');
+
+query TT
+select definition like '%payload%', definition like '%tag%' from rw_tables where name = 't_v3_schema_change';
+----
+f t
+
+statement ok
+delete from t_v3_schema_change where id = 1;
+
+statement ok
+update t_v3_schema_change set tag = 'updated' where id = 2;
+
+statement ok
+flush;
+
+# Both operations use PK entries from before DROP, even though the input PK index moved.
+query IT retry 6 backoff 1s
+select * from t_v3_schema_change order by id;
+----
+2 updated
+3 inserted
+
+statement ok
+drop table t_v3_schema_change;
+
+statement ok
 DROP CONNECTION hosted_catalog_conn;
 
 # Test storage catalog connection with format version 3

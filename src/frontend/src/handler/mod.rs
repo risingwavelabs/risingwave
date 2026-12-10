@@ -24,7 +24,7 @@ use pgwire::pg_response::StatementType::{self, ABORT, BEGIN, COMMIT, ROLLBACK, S
 use pgwire::pg_response::{PgResponse, PgResponseBuilder, RowSetResult};
 use pgwire::pg_server::BoxedError;
 use pgwire::types::{Format, Row};
-use risingwave_common::catalog::{AlterDatabaseParam, ICEBERG_SINK_PREFIX};
+use risingwave_common::catalog::AlterDatabaseParam;
 use risingwave_common::types::Fields;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common::{bail, bail_not_implemented};
@@ -34,6 +34,7 @@ use thiserror_ext::AsReport;
 use util::get_table_catalog_by_table_name;
 
 use self::util::{DataChunkToRowSetAdapter, SourceSchemaCompatExt};
+use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::table_catalog::TableType;
 use crate::error::{ErrorCode, Result};
 use crate::handler::cancel_job::handle_cancel;
@@ -313,7 +314,7 @@ pub async fn handle(
     let _guard = session.txn_begin_implicit();
     let handler_args = HandlerArgs::new(session, &stmt, sql)?;
 
-    check_ban_ddl_for_iceberg_engine_table(handler_args.session.clone(), &stmt)?;
+    check_ban_ddl_for_iceberg_engine_table(&handler_args.session, &stmt)?;
 
     match stmt {
         Statement::Explain {
@@ -1692,66 +1693,40 @@ pub async fn handle(
     }
 }
 
-fn check_ban_ddl_for_iceberg_engine_table(
-    session: Arc<SessionImpl>,
-    stmt: &Statement,
-) -> Result<()> {
-    if let Statement::AlterTable { name, operation } = stmt {
-        let (table, schema_name) = get_table_catalog_by_table_name(session.as_ref(), name)?;
-        if table.is_iceberg_engine_table() {
-            let has_auto_refresh_schema_sink = if matches!(
-                operation,
-                AlterTableOperation::AddColumn { .. } | AlterTableOperation::DropColumn { .. }
-            ) {
-                let catalog_reader = session.env().catalog_reader().read_guard();
-                let db_name = session.database();
-                let sink_name = format!("{}{}", ICEBERG_SINK_PREFIX, table.name());
-                let sink = catalog_reader
-                    .get_schema_by_name(&db_name, &schema_name)
-                    .ok()
-                    .and_then(|schema| schema.get_created_sink_by_name(&sink_name));
-                sink.and_then(|s| s.auto_refresh_schema_from_table)
-                    .is_some()
-            } else {
-                false
-            };
+fn check_ban_ddl_for_iceberg_engine_table(session: &SessionImpl, stmt: &Statement) -> Result<()> {
+    let Statement::AlterTable {
+        name: table_name,
+        operation,
+    } = stmt
+    else {
+        return Ok(());
+    };
+    let (table, schema_name) = get_table_catalog_by_table_name(session, table_name)?;
+    let Some(sink_name) = table.iceberg_sink_name() else {
+        return Ok(());
+    };
 
-            check_ban_alter_table_operation_for_iceberg_engine_table(
-                operation,
-                &schema_name,
-                name,
-                has_auto_refresh_schema_sink,
-            )?;
-        }
-    }
-
-    Ok(())
-}
-
-fn check_ban_alter_table_operation_for_iceberg_engine_table(
-    operation: &AlterTableOperation,
-    schema_name: &str,
-    table_name: &ObjectName,
-    has_auto_refresh_schema_sink: bool,
-) -> Result<()> {
     match operation {
-        AlterTableOperation::AddColumn { .. } => {
-            if !has_auto_refresh_schema_sink {
+        AlterTableOperation::AddColumn { .. } | AlterTableOperation::DropColumn { .. } => {
+            let has_schema_change_capable_sink = session
+                .env()
+                .catalog_reader()
+                .read_guard()
+                .get_created_sink_by_name(
+                    &session.database(),
+                    SchemaPath::Name(&schema_name),
+                    &sink_name,
+                )
+                .is_ok_and(|(sink, _)| {
+                    sink.auto_refresh_schema_from_table == Some(table.id)
+                        || create_sink::is_iceberg_pk_index_properties(&sink.properties)
+                });
+            if !has_schema_change_capable_sink {
                 bail!(
-                    "ALTER TABLE {} is not supported for iceberg table without auto schema change sink: {}.{}",
+                    "ALTER TABLE {} is not supported for Iceberg table {}.{}: its internal sink does not support schema changes",
                     operation,
                     schema_name,
-                    table_name
-                );
-            }
-        }
-        AlterTableOperation::DropColumn { .. } => {
-            if !has_auto_refresh_schema_sink {
-                bail!(
-                    "ALTER TABLE {} is not supported for iceberg table without auto schema change sink: {}.{}",
-                    operation,
-                    schema_name,
-                    table_name
+                    table.name()
                 );
             }
         }
@@ -1812,4 +1787,118 @@ fn check_ban_alter_table_operation_for_iceberg_engine_table(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_pb::catalog::table::PbEngine;
+    use risingwave_pb::catalog::{PbCreateType, PbSink, PbSinkType};
+    use risingwave_pb::ddl_service::TableJobType;
+    use risingwave_pb::ddl_service::streaming_job_resource_type::ResourceType;
+    use risingwave_sqlparser::parser::Parser;
+
+    use super::*;
+    use crate::catalog::table_catalog::TableCatalog;
+    use crate::test_utils::LocalFrontend;
+
+    #[tokio::test]
+    async fn test_iceberg_engine_alter_schema_change_gate() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        frontend.run_sql("CREATE TABLE t (id int)").await.unwrap();
+        let session = frontend.session_ref();
+        let ddl = Parser::parse_sql(
+            "ALTER TABLE t ADD COLUMN tag int; ALTER TABLE t DROP COLUMN id; \
+             ALTER TABLE t RENAME COLUMN id TO new_id",
+        )
+        .unwrap();
+        let [add, drop, rename] = ddl.as_slice() else {
+            panic!("expected three ALTER statements");
+        };
+        for stmt in &ddl {
+            check_ban_ddl_for_iceberg_engine_table(&session, stmt).unwrap();
+        }
+
+        let (table, schema_name) =
+            get_table_catalog_by_table_name(&session, &ObjectName(vec!["t".into()])).unwrap();
+        let mut table = table.to_prost();
+        table.engine = Some(PbEngine::Iceberg as _);
+        let _txn = session.txn_begin_implicit();
+        let writer = session.catalog_writer().unwrap();
+        writer
+            .replace_table(
+                None,
+                table.clone(),
+                Default::default(),
+                TableJobType::General,
+            )
+            .await
+            .unwrap();
+
+        let check_add_drop = |supported| {
+            for stmt in [add, drop] {
+                let result = check_ban_ddl_for_iceberg_engine_table(&session, stmt);
+                if supported {
+                    result.unwrap();
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_report_string()
+                            .contains("internal sink does not support schema changes")
+                    );
+                }
+            }
+        };
+        check_add_drop(false);
+
+        let sink_name = TableCatalog::from(table.clone())
+            .iceberg_sink_name()
+            .unwrap();
+        for (connector, pk_index, auto_refresh, supported) in [
+            ("kafka", "true", None, false),
+            ("iceberg", "false", None, false),
+            ("iceberg", "TRUE", None, true),
+            ("iceberg", "false", Some(table.id), true),
+        ] {
+            writer
+                .create_sink(
+                    PbSink {
+                        name: sink_name.clone(),
+                        schema_id: table.schema_id,
+                        database_id: table.database_id,
+                        properties: [
+                            ("connector".to_owned(), connector.to_owned()),
+                            ("enable_pk_index".to_owned(), pk_index.to_owned()),
+                        ]
+                        .into(),
+                        sink_type: PbSinkType::AppendOnly as _,
+                        create_type: PbCreateType::Foreground as _,
+                        auto_refresh_schema_from_table: auto_refresh,
+                        ..Default::default()
+                    },
+                    Default::default(),
+                    Default::default(),
+                    ResourceType::Regular(true),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+            check_add_drop(supported);
+            assert!(check_ban_ddl_for_iceberg_engine_table(&session, rename).is_err());
+            let sink_id = session
+                .env()
+                .catalog_reader()
+                .read_guard()
+                .get_created_sink_by_name(
+                    &session.database(),
+                    SchemaPath::Name(&schema_name),
+                    &sink_name,
+                )
+                .unwrap()
+                .0
+                .id;
+            writer.drop_sink(sink_id, false).await.unwrap();
+        }
+    }
 }

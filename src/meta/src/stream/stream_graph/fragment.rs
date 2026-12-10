@@ -990,6 +990,58 @@ pub fn rewrite_refresh_schema_sink_fragment(
     Ok((new_sink_fragment, new_log_store_table))
 }
 
+/// Rewrite the plans of the PK-index job in place without changing its topology or internal
+/// state tables. Only the scan-to-writer edge carries table rows; the other edges carry file
+/// positions or keys.
+///
+/// Returns the IDs of the scan and writer fragments. The writer's sink descriptor carries the
+/// new sink columns and keys.
+pub(crate) fn rewrite_pk_index_schema(
+    fragments: &mut BTreeMap<FragmentId, Fragment>,
+    sink: &PbSink,
+    added: &[ColumnCatalog],
+    removed: &[ColumnCatalog],
+    table: &PbTable,
+) -> MetaResult<(FragmentId, FragmentId)> {
+    let removed_ids = removed.iter().map(ColumnCatalog::column_id).collect();
+    let sink_columns = SinkColumnsRewrite::new(sink, removed, added);
+    let mut normal_edge = None;
+    for (&id, Fragment { nodes: node, .. }) in fragments.iter_mut() {
+        match node.node_body.as_mut() {
+            Some(NodeBody::IcebergWithPkIndexWriter(writer)) => {
+                sink_columns.rewrite_desc(writer.sink_desc.as_mut().unwrap())?;
+                let [normal, _resolver] = node.input.as_mut_slice() else {
+                    return Err(anyhow!("expected two PK-index writer inputs").into());
+                };
+                let Some(NodeBody::Merge(merge)) = &normal.node_body else {
+                    return Err(anyhow!("expected a merge for the PK-index writer input").into());
+                };
+                normal_edge = Some((merge.upstream_fragment_id, id));
+            }
+            Some(NodeBody::IcebergWithPkIndexPositionDeleteMerger(merger)) => {
+                sink_columns.rewrite_desc(merger.sink_desc.as_mut().unwrap())?;
+            }
+            Some(NodeBody::CompactionResolver(resolver)) => {
+                for pk in &mut resolver.pk_columns {
+                    pk.data_file_index = sink_columns.remap(pk.data_file_index)?;
+                }
+            }
+            _ => (),
+        }
+    }
+    let (scan_id, writer_id) = normal_edge.context("PK-index writer not found")?;
+    let input = &mut fragments
+        .get_mut(&scan_id)
+        .context("PK-index input fragment not found")?
+        .nodes;
+    let new_output_index = rewrite_sink_input(input, &removed_ids, added, table, None)?;
+    let fields = input.fields.clone();
+    let writer_input = &mut fragments.get_mut(&writer_id).unwrap().nodes.input[0];
+    writer_input.fields = fields;
+    remap_stream_key(&mut writer_input.stream_key, &new_output_index)?;
+    Ok((scan_id, writer_id))
+}
+
 /// Adjacency list (G) of backfill orders.
 /// `G[10] -> [1, 2, 11]`
 /// means for the backfill node in `fragment 10`
@@ -2912,6 +2964,94 @@ mod tests {
         .unwrap_err();
     }
 
+    /// Fragments of a PK-index sink job: scan (1) -> writer (2) <- resolver (3), writer -> merger (4).
+    fn make_pk_index_fragments(
+        table_name: &str,
+        columns: &[ColumnCatalog],
+        key: u32,
+    ) -> BTreeMap<FragmentId, Fragment> {
+        use risingwave_pb::stream_plan::compaction_resolver_node::PkColumn;
+        use risingwave_pb::stream_plan::{
+            CompactionResolverNode, IcebergWithPkIndexPositionDeleteMergerNode,
+            IcebergWithPkIndexWriterNode,
+        };
+
+        let sink_desc = SinkDesc {
+            column_catalogs: columns.iter().map(|col| col.to_protobuf()).collect(),
+            downstream_pk: vec![key],
+            distribution_key: vec![key],
+            plan_pk: vec![ColumnOrder::new(key as usize, OrderType::ascending()).to_protobuf()],
+            ..Default::default()
+        };
+        let merge = |upstream: u32, fields| StreamNode {
+            node_body: Some(NodeBody::Merge(Box::new(MergeNode {
+                upstream_fragment_id: upstream.into(),
+                ..Default::default()
+            }))),
+            fields,
+            ..Default::default()
+        };
+
+        let mut scan = make_stream_scan_node(table_name, 1, columns);
+        let Some(NodeBody::StreamScan(scan_body)) = &mut scan.node_body else {
+            unreachable!()
+        };
+        scan_body.stream_scan_type = StreamScanType::SnapshotBackfill as i32;
+        scan.stream_key = vec![key];
+        let writer = StreamNode {
+            node_body: Some(NodeBody::IcebergWithPkIndexWriter(Box::new(
+                IcebergWithPkIndexWriterNode {
+                    sink_desc: Some(sink_desc.clone()),
+                    pk_index_table: None,
+                },
+            ))),
+            input: vec![
+                StreamNode {
+                    stream_key: scan.stream_key.clone(),
+                    ..merge(1, scan.fields.clone())
+                },
+                merge(3, vec![]),
+            ],
+            ..Default::default()
+        };
+        let resolver = StreamNode {
+            node_body: Some(NodeBody::CompactionResolver(Box::new(
+                CompactionResolverNode {
+                    pk_columns: vec![PkColumn {
+                        data_file_index: key,
+                        column_desc: Some(columns[key as usize].column_desc.to_protobuf()),
+                    }],
+                    ..Default::default()
+                },
+            ))),
+            ..Default::default()
+        };
+        let merger = StreamNode {
+            node_body: Some(NodeBody::IcebergWithPkIndexPositionDeleteMerger(Box::new(
+                IcebergWithPkIndexPositionDeleteMergerNode {
+                    sink_desc: Some(sink_desc),
+                },
+            ))),
+            input: vec![merge(2, vec![])],
+            ..Default::default()
+        };
+
+        [(1u32, scan), (2, writer), (3, resolver), (4, merger)]
+            .into_iter()
+            .map(|(id, nodes)| {
+                let fragment = Fragment {
+                    fragment_id: id.into(),
+                    fragment_type_mask: FragmentTypeMask::default(),
+                    distribution_type: PbFragmentDistributionType::Hash,
+                    state_table_ids: vec![],
+                    maybe_vnode_count: None,
+                    nodes,
+                };
+                (fragment.fragment_id, fragment)
+            })
+            .collect()
+    }
+
     fn make_upstream_table(table_name: &str, columns: &[ColumnCatalog], key: i32) -> PbTable {
         PbTable {
             id: 1.into(),
@@ -2925,6 +3065,100 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_rewrite_pk_index_schema_drop_column_before_key() {
+        let table_name = "t";
+        let payload = make_column("payload", 1, DataType::Varchar);
+        let id = make_column("id", 2, DataType::Int32);
+        let columns = vec![payload.clone(), id.clone()];
+        let sink = PbSink {
+            columns: columns.iter().map(|col| col.to_protobuf()).collect(),
+            ..Default::default()
+        };
+        let table = make_upstream_table(table_name, std::slice::from_ref(&id), 0);
+
+        let mut fragments = make_pk_index_fragments(table_name, &columns, 1);
+        let (scan_id, writer_id) = rewrite_pk_index_schema(
+            &mut fragments,
+            &sink,
+            &[],
+            std::slice::from_ref(&payload),
+            &table,
+        )
+        .unwrap();
+        assert_eq!((scan_id, writer_id), (1.into(), 2.into()));
+
+        let scan = &fragments[&scan_id].nodes;
+        assert_eq!(scan.fields, vec![make_field(table_name, &id)]);
+        assert_eq!(scan.stream_key, vec![0]);
+
+        let writer = &fragments[&writer_id].nodes;
+        let [normal_input, resolver_input] = writer.input.as_slice() else {
+            panic!("writer must keep two inputs");
+        };
+        assert_eq!(normal_input.fields, scan.fields);
+        assert_eq!(normal_input.stream_key, scan.stream_key);
+        assert_eq!(
+            resolver_input.node_body,
+            Some(NodeBody::Merge(Box::new(MergeNode {
+                upstream_fragment_id: 3.into(),
+                ..Default::default()
+            })))
+        );
+
+        let writer_desc = writer
+            .node_body
+            .as_ref()
+            .and_then(|body| body.as_iceberg_with_pk_index_writer())
+            .and_then(|writer| writer.sink_desc.as_ref())
+            .unwrap();
+        let merger_desc = fragments[&FragmentId::new(4)]
+            .nodes
+            .node_body
+            .as_ref()
+            .and_then(|body| body.as_iceberg_with_pk_index_position_delete_merger())
+            .and_then(|merger| merger.sink_desc.as_ref())
+            .unwrap();
+        for desc in [writer_desc, merger_desc] {
+            assert_eq!(desc.column_catalogs, vec![id.to_protobuf()]);
+            assert_eq!(desc.downstream_pk, vec![0]);
+            assert_eq!(desc.distribution_key, vec![0]);
+            assert_eq!(desc.plan_pk[0].column_index, 0);
+        }
+
+        let resolver = fragments[&FragmentId::new(3)]
+            .nodes
+            .node_body
+            .as_ref()
+            .and_then(|body| body.as_compaction_resolver())
+            .unwrap();
+        assert_eq!(resolver.pk_columns[0].data_file_index, 0);
+    }
+
+    #[test]
+    fn test_rewrite_pk_index_schema_rejects_dropping_key() {
+        let table_name = "t";
+        let id = make_column("id", 1, DataType::Int32);
+        let payload = make_column("payload", 2, DataType::Varchar);
+        let columns = vec![id.clone(), payload.clone()];
+        let sink = PbSink {
+            columns: columns.iter().map(|col| col.to_protobuf()).collect(),
+            ..Default::default()
+        };
+        let table = make_upstream_table(table_name, std::slice::from_ref(&payload), 0);
+
+        let err = rewrite_pk_index_schema(
+            &mut make_pk_index_fragments(table_name, &columns, 0),
+            &sink,
+            &[],
+            std::slice::from_ref(&id),
+            &table,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("used by the sink key"), "{err}");
+    }
+
+    /// A keyed sink fragment: Sink <- Project <- `StreamScan`, keyed by column `key`.
     fn make_keyed_sink_fragment(
         table_name: &str,
         columns: &[ColumnCatalog],
