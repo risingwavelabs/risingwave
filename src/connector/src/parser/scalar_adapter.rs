@@ -26,7 +26,7 @@ use tokio_postgres::types::{FromSql, IsNull, Kind, ToSql, Type, to_sql_checked};
 use crate::connector_common::postgres::postgres_point_type;
 use crate::error::ConnectorResult;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EnumString(pub String);
 
 impl<'a> FromSql<'a> for EnumString {
@@ -75,7 +75,7 @@ impl ToSql for EnumString {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct PgPoint {
     x: f64,
     y: f64,
@@ -124,7 +124,7 @@ impl ToSql for PgPoint {
 
 /// Adapter for `ScalarImpl` to Postgres data type,
 /// which can be used to encode/decode to/from Postgres value.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum ScalarAdapter {
     Builtin(ScalarImpl),
     Uuid(uuid::Uuid),
@@ -482,10 +482,16 @@ fn rw_numeric_to_pg_numeric(val: Decimal) -> PgNumeric {
 
 #[cfg(test)]
 mod tests {
-    use risingwave_common::types::{ScalarImpl, StructValue};
-    use tokio_postgres::types::{FromSql, Type};
+    use bytes::BytesMut;
+    use proptest::prelude::*;
+    use proptest::sample::Index;
+    use risingwave_common::types::{DataType, Decimal, ScalarImpl, StructValue};
+    use rust_decimal::Decimal as RustDecimal;
+    use tokio_postgres::types::{FromSql, Kind, ToSql, Type};
 
-    use super::ScalarAdapter;
+    use super::{
+        EnumString, PgNumeric, PgPoint, ScalarAdapter, pg_numeric_to_string, string_to_pg_numeric,
+    };
     use crate::connector_common::postgres::postgres_point_type;
 
     #[test]
@@ -502,5 +508,168 @@ mod tests {
                 Some(ScalarImpl::Float64((-0.987654321098765).into())),
             ])))
         );
+    }
+
+    /// Encodes `value` as a postgres binary value of type `ty`, then decodes it back.
+    fn round_trip(value: &ScalarAdapter, ty: &Type) -> Result<ScalarAdapter, TestCaseError> {
+        let mut buf = BytesMut::new();
+        value
+            .to_sql(ty, &mut buf)
+            .map_err(|e| TestCaseError::fail(format!("failed to encode {value:?} as {ty}: {e}")))?;
+        ScalarAdapter::from_sql(ty, &buf)
+            .map_err(|e| TestCaseError::fail(format!("failed to decode {value:?} as {ty}: {e}")))
+    }
+
+    fn unexpected(value: ScalarAdapter) -> TestCaseError {
+        TestCaseError::fail(format!("unexpected decoded value {value:?}"))
+    }
+
+    fn arb_decimal() -> impl Strategy<Value = Decimal> {
+        // The largest mantissa `rust_decimal` can hold is 2^96 - 1.
+        const MAX_MANTISSA: i128 = (1 << 96) - 1;
+        prop_oneof![
+            Just(Decimal::NaN),
+            Just(Decimal::PositiveInf),
+            Just(Decimal::NegativeInf),
+            (-MAX_MANTISSA..=MAX_MANTISSA, 0..=28u32).prop_map(|(mantissa, scale)| {
+                Decimal::Normalized(RustDecimal::from_i128_with_scale(mantissa, scale))
+            }),
+        ]
+    }
+
+    /// Numerics built from the strings the connector uses, including values
+    /// with more digits than `Decimal` can hold.
+    fn arb_pg_numeric() -> impl Strategy<Value = PgNumeric> {
+        prop_oneof![
+            Just("NAN".to_owned()),
+            Just("POSITIVE_INFINITY".to_owned()),
+            Just("NEGATIVE_INFINITY".to_owned()),
+            "-?[0-9]{1,40}(\\.[0-9]{1,40})?",
+        ]
+        .prop_map(|s| string_to_pg_numeric(&s))
+    }
+
+    fn arb_enum_labels() -> impl Strategy<Value = Vec<String>> {
+        prop::collection::hash_set("[a-z_]{1,10}", 1..8).prop_map(Vec::from_iter)
+    }
+
+    fn enum_type(labels: Vec<String>) -> Type {
+        Type::new(
+            "test_enum".to_owned(),
+            0,
+            Kind::Enum(labels),
+            "public".to_owned(),
+        )
+    }
+
+    fn array_type(elem: Type) -> Type {
+        Type::new(
+            format!("_{}", elem.name()),
+            0,
+            Kind::Array(elem),
+            "public".to_owned(),
+        )
+    }
+
+    proptest! {
+        #[test]
+        fn uuid_round_trip(v in any::<u128>()) {
+            let adapter = ScalarAdapter::Uuid(uuid::Uuid::from_u128(v));
+            prop_assert_eq!(round_trip(&adapter, &Type::UUID)?, adapter);
+        }
+
+        #[test]
+        fn point_round_trip(x in any::<f64>(), y in any::<f64>()) {
+            let point = match round_trip(&ScalarAdapter::Point(PgPoint { x, y }), &Type::POINT)? {
+                ScalarAdapter::Point(point) => point,
+                other => return Err(unexpected(other)),
+            };
+            // Compare bits so that NaN coordinates are checked too.
+            prop_assert_eq!(
+                (point.x.to_bits(), point.y.to_bits()),
+                (x.to_bits(), y.to_bits())
+            );
+        }
+
+        #[test]
+        fn decimal_round_trip(v in arb_decimal()) {
+            // A numeric is decoded as `PgNumeric` and then converted back to `Decimal`.
+            let adapter = ScalarAdapter::Builtin(ScalarImpl::Decimal(v));
+            let decoded = round_trip(&adapter, &Type::NUMERIC)?;
+            prop_assert_eq!(
+                decoded.into_scalar(&DataType::Decimal),
+                Some(ScalarImpl::Decimal(v))
+            );
+        }
+
+        #[test]
+        fn numeric_round_trip(v in arb_pg_numeric()) {
+            let decoded = match round_trip(&ScalarAdapter::Numeric(v.clone()), &Type::NUMERIC)? {
+                ScalarAdapter::Numeric(n) => n,
+                other => return Err(unexpected(other)),
+            };
+            // Compare the text form so that a lost scale (`1.50` to `1.5`) is caught.
+            prop_assert_eq!(pg_numeric_to_string(&decoded), pg_numeric_to_string(&v));
+        }
+
+        #[test]
+        fn numeric_list_round_trip(
+            list in prop::collection::vec(prop::option::of(arb_pg_numeric()), 0..8),
+        ) {
+            let decoded = match round_trip(
+                &ScalarAdapter::NumericList(list.clone()),
+                &Type::NUMERIC_ARRAY,
+            )? {
+                ScalarAdapter::NumericList(v) => v,
+                other => return Err(unexpected(other)),
+            };
+            let to_strings = |v: &[Option<PgNumeric>]| {
+                v.iter()
+                    .map(|n| n.as_ref().map(pg_numeric_to_string))
+                    .collect::<Vec<_>>()
+            };
+            prop_assert_eq!(to_strings(&decoded), to_strings(&list));
+        }
+
+        #[test]
+        fn enum_round_trip(labels in arb_enum_labels(), index in any::<Index>()) {
+            let adapter = ScalarAdapter::Enum(EnumString(index.get(&labels).clone()));
+            prop_assert_eq!(round_trip(&adapter, &enum_type(labels))?, adapter);
+        }
+
+        #[test]
+        fn enum_list_round_trip(
+            labels in arb_enum_labels(),
+            picks in prop::collection::vec(prop::option::of(any::<Index>()), 0..8),
+        ) {
+            let adapter = ScalarAdapter::EnumList(
+                picks
+                    .iter()
+                    .map(|pick| pick.map(|i| EnumString(i.get(&labels).clone())))
+                    .collect(),
+            );
+            let ty = array_type(enum_type(labels));
+            prop_assert_eq!(round_trip(&adapter, &ty)?, adapter);
+        }
+
+        #[test]
+        fn int_list_round_trip(list in prop::collection::vec(prop::option::of(any::<i32>()), 0..8)) {
+            let adapter = ScalarAdapter::List(
+                list.into_iter()
+                    .map(|v| v.map(|v| ScalarAdapter::Builtin(ScalarImpl::Int32(v))))
+                    .collect(),
+            );
+            prop_assert_eq!(round_trip(&adapter, &Type::INT4_ARRAY)?, adapter);
+        }
+
+        #[test]
+        fn uuid_list_round_trip(list in prop::collection::vec(prop::option::of(any::<u128>()), 0..8)) {
+            let adapter = ScalarAdapter::List(
+                list.into_iter()
+                    .map(|v| v.map(|v| ScalarAdapter::Uuid(uuid::Uuid::from_u128(v))))
+                    .collect(),
+            );
+            prop_assert_eq!(round_trip(&adapter, &Type::UUID_ARRAY)?, adapter);
+        }
     }
 }
