@@ -867,11 +867,15 @@ mod tests {
         if let XorFilter::BlockXor16(reader) = &sstable.filter_reader.filter {
             let filters = &reader.filters[..sstable.meta.block_metas.len()];
             for (idx, filter) in filters.iter().enumerate() {
-                let resp = sstable_store
-                    .get_block_response(&sstable, idx, CachePolicy::Fill(Hint::Normal))
+                let block = sstable_store
+                    .get(
+                        &sstable,
+                        idx,
+                        CachePolicy::Fill(Hint::Normal),
+                        &mut StoreLocalStatistic::default(),
+                    )
                     .await
                     .unwrap();
-                let block = resp.wait().await.unwrap();
                 let mut iter = BlockIterator::new(block);
                 iter.seek_to_first();
                 while iter.is_valid() {
