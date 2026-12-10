@@ -329,11 +329,11 @@ impl FullTextIndexWriter {
         if let Some(result) = self.finished_maintenance.take() {
             return Some(result);
         }
-        if !self.maintenance.as_ref()?.is_finished() {
-            return None;
-        }
-        let handle = self.maintenance.take().unwrap();
-        self.check_maintenance_result(handle.now_or_never().expect("task is finished"))
+        // Polling may yield even after the task completes if Tokio's cooperative budget is
+        // exhausted. Keep the handle so the next seal can collect the result.
+        let result = self.maintenance.as_mut()?.now_or_never()?;
+        self.maintenance = None;
+        self.check_maintenance_result(result)
     }
 
     fn check_maintenance_result(
@@ -590,6 +590,47 @@ mod tests {
         search(store, index, vec![token.to_owned()], None)
             .await
             .unwrap()
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn test_full_text_maintenance_survives_exhausted_seal_budget() {
+        let store = mock_sstable_store().await;
+        let mut writer = FullTextIndexWriter::new(
+            1.into(),
+            &new_index(),
+            test_epoch(1),
+            store,
+            Arc::new(TestFileIds::default()),
+            0,
+        );
+        tokio::spawn(async move {
+            let delete_file_id = 1.into();
+            let maintenance = tokio::spawn(async move {
+                Ok(MaintenanceResult {
+                    consumed_delete_files: vec![delete_file_id],
+                    ..Default::default()
+                })
+            });
+            while !maintenance.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            writer.maintenance = Some(maintenance);
+            while tokio::task::coop::has_budget_remaining() {
+                tokio::task::consume_budget().await;
+            }
+
+            assert!(writer.seal_current_epoch(test_epoch(2)).is_none());
+            assert!(writer.maintenance.is_some());
+
+            tokio::task::yield_now().await;
+            let add = writer.seal_current_epoch(test_epoch(3)).unwrap();
+            assert_eq!(add.consumed_delete_files, [delete_file_id]);
+            assert!(writer.maintenance.is_none());
+            assert!(writer.seal_current_epoch(test_epoch(4)).is_none());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
