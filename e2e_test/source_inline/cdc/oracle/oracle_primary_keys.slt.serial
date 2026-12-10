@@ -165,13 +165,12 @@ SELECT "TENANT_ID", "ORDER_ID", "VALUE" FROM oracle_pk_discovered;
 # This checks row identity, not which columns a DML WHERE clause must include.
 system ok
 PYTHONPATH=e2e_test/source_inline/cdc/oracle python3 - <<'PY'
-from oracle_test_utils import begin_tx, end_tx
-begin_tx("oracle_pk_dml", [
+from oracle_test_utils import execute_oracle_sqls
+execute_oracle_sqls([
     "UPDATE APP.RW_PK_NORMAL_COMPOSITE SET VALUE = 'updated' WHERE TENANT_ID = 1 AND ORDER_ID = 42",
     "INSERT INTO APP.RW_PK_NORMAL_COMPOSITE (TENANT_ID, ORDER_ID, OTHER_COLUMN, VALUE) VALUES (3, 42, 9, 'inserted')",
     "DELETE FROM APP.RW_PK_NORMAL_COMPOSITE WHERE TENANT_ID = 2 AND ORDER_ID = 42",
 ])
-end_tx("oracle_pk_dml")
 PY
 
 query T rowsort retry 30 backoff 1s
@@ -296,8 +295,8 @@ SELECT "ID", "VALUE" FROM oracle_pk_timestamp_6;
 
 system ok
 PYTHONPATH=e2e_test/source_inline/cdc/oracle python3 - <<'PY'
-from oracle_test_utils import begin_tx, end_tx
-begin_tx("oracle_pk_edge_dml", [
+from oracle_test_utils import execute_oracle_sqls
+execute_oracle_sqls([
     "UPDATE APP.RW_PK_NUMBER_28_0 SET VALUE = 'max-updated' WHERE ID = 9999999999999999999999999999",
     "UPDATE APP.RW_PK_NUMBER_28_28 SET VALUE = 'max-updated' WHERE ID = 0.9999999999999999999999999999",
     "UPDATE APP.RW_PK_NUMBER_27_NEG1 SET VALUE = 'max-updated' WHERE ID = 9999999999999999999999999990",
@@ -307,7 +306,6 @@ begin_tx("oracle_pk_edge_dml", [
     "WHERE ID = TIMESTAMP '2024-01-01 00:00:00.123789'",
     "DELETE FROM APP.RW_PK_TIMESTAMP_6 WHERE ID = TIMESTAMP '2024-01-01 00:00:00.123456'",
 ])
-end_tx("oracle_pk_edge_dml")
 PY
 
 query T rowsort retry 30 backoff 1s
