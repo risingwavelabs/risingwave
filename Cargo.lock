@@ -3434,8 +3434,7 @@ dependencies = [
 [[package]]
 name = "curl-sys"
 version = "0.4.87+curl-8.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61a460380f0ef783703dcbe909107f39c162adeac050d73c850055118b5b6327"
+source = "git+https://github.com/risingwavelabs/curl-rust?rev=34bd2b01bdb84adc7fc4c95d5e82c8d014233e98#34bd2b01bdb84adc7fc4c95d5e82c8d014233e98"
 dependencies = [
  "cc",
  "libc",
