@@ -195,7 +195,7 @@ impl FirestoreConfig {
             return Ok(());
         }
         let edition =
-            tokio::time::timeout(DATABASE_METADATA_TIMEOUT, self.database_edition(client))
+            tokio::time::timeout(DATABASE_METADATA_TIMEOUT, Self::database_edition(client))
                 .await
                 .map_err(|_| {
                     SinkError::Firestore(anyhow!("Firestore database metadata request timed out"))
@@ -214,30 +214,13 @@ impl FirestoreConfig {
         }
     }
 
-    async fn database_edition(&self, client: &FirestoreDb) -> Result<Option<i32>> {
-        let options = client.get_options();
-        let (scopes, token_source) = self.token_source(options.firebase_api_url.is_some());
-        let admin = gcloud_sdk::GoogleApi::from_function_with_token_source(
-            FirestoreAdminClient::new,
-            options
-                .firebase_api_url
-                .as_deref()
-                .unwrap_or("https://firestore.googleapis.com"),
-            Some(client.get_database_path().to_owned()),
-            scopes,
-            token_source,
-        )
-        .await
-        .map_err(|error| {
-            SinkError::Firestore(
-                anyhow!(error).context("failed to create Firestore metadata client"),
-            )
-        })?;
+    async fn database_edition(client: &FirestoreDb) -> Result<Option<i32>> {
+        let mut admin = client.client().get_with(FirestoreAdminClient::new);
         let mut request = tonic::Request::new(GetDatabaseRequest {
             name: client.get_database_path().to_owned(),
         });
         request.set_timeout(DATABASE_METADATA_TIMEOUT);
-        match admin.get().get_database(request).await {
+        match admin.get_database(request).await {
             Ok(response) => Ok(Some(response.into_inner().database_edition)),
             Err(error)
                 if matches!(
