@@ -14,7 +14,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use itertools::Itertools;
 use pgwire::pg_field_descriptor::PgFieldDescriptor;
@@ -26,11 +26,13 @@ use risingwave_common::catalog::{FunctionId, Schema, SecretId};
 use risingwave_common::id::ObjectId;
 use risingwave_common::session_config::QueryMode;
 use risingwave_common::types::{DataType, Datum};
-use risingwave_sqlparser::ast::{SetExpr, Statement};
+use risingwave_sqlparser::ast::{ObjectName, SetExpr, Statement};
 
 use super::extended_handle::{PortalResult, PrepareStatement, PreparedResult};
 use super::{PgResponseStream, RwPgResponse, create_mv, declare_cursor};
 use crate::binder::{Binder, BoundCreateView, BoundStatement};
+use crate::catalog::TableCatalog;
+use crate::catalog::root_catalog::SchemaPath;
 #[cfg(feature = "datafusion")]
 use crate::datafusion::DfBatchQueryPlanResult;
 use crate::error::{ErrorCode, Result, RwError};
@@ -45,7 +47,7 @@ use crate::planner::Planner;
 use crate::scheduler::plan_fragmenter::Query;
 use crate::scheduler::{
     BatchPlanFragmenter, DistributedQueryStream, ExecutionContext, ExecutionContextRef,
-    LocalQueryExecution, LocalQueryStream, ReadSnapshot,
+    LocalQueryExecution, LocalQueryStream, ReadSnapshot, SchedulerError,
 };
 use crate::session::SessionImpl;
 
@@ -76,6 +78,7 @@ pub async fn handle_query(
     formats: Vec<Format>,
 ) -> Result<RwPgResponse> {
     let session = handler_args.session.clone();
+    wait_for_dml_target_mapping(&session, &stmt).await?;
     let context = OptimizerContext::from_handler_args(handler_args)?;
 
     #[cfg(feature = "datafusion")]
@@ -117,6 +120,120 @@ pub async fn handle_query(
     }
 }
 
+/// Upper bound for waiting on a table whose DML fragment is being replaced.
+const DML_TARGET_MAPPING_WAIT: Duration = Duration::from_secs(10);
+
+/// `ALTER TABLE` removes the streaming mapping of the old DML fragment when its replacement
+/// barrier is injected, but publishes the new table catalog only after that barrier commits
+/// (and, for Iceberg tables, after the Iceberg schema commit). A DML statement bound in between
+/// cannot be scheduled. Wait for the new catalog so the statement binds to the new schema.
+pub(super) async fn wait_for_dml_target_mapping(
+    session: &SessionImpl,
+    stmt: &Statement,
+) -> Result<()> {
+    let (Statement::Insert { table_name, .. }
+    | Statement::Update { table_name, .. }
+    | Statement::Delete { table_name, .. }) = stmt
+    else {
+        return Ok(());
+    };
+    wait_for_dml_mapping(session, || find_dml_target_by_name(session, table_name)).await
+}
+
+/// Waits until the DML fragment of the table returned by `get_table` has a streaming mapping,
+/// the wait times out, or the user cancels the statement.
+async fn wait_for_dml_mapping(
+    session: &SessionImpl,
+    get_table: impl Fn() -> Option<Arc<TableCatalog>>,
+) -> Result<()> {
+    if !dml_mapping_missing(session, get_table().as_deref()) {
+        return Ok(());
+    }
+    // The query execution registers its own cancel handle later. Register one now so that a
+    // cancel request received during the wait aborts the statement before any DML runs.
+    let mut shutdown_rx = session.reset_cancel_query_flag();
+    let deadline =
+        tokio::time::Instant::now() + DML_TARGET_MAPPING_WAIT.min(session.statement_timeout());
+    let result = loop {
+        tokio::select! {
+            _ = shutdown_rx.cancelled() => {
+                break Err(SchedulerError::QueryCancelled("Cancelled by user".to_owned()).into());
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        if !dml_mapping_missing(session, get_table().as_deref())
+            || tokio::time::Instant::now() >= deadline
+        {
+            break Ok(());
+        }
+    };
+    session.clear_cancel_query_flag();
+    result
+}
+
+fn find_dml_target_by_name(
+    session: &SessionImpl,
+    table_name: &ObjectName,
+) -> Option<Arc<TableCatalog>> {
+    let db_name = session.database();
+    let (schema_name, table_name) =
+        Binder::resolve_schema_qualified_name(&db_name, table_name).ok()?;
+    let search_path = session.config().search_path();
+    let user_name = session.user_name();
+    let schema_path = SchemaPath::new(schema_name.as_deref(), &search_path, &user_name);
+    let reader = session.env().catalog_reader().read_guard();
+    let (table, _) = reader
+        .get_created_table_by_name(&db_name, schema_path, &table_name)
+        .ok()?;
+    Some(table.clone())
+}
+
+fn dml_mapping_missing(session: &SessionImpl, table: Option<&TableCatalog>) -> bool {
+    let Some(table) = table else {
+        return false;
+    };
+    let fragment_id = table.dml_fragment_id.unwrap_or(table.fragment_id);
+    session
+        .env()
+        .worker_node_manager_ref()
+        .get_streaming_fragment_mapping(&fragment_id)
+        .is_err()
+}
+
+/// A prepared DML statement is bound to the table version at parse time. If the table was
+/// altered since then, executing it would write with a stale schema, so wait for an in-progress
+/// replacement and reject the statement when the version no longer matches.
+async fn check_prepared_dml_target(session: &SessionImpl, bound: &BoundStatement) -> Result<()> {
+    let (table_id, table_name, bound_version_id) = match bound {
+        BoundStatement::Insert(insert) => {
+            (insert.table_id, &insert.table_name, insert.table_version_id)
+        }
+        BoundStatement::Update(update) => {
+            (update.table_id, &update.table_name, update.table_version_id)
+        }
+        BoundStatement::Delete(delete) => {
+            (delete.table_id, &delete.table_name, delete.table_version_id)
+        }
+        _ => return Ok(()),
+    };
+    let get_table = || {
+        let reader = session.env().catalog_reader().read_guard();
+        reader.get_any_table_by_id(table_id).ok().cloned()
+    };
+    wait_for_dml_mapping(session, get_table).await?;
+    if let Some(table) = get_table()
+        && table.version_id() != Some(bound_version_id)
+    {
+        return Err(ErrorCode::CatalogError(
+            format!(
+                "schema of table \"{table_name}\" has changed since the statement was prepared, please prepare the statement again"
+            )
+            .into(),
+        )
+        .into());
+    }
+    Ok(())
+}
 fn handle_parse_inner(binder: Binder, statement: Statement) -> Result<PrepareStatement> {
     let bound_result = gen_bound(binder, statement.clone())?;
 
@@ -163,6 +280,7 @@ pub async fn handle_execute(
         | Statement::Update { .. } => {
             // Execute a batch query
             let session = handler_args.session.clone();
+            check_prepared_dml_target(&session, &bound_result.bound).await?;
             let plan_fragmenter_result = {
                 let context = OptimizerContext::from_handler_args(handler_args)?;
                 let plan_result =
@@ -663,4 +781,75 @@ pub async fn local_execute(
     let execution = LocalQueryExecution::new(query, front_env.clone(), session, timeout);
 
     Ok(execution.stream_rows())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use risingwave_sqlparser::parser::Parser;
+
+    use super::*;
+    use crate::handler::extended_handle::handle_parse;
+    use crate::test_utils::LocalFrontend;
+
+    fn parse(sql: &str) -> Statement {
+        Parser::parse_sql(sql).unwrap().remove(0)
+    }
+
+    #[tokio::test]
+    async fn test_dml_mapping_wait_observes_cancel() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        frontend.run_sql("create table t (v int);").await.unwrap();
+        let session = frontend.session_ref();
+        let stmt = parse("insert into t values (1);");
+        // The mock environment has no streaming fragment mappings, so the wait cannot finish
+        // until it times out or is cancelled.
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(wait_for_dml_target_mapping(&session, &stmt), async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                session.cancel_current_query();
+            })
+        })
+        .await
+        .expect("the wait should stop on cancel");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("cancelled"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_prepared_dml_rejected_after_table_altered() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        frontend.run_sql("create table t (v int);").await.unwrap();
+        let session = frontend.session_ref();
+        session
+            .set_config("statement_timeout", "100".to_owned())
+            .unwrap();
+
+        let PrepareStatement::Prepared(prepared) = handle_parse(
+            session.clone(),
+            parse("insert into t values ($1);"),
+            vec![Some(DataType::Int32)],
+        )
+        .await
+        .unwrap() else {
+            panic!("expect a prepared statement");
+        };
+        check_prepared_dml_target(&session, &prepared.bound_result.bound)
+            .await
+            .unwrap();
+
+        frontend
+            .run_sql("alter table t add column w int;")
+            .await
+            .unwrap();
+        let err = check_prepared_dml_target(&session, &prepared.bound_result.bound)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("has changed since the statement was prepared"),
+            "{err}"
+        );
+    }
 }

@@ -107,6 +107,7 @@ pub async fn handle_parse(
         | Statement::Insert { .. }
         | Statement::Delete { .. }
         | Statement::Update { .. } => {
+            query::wait_for_dml_target_mapping(&handler_args.session, &statement).await?;
             query::handle_parse_for_batch(handler_args, statement, specified_param_types)
         }
         Statement::FetchCursor { .. } => {
