@@ -36,6 +36,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import oracle.jdbc.OracleConnection;
 import oracle.ucp.UniversalConnectionPoolAdapter;
 import oracle.ucp.UniversalConnectionPoolException;
 import oracle.ucp.admin.UniversalConnectionPoolManagerImpl;
@@ -56,6 +57,7 @@ final class OracleExternalTable {
     private static final int INACTIVE_CONNECTION_TIMEOUT_SECONDS = 300;
     // Must be longer than the slowest legitimate single socket read, such as a query's first fetch.
     private static final long READ_TIMEOUT_MILLIS = TimeUnit.MINUTES.toMillis(10);
+    private static final int CANCEL_TIMEOUT_SECONDS = 10;
     private static final AtomicLong NEXT_POOL_ID = new AtomicLong(1);
 
     private OracleExternalTable() {}
@@ -92,6 +94,11 @@ final class OracleExternalTable {
      * Cancels the Oracle query of one JNI call from a Rust external table reader, such as {@link
      * #snapshotRead} or {@link #currentScn}, terminating the call that runs it on a Tokio blocking
      * thread. A cancel before the query starts makes the call return without running it.
+     *
+     * <p>The interrupt needs a reply from Oracle. If the query is still running {@code
+     * CANCEL_TIMEOUT_SECONDS} after it, for example because Oracle no longer responds, the cancel
+     * closes the query's connection. The call then fails and the pool discards the connection, so
+     * it does not hold a pool slot until its socket read times out.
      */
     static final class OracleStatementCancel {
         private final String table;
@@ -122,9 +129,30 @@ final class OracleExternalTable {
                 LOG.info("Oracle {} of {}: cancel requested, interrupting the query", query, table);
                 try {
                     statement.cancel();
+                    var deadline =
+                            System.nanoTime() + TimeUnit.SECONDS.toNanos(CANCEL_TIMEOUT_SECONDS);
+                    for (var left = deadline - System.nanoTime();
+                            statement != null && left > 0;
+                            left = deadline - System.nanoTime()) {
+                        TimeUnit.NANOSECONDS.timedWait(this, left);
+                    }
+                    if (statement != null) {
+                        LOG.warn(
+                                "Oracle {} of {}: the query is still running {} seconds after the interrupt, closing its connection",
+                                query,
+                                table,
+                                CANCEL_TIMEOUT_SECONDS);
+                        statement.getConnection().unwrap(OracleConnection.class).abort();
+                    }
                     LOG.info("Oracle {} of {}: query interrupted", query, table);
                 } catch (SQLException error) {
                     LOG.warn("Oracle {} of {}: failed to interrupt the query", query, table, error);
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    LOG.warn(
+                            "Oracle {} of {}: interrupted while waiting for the query to stop",
+                            query,
+                            table);
                 }
             }
         }
@@ -143,6 +171,7 @@ final class OracleExternalTable {
 
         private synchronized void unregister() {
             statement = null;
+            notifyAll();
         }
     }
 

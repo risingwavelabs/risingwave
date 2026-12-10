@@ -85,6 +85,23 @@ public class OracleExternalTableTest extends OracleSourceTestBase {
             JniOracleExternalTable.cancelStatement(cancel);
             read.get(10, TimeUnit.SECONDS);
             assertEquals(0, pool.getBorrowedConnectionsCount());
+
+            var unansweredCancel =
+                    JniOracleExternalTable.newStatementCancel("APP.SLOW_ROWS", "snapshot read");
+            var unansweredRead =
+                    CompletableFuture.runAsync(
+                            () ->
+                                    JniOracleExternalTable.snapshotRead(
+                                            pool, request, 0, 0, unansweredCancel));
+            waitForActiveConnectorQuery();
+            oracle.pause();
+            try {
+                JniOracleExternalTable.cancelStatement(unansweredCancel);
+                unansweredRead.get(10, TimeUnit.SECONDS);
+                assertEquals(0, pool.getBorrowedConnectionsCount());
+            } finally {
+                oracle.unpause();
+            }
         } finally {
             JniOracleExternalTable.closePool(pool);
         }
