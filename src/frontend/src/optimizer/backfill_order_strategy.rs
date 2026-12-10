@@ -234,8 +234,9 @@ mod fixed {
     use risingwave_sqlparser::ast::ObjectName;
 
     use crate::error::Result;
+    use crate::optimizer::OptimizerContextRef;
     use crate::optimizer::backfill_order_strategy::common::{
-        bind_backfill_relation_id_by_name, has_cycle,
+        BackfillTarget, bind_backfill_target_by_name, has_cycle,
     };
     use crate::optimizer::plan_node::{StreamPlanNodeType, StreamPlanRef};
     use crate::session::SessionImpl;
@@ -307,40 +308,91 @@ mod fixed {
         orders: Vec<(ObjectName, ObjectName)>,
         plan: StreamPlanRef,
     ) -> Result<HashMap<RelationId, HashSet<RelationId>>> {
+        let ctx = plan.ctx();
         // Collect all scanned relation IDs from the plan.
         let scanned_relation_ids = collect_scanned_relation_ids(session, plan);
 
         let mut order: HashMap<RelationId, HashSet<RelationId>> = HashMap::new();
         for (start_name, end_name) in orders {
-            let start_relation_id = bind_backfill_relation_id_by_name(session, start_name.clone())?;
-            let end_relation_id = bind_backfill_relation_id_by_name(session, end_name.clone())?;
-
-            // Validate that both relations are present in the query plan
-            let Some(start_scanned_relation_ids) = scanned_relation_ids.get(&start_relation_id)
-            else {
-                bail!(
-                    "Table or source '{}' specified in backfill_order is not used in the query",
-                    start_name
-                );
-            };
-            let Some(end_scanned_relation_ids) = scanned_relation_ids.get(&end_relation_id) else {
-                bail!(
-                    "Table or source '{}' specified in backfill_order is not used in the query",
-                    end_name
-                );
+            let start = bind_backfill_target_by_name(session, start_name.clone())?;
+            let end = bind_backfill_target_by_name(session, end_name.clone())?;
+            let ignore_self_edges = match (&start, &end) {
+                (BackfillTarget::View(start_view_id), BackfillTarget::View(end_view_id)) => {
+                    start_view_id != end_view_id
+                }
+                (BackfillTarget::View(_), _) | (_, BackfillTarget::View(_)) => true,
+                _ => false,
             };
 
-            for start_scanned_relation_id in start_scanned_relation_ids {
-                order
-                    .entry(*start_scanned_relation_id)
-                    .or_default()
-                    .extend(end_scanned_relation_ids.iter().copied());
+            let start_scanned_relation_ids =
+                resolve_scanned_relation_ids(&ctx, &scanned_relation_ids, start, &start_name)?;
+            let end_scanned_relation_ids =
+                resolve_scanned_relation_ids(&ctx, &scanned_relation_ids, end, &end_name)?;
+
+            for start_scanned_relation_id in &start_scanned_relation_ids {
+                for end_scanned_relation_id in &end_scanned_relation_ids {
+                    if ignore_self_edges && start_scanned_relation_id == end_scanned_relation_id {
+                        session.notice_to_user(format!(
+                            "Ignoring a self edge produced by expanding views in backfill_order edge {} -> {}",
+                            start_name, end_name
+                        ));
+                        continue;
+                    }
+
+                    order
+                        .entry(*start_scanned_relation_id)
+                        .or_default()
+                        .insert(*end_scanned_relation_id);
+                }
             }
         }
         if has_cycle(&order) {
             bail!("Backfill order strategy has a cycle");
         }
         Ok(order)
+    }
+
+    fn resolve_scanned_relation_ids(
+        ctx: &OptimizerContextRef,
+        scanned_relation_ids: &HashMap<RelationId, HashSet<RelationId>>,
+        target: BackfillTarget,
+        name: &ObjectName,
+    ) -> Result<HashSet<RelationId>> {
+        match target {
+            BackfillTarget::Relation(relation_id) => {
+                let Some(ids) = scanned_relation_ids.get(&relation_id) else {
+                    bail!(
+                        "Table or source '{}' specified in backfill_order is not used in the query",
+                        name
+                    );
+                };
+
+                Ok(ids.clone())
+            }
+            BackfillTarget::View(view_id) => {
+                let ids: HashSet<RelationId> = ctx
+                    .view_dependent_relations(view_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|object_id| {
+                        let relation_id = RelationId::new(object_id.as_raw_id());
+
+                        scanned_relation_ids.get(&relation_id)
+                    })
+                    .flatten()
+                    .copied()
+                    .collect();
+
+                if ids.is_empty() {
+                    bail!(
+                        "View '{}' specified in backfill_order is not used in the query",
+                        name
+                    );
+                }
+
+                Ok(ids)
+            }
+        }
     }
 }
 
@@ -351,9 +403,9 @@ mod common {
     use risingwave_sqlparser::ast::ObjectName;
 
     use crate::Binder;
-    use crate::catalog::CatalogError;
     use crate::catalog::root_catalog::SchemaPath;
     use crate::catalog::schema_catalog::SchemaCatalog;
+    use crate::catalog::{CatalogError, ViewId};
     use crate::error::Result;
     use crate::session::SessionImpl;
 
@@ -394,10 +446,15 @@ mod common {
         false
     }
 
-    pub(super) fn bind_backfill_relation_id_by_name(
+    pub(super) enum BackfillTarget {
+        Relation(RelationId),
+        View(ViewId),
+    }
+
+    pub(super) fn bind_backfill_target_by_name(
         session: &SessionImpl,
         name: ObjectName,
-    ) -> Result<RelationId> {
+    ) -> Result<BackfillTarget> {
         let (db_name, schema_name, rel_name) = Binder::resolve_db_schema_qualified_name(&name)?;
         let db_name = db_name.unwrap_or(session.database());
 
@@ -406,40 +463,42 @@ mod common {
         match schema_name {
             Some(name) => {
                 let schema_catalog = reader.get_schema_by_name(&db_name, &name)?;
-                bind_table(schema_catalog, &rel_name)
+
+                bind_target(schema_catalog, &rel_name)
             }
             None => {
                 let search_path = session.config().search_path();
                 let user_name = session.user_name();
                 let schema_path = SchemaPath::Path(&search_path, &user_name);
-                let result: crate::error::Result<Option<(RelationId, &str)>> = schema_path
-                    .try_find(|schema_name| {
+                let result: Result<Option<(BackfillTarget, &str)>> =
+                    schema_path.try_find(|schema_name| {
                         if let Ok(schema_catalog) = reader.get_schema_by_name(&db_name, schema_name)
-                            && let Ok(relation_id) = bind_table(schema_catalog, &rel_name)
+                            && let Ok(target) = bind_target(schema_catalog, &rel_name)
                         {
-                            Ok(Some(relation_id))
+                            Ok(Some(target))
                         } else {
                             Ok(None)
                         }
                     });
-                if let Some((relation_id, _schema_name)) = result? {
-                    return Ok(relation_id);
+
+                if let Some((target, _schema_name)) = result? {
+                    return Ok(target);
                 }
+
                 Err(CatalogError::not_found("table", &rel_name).into())
             }
         }
     }
 
-    fn bind_table(
-        schema_catalog: &SchemaCatalog,
-        name: &String,
-    ) -> crate::error::Result<RelationId> {
+    fn bind_target(schema_catalog: &SchemaCatalog, name: &String) -> Result<BackfillTarget> {
         if let Some(table) = schema_catalog.get_created_table_by_name(name) {
-            Ok(table.id().as_relation_id())
+            Ok(BackfillTarget::Relation(table.id().as_relation_id()))
         } else if let Some(source) = schema_catalog.get_source_by_name(name) {
-            Ok(source.id.as_relation_id())
+            Ok(BackfillTarget::Relation(source.id.as_relation_id()))
+        } else if let Some(view) = schema_catalog.get_view_by_name(name) {
+            Ok(BackfillTarget::View(view.id))
         } else {
-            Err(CatalogError::not_found("table or source", name).into())
+            Err(CatalogError::not_found("table, source or view", name).into())
         }
     }
 }

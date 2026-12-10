@@ -39,8 +39,8 @@ use thiserror_ext::AsReport;
 use crate::TableCatalog;
 use crate::binder::{
     BoundBaseTable, BoundGapFill, BoundIcebergMetadataTable, BoundJoin, BoundMatchRecognize,
-    BoundShare, BoundShareInput, BoundSource, BoundSystemTable, BoundWatermark,
-    BoundWindowTableFunction, Relation, WindowTableFunctionKind,
+    BoundQuery, BoundShare, BoundShareInput, BoundSource, BoundSystemTable, BoundWatermark,
+    BoundWindowTableFunction, Relation, ShareId, WindowTableFunctionKind,
 };
 use crate::catalog::source_catalog::SourceCatalog;
 use crate::error::{ErrorCode, Result};
@@ -592,17 +592,15 @@ source: {:?}",
 
     pub(super) fn plan_share(&mut self, share: BoundShare) -> Result<PlanRef> {
         match share.input {
-            BoundShareInput::Query(query) => {
-                let id = share.share_id;
-                match self.share_cache.get(&id) {
-                    None => {
-                        let result = self.plan_query(query)?.into_unordered_subplan();
-                        let logical_share = LogicalShare::create(result);
-                        self.share_cache.insert(id, logical_share.clone());
-                        Ok(logical_share)
-                    }
-                    Some(result) => Ok(result.clone()),
-                }
+            BoundShareInput::Query(query) => self.plan_shared_query(share.share_id, query),
+            BoundShareInput::View {
+                query,
+                view_id,
+                dependent_relations,
+            } => {
+                self.ctx
+                    .add_view_dependent_relations(view_id, dependent_relations);
+                self.plan_shared_query(share.share_id, query)
             }
             BoundShareInput::ChangeLog {
                 relation,
@@ -616,6 +614,18 @@ source: {:?}",
                 self.share_cache.insert(id, logical_share.clone());
                 Ok(logical_share)
             }
+        }
+    }
+
+    fn plan_shared_query(&mut self, id: ShareId, query: BoundQuery) -> Result<PlanRef> {
+        match self.share_cache.get(&id) {
+            None => {
+                let result = self.plan_query(query)?.into_unordered_subplan();
+                let logical_share = LogicalShare::create(result);
+                self.share_cache.insert(id, logical_share.clone());
+                Ok(logical_share)
+            }
+            Some(result) => Ok(result.clone()),
         }
     }
 

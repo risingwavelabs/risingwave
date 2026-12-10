@@ -221,6 +221,88 @@
       group by fact.v1;
   expected_outputs:
     - explain_output
+- name: fixed backfill order with view
+  sql: |
+    create table t1(v1 int);
+    create table fact(v1 int);
+    create view v as select v1 from t1;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> fact))
+    as
+      select count(*)
+      from v join fact on v.v1 = fact.v1
+      group by fact.v1;
+  expected_outputs:
+    - explain_output
+- name: fixed backfill order with nested view
+  sql: |
+    create table t1(v1 int);
+    create table fact(v1 int);
+    create view v0 as select v1 from t1;
+    create view v as select v1 from v0;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> fact))
+    as
+      select count(*)
+      from v join fact on v.v1 = fact.v1
+      group by fact.v1;
+  expected_outputs:
+    - explain_output
+- name: fixed backfill order with view over multiple relations
+  sql: |
+    create table dim1(v1 int);
+    create table dim2(v1 int);
+    create table fact(v1 int);
+    create view v as select dim1.v1 from dim1 join dim2 on dim1.v1 = dim2.v1;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> fact))
+    as
+      select count(*)
+      from v join fact on v.v1 = fact.v1
+      group by fact.v1;
+  expected_outputs:
+    - explain_output
+- name: fixed backfill order drops self edges from view expansion
+  sql: |
+    create table t1(v1 int);
+    create table fact(v1 int);
+    create view v as select v1 from t1 where v1 in (select v1 from fact);
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> fact))
+    as
+      select count(*)
+      from v join fact on v.v1 = fact.v1
+      group by fact.v1;
+  expected_outputs:
+    - explain_output
+- name: fixed backfill order rejects explicit self edge on a view
+  sql: |
+    create table t1(v1 int);
+    create table fact(v1 int);
+    create view v as select v1 from t1;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> v))
+    as
+      select count(*)
+      from v join fact on v.v1 = fact.v1
+      group by fact.v1;
+  expected_outputs:
+    - planner_error
+- name: fixed backfill order with view over a selected index
+  sql: |
+    set enable_index_selection = true;
+    create table fact(v1 int);
+    create table dim(v1 int, v2 int);
+    create index idx_dim_v1 on dim(v1);
+    create view v as select v1 from dim;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(fact -> v))
+    as
+      select count(*)
+      from fact join v on fact.v1 = v.v1
+      group by fact.v1;
+  expected_outputs:
+    - explain_output
 - name: |
     Test backfill order, auto, stream share cycle.
     For auto derived backfill order with cycle, it should not return any order plan, and return a NOTICE

@@ -14,15 +14,16 @@
 
 use core::fmt::Formatter;
 use std::cell::{Cell, RefCell, RefMut};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use risingwave_common::id::SourceId;
+use risingwave_common::id::{ObjectId, SourceId};
 use risingwave_sqlparser::ast::{ExplainFormat, ExplainOptions, ExplainType};
 
 use super::property::WatermarkGroupId;
+use crate::catalog::ViewId;
 use crate::error::Result;
 use crate::expr::{CorrelatedId, SessionTimezone};
 use crate::handler::HandlerArgs;
@@ -105,6 +106,8 @@ pub struct OptimizerContext {
     /// Mapping from Iceberg table identifier to the current snapshot and its RisingWave commit
     /// boundary. Used to keep multiple scans of the same table consistent within one query.
     iceberg_snapshot_info_map: RefCell<HashMap<SourceId, Option<IcebergSnapshotInfo>>>,
+    /// Mapping from each view referenced in the query to the catalog objects resolved while binding.
+    view_dependent_relations: RefCell<HashMap<ViewId, HashSet<ObjectId>>>,
     /// Batch materialized view candidates for exact-match rewriting.
     batch_mview_candidates: RefCell<Vec<MaterializedViewCandidate>>,
 
@@ -172,6 +175,7 @@ impl OptimizerContext {
             total_rule_applied: RefCell::new(0),
             overwrite_options,
             iceberg_snapshot_info_map: RefCell::new(HashMap::new()),
+            view_dependent_relations: RefCell::new(HashMap::new()),
             batch_mview_candidates: RefCell::new(Vec::new()),
 
             last_plan_node_id: Cell::new(RESERVED_ID_NUM.into()),
@@ -201,6 +205,7 @@ impl OptimizerContext {
             total_rule_applied: RefCell::new(0),
             overwrite_options: OverwriteOptions::default(),
             iceberg_snapshot_info_map: RefCell::new(HashMap::new()),
+            view_dependent_relations: RefCell::new(HashMap::new()),
             batch_mview_candidates: RefCell::new(Vec::new()),
 
             last_plan_node_id: Cell::new(0),
@@ -460,6 +465,25 @@ impl OptimizerContext {
         &self,
     ) -> RefMut<'_, HashMap<SourceId, Option<IcebergSnapshotInfo>>> {
         self.iceberg_snapshot_info_map.borrow_mut()
+    }
+
+    pub(crate) fn add_view_dependent_relations(
+        &self,
+        view_id: ViewId,
+        dependent_relations: HashSet<ObjectId>,
+    ) {
+        self.view_dependent_relations
+            .borrow_mut()
+            .entry(view_id)
+            .or_default()
+            .extend(dependent_relations);
+    }
+
+    pub(crate) fn view_dependent_relations(&self, view_id: ViewId) -> Option<HashSet<ObjectId>> {
+        self.view_dependent_relations
+            .borrow()
+            .get(&view_id)
+            .cloned()
     }
 }
 
