@@ -651,7 +651,13 @@ impl Binder {
         else {
             unreachable!("a view should contain a query statement");
         };
-        let query = self.bind_query_for_view(&query).map_err(|e| {
+        let outer_included_relations = std::mem::take(&mut self.included_relations);
+        let query = self.bind_query_for_view(&query);
+        let dependent_relations =
+            std::mem::replace(&mut self.included_relations, outer_included_relations);
+        self.included_relations
+            .extend(dependent_relations.iter().copied());
+        let query = query.map_err(|e| {
             ErrorCode::BindError(format!(
                 "failed to bind view {}, sql: {}\nerror: {}",
                 view_catalog.name,
@@ -685,7 +691,11 @@ impl Binder {
         Ok((
             Relation::Share(Box::new(BoundShare {
                 share_id,
-                input: BoundShareInput::Query(query),
+                input: BoundShareInput::View {
+                    query,
+                    view_id: view_catalog.id,
+                    dependent_relations,
+                },
             })),
             columns.iter().map(|c| (false, c.clone())).collect_vec(),
         ))

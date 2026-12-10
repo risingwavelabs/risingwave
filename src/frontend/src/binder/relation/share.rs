@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
+
 use itertools::Itertools;
 use risingwave_common::catalog::Field;
+use risingwave_common::id::ObjectId;
 
 use crate::binder::statement::RewriteExprsRecursive;
 use crate::binder::{BoundQuery, Relation, ShareId};
+use crate::catalog::ViewId;
 use crate::error::{ErrorCode, Result};
 use crate::optimizer::plan_node::generic::{_CHANGELOG_ROW_ID, CHANGELOG_OP};
 
@@ -26,6 +30,12 @@ use crate::optimizer::plan_node::generic::{_CHANGELOG_ROW_ID, CHANGELOG_OP};
 #[derive(Debug, Clone)]
 pub enum BoundShareInput {
     Query(BoundQuery),
+    View {
+        query: BoundQuery,
+        view_id: ViewId,
+        /// Catalog objects resolved while binding the view body
+        dependent_relations: HashSet<ObjectId>,
+    },
     ChangeLog {
         relation: Relation,
         /// Key column indices in the source schema
@@ -36,7 +46,7 @@ pub enum BoundShareInput {
 impl BoundShareInput {
     pub fn fields(&self) -> Result<Vec<(bool, Field)>> {
         match self {
-            BoundShareInput::Query(q) => Ok(q
+            BoundShareInput::Query(q) | BoundShareInput::View { query: q, .. } => Ok(q
                 .schema()
                 .fields()
                 .iter()
@@ -99,7 +109,9 @@ pub struct BoundShare {
 impl RewriteExprsRecursive for BoundShare {
     fn rewrite_exprs_recursive(&mut self, rewriter: &mut impl crate::expr::ExprRewriter) {
         match &mut self.input {
-            BoundShareInput::Query(q) => q.rewrite_exprs_recursive(rewriter),
+            BoundShareInput::Query(q) | BoundShareInput::View { query: q, .. } => {
+                q.rewrite_exprs_recursive(rewriter)
+            }
             BoundShareInput::ChangeLog { relation: r, .. } => r.rewrite_exprs_recursive(rewriter),
         };
     }
