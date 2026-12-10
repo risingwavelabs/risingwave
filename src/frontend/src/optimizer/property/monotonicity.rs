@@ -19,7 +19,7 @@ use enum_as_inner::EnumAsInner;
 use risingwave_common::types::DataType;
 use risingwave_pb::expr::expr_node::Type as ExprType;
 
-use crate::expr::{Expr, ExprImpl, FunctionCall, TableFunction};
+use crate::expr::{Expr, ExprImpl, TableFunction};
 
 /// Represents the derivation of the monotonicity of a column.
 /// This enum aims to unify the "non-decreasing analysis" and watermark derivation.
@@ -129,8 +129,12 @@ impl MonotonicityAnalyzer {
             ExprImpl::UserDefinedFunction(_) | ExprImpl::SecretRef(_) => Inherent(Unknown),
 
             // recursively visit children
-            ExprImpl::FunctionCall(inner) => self.visit_function_call(inner),
-            ExprImpl::FunctionCallWithLambda(inner) => self.visit_function_call(inner.base()),
+            ExprImpl::FunctionCall(inner) => {
+                self.analyze_call(inner.func_type(), inner.inputs(), inner.return_type())
+            }
+            ExprImpl::FunctionCallWithLambda(inner) => {
+                self.analyze_call(inner.func_type(), inner.inputs(), inner.return_type())
+            }
             ExprImpl::TableFunction(inner) => self.visit_table_function(inner),
 
             // the analyzer is not expected to be used when the following expression types are present
@@ -174,15 +178,20 @@ impl MonotonicityAnalyzer {
         )
     }
 
-    fn visit_function_call(&self, func_call: &FunctionCall) -> MonotonicityDerivation {
+    fn analyze_call(
+        &self,
+        func_type: ExprType,
+        inputs: &[ExprImpl],
+        return_type: DataType,
+    ) -> MonotonicityDerivation {
         use monotonicity_variants::*;
 
         fn time_zone_is_without_dst(time_zone: Option<&str>) -> bool {
             time_zone.is_some_and(|time_zone| time_zone.eq_ignore_ascii_case("UTC")) // conservative
         }
 
-        fn shifts_timestamp_by_months(func_call: &FunctionCall) -> bool {
-            let [lhs, rhs] = func_call.inputs() else {
+        fn shifts_timestamp_by_months(inputs: &[ExprImpl]) -> bool {
+            let [lhs, rhs] = inputs else {
                 return false;
             };
 
@@ -199,48 +208,48 @@ impl MonotonicityAnalyzer {
             })
         }
 
-        match func_call.func_type() {
+        match func_type {
             ExprType::Unspecified => unreachable!(),
-            ExprType::Add | ExprType::Subtract if shifts_timestamp_by_months(func_call) => {
+            ExprType::Add | ExprType::Subtract if shifts_timestamp_by_months(inputs) => {
                 Inherent(Unknown)
             }
-            ExprType::Add => match self.visit_binary_op(func_call.inputs()) {
+            ExprType::Add => match self.visit_binary_op(inputs) {
                 (Inherent(Constant), any) | (any, Inherent(Constant)) => any,
                 (Inherent(NonDecreasing), Inherent(NonDecreasing)) => Inherent(NonDecreasing),
                 (Inherent(NonIncreasing), Inherent(NonIncreasing)) => Inherent(NonIncreasing),
                 _ => Inherent(Unknown),
             },
-            ExprType::Subtract => match self.visit_binary_op(func_call.inputs()) {
+            ExprType::Subtract => match self.visit_binary_op(inputs) {
                 (any, Inherent(Constant)) => any,
                 (Inherent(Constant), any) => any.inverse(),
                 _ => Inherent(Unknown),
             },
             ExprType::Multiply | ExprType::Divide | ExprType::Modulus => {
-                match self.visit_binary_op(func_call.inputs()) {
+                match self.visit_binary_op(inputs) {
                     (Inherent(Constant), Inherent(Constant)) => Inherent(Constant),
                     _ => Inherent(Unknown), // let's be lazy here
                 }
             }
             ExprType::TumbleStart => {
-                if func_call.inputs().len() == 2 {
+                if inputs.len() == 2 {
                     // without `offset`, args: `(start, interval)`
-                    match self.visit_binary_op(func_call.inputs()) {
+                    match self.visit_binary_op(inputs) {
                         (any, Inherent(Constant)) => any,
                         _ => Inherent(Unknown),
                     }
                 } else {
                     // with `offset`, args: `(start, interval, offset)`
-                    assert_eq!(ExprType::TumbleStart, func_call.func_type());
-                    match self.visit_ternary_op(func_call.inputs()) {
+                    assert_eq!(ExprType::TumbleStart, func_type);
+                    match self.visit_ternary_op(inputs) {
                         (any, Inherent(Constant), Inherent(Constant)) => any,
                         _ => Inherent(Unknown),
                     }
                 }
             }
-            ExprType::AtTimeZone => match self.visit_binary_op(func_call.inputs()) {
+            ExprType::AtTimeZone => match self.visit_binary_op(inputs) {
                 (Inherent(Constant), Inherent(Constant)) => Inherent(Constant),
                 (any, Inherent(Constant)) => {
-                    let time_zone = func_call.inputs()[1]
+                    let time_zone = inputs[1]
                         .as_literal()
                         .and_then(|literal| literal.get_data().as_ref())
                         .map(|tz| tz.as_utf8().as_ref());
@@ -248,8 +257,8 @@ impl MonotonicityAnalyzer {
                     // the result should have the same monotonicity.
                     // 2. For at_time_zone(timestamptz, const timezone) -> timestamp, when timestamptz has some monotonicity,
                     // the result only have the same monotonicity when the timezone is without DST (Daylight Saving Time).
-                    if (func_call.inputs()[0].return_type() == DataType::Timestamp
-                        && func_call.return_type() == DataType::Timestamptz)
+                    if (inputs[0].return_type() == DataType::Timestamp
+                        && return_type == DataType::Timestamptz)
                         || time_zone_is_without_dst(time_zone)
                     {
                         any
@@ -259,17 +268,17 @@ impl MonotonicityAnalyzer {
                 }
                 _ => Inherent(Unknown),
             },
-            ExprType::DateTrunc => match func_call.inputs().len() {
-                2 => match self.visit_binary_op(func_call.inputs()) {
+            ExprType::DateTrunc => match inputs.len() {
+                2 => match self.visit_binary_op(inputs) {
                     (Inherent(Constant), any) => any,
                     _ => Inherent(Unknown),
                 },
-                3 => match self.visit_ternary_op(func_call.inputs()) {
+                3 => match self.visit_ternary_op(inputs) {
                     (Inherent(Constant), Inherent(Constant), Inherent(Constant)) => {
                         Inherent(Constant)
                     }
                     (Inherent(Constant), any, Inherent(Constant)) => {
-                        let time_zone = func_call.inputs()[2]
+                        let time_zone = inputs[2]
                             .as_literal()
                             .and_then(|literal| literal.get_data().as_ref())
                             .map(|tz| tz.as_utf8().as_ref());
@@ -285,13 +294,13 @@ impl MonotonicityAnalyzer {
             },
             ExprType::AddWithTimeZone | ExprType::SubtractWithTimeZone => {
                 // Requires time zone and interval to be literal, at least for now.
-                let time_zone = match &func_call.inputs()[2] {
+                let time_zone = match &inputs[2] {
                     ExprImpl::Literal(lit) => {
                         lit.get_data().as_ref().map(|tz| tz.as_utf8().as_ref())
                     }
                     _ => return Inherent(Unknown),
                 };
-                let interval = match &func_call.inputs()[1] {
+                let interval = match &inputs[1] {
                     ExprImpl::Literal(lit) => lit
                         .get_data()
                         .as_ref()
@@ -301,13 +310,13 @@ impl MonotonicityAnalyzer {
                 let quantitative_only = interval.is_none_or(|v| {
                     v.months() == 0 && (v.days() == 0 || time_zone_is_without_dst(time_zone))
                 });
-                match (self.visit_expr(&func_call.inputs()[0]), quantitative_only) {
+                match (self.visit_expr(&inputs[0]), quantitative_only) {
                     (Inherent(Constant), _) => Inherent(Constant),
                     (any, true) => any,
                     _ => Inherent(Unknown),
                 }
             }
-            ExprType::SecToTimestamptz => self.visit_unary_op(func_call.inputs()),
+            ExprType::SecToTimestamptz => self.visit_unary_op(inputs),
             ExprType::CharToTimestamptz => Inherent(Unknown),
             ExprType::Cast => {
                 // TODO: need more derivation
