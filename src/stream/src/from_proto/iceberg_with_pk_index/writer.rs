@@ -17,10 +17,7 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use risingwave_common::secret::LocalSecretManager;
 use risingwave_common::types::DataType;
-use risingwave_connector::sink::iceberg::{
-    ICEBERG_SINK, IcebergConfig, LEGACY_PK_INDEX_FILE_PATH, PkIndexDataFileLocator,
-    create_and_validate_table_impl,
-};
+use risingwave_connector::sink::iceberg::{ICEBERG_SINK, IcebergConfig, LEGACY_PK_INDEX_FILE_PATH};
 use risingwave_connector::sink::{SinkMetaClient, SinkWriterParam};
 use risingwave_expr::bail;
 use risingwave_pb::id::SinkId;
@@ -71,10 +68,6 @@ impl ExecutorBuilder for IcebergWithPkIndexWriterExecutorBuilder {
 
         let (sink_param, _) = build_sink_param(sink_desc, properties_with_secret, ICEBERG_SINK)?;
 
-        let table = create_and_validate_table_impl(&config, &sink_param)
-            .await
-            .map_err(|e| StreamExecutorError::sink_error(e, sink_id))?;
-
         let pk_index_state_table = StateTableBuilder::new(
             node.get_pk_index_table()?,
             store,
@@ -89,12 +82,11 @@ impl ExecutorBuilder for IcebergWithPkIndexWriterExecutorBuilder {
             .env
             .meta_client()
             .ok_or_else(|| anyhow!("meta client is required for Iceberg writer"))?;
-        let meta_client = SinkMetaClient::MetaClient(meta_client);
 
         let writer_param = SinkWriterParam {
             executor_id: params.executor_id,
             vnode_bitmap: params.vnode_bitmap.clone(),
-            meta_client: Some(meta_client),
+            meta_client: Some(SinkMetaClient::MetaClient(meta_client.clone())),
             extra_partition_col_idx: sink_desc.extra_partition_col_idx.map(|v| v as usize),
             actor_id: params.actor_context.id,
             sink_id,
@@ -103,18 +95,11 @@ impl ExecutorBuilder for IcebergWithPkIndexWriterExecutorBuilder {
             streaming_config: params.config.as_ref().clone(),
             time_zone: params.actor_context.time_zone,
         };
-        let data_file_locator = if config.pk_index_stores_file_uuid() {
-            Some(
-                PkIndexDataFileLocator::new(table.metadata())
-                    .map_err(|e| StreamExecutorError::sink_error(e, sink_id))?,
-            )
-        } else {
-            None
-        };
         let data_types = pk_index_state_table.get_data_types();
-        let expected_data_file_type = match data_file_locator {
-            Some(_) => DataType::Bytea,
-            None => DataType::Varchar,
+        let expected_data_file_type = if config.pk_index_stores_file_uuid() {
+            DataType::Bytea
+        } else {
+            DataType::Varchar
         };
         if data_types.len() < 2 || data_types[data_types.len() - 2] != expected_data_file_type {
             bail!(
@@ -124,7 +109,7 @@ impl ExecutorBuilder for IcebergWithPkIndexWriterExecutorBuilder {
                 sink_id
             );
         }
-        let writer = IcebergWriterImpl::build(&config, table, &writer_param)?;
+        let writer = IcebergWriterImpl::new(config, sink_param, writer_param, meta_client);
 
         let exec = WriterExecutor::new(
             params.actor_context,
@@ -133,7 +118,6 @@ impl ExecutorBuilder for IcebergWithPkIndexWriterExecutorBuilder {
             pk_indices,
             pk_index_state_table,
             writer,
-            data_file_locator,
             params.config.developer.chunk_size,
             params
                 .config

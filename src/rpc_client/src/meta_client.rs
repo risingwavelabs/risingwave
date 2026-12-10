@@ -839,15 +839,15 @@ impl MetaClient {
     }
 
     /// Block until the pk-index sink `sink_id`'s database has committed through `epoch`, returning
-    /// the coordinator's committed iceberg snapshot id (`None` if no snapshot committed yet).
+    /// the coordinator's committed iceberg snapshot id (`None` if no snapshot committed yet) and
+    /// current schema id.
     pub async fn wait_iceberg_pk_index_sink_epoch(
         &self,
         sink_id: SinkId,
         epoch: u64,
-    ) -> Result<Option<i64>> {
+    ) -> Result<WaitIcebergPkIndexSinkEpochResponse> {
         let request = WaitIcebergPkIndexSinkEpochRequest { sink_id, epoch };
-        let resp = self.inner.wait_iceberg_pk_index_sink_epoch(request).await?;
-        Ok(resp.snapshot_id)
+        self.inner.wait_iceberg_pk_index_sink_epoch(request).await
     }
 
     pub async fn create_view(

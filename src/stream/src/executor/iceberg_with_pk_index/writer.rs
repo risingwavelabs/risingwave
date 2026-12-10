@@ -72,6 +72,15 @@ pub enum WriterInputMode {
 /// and tracking row positions. Commit is handled by the executor, not the writer.
 #[async_trait::async_trait]
 pub trait IcebergWriter: Send + 'static {
+    /// Load the writer's table metadata after its first barrier has been forwarded.
+    ///
+    /// Returns the locator that rebuilds data file paths from the uuids stored in the PK index,
+    /// or `None` for the legacy layout, where the PK index stores full paths.
+    async fn init(
+        &mut self,
+        barrier: &Barrier,
+    ) -> StreamExecutorResult<Option<PkIndexDataFileLocator>>;
+
     /// Write a batch of insert rows. Returns the position of each row in the chunk (in order).
     async fn write_chunk(
         &mut self,
@@ -113,7 +122,7 @@ where
     /// The Iceberg data file writer.
     writer: W,
     /// Rebuilds data file paths from the uuids stored in the PK index. `None` for the legacy
-    /// layout, where the PK index stores full paths.
+    /// layout, where the PK index stores full paths. Set by [`IcebergWriter::init`].
     data_file_locator: Option<PkIndexDataFileLocator>,
     /// Buffer for accumulating delete position messages before the next barrier flush.
     delete_position_buffer: Option<DataChunkBuilder>,
@@ -140,7 +149,6 @@ where
         pk_indices: Vec<usize>,
         pk_index_state_table: StateTable<S>,
         writer: W,
-        data_file_locator: Option<PkIndexDataFileLocator>,
         chunk_size: usize,
         lookup_concurrency: usize,
         max_batch_rows: usize,
@@ -154,7 +162,7 @@ where
             pk_indices,
             pk_index_state_table,
             writer,
-            data_file_locator,
+            data_file_locator: None,
             delete_position_buffer: None,
             mode: WriterInputMode::Normal,
             chunk_size,
@@ -449,7 +457,8 @@ where
         let remap_first = expect_first_barrier(&mut resolver_input).await?;
         self.validate_aligned_barriers(&barrier, &remap_first)?;
         let first_epoch = barrier.epoch;
-        yield Message::Barrier(barrier);
+        yield Message::Barrier(barrier.clone());
+        self.data_file_locator = self.writer.init(&barrier).await?;
         self.pk_index_state_table.init_epoch(first_epoch).await?;
 
         loop {

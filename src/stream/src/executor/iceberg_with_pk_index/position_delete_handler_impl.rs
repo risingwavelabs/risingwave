@@ -36,7 +36,7 @@ use thiserror_ext::AsReport;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use super::load_table_at_least;
+use super::load_table_at_least_with_schema;
 use super::position_delete_merger::PositionDeleteHandler;
 use super::position_delete_staging::StagingVersion;
 
@@ -206,7 +206,7 @@ impl PositionDeleteHandlerImpl {
 
 #[async_trait::async_trait]
 impl PositionDeleteHandler for PositionDeleteHandlerImpl {
-    fn start_seed(&mut self, wait_epoch: u64) {
+    fn start_seed(&mut self, wait_epoch: u64, after_schema_change: bool) {
         // Restart (post-compaction re-seed): drop everything the previous seed produced. Replacing
         // `self.inner` below drops any `SeededState`, and with it the whole resident delete-vector
         // cache; abort a still-running previous seed first so it does not linger as a detached task
@@ -224,8 +224,8 @@ impl PositionDeleteHandler for PositionDeleteHandlerImpl {
         self.inner = HandlerInner::Seeding(tokio::spawn(async move {
             let result: SinkResult<SeededState> = async move {
                 // 1. Block until meta has committed through `wait_epoch`; get the committed snapshot
-                //    lower bound.
-                let expected_snapshot = meta_client
+                //    lower bound and schema id.
+                let committed = meta_client
                     .wait_iceberg_pk_index_sink_epoch(sink_id, wait_epoch)
                     .await
                     .map_err(|e| {
@@ -234,8 +234,14 @@ impl PositionDeleteHandler for PositionDeleteHandlerImpl {
                         ))
                     })?;
 
-                // 2. Load the table, retrying until the catalog reflects at least `expected_snapshot`.
-                let table = load_table_at_least(&config, expected_snapshot).await?;
+                // 2. Load the table, retrying until the catalog reflects at least the committed
+                //    snapshot, and the committed schema after a schema change.
+                let table = load_table_at_least_with_schema(
+                    &config,
+                    committed.snapshot_id,
+                    after_schema_change.then_some(committed.schema_id),
+                )
+                .await?;
 
                 // 3. Derive per-table state + seed staging (shard-filtered).
                 let location_generator = DefaultLocationGenerator::new(table.metadata())?;

@@ -135,8 +135,8 @@ impl CompleteBarrierTask {
             let epochs = self
                 .epoch_infos
                 .iter()
-                .map(|(id, info)| (*id, info.barrier_info.prev_epoch()));
-            context.advance_iceberg_pk_index_sink_committed_epochs(epochs);
+                .map(|(id, info)| (*id, info.barrier_info.prev_epoch()))
+                .collect::<Vec<_>>();
 
             for (partial_graph_id, info) in self.epoch_infos {
                 let (database_id, job_id) = from_partial_graph_id(partial_graph_id);
@@ -156,6 +156,9 @@ impl CompleteBarrierTask {
                     );
                 }
             }
+            // New PK-index actors load Iceberg metadata after the replacement checkpoint,
+            // including the schema change applied by its post-collect command.
+            context.advance_iceberg_pk_index_sink_committed_epochs(epochs);
 
             // Refresh stage reports come after the commands of the barrier took effect: a stage
             // may finish within the barrier that started the cycle.

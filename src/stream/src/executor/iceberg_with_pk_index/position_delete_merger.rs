@@ -38,7 +38,10 @@ pub trait PositionDeleteHandler: Send + 'static {
     /// Called once after the executor's first barrier, and again after every compaction commit (see
     /// [`PositionDeleteMergerExecutor`]). A restart MUST discard all previously seeded and written
     /// state.
-    fn start_seed(&mut self, wait_epoch: u64);
+    ///
+    /// `after_schema_change` is set when the executor was created by a sink schema change, so the
+    /// seed must also observe the schema committed by that change.
+    fn start_seed(&mut self, wait_epoch: u64, after_schema_change: bool);
 
     fn write(&mut self, path: &str, pos: i64) -> SinkResult<()>;
 
@@ -101,7 +104,10 @@ where
         // Consume the first barrier. Its `prev` epoch is the point the previous actors (if this is a
         // scale) committed up to; seed only from a snapshot that includes it.
         let barrier = expect_first_barrier(&mut input).await?;
-        self.handler.start_seed(barrier.epoch.prev);
+        self.handler.start_seed(
+            barrier.epoch.prev,
+            barrier.as_sink_schema_change(self.sink_id).is_some(),
+        );
         yield Message::Barrier(barrier);
 
         #[for_await]
@@ -160,7 +166,7 @@ where
                     yield Message::Barrier(barrier);
 
                     if let Some(epoch) = reseed {
-                        self.handler.start_seed(epoch);
+                        self.handler.start_seed(epoch, false);
                     }
                 }
                 Message::Watermark(w) => {
@@ -285,7 +291,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl PositionDeleteHandler for PositionDeleteHandlerMock {
-        fn start_seed(&mut self, wait_epoch: u64) {
+        fn start_seed(&mut self, wait_epoch: u64, _after_schema_change: bool) {
             let mut seed_epochs = self.seed_epochs.lock().unwrap();
             seed_epochs.push(wait_epoch);
             let is_second_seed = seed_epochs.len() == 2;

@@ -459,6 +459,10 @@ impl IcebergPkIndexSinkCoordinator {
         self.table.metadata().current_snapshot_id()
     }
 
+    pub fn current_schema_id(&self) -> i32 {
+        self.table.metadata().current_schema_id()
+    }
+
     /// Returns the partition index for the current snapshot, rebuilding it when the snapshot
     /// changed outside this coordinator's commits.
     async fn committed_data_file_partitions(

@@ -70,14 +70,23 @@ struct IcebergWriterMock {
     file_path: String,
     next_offset: i64,
     written_chunks: Arc<Mutex<Vec<StreamChunk>>>,
+    data_file_locator: Option<PkIndexDataFileLocator>,
 }
 
 impl IcebergWriterMock {
     fn new(file_path: &str) -> Self {
+        Self::with_data_file_locator(file_path, None)
+    }
+
+    fn with_data_file_locator(
+        file_path: &str,
+        data_file_locator: Option<PkIndexDataFileLocator>,
+    ) -> Self {
         Self {
             file_path: file_path.to_owned(),
             next_offset: 0,
             written_chunks: Arc::new(Mutex::new(Vec::new())),
+            data_file_locator,
         }
     }
 
@@ -88,6 +97,13 @@ impl IcebergWriterMock {
 
 #[async_trait::async_trait]
 impl IcebergWriter for IcebergWriterMock {
+    async fn init(
+        &mut self,
+        _barrier: &Barrier,
+    ) -> StreamExecutorResult<Option<PkIndexDataFileLocator>> {
+        Ok(self.data_file_locator.take())
+    }
+
     async fn write_chunk(
         &mut self,
         chunk: DataChunk,
@@ -188,14 +204,14 @@ impl WriterTestHarness {
         file_path: &str,
         data_file_locator: Option<PkIndexDataFileLocator>,
     ) -> Self {
-        let data_file_type = match data_file_locator {
+        let data_file_type = match &data_file_locator {
             Some(_) => DataType::Bytea,
             None => DataType::Varchar,
         };
         let store = MemoryStateStore::new();
         let state_table =
             create_pk_index_state_table(store, TableId::new(1), data_file_type.clone()).await;
-        let writer = IcebergWriterMock::new(file_path);
+        let writer = IcebergWriterMock::with_data_file_locator(file_path, data_file_locator);
         let written_chunks = writer.written_chunks();
 
         let (left_tx, left_source) = MockSource::channel();
@@ -216,7 +232,6 @@ impl WriterTestHarness {
             vec![0],
             state_table,
             writer,
-            data_file_locator,
             CHUNK_SIZE,
             LOOKUP_CONCURRENCY,
             max_batch_rows,
@@ -1024,7 +1039,6 @@ async fn test_writer_executor_compaction_rejects_right_eof_before_b2() {
         vec![0],
         state_table,
         writer,
-        None,
         CHUNK_SIZE,
         LOOKUP_CONCURRENCY,
         MAX_BATCH_ROWS,
@@ -1071,7 +1085,6 @@ async fn test_writer_executor_compaction_rejects_left_eof_before_b2() {
         vec![0],
         state_table,
         writer,
-        None,
         CHUNK_SIZE,
         LOOKUP_CONCURRENCY,
         MAX_BATCH_ROWS,

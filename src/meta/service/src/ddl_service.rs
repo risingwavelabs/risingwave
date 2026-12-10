@@ -1645,7 +1645,7 @@ impl DdlService for DdlServiceImpl {
         request: Request<WaitIcebergPkIndexSinkEpochRequest>,
     ) -> Result<Response<WaitIcebergPkIndexSinkEpochResponse>, Status> {
         let req = request.into_inner();
-        let snapshot_id = self
+        let (snapshot_id, schema_id) = self
             .iceberg_pk_index_sink_manager
             .wait_epoch(req.sink_id, req.epoch)
             .await
@@ -1657,6 +1657,7 @@ impl DdlService for DdlServiceImpl {
             })?;
         Ok(Response::new(WaitIcebergPkIndexSinkEpochResponse {
             snapshot_id,
+            schema_id,
         }))
     }
 

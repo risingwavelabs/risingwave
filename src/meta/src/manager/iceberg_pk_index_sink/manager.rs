@@ -323,20 +323,28 @@ impl IcebergPkIndexSinkManager {
 
     /// Block until `sink_id`'s partial graph has committed through `target_epoch`, then return the
     /// coordinator's committed iceberg snapshot id (a lower bound the caller must observe when it
-    /// reloads the table). Does NOT hold the coordinator lock while waiting.
+    /// reloads the table) and current schema id. Does NOT hold the coordinator lock while waiting.
+    ///
+    /// The committed epoch advances only after the post-collect command of the epoch has applied
+    /// its Iceberg schema change, so the schema id includes a schema change committed by
+    /// `target_epoch`. Schema-only commits do not create a snapshot, so callers that must observe
+    /// such a change have to wait for the schema id rather than the snapshot id.
     pub async fn wait_epoch(
         &self,
         sink_id: SinkId,
         target_epoch: u64,
-    ) -> anyhow::Result<Option<i64>> {
+    ) -> anyhow::Result<(Option<i64>, i32)> {
         let partial_graph_id = self.partial_graph_of(sink_id)?;
         self.inner
             .committed_epochs
             .wait(partial_graph_id, target_epoch)
             .await;
         let coordinator = self.coordinator(sink_id)?;
-        let snapshot_id = coordinator.lock().await.current_snapshot_id();
-        Ok(snapshot_id)
+        let coordinator = coordinator.lock().await;
+        Ok((
+            coordinator.current_snapshot_id(),
+            coordinator.current_schema_id(),
+        ))
     }
 
     /// Permanently retire the sinks actually removed from the catalog, including legacy sinks

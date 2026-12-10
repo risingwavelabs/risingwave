@@ -767,6 +767,9 @@ message WaitIcebergPkIndexSinkEpochResponse {
   // The coordinator's committed iceberg snapshot id at/after `epoch`.
   // Absent when the table has no committed snapshot yet.
   optional int64 snapshot_id = 1;
+  // The coordinator's current iceberg schema id at/after `epoch`, including any schema change
+  // committed by `epoch`.
+  int32 schema_id = 2;
 }
 
 service DdlService {
