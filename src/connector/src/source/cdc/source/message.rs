@@ -50,19 +50,19 @@ pub struct DebeziumCdcMeta {
     /// The CDC source type of this message.
     ///
     /// This is required to disambiguate a two-part `full_table_name`: `database.table` or
-    /// `database.collection` for MySQL/MongoDB versus `schema.table` for Postgres.
+    /// `database.collection` for MySQL/MongoDB versus `schema.table` for Postgres/Oracle.
     pub source_type: SourceType,
 
     /// The end index (exclusive) of the database name in `full_table_name`.
     ///
     /// For a suffix that starts with a database name (`db.schema.table`, `db.table`, or
     /// `db.collection`), this is the index of the first `.`. It is `0` when the Debezium topic
-    /// omits the database name, as it does for Postgres.
+    /// omits the database name, as it does for Postgres and Oracle.
     db_name_end: usize,
 
     /// The start index of the routing table identifier in `full_table_name`.
     ///
-    /// - Postgres: `schema.table` → `0` (keep the complete suffix)
+    /// - Postgres/Oracle: `schema.table` → `0` (keep the complete suffix)
     /// - SQL Server: `db.schema.table` → points to `schema.table`
     /// - MySQL/MongoDB: `db.table`/`db.collection` → `0` (keep the complete suffix)
     table_name_start: usize,
@@ -136,6 +136,12 @@ impl DebeziumCdcMeta {
     ///   - User provides: `"public.users"` (same format)
     ///   - Result: Keep entire string → `table_name_start` = 0
     ///
+    /// - **Oracle** ([Debezium topic names](https://debezium.io/documentation/reference/3.2/connectors/oracle.html#oracle-topic-names)):
+    ///   `"schema.table"` (1 dot, 2 parts)
+    ///   - Example: `"INVENTORY.CUSTOMERS"`
+    ///   - User provides: `"INVENTORY.CUSTOMERS"` (same format)
+    ///   - Result: Keep entire string → `table_name_start` = 0
+    ///
     /// - **SQL Server** ([Debezium topic names](https://debezium.io/documentation/reference/3.2/connectors/sqlserver.html#sqlserver-topic-names)):
     ///   `"database.schema.table"` (2 dots, 3 parts)
     ///   - Example: `"mydb.dbo.orders"`
@@ -146,7 +152,7 @@ impl DebeziumCdcMeta {
     ///
     /// - **MySQL/MongoDB** have no separate schema component, so routing keeps
     ///   `database.table`/`database.collection`
-    /// - **Postgres** topics omit the configured database, so the table identifier is
+    /// - **Postgres/Oracle** topics omit the configured database, so the table identifier is
     ///   already `schema.table`
     /// - **SQL Server** topics include the database, which is stripped for `schema.table` routing
     fn derive_name_indices_from_full_table_name(
@@ -163,10 +169,10 @@ impl DebeziumCdcMeta {
             // MySQL/MongoDB routing key keeps the full identifier (`db.table` / `db.collection`).
             SourceType::Mysql | SourceType::Mongodb => (first_dot, 0),
 
-            // Postgres/SQL Server routing key is `schema.table` if database is present.
+            // Postgres/SQL Server/Oracle routing key is `schema.table` if database is present.
             // If `full_table_name` only contains one dot (e.g. `schema.table`), we can still route
             // correctly, but we can't derive the database name from it.
-            SourceType::Postgres | SourceType::SqlServer => {
+            SourceType::Postgres | SourceType::SqlServer | SourceType::Oracle => {
                 if has_second_dot {
                     (first_dot, first_dot + 1)
                 } else {
