@@ -48,14 +48,14 @@ FROM oracle_large_lob;
 ----
 41 61440000 41
 
-query II
-SELECT "ID", octet_length("DATA") FROM oracle_large_lob WHERE "ID" IN (1, 17, 18, 40, 41) ORDER BY "ID";
+# Every ID from 1 to 41 is there with the length of its own value. "ID" is the primary key, so
+# 41 matching rows mean each ID appears exactly once.
+query I
+SELECT count(*) FROM oracle_large_lob
+WHERE "ID" BETWEEN 1 AND 41
+    AND octet_length("DATA") = CASE WHEN "ID" = 41 THEN 20480000 ELSE 1024000 END;
 ----
-1 1024000
-17 1024000
-18 1024000
-40 1024000
-41 20480000
+41
 
 statement ok
 DROP SOURCE oracle_large_lob_source CASCADE;
