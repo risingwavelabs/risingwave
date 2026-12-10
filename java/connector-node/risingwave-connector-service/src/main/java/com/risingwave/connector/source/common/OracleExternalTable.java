@@ -50,7 +50,7 @@ import org.slf4j.LoggerFactory;
 /** Pull-based Oracle catalog and live table scan operations used by the Rust CDC backfill. */
 final class OracleExternalTable {
     private static final Logger LOG = LoggerFactory.getLogger(OracleExternalTable.class);
-    private static final int BATCH_ROW_COUNT = 256;
+    static final int BATCH_ROW_COUNT = 256;
     private static final BufferAllocator ROOT_ALLOCATOR = new RootAllocator();
     private static final int MAX_POOL_SIZE = 2;
     private static final int CONNECTION_WAIT_TIMEOUT_SECONDS = 60;
@@ -315,6 +315,8 @@ final class OracleExternalTable {
                 return false;
             }
             try {
+                // A single fetch can be delivered in multiple batches when the rows are big and
+                // reach BATCH_BYTE_SIZE in OracleArrowBatchWriter before all of them are read.
                 statement.setFetchSize(BATCH_ROW_COUNT);
                 for (int i = 0; i < bounds.size(); i++) {
                     statement.setObject(i + 1, bounds.get(i));
@@ -327,8 +329,7 @@ final class OracleExternalTable {
                 try (var result = statement.executeQuery()) {
                     while (result.next()) {
                         writer.append(result);
-                        if (writer.rowCount() == BATCH_ROW_COUNT
-                                && !sendBatch(writer, channelPtr)) {
+                        if (writer.isFull() && !sendBatch(writer, channelPtr)) {
                             return false;
                         }
                     }
