@@ -27,9 +27,13 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures_async_stream::{for_await, try_stream};
 use iceberg::Catalog;
-use iceberg::expr::{BoundPredicate, Predicate as IcebergPredicate};
+use iceberg::expr::{
+    BinaryExpression, Bind, BoundPredicate, BoundReference, Predicate as IcebergPredicate,
+    PredicateOperator, Reference, SetExpression, UnaryExpression,
+};
+use iceberg::metadata_columns::RESERVED_FIELD_ID_POS;
 use iceberg::scan::FileScanTask;
-use iceberg::spec::{FormatVersion, Schema, TableMetadata};
+use iceberg::spec::{FormatVersion, Schema, SchemaRef, TableMetadata};
 use iceberg::table::Table;
 pub use parquet_file_handler::*;
 use phf::{Set, phf_set};
@@ -39,6 +43,7 @@ pub use planner::{
     PersistedFileScanTask,
 };
 use risingwave_common::array::arrow::IcebergArrowConvert;
+use risingwave_common::array::arrow::arrow_array_iceberg::Int64Array;
 use risingwave_common::array::{
     ArrayBuilder, ArrayImpl, DataChunk, I64Array, Utf8Array, VariantArrayBuilder,
 };
@@ -399,15 +404,33 @@ impl IcebergSplitEnumerator {
         let mut equality_delete_files_set = HashSet::new();
         let mut equality_delete_ids = None;
         let mut scan_builder = table.scan().snapshot_id(snapshot_id).select_all();
+        let snapshot_schema = table
+            .metadata()
+            .snapshot_by_id(snapshot_id)
+            .ok_or_else(|| anyhow!("Iceberg snapshot {snapshot_id} not found"))?
+            .schema(table.metadata())?;
+        let evolved_schema = snapshot_schema.schema_id() != table_schema.schema_id();
+        // The snapshot pins the files, while batch projections use the current table
+        // schema. Only the conjuncts that mean the same thing in both schemas can prune
+        // manifests and files; the data file reader evaluates the whole predicate.
+        let mut reader_predicate = None;
         if predicate != IcebergPredicate::AlwaysTrue {
-            scan_builder = scan_builder.with_filter(predicate.clone());
+            let planning_predicate = if evolved_schema {
+                reader_predicate = Some(predicate.bind(table_schema.clone(), true)?);
+                snapshot_compatible_conjuncts(&predicate, &snapshot_schema, table_schema)
+            } else {
+                predicate.clone()
+            };
+            if planning_predicate != IcebergPredicate::AlwaysTrue {
+                scan_builder = scan_builder.with_filter(planning_predicate);
+            }
         }
         let scan = scan_builder.build()?;
         let file_scan_stream = scan.plan_files().await?;
 
         #[for_await]
         for task in file_scan_stream {
-            let task: FileScanTask = task?;
+            let mut task: FileScanTask = task?;
 
             // Collect delete files for separate scan types, but keep task.deletes intact
             for delete_file in &task.deletes {
@@ -437,6 +460,10 @@ impl IcebergSplitEnumerator {
 
             // Top-level scan tasks always represent data files. Keep their delete
             // descriptors intact so the SDK reader can apply them when requested.
+            if evolved_schema {
+                task.schema = table_schema.clone();
+                task.predicate = reader_predicate.clone();
+            }
             data_files.push(task);
         }
         let schema = table_schema.clone();
@@ -477,6 +504,144 @@ impl IcebergSplitEnumerator {
     ) -> Vec<Vec<FileScanTask>> {
         IcebergScanTaskPlanner::split_n_vecs(file_scan_tasks, split_num)
     }
+}
+
+/// Returns the conjunction of the top-level conjuncts of `predicate` that only reference
+/// fields with the same field id and type in `snapshot_schema` and `table_schema`.
+///
+/// Such conjuncts can be bound to the snapshot schema and used for manifest and file
+/// pruning. Conjuncts on fields added (or re-added) after the snapshot are dropped, which
+/// only makes pruning less selective.
+fn snapshot_compatible_conjuncts(
+    predicate: &IcebergPredicate,
+    snapshot_schema: &Schema,
+    table_schema: &Schema,
+) -> IcebergPredicate {
+    fn collect_conjuncts<'a>(predicate: &'a IcebergPredicate, out: &mut Vec<&'a IcebergPredicate>) {
+        match predicate {
+            IcebergPredicate::And(expr) => {
+                for input in expr.inputs() {
+                    collect_conjuncts(input, out);
+                }
+            }
+            predicate => out.push(predicate),
+        }
+    }
+
+    fn references_compatible_fields(
+        predicate: &IcebergPredicate,
+        snapshot_schema: &Schema,
+        table_schema: &Schema,
+    ) -> bool {
+        let compatible = |name: &str| match (
+            snapshot_schema.field_by_name(name),
+            table_schema.field_by_name(name),
+        ) {
+            (Some(snapshot_field), Some(table_field)) => {
+                snapshot_field.id == table_field.id
+                    && snapshot_field.field_type == table_field.field_type
+            }
+            _ => false,
+        };
+        match predicate {
+            IcebergPredicate::AlwaysTrue | IcebergPredicate::AlwaysFalse => true,
+            IcebergPredicate::And(expr) | IcebergPredicate::Or(expr) => expr
+                .inputs()
+                .into_iter()
+                .all(|input| references_compatible_fields(input, snapshot_schema, table_schema)),
+            IcebergPredicate::Not(expr) => {
+                let [input] = expr.inputs();
+                references_compatible_fields(input, snapshot_schema, table_schema)
+            }
+            IcebergPredicate::Unary(expr) => compatible(expr.term().name()),
+            IcebergPredicate::Binary(expr) => compatible(expr.term().name()),
+            IcebergPredicate::Set(expr) => compatible(expr.term().name()),
+        }
+    }
+
+    let mut conjuncts = vec![];
+    collect_conjuncts(predicate, &mut conjuncts);
+    conjuncts
+        .into_iter()
+        .filter(|conjunct| references_compatible_fields(conjunct, snapshot_schema, table_schema))
+        .cloned()
+        .reduce(IcebergPredicate::and)
+        .unwrap_or(IcebergPredicate::AlwaysTrue)
+}
+
+/// Makes every comparison in `predicate` also require its column to be non-null, and
+/// binds the result to `schema`.
+///
+/// A Parquet file written before a column was added does not contain it, and the
+/// iceberg-rust reader evaluates the predicate before filling the column with NULLs.
+/// For such a column it treats some comparisons, such as `<`, `<=` and `NOT IN`, as
+/// always true, while SQL requires a comparison with NULL to filter out the row. An
+/// `IS NOT NULL` guard is always false for a missing column and is implied by the
+/// comparison for a present one, so the guarded predicate is correct for both.
+pub fn null_rejecting_predicate(
+    predicate: &BoundPredicate,
+    schema: SchemaRef,
+) -> ConnectorResult<BoundPredicate> {
+    fn reference(reference: &BoundReference) -> Reference {
+        Reference::new(reference.field().name.clone())
+    }
+
+    fn guard(term: &BoundReference, comparison: IcebergPredicate) -> IcebergPredicate {
+        if term.field().required {
+            comparison
+        } else {
+            comparison.and(reference(term).is_not_null())
+        }
+    }
+
+    fn unbind_with_guards(predicate: &BoundPredicate) -> ConnectorResult<IcebergPredicate> {
+        Ok(match predicate {
+            BoundPredicate::AlwaysTrue => IcebergPredicate::AlwaysTrue,
+            BoundPredicate::AlwaysFalse => IcebergPredicate::AlwaysFalse,
+            BoundPredicate::And(expr) => {
+                let [left, right] = expr.inputs();
+                unbind_with_guards(left)?.and(unbind_with_guards(right)?)
+            }
+            BoundPredicate::Or(expr) => {
+                let [left, right] = expr.inputs();
+                unbind_with_guards(left)?.or(unbind_with_guards(right)?)
+            }
+            // Negating a guarded comparison would turn the guard into `IS NULL`.
+            BoundPredicate::Not(_) => bail!("Iceberg predicate must not contain NOT here"),
+            // `NOT NaN` is the only unary operator the reader treats as true for a
+            // missing column; `IS NULL` and `NOT NULL` already match SQL semantics.
+            BoundPredicate::Unary(expr) => {
+                let unary = IcebergPredicate::Unary(UnaryExpression::new(
+                    expr.op(),
+                    reference(expr.term()),
+                ));
+                if expr.op() == PredicateOperator::NotNan {
+                    guard(expr.term(), unary)
+                } else {
+                    unary
+                }
+            }
+            BoundPredicate::Binary(expr) => guard(
+                expr.term(),
+                IcebergPredicate::Binary(BinaryExpression::new(
+                    expr.op(),
+                    reference(expr.term()),
+                    expr.literal().clone(),
+                )),
+            ),
+            BoundPredicate::Set(expr) => guard(
+                expr.term(),
+                IcebergPredicate::Set(SetExpression::new(
+                    expr.op(),
+                    reference(expr.term()),
+                    expr.literals().clone(),
+                )),
+            ),
+        })
+    }
+
+    let predicate = unbind_with_guards(&predicate.clone().rewrite_not())?;
+    Ok(predicate.bind(schema, true)?)
 }
 
 pub struct IcebergScanOpts {
@@ -524,6 +689,19 @@ pub async fn scan_task_to_chunk_with_deletes(
         // Keep the delete files from being applied when the caller opts out.
         data_file_scan_task.deletes.clear();
     }
+    if let Some(predicate) = &data_file_scan_task.predicate {
+        data_file_scan_task.predicate = Some(null_rejecting_predicate(
+            predicate,
+            data_file_scan_task.schema.clone(),
+        )?);
+    }
+    if need_file_path_and_pos {
+        // V2's delete anti-join needs physical row positions, not offsets in the
+        // batches remaining after predicate filtering and row-group pruning.
+        data_file_scan_task
+            .project_field_ids
+            .push(RESERVED_FIELD_ID_POS);
+    }
 
     // Read the data file; delete application is delegated to the reader.
     let reader = table
@@ -569,14 +747,29 @@ pub async fn scan_task_to_chunk_with_deletes(
             }
             first => Box::pin(futures::stream::iter(first).chain(record_batch_stream)),
         };
-    let mut record_batch_stream = record_batch_stream.enumerate();
+    let mut record_batch_stream = record_batch_stream;
 
     let mut total_rows_read: u64 = 0;
 
     // Process each record batch. Delete application is handled by the SDK.
-    while let Some((batch_index, record_batch)) = record_batch_stream.next().await {
-        let record_batch = record_batch?;
-        let batch_start_pos = (batch_index * chunk_size) as i64;
+    while let Some(record_batch) = record_batch_stream.next().await {
+        let mut record_batch = record_batch?;
+        let row_positions = if need_file_path_and_pos {
+            // The SDK projects positions with a Parquet virtual-column extension.
+            // Extract its Int64 values before converting the SQL columns to a DataChunk.
+            let index = record_batch
+                .num_columns()
+                .checked_sub(1)
+                .ok_or_else(|| anyhow!("Iceberg batch is missing the row position"))?;
+            let array = record_batch.remove_column(index);
+            let positions = array
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| anyhow!("Iceberg row positions must be int64"))?;
+            Some(I64Array::from_iter(positions.iter()))
+        } else {
+            None
+        };
 
         let mut chunk = IcebergArrowConvert.chunk_from_record_batch(&record_batch)?;
         if let Some(positions) = &null_padded_variant_positions {
@@ -585,26 +778,19 @@ pub async fn scan_task_to_chunk_with_deletes(
         let row_count = chunk.capacity();
         total_rows_read += row_count as u64;
 
-        // Add metadata columns if requested
-        if need_seq_num {
+        if need_seq_num || need_file_path_and_pos {
             let (mut columns, visibility) = chunk.into_parts();
-            columns.push(Arc::new(ArrayImpl::Int64(I64Array::from_iter(
-                std::iter::repeat_n(data_sequence_number, row_count),
-            ))));
-            chunk = DataChunk::from_parts(columns.into(), visibility);
-        }
-
-        if need_file_path_and_pos {
-            let (mut columns, visibility) = chunk.into_parts();
-            columns.push(Arc::new(ArrayImpl::Utf8(Utf8Array::from_iter(
-                std::iter::repeat_n(data_file_path.as_str(), row_count),
-            ))));
-
-            // Generate position values for each row in the batch
-            let positions: Vec<i64> =
-                (batch_start_pos..(batch_start_pos + row_count as i64)).collect();
-            columns.push(Arc::new(ArrayImpl::Int64(I64Array::from_iter(positions))));
-
+            if need_seq_num {
+                columns.push(Arc::new(ArrayImpl::Int64(I64Array::from_iter(
+                    std::iter::repeat_n(data_sequence_number, row_count),
+                ))));
+            }
+            if let Some(row_positions) = row_positions {
+                columns.push(Arc::new(ArrayImpl::Utf8(Utf8Array::from_iter(
+                    std::iter::repeat_n(data_file_path.as_str(), row_count),
+                ))));
+                columns.push(Arc::new(ArrayImpl::Int64(row_positions)));
+            }
             chunk = DataChunk::from_parts(columns.into(), visibility);
         }
 
@@ -698,6 +884,9 @@ impl SplitReader for IcebergFileReader {
         unimplemented!()
     }
 }
+
+#[cfg(test)]
+mod scan_predicate_test;
 
 #[cfg(test)]
 mod tests {

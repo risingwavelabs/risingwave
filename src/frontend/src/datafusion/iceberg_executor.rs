@@ -30,6 +30,7 @@ use datafusion_common::stats::Precision;
 use datafusion_common::{DataFusionError, Statistics, exec_err};
 use futures::StreamExt;
 use futures_async_stream::try_stream;
+use iceberg::metadata_columns::RESERVED_FIELD_ID_POS;
 use iceberg::scan::FileScanTask;
 use iceberg::table::Table;
 use risingwave_common::catalog::{
@@ -37,7 +38,7 @@ use risingwave_common::catalog::{
 };
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_connector::source::iceberg::{
-    IcebergFileScanTask, IcebergScanTaskBatchMode, IcebergScanTaskPlanner,
+    IcebergFileScanTask, IcebergScanTaskBatchMode, IcebergScanTaskPlanner, null_rejecting_predicate,
 };
 
 use super::{IcebergTableProvider, to_datafusion_error};
@@ -250,12 +251,23 @@ impl IcebergScanInner {
                 return Ok(());
             }
 
+            let mut task = task.clone();
+            if let Some(predicate) = &task.predicate {
+                task.predicate = Some(
+                    null_rejecting_predicate(predicate, task.schema.clone())
+                        .map_err(to_datafusion_error)?,
+                );
+            }
+            if self.need_file_path_and_pos {
+                // V2's delete anti-join needs physical row positions, not offsets in the
+                // batches remaining after predicate filtering and row-group pruning.
+                task.project_field_ids.push(RESERVED_FIELD_ID_POS);
+            }
             let stream = reader
                 .clone()
                 .read(tokio_stream::once(Ok(task.clone())).boxed())
                 .map_err(to_datafusion_error)?
                 .stream();
-            let mut pos_start: i64 = 0;
 
             #[for_await]
             for batch in stream {
@@ -265,8 +277,7 @@ impl IcebergScanInner {
                         batch,
                         self.need_seq_num,
                         self.need_file_path_and_pos,
-                        task,
-                        pos_start,
+                        &task,
                     )?;
                 }
                 if let Some(projection) = &self.projection {
@@ -281,14 +292,12 @@ impl IcebergScanInner {
                     }
 
                     *remaining -= batch.num_rows();
-                    pos_start += i64::try_from(batch.num_rows()).unwrap();
                     yield batch;
 
                     if *remaining == 0 {
                         return Ok(());
                     }
                 } else {
-                    pos_start += i64::try_from(batch.num_rows()).unwrap();
                     yield batch;
                 }
             }
@@ -310,15 +319,32 @@ impl IcebergScanInner {
     }
 }
 
+/// Appends the requested metadata columns. When `need_file_path_and_pos` is set, the last column
+/// of `batch` must be the row positions projected by the reader, and it is moved after the file
+/// path.
 fn append_metadata(
     batch: RecordBatch,
     need_seq_num: bool,
     need_file_path_and_pos: bool,
     task: &FileScanTask,
-    pos_start: i64,
 ) -> Result<RecordBatch, DataFusionError> {
     let mut columns = batch.columns().to_vec();
     let mut fields = batch.schema().fields().to_vec();
+    let file_pos_array = if need_file_path_and_pos {
+        fields.pop();
+        let positions = columns.pop().ok_or_else(|| {
+            DataFusionError::Internal("Iceberg batch is missing the row position".to_owned())
+        })?;
+        if positions.data_type() != &DataType::Int64 {
+            return exec_err!(
+                "Iceberg row positions must be int64, got {}",
+                positions.data_type()
+            );
+        }
+        Some(positions)
+    } else {
+        None
+    };
 
     if need_seq_num {
         let seq_num_array = Int64Array::from_value(task.sequence_number, batch.num_rows());
@@ -330,14 +356,13 @@ fn append_metadata(
         )));
     }
 
-    if need_file_path_and_pos {
+    if let Some(file_pos_array) = file_pos_array {
         let file_path_array = StringArray::from_iter_values(std::iter::repeat_n(
             task.data_file_path(),
             batch.num_rows(),
         ));
-        let file_pos_array = Int64Array::from_iter((pos_start..).take(batch.num_rows()));
         columns.push(Arc::new(file_path_array));
-        columns.push(Arc::new(file_pos_array));
+        columns.push(file_pos_array);
         fields.push(Arc::new(Field::new(
             ICEBERG_FILE_PATH_COLUMN_NAME,
             DataType::Utf8,
