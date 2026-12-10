@@ -115,8 +115,12 @@ FULL OUTER JOIN t t97 USING (v)
 FULL OUTER JOIN t t98 USING (v)
 ;
 
+skipif madsim
 statement ok
-DROP TABLE t CASCADE;
+DROP MATERIALIZED VIEW mv;
+
+statement ok
+DROP TABLE t;
 
 statement ok
 SET streaming_parallelism TO DEFAULT;

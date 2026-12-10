@@ -37,6 +37,13 @@ seq "$TEST_NUM" | parallel 'MADSIM_TEST_SEED={} $RW_SIM ./e2e_test/ddl/\*\*/\*.s
 echo "--- deterministic simulation e2e, ci-3cn-2fe, streaming"
 seq "$TEST_NUM" | parallel 'MADSIM_TEST_SEED={} $RW_SIM ./e2e_test/streaming/\*\*/\*.slt 2> $LOGDIR/streaming-{}.log && rm $LOGDIR/streaming-{}.log'
 
+echo "--- deterministic simulation e2e, ci-3cn-2fe, cross-database streaming"
+MADSIM_TEST_SEED=1 $RW_SIM \
+  --cross-db \
+  --cross-db-blacklist=ci/scripts/deterministic-cross-db-slt-blacklist.txt \
+  './e2e_test/streaming/**/*.slt' \
+  2> $LOGDIR/cross-db-streaming.log && rm $LOGDIR/cross-db-streaming.log
+
 echo "--- deterministic simulation e2e, ci-3cn-2fe, batch"
 seq "$TEST_NUM" | parallel 'MADSIM_TEST_SEED={} $RW_SIM ./e2e_test/batch/\*\*/\*.slt 2> $LOGDIR/batch-{}.log && rm $LOGDIR/batch-{}.log'
 

@@ -51,7 +51,10 @@ statement ok
 flush;
 
 statement ok
-DROP TABLE fact cascade;
+DROP MATERIALIZED VIEW m1;
 
 statement ok
-DROP TABLE dim cascade;
+DROP TABLE fact;
+
+statement ok
+DROP TABLE dim;
