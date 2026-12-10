@@ -65,6 +65,8 @@ pub const CDC_BACKFILL_AS_EVEN_SPLITS: &str = "backfill.as_even_splits";
 pub const CDC_BACKFILL_SPLIT_PK_COLUMN_INDEX: &str = "backfill.split_pk_column_index";
 // We enable transaction for shared cdc source by default
 pub const CDC_TRANSACTIONAL_KEY: &str = "transactional";
+/// Allow a CDC table whose upstream primary key ordering cannot be validated.
+pub const CDC_BYPASS_PK_ORDER_VALIDATION: &str = "bypass_pk_order_validation";
 /// Comma-separated upstream columns to leave out of a CDC table created with `(*)`.
 pub const CDC_COLUMN_EXCLUDE_LIST: &str = "column.exclude.list";
 pub const CDC_WAIT_FOR_STREAMING_START_TIMEOUT: &str = "cdc.source.wait.streaming.start.timeout";
