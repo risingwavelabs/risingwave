@@ -16,6 +16,7 @@ use pretty_xmlish::XmlNode;
 use risingwave_pb::batch_plan::PbVectorIndexNearestNode;
 use risingwave_pb::batch_plan::plan_node::NodeBody;
 
+use super::{LocalModeLocation, LocalPlan};
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
 use crate::optimizer::plan_node::generic::{PhysicalPlanRef, VectorIndexLookupJoin};
 use crate::optimizer::plan_node::utils::{Distill, childless_record, to_batch_query_epoch};
@@ -73,10 +74,13 @@ impl TryToBatchPb for BatchVectorSearch {
 }
 
 impl ToLocalBatch for BatchVectorSearch {
-    fn to_local(&self) -> crate::error::Result<PlanRef> {
+    fn to_local(&self) -> crate::error::Result<LocalPlan> {
         let mut core = self.core.clone();
-        core.input = core.input.to_local()?;
-        Ok(Self::with_core(core).into())
+        core.input = core.input.to_local()?.expect_compute()?;
+        Ok(LocalPlan {
+            plan: Self::with_core(core).into(),
+            location: LocalModeLocation::Compute,
+        })
     }
 }
 

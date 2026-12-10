@@ -19,8 +19,8 @@ use risingwave_pb::batch_plan::plan_node::NodeBody;
 use super::batch::prelude::*;
 use super::utils::{Distill, childless_record};
 use super::{
-    BatchPlanRef as PlanRef, ExprRewritable, PlanBase, PlanTreeNodeBinary, ToBatchPb,
-    ToDistributedBatch, generic,
+    BatchPlanRef as PlanRef, ExprRewritable, LocalModeLocation, LocalPlan, PlanBase,
+    PlanTreeNodeBinary, ToBatchPb, ToDistributedBatch, enforce_frontend_single, generic,
 };
 use crate::error::Result;
 use crate::expr::{Expr, ExprImpl, ExprRewriter, ExprVisitor};
@@ -121,14 +121,23 @@ impl ToBatchPb for BatchNestedLoopJoin {
 }
 
 impl ToLocalBatch for BatchNestedLoopJoin {
-    fn to_local(&self) -> Result<PlanRef> {
-        let left = RequiredDist::single()
-            .batch_enforce_if_not_satisfies(self.left().to_local()?, &Order::any())?;
+    fn to_local(&self) -> Result<LocalPlan> {
+        let left = enforce_frontend_single(self.left().to_local()?, &Order::any())?;
 
-        let right = RequiredDist::single()
-            .batch_enforce_if_not_satisfies(self.right().to_local()?, &Order::any())?;
+        let right = enforce_frontend_single(self.right().to_local()?, &Order::any())?;
 
-        Ok(self.clone_with_left_right(left, right).into())
+        let location = if !self.requires_frontend_context()
+            && left.location == LocalModeLocation::Either
+            && right.location == LocalModeLocation::Either
+        {
+            LocalModeLocation::Either
+        } else {
+            LocalModeLocation::Frontend
+        };
+        Ok(LocalPlan {
+            plan: self.clone_with_left_right(left.plan, right.plan).into(),
+            location,
+        })
     }
 }
 

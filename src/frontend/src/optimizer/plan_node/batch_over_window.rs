@@ -20,8 +20,8 @@ use super::batch::prelude::*;
 use super::generic::PlanWindowFunction;
 use super::utils::impl_distill_by_unit;
 use super::{
-    BatchPlanRef as PlanRef, ExprRewritable, PlanBase, PlanTreeNodeUnary, ToBatchPb,
-    ToDistributedBatch, ToLocalBatch, generic,
+    BatchPlanRef as PlanRef, ExprRewritable, LocalPlan, PlanBase, PlanTreeNodeUnary, ToBatchPb,
+    ToDistributedBatch, ToLocalBatch, enforce_frontend_single, generic,
 };
 use crate::error::Result;
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
@@ -89,11 +89,13 @@ impl ToDistributedBatch for BatchOverWindow {
 }
 
 impl ToLocalBatch for BatchOverWindow {
-    fn to_local(&self) -> Result<PlanRef> {
+    fn to_local(&self) -> Result<LocalPlan> {
         let new_input = self.input().to_local()?;
-        let new_input = RequiredDist::single()
-            .batch_enforce_if_not_satisfies(new_input, &self.expected_input_order())?;
-        Ok(self.clone_with_input(new_input).into())
+        let new_input = enforce_frontend_single(new_input, &self.expected_input_order())?;
+        Ok(LocalPlan {
+            plan: self.clone_with_input(new_input.plan).into(),
+            location: new_input.location,
+        })
     }
 }
 

@@ -21,7 +21,8 @@ use risingwave_pb::common::{BatchQueryCommittedEpoch, BatchQueryEpoch};
 use super::batch::prelude::*;
 use super::utils::{Distill, childless_record, scan_ranges_as_strs};
 use super::{
-    BatchPlanRef as PlanRef, ExprRewritable, PlanBase, ToDistributedBatch, TryToBatchPb, generic,
+    BatchPlanRef as PlanRef, ExprRewritable, LocalModeLocation, LocalPlan, PlanBase,
+    ToDistributedBatch, TryToBatchPb, generic,
 };
 use crate::catalog::ColumnId;
 use crate::error::Result;
@@ -163,15 +164,11 @@ impl TryToBatchPb for BatchLogSeqScan {
 }
 
 impl ToLocalBatch for BatchLogSeqScan {
-    fn to_local(&self) -> Result<PlanRef> {
-        let dist = if let Some(distribution_key) = self.core.distribution_key()
-            && !distribution_key.is_empty()
-        {
-            Distribution::UpstreamHashShard(distribution_key, self.core.table.id)
-        } else {
-            Distribution::SomeShard
-        };
-        Ok(Self::new_inner(self.core.clone(), dist, self.scan_range.clone()).into())
+    fn to_local(&self) -> Result<LocalPlan> {
+        Ok(LocalPlan {
+            plan: self.clone_with_dist().into(),
+            location: LocalModeLocation::Compute,
+        })
     }
 }
 

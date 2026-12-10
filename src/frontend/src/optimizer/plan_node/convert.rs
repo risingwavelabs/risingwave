@@ -266,15 +266,20 @@ pub trait ToBatch {
 
 /// Converts a batch physical plan to local plan for local execution.
 ///
-/// This is quite similar to `ToBatch`, but different in several ways. For example it converts
-/// scan to exchange + scan.
+/// Converts operators bottom-up and returns the execution location of each root fragment.
+/// Exchanges separate the frontend root fragment from compute-only subtrees.
 pub trait ToLocalBatch {
-    fn to_local(&self) -> Result<BatchPlanRef>;
+    /// Convert to a local physical plan. Either/Compute results must be exchange-free;
+    /// Frontend results must be Single, with exchange-free compute fragments below gathers.
+    fn to_local(&self) -> Result<super::LocalPlan>;
 
-    /// Convert the plan to batch local physical plan and satisfy the required Order
-    fn to_local_with_order_required(&self, required_order: &Order) -> Result<BatchPlanRef> {
-        let ret = self.to_local()?;
-        required_order.enforce_if_not_satisfies(ret)
+    /// Convert the local plan and satisfy the required order.
+    fn to_local_with_order_required(&self, required_order: &Order) -> Result<super::LocalPlan> {
+        let super::LocalPlan { plan, location } = self.to_local()?;
+        // Order enforcement only adds BatchSort, which preserves distribution and runs
+        // in the same stage, so execution placement is unchanged.
+        let plan = required_order.enforce_if_not_satisfies(plan)?;
+        Ok(super::LocalPlan { plan, location })
     }
 }
 

@@ -20,8 +20,8 @@ use super::batch::prelude::*;
 use super::generic::{self, PlanAggCall};
 use super::utils::impl_distill_by_unit;
 use super::{
-    BatchPlanRef as PlanRef, ExprRewritable, PlanBase, PlanTreeNodeUnary, ToBatchPb,
-    ToDistributedBatch,
+    BatchPlanRef as PlanRef, ExprRewritable, LocalModeLocation, LocalPlan, PlanBase,
+    PlanTreeNodeUnary, ToBatchPb, ToDistributedBatch, enforce_frontend_single,
 };
 use crate::error::Result;
 use crate::expr::{ExprRewriter, ExprVisitor};
@@ -135,13 +135,19 @@ impl ToBatchPb for BatchSimpleAgg {
 }
 
 impl ToLocalBatch for BatchSimpleAgg {
-    fn to_local(&self) -> Result<PlanRef> {
+    fn to_local(&self) -> Result<LocalPlan> {
         let new_input = self.input().to_local()?;
 
-        let new_input =
-            RequiredDist::single().batch_enforce_if_not_satisfies(new_input, &Order::any())?;
+        let new_input = enforce_frontend_single(new_input, &Order::any())?;
 
-        Ok(self.clone_with_input(new_input).into())
+        Ok(LocalPlan {
+            plan: self.clone_with_input(new_input.plan).into(),
+            location: if self.requires_frontend_context() {
+                LocalModeLocation::Frontend
+            } else {
+                new_input.location
+            },
+        })
     }
 }
 

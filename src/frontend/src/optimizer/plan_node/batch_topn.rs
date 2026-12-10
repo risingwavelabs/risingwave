@@ -19,8 +19,8 @@ use super::batch::prelude::*;
 use super::generic::TopNLimit;
 use super::utils::impl_distill_by_unit;
 use super::{
-    BatchPlanRef as PlanRef, ExprRewritable, PlanBase, PlanTreeNodeUnary, ToBatchPb,
-    ToDistributedBatch, generic,
+    BatchPlanRef as PlanRef, ExprRewritable, LocalModeLocation, LocalPlan, PlanBase,
+    PlanTreeNodeUnary, ToBatchPb, ToDistributedBatch, generic,
 };
 use crate::error::Result;
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
@@ -125,13 +125,20 @@ impl ToBatchPb for BatchTopN {
 }
 
 impl ToLocalBatch for BatchTopN {
-    fn to_local(&self) -> Result<PlanRef> {
-        let input = self.input().to_local()?;
+    fn to_local(&self) -> Result<LocalPlan> {
+        let LocalPlan { plan, location } = self.input().to_local()?;
         let single_dist = RequiredDist::single();
-        if input.distribution().satisfies(&single_dist) {
-            self.one_phase_topn(input)
+        if plan.distribution().satisfies(&single_dist) {
+            Ok(LocalPlan {
+                plan: self.one_phase_topn(plan)?,
+                location,
+            })
         } else {
-            self.two_phase_topn(input)
+            // The two-phase conversion inserts a gather below the global top-N.
+            Ok(LocalPlan {
+                plan: self.two_phase_topn(plan)?,
+                location: LocalModeLocation::Frontend,
+            })
         }
     }
 }

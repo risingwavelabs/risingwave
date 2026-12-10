@@ -590,21 +590,8 @@ impl BatchPlanRoot {
 
     /// Optimize and generate a batch query plan for local execution.
     pub fn gen_batch_local_plan(self) -> Result<BatchPlanRef> {
-        let mut plan = self.plan;
-
-        // Convert to local plan node
-        plan = plan.to_local_with_order_required(&self.required_order)?;
-
-        // We remark that since the `to_local_with_order_required` does not enforce single
-        // distribution, we enforce at the root if needed.
-        let insert_exchange = match plan.distribution() {
-            Distribution::Single => require_additional_exchange_on_root_in_local_mode(plan.clone()),
-            _ => true,
-        };
-        if insert_exchange {
-            plan =
-                BatchExchange::new(plan, self.required_order.clone(), Distribution::Single).into()
-        }
+        let plan = self.plan.to_local()?;
+        let mut plan = plan_node::enforce_frontend_single(plan, &self.required_order)?.plan;
 
         // Add Project if the any position of `self.out_fields` is set to zero.
         if self.out_fields.count_ones(..) != self.out_fields.len() {
@@ -625,6 +612,7 @@ impl BatchPlanRoot {
             ApplyOrder::BottomUp,
         ))?;
 
+        validate_frontend_execution(&plan)?;
         Ok(plan)
     }
 }
@@ -1493,6 +1481,44 @@ fn inline_session_timezone_in_exprs<C: ConventionMarker>(
     }
 }
 
+/// Whether any expression in the plan needs the frontend scheduler's runtime context.
+pub(crate) fn requires_frontend_context(plan: &BatchPlanRef) -> bool {
+    use crate::expr::{FunctionCallFinder, is_frontend_context_function};
+
+    let mut finder = FunctionCallFinder::new(is_frontend_context_function);
+    plan.visit_exprs_recursive(&mut finder);
+    finder.found()
+}
+
+/// Validate the local stage contract before fragmentation and serialization.
+fn validate_frontend_execution(plan: &BatchPlanRef) -> Result<()> {
+    fn visit(plan: &BatchPlanRef, on_compute: bool) -> Result<()> {
+        if plan.as_batch_exchange().is_some() {
+            if on_compute {
+                return Err(ErrorCode::InternalError(
+                    "local compute stages must not contain exchanges".into(),
+                )
+                .into());
+            }
+            for input in plan.inputs() {
+                visit(&input, true)?;
+            }
+            return Ok(());
+        }
+        if on_compute && plan_node::is_frontend_only(plan) {
+            return Err(ErrorCode::InternalError(
+                "local operator is in an incompatible execution stage".into(),
+            )
+            .into());
+        }
+        for input in plan.inputs() {
+            visit(&input, on_compute)?;
+        }
+        Ok(())
+    }
+    visit(plan, false)
+}
+
 fn exist_and_no_exchange_before(
     plan: &BatchPlanRef,
     is_candidate: fn(&BatchPlanRef) -> bool,
@@ -1557,19 +1583,129 @@ fn require_additional_exchange_on_root_in_distributed_mode(plan: BatchPlanRef) -
     })
 }
 
-/// The purpose is same as `require_additional_exchange_on_root_in_distributed_mode`. We separate
-/// them for the different requirement of plan node in different execute mode.
-fn require_additional_exchange_on_root_in_local_mode(plan: BatchPlanRef) -> bool {
-    assert_eq!(plan.distribution(), &Distribution::Single);
-    exist_and_no_exchange_before(&plan, |plan| {
-        plan.is_user_table_scan() || plan.is_source_scan() || plan.is_insert()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optimizer::plan_node::LogicalValues;
+    use crate::optimizer::plan_node::batch::BatchPlanNodeMetadata;
+    use crate::optimizer::plan_node::{
+        BatchSeqScan, BatchUnion, BatchValues, LocalModeLocation, LogicalValues, ToLocalBatch,
+        enforce_frontend_single,
+    };
+
+    fn singleton_scan() -> BatchPlanRef {
+        use risingwave_common::util::sort_util::OrderType;
+
+        use crate::optimizer::plan_node::utils::TableCatalogBuilder;
+
+        let mut builder = TableCatalogBuilder::default();
+        builder.add_column(&Field::with_name(DataType::Int32, "uid"));
+        builder.add_order_column(0, OrderType::ascending());
+        let table = builder.build(vec![], 0);
+        BatchSeqScan::new(
+            generic::TableScan::new_for_batch(
+                vec![0],
+                Arc::new(table),
+                vec![],
+                vec![],
+                OptimizerContext::mock(),
+                crate::utils::Condition::true_cond(),
+                None,
+            ),
+            vec![],
+            None,
+        )
+        .into()
+    }
+
+    #[tokio::test]
+    async fn test_local_compute_requirement_stops_at_exchange() {
+        use crate::expr::InputRef;
+
+        let scan = singleton_scan().to_local().unwrap();
+        assert_eq!(scan.plan.distribution(), &Distribution::Single);
+        assert_eq!(scan.location, LocalModeLocation::Compute);
+        let order = scan.plan.order().clone();
+        assert!(!order.is_any());
+        let project = BatchProject::new(generic::Project::new(
+            vec![InputRef::new(0, DataType::Int32).into()],
+            scan.plan,
+        ));
+        let plan = project.to_local().unwrap();
+        assert!(plan.plan.as_batch_project().is_some());
+        assert_eq!(plan.location, LocalModeLocation::Compute);
+        let gathered = enforce_frontend_single(plan, &order).unwrap();
+        assert!(gathered.plan.as_batch_exchange().is_some());
+        assert_eq!(gathered.plan.order(), &order);
+        assert_eq!(
+            gathered.plan.inputs()[0].distribution(),
+            &Distribution::Single
+        );
+        assert_eq!(gathered.location, LocalModeLocation::Frontend);
+        validate_frontend_execution(&gathered.plan).unwrap();
+        assert!(gathered.clone().expect_compute().is_err());
+        assert_eq!(
+            enforce_frontend_single(gathered.clone(), &order).unwrap(),
+            gathered
+        );
+
+        let nested = BatchExchange::new(gathered.plan, order, Distribution::Single).into();
+        assert!(validate_frontend_execution(&nested).is_err());
+
+        let values: BatchPlanRef = BatchValues::new(generic::Values::new(
+            vec![vec![crate::expr::ExprImpl::literal_int(1)]],
+            Schema::new(vec![Field::with_name(DataType::Int32, "uid")]),
+            OptimizerContext::mock(),
+        ))
+        .into();
+        assert_eq!(
+            enforce_frontend_single(values.to_local().unwrap(), &Order::any())
+                .unwrap()
+                .plan,
+            values
+        );
+    }
+
+    #[tokio::test]
+    async fn test_frontend_context_gathers_single_compute_inputs() {
+        use crate::expr::{ExprType, FunctionCall, InputRef};
+
+        let scan = singleton_scan();
+        let order = scan.order().clone();
+        let call = FunctionCall::new_unchecked(
+            ExprType::PgGetUserbyid,
+            vec![InputRef::new(0, DataType::Int32).into()],
+            DataType::Varchar,
+        )
+        .into();
+        let project: BatchPlanRef =
+            BatchProject::new(generic::Project::new(vec![call], scan.clone())).into();
+        let plan = project.to_local().unwrap();
+        let exchange = plan.plan.inputs()[0].clone();
+        assert!(exchange.as_batch_exchange().is_some());
+        assert_eq!(exchange.order(), &order);
+        assert_eq!(exchange.inputs()[0].distribution(), &Distribution::Single);
+        assert_eq!(plan.location, LocalModeLocation::Frontend);
+        assert!(plan.clone().expect_compute().is_err());
+        validate_frontend_execution(&plan.plan).unwrap();
+
+        // Each input must be gathered independently: gathering the whole union would
+        // move the frontend expression and its existing exchange into a compute stage.
+        let other = BatchProject::new(generic::Project::new(
+            vec![crate::expr::ExprImpl::literal_varchar("other".into())],
+            scan,
+        ))
+        .into();
+        let union = BatchUnion::new(generic::Union {
+            all: true,
+            inputs: vec![project, other],
+            source_col: None,
+        });
+        let result = union.to_local().unwrap();
+        assert!(result.plan.inputs()[0].as_batch_project().is_some());
+        assert!(result.plan.inputs()[1].as_batch_exchange().is_some());
+        assert_eq!(result.location, LocalModeLocation::Frontend);
+        validate_frontend_execution(&result.plan).unwrap();
+    }
 
     #[tokio::test]
     async fn test_as_subplan() {

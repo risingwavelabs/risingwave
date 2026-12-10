@@ -18,13 +18,16 @@ use risingwave_pb::batch_plan::plan_node::NodeBody;
 
 use super::batch::prelude::*;
 use super::utils::impl_distill_by_unit;
-use super::{BatchPlanRef as PlanRef, ExprRewritable, generic};
+use super::{
+    BatchExchange, BatchPlanRef as PlanRef, ExprRewritable, LocalModeLocation, LocalPlan, generic,
+};
 use crate::error::Result;
 use crate::expr::{ExprRewriter, ExprVisitor};
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
 use crate::optimizer::plan_node::{
     PlanBase, PlanTreeNodeUnary, ToBatchPb, ToDistributedBatch, ToLocalBatch,
 };
+use crate::optimizer::property::Distribution;
 use crate::utils::ColIndexMappingRewriteExt;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -84,9 +87,21 @@ impl ToBatchPb for BatchProjectSet {
 }
 
 impl ToLocalBatch for BatchProjectSet {
-    fn to_local(&self) -> Result<PlanRef> {
-        let new_input = self.input().to_local()?;
-        Ok(self.clone_with_input(new_input).into())
+    fn to_local(&self) -> Result<LocalPlan> {
+        let mut input = self.input().to_local()?;
+        if self.requires_frontend_context() {
+            if input.location == LocalModeLocation::Compute
+                || input.plan.distribution() != &Distribution::Single
+            {
+                let order = input.plan.order().clone();
+                input.plan = BatchExchange::new(input.plan, order, Distribution::Single).into();
+            }
+            input.location = LocalModeLocation::Frontend;
+        }
+        Ok(LocalPlan {
+            plan: self.clone_with_input(input.plan).into(),
+            location: input.location,
+        })
     }
 }
 

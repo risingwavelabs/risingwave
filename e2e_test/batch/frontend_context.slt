@@ -1,0 +1,362 @@
+# Frontend runtime context must be available even when input comes from compute.
+statement ok
+SET batch_expr_strict_mode = true;
+
+statement ok
+CREATE TABLE frontend_context_ids (uid int, relname varchar);
+
+# root has the stable built-in user ID 1; avoid INSERT SELECT from a system catalog.
+statement ok
+INSERT INTO frontend_context_ids VALUES (1, 'frontend_context_ids');
+
+statement ok
+FLUSH;
+
+statement ok
+SET query_mode = auto;
+
+# A literal array does not make an impure lambda eligible for constant folding.
+query T
+SELECT array_transform(ARRAY[1], |id| pg_get_userbyid(1));
+----
+{root}
+
+query T
+SELECT pg_get_userbyid(uid) FROM frontend_context_ids;
+----
+root
+
+query I
+SELECT uid FROM frontend_context_ids WHERE pg_get_userbyid(uid) = 'root';
+----
+1
+
+query T
+SELECT upper(pg_get_userbyid(uid)) FROM frontend_context_ids ORDER BY uid;
+----
+ROOT
+
+query T
+SELECT array_transform(ARRAY[uid], |id| pg_get_userbyid(id)) FROM frontend_context_ids;
+----
+{root}
+
+query I
+SELECT uid FROM frontend_context_ids
+WHERE (array_transform(ARRAY[uid], |id| pg_get_userbyid(id)))[1] = 'root';
+----
+1
+
+# Do not extract the invalid call from its unselected CASE branch.
+query T
+SELECT CASE WHEN uid > 0 THEN pg_get_userbyid(uid) ELSE pg_get_userbyid(-1) END
+FROM frontend_context_ids;
+----
+root
+
+query T
+SELECT coalesce(pg_get_userbyid(uid), pg_get_userbyid(-1)) FROM frontend_context_ids;
+----
+root
+
+query T
+SELECT unnest(ARRAY[pg_get_userbyid(uid)]) FROM frontend_context_ids;
+----
+root
+
+query I
+SELECT count(pg_get_userbyid(uid)) FROM frontend_context_ids;
+----
+1
+
+# Resolve a row-dependent relation name using catalog, auth, and search-path context.
+query TTT
+SELECT pg_table_is_visible(relname::regclass),
+       has_table_privilege(uid, relname::regclass, 'SELECT'),
+       pg_relation_size(relname::regclass) >= 0
+FROM frontend_context_ids;
+----
+t t t
+
+# Exercise async META_CLIENT context alongside the synchronous user reader.
+query ITT
+SELECT uid, pg_is_in_recovery() IS NOT NULL, rw_recovery_status() IS NOT NULL
+FROM frontend_context_ids;
+----
+1 t t
+
+# Keep the async function and its unselected error branch in the same CASE.
+query T
+SELECT CASE WHEN uid > 0 THEN pg_is_in_recovery() IS NOT NULL
+            ELSE pg_get_userbyid(-1) IS NOT NULL END
+FROM frontend_context_ids;
+----
+t
+
+# Explicit distributed mode must also be overridden for standalone calls.
+query TT
+SELECT pg_get_userbyid(1), pg_is_in_recovery() IS NOT NULL;
+----
+root t
+
+statement ok
+SET query_mode = local;
+
+query T
+SELECT pg_get_userbyid(uid) FROM frontend_context_ids;
+----
+root
+
+query I
+SELECT uid FROM frontend_context_ids WHERE pg_get_userbyid(uid) = 'root';
+----
+1
+
+query T
+SELECT upper(pg_get_userbyid(uid)) FROM frontend_context_ids ORDER BY uid;
+----
+ROOT
+
+query T
+SELECT array_transform(ARRAY[uid], |id| pg_get_userbyid(id)) FROM frontend_context_ids;
+----
+{root}
+
+query I
+SELECT uid FROM frontend_context_ids
+WHERE (array_transform(ARRAY[uid], |id| pg_get_userbyid(id)))[1] = 'root';
+----
+1
+
+# Do not extract the invalid call from its unselected CASE branch.
+query T
+SELECT CASE WHEN uid > 0 THEN pg_get_userbyid(uid) ELSE pg_get_userbyid(-1) END
+FROM frontend_context_ids;
+----
+root
+
+query T
+SELECT coalesce(pg_get_userbyid(uid), pg_get_userbyid(-1)) FROM frontend_context_ids;
+----
+root
+
+query T
+SELECT unnest(ARRAY[pg_get_userbyid(uid)]) FROM frontend_context_ids;
+----
+root
+
+query I
+SELECT count(pg_get_userbyid(uid)) FROM frontend_context_ids;
+----
+1
+
+# Resolve a row-dependent relation name using catalog, auth, and search-path context.
+query TTT
+SELECT pg_table_is_visible(relname::regclass),
+       has_table_privilege(uid, relname::regclass, 'SELECT'),
+       pg_relation_size(relname::regclass) >= 0
+FROM frontend_context_ids;
+----
+t t t
+
+# Exercise async META_CLIENT context alongside the synchronous user reader.
+query ITT
+SELECT uid, pg_is_in_recovery() IS NOT NULL, rw_recovery_status() IS NOT NULL
+FROM frontend_context_ids;
+----
+1 t t
+
+# Keep the async function and its unselected error branch in the same CASE.
+query T
+SELECT CASE WHEN uid > 0 THEN pg_is_in_recovery() IS NOT NULL
+            ELSE pg_get_userbyid(-1) IS NOT NULL END
+FROM frontend_context_ids;
+----
+t
+
+# Explicit distributed mode must also be overridden for standalone calls.
+query TT
+SELECT pg_get_userbyid(1), pg_is_in_recovery() IS NOT NULL;
+----
+root t
+
+statement ok
+SET query_mode = distributed;
+
+query T
+SELECT pg_get_userbyid(uid) FROM frontend_context_ids;
+----
+root
+
+query I
+SELECT uid FROM frontend_context_ids WHERE pg_get_userbyid(uid) = 'root';
+----
+1
+
+query T
+SELECT upper(pg_get_userbyid(uid)) FROM frontend_context_ids ORDER BY uid;
+----
+ROOT
+
+query T
+SELECT array_transform(ARRAY[uid], |id| pg_get_userbyid(id)) FROM frontend_context_ids;
+----
+{root}
+
+query I
+SELECT uid FROM frontend_context_ids
+WHERE (array_transform(ARRAY[uid], |id| pg_get_userbyid(id)))[1] = 'root';
+----
+1
+
+# Do not extract the invalid call from its unselected CASE branch.
+query T
+SELECT CASE WHEN uid > 0 THEN pg_get_userbyid(uid) ELSE pg_get_userbyid(-1) END
+FROM frontend_context_ids;
+----
+root
+
+query T
+SELECT coalesce(pg_get_userbyid(uid), pg_get_userbyid(-1)) FROM frontend_context_ids;
+----
+root
+
+query T
+SELECT unnest(ARRAY[pg_get_userbyid(uid)]) FROM frontend_context_ids;
+----
+root
+
+query I
+SELECT count(pg_get_userbyid(uid)) FROM frontend_context_ids;
+----
+1
+
+# Resolve a row-dependent relation name using catalog, auth, and search-path context.
+query TTT
+SELECT pg_table_is_visible(relname::regclass),
+       has_table_privilege(uid, relname::regclass, 'SELECT'),
+       pg_relation_size(relname::regclass) >= 0
+FROM frontend_context_ids;
+----
+t t t
+
+# Exercise async META_CLIENT context alongside the synchronous user reader.
+query ITT
+SELECT uid, pg_is_in_recovery() IS NOT NULL, rw_recovery_status() IS NOT NULL
+FROM frontend_context_ids;
+----
+1 t t
+
+# Keep the async function and its unselected error branch in the same CASE.
+query T
+SELECT CASE WHEN uid > 0 THEN pg_is_in_recovery() IS NOT NULL
+            ELSE pg_get_userbyid(-1) IS NOT NULL END
+FROM frontend_context_ids;
+----
+t
+
+# Explicit distributed mode must also be overridden for standalone calls.
+query TT
+SELECT pg_get_userbyid(1), pg_is_in_recovery() IS NOT NULL;
+----
+root t
+
+statement error forced to both local and distributed mode
+INSERT INTO frontend_context_ids SELECT uid, relname FROM frontend_context_ids WHERE pg_is_in_recovery();
+
+statement error forced to both local and distributed mode
+UPDATE frontend_context_ids SET uid = uid WHERE pg_is_in_recovery();
+
+statement error forced to both local and distributed mode
+DELETE FROM frontend_context_ids WHERE pg_is_in_recovery();
+
+# Gathering below frontend expressions must preserve whole-input aggregation and TopN.
+statement ok
+INSERT INTO frontend_context_ids VALUES (1, 'frontend_context_ids'), (1, 'frontend_context_ids');
+
+statement ok
+FLUSH;
+
+query TI
+SELECT pg_get_userbyid(uid), count(*) FROM frontend_context_ids GROUP BY pg_get_userbyid(uid);
+----
+root 3
+
+query T
+SELECT pg_get_userbyid(uid) FROM frontend_context_ids ORDER BY uid LIMIT 2;
+----
+root
+root
+
+# Catalog input and the local lookup join stay on FE; keyed table reads run on CN.
+statement ok
+CREATE TABLE frontend_context_annotations (table_id int PRIMARY KEY, note varchar);
+
+statement ok
+INSERT INTO frontend_context_annotations VALUES (2147483647, 'unused');
+
+statement ok
+FLUSH;
+
+query TT
+SELECT c.name, coalesce(a.note, 'missing')
+FROM rw_catalog.rw_tables c LEFT JOIN frontend_context_annotations a ON a.table_id = c.id
+WHERE c.name = 'frontend_context_ids';
+----
+frontend_context_ids missing
+
+statement ok
+DROP TABLE frontend_context_annotations;
+
+# Singleton storage scans still run on compute, including below frontend functions.
+statement ok
+SET query_mode = local;
+
+statement ok
+CREATE MATERIALIZED VIEW frontend_context_count AS SELECT count(*) AS c FROM frontend_context_ids;
+
+statement ok
+FLUSH;
+
+query I
+SELECT c FROM frontend_context_count;
+----
+3
+
+query T
+SELECT CASE WHEN c > 0 THEN pg_get_userbyid(1) ELSE NULL END FROM frontend_context_count;
+----
+root
+
+query T rowsort
+SELECT CASE WHEN c > 0 THEN pg_get_userbyid(1) ELSE NULL END FROM frontend_context_count
+UNION ALL SELECT c::varchar FROM frontend_context_count;
+----
+3
+root
+
+statement ok
+DROP MATERIALIZED VIEW frontend_context_count;
+
+# A Single compute-side Insert must be gathered before its frontend RETURNING expression.
+query T
+INSERT INTO frontend_context_ids VALUES (1, 'frontend_context_ids') RETURNING pg_get_userbyid(uid);
+----
+root
+
+statement ok
+FLUSH;
+
+query I
+SELECT count(*) FROM frontend_context_ids;
+----
+4
+
+statement ok
+DROP TABLE frontend_context_ids;
+
+statement ok
+SET query_mode = auto;
+
+statement ok
+SET batch_expr_strict_mode = false;

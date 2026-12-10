@@ -18,8 +18,8 @@ use risingwave_pb::batch_plan::plan_node::NodeBody;
 use super::batch::prelude::*;
 use super::utils::impl_distill_by_unit;
 use super::{
-    BatchPlanRef as PlanRef, ExprRewritable, PlanBase, PlanTreeNodeUnary, ToBatchPb,
-    ToDistributedBatch, generic,
+    BatchPlanRef as PlanRef, ExprRewritable, LocalModeLocation, LocalPlan, PlanBase,
+    PlanTreeNodeUnary, ToBatchPb, ToDistributedBatch, generic,
 };
 use crate::error::Result;
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
@@ -113,8 +113,16 @@ impl ToBatchPb for BatchLimit {
 }
 
 impl ToLocalBatch for BatchLimit {
-    fn to_local(&self) -> Result<PlanRef> {
-        self.two_phase_limit(self.input().to_local()?)
+    fn to_local(&self) -> Result<LocalPlan> {
+        let LocalPlan { plan, mut location } = self.input().to_local()?;
+        if plan.distribution() != &Distribution::Single {
+            // The two-phase conversion inserts a gather below the global limit.
+            location = LocalModeLocation::Frontend;
+        }
+        Ok(LocalPlan {
+            plan: self.two_phase_limit(plan)?,
+            location,
+        })
     }
 }
 
