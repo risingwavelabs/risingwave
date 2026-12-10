@@ -18,6 +18,7 @@ package com.risingwave.connector.source.oracle;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -29,6 +30,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import oracle.ucp.jdbc.PoolDataSource;
 import org.junit.AfterClass;
@@ -85,8 +87,53 @@ public class OracleExternalTableTest extends OracleSourceTestBase {
             JniOracleExternalTable.cancelStatement(cancel);
             read.get(10, TimeUnit.SECONDS);
             assertEquals(0, pool.getBorrowedConnectionsCount());
+
+            var unansweredCancel =
+                    JniOracleExternalTable.newStatementCancel("APP.SLOW_ROWS", "snapshot read");
+            var unansweredRead =
+                    CompletableFuture.runAsync(
+                            () ->
+                                    JniOracleExternalTable.snapshotRead(
+                                            pool, request, 0, 0, unansweredCancel));
+            waitForActiveConnectorQuery();
+            oracle.pause();
+            try {
+                CompletableFuture.allOf(
+                                CompletableFuture.runAsync(
+                                        () ->
+                                                JniOracleExternalTable.cancelStatement(
+                                                        unansweredCancel)),
+                                unansweredRead)
+                        .get(20, TimeUnit.SECONDS);
+                assertEquals(0, pool.getBorrowedConnectionsCount());
+            } finally {
+                oracle.unpause();
+            }
         } finally {
             JniOracleExternalTable.closePool(pool);
+        }
+    }
+
+    @Test
+    public void discoveryFailsWhenOracleStopsAnswering() throws Exception {
+        createTable(
+                "APP.DISCOVER_SOURCE",
+                "CREATE TABLE APP.DISCOVER_SOURCE (ID NUMBER(9) PRIMARY KEY)");
+        var properties =
+                ConnectorServiceProto.OracleConnectionProperties.newBuilder()
+                        .putAllProperties(oracle.sourceProperties("DISCOVER_SOURCE"))
+                        .build()
+                        .toByteArray();
+        JniOracleExternalTable.discover(properties);
+
+        oracle.pause();
+        try {
+            var discovery =
+                    CompletableFuture.supplyAsync(
+                            () -> JniOracleExternalTable.discover(properties));
+            assertThrows(ExecutionException.class, () -> discovery.get(90, TimeUnit.SECONDS));
+        } finally {
+            oracle.unpause();
         }
     }
 
@@ -222,6 +269,7 @@ public class OracleExternalTableTest extends OracleSourceTestBase {
         assertTrue(plan, run.operations().contains(expectedIndexAccess));
         assertFalse(plan, run.operations().contains("SORT ORDER BY"));
         assertFalse(plan, run.operations().contains("TABLE ACCESS FULL"));
+        assertTrue("no buffer gets were recorded: " + plan, run.bufferGets() > 0);
     }
 
     private static ConnectorServiceProto.OracleSnapshotReadRequest slowRowsRequest() {
