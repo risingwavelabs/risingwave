@@ -15,4 +15,6 @@
 //! Hummock integration for the full-text index.
 
 pub(crate) mod objects;
+#[cfg(test)]
+mod query_io_bench;
 pub(crate) mod writer;

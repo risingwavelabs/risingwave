@@ -527,6 +527,97 @@ impl KeyArrayReader<'_> {
     }
 }
 
+/// Prototype: the PK page directory alone, so that pages can be read on demand.
+pub(crate) struct PkDirectory {
+    ends: Vec<usize>,
+    num_docs: DocId,
+}
+
+impl PkDirectory {
+    pub(crate) const FILE_NAME: &'static str = PAGES;
+
+    pub(crate) fn len(max_doc: DocId) -> usize {
+        max_doc.div_ceil(DOCS_PER_PAGE) as usize * size_of::<u64>()
+    }
+
+    pub(crate) fn parse(directory: &[u8], max_doc: DocId) -> FullTextResult<Self> {
+        if directory.len() != Self::len(max_doc) {
+            return Err(invalid_keys());
+        }
+        let ends = directory
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|end| usize::try_from(u64::from_le_bytes(*end)).map_err(|_| invalid_keys()))
+            .collect::<FullTextResult<Vec<_>>>()?;
+        if !ends.is_sorted() {
+            return Err(invalid_keys());
+        }
+        Ok(Self {
+            ends,
+            num_docs: max_doc,
+        })
+    }
+
+    pub(crate) fn heap_size(&self) -> usize {
+        self.ends.capacity() * size_of::<usize>()
+    }
+
+    pub(crate) fn page_of(doc: DocId) -> usize {
+        (doc / DOCS_PER_PAGE) as usize
+    }
+
+    /// Byte range of a page within the `pk_pages` file.
+    pub(crate) fn page_range(&self, page: usize) -> Range<usize> {
+        let base = self.ends.len() * size_of::<u64>();
+        let start = if page == 0 { 0 } else { self.ends[page - 1] };
+        base + start..base + self.ends[page]
+    }
+
+    pub(crate) fn reader(&self, file: FileSlice) -> LazyKeyReader<'_> {
+        LazyKeyReader {
+            directory: self,
+            file,
+            decompressor: None,
+            page: None,
+            decoded: Vec::new(),
+        }
+    }
+}
+
+/// Reads keys through a `pk_pages` file whose pages may be fetched lazily, one page at a time.
+pub(crate) struct LazyKeyReader<'a> {
+    directory: &'a PkDirectory,
+    file: FileSlice,
+    decompressor: Option<Decompressor<'static>>,
+    page: Option<(usize, KeyPage)>,
+    decoded: Vec<u8>,
+}
+
+impl LazyKeyReader<'_> {
+    pub(crate) fn get(&mut self, doc: DocId) -> FullTextResult<&[u8]> {
+        let page_id = PkDirectory::page_of(doc);
+        if self.page.as_ref().is_none_or(|(id, _)| *id != page_id) {
+            let range = self.directory.page_range(page_id);
+            let bytes = self.file.read_bytes_slice(range).map_err(full_text_error)?;
+            let num_docs =
+                (self.directory.num_docs - page_id as u32 * DOCS_PER_PAGE).min(DOCS_PER_PAGE);
+            let page = KeyPage::open(bytes, num_docs)?;
+            if page.is_compressed() {
+                page.decode(&mut self.decompressor, &mut self.decoded)?;
+            }
+            self.page = Some((page_id, page));
+        }
+        let page = &self.page.as_ref().unwrap().1;
+        let range = page.key_range(doc % DOCS_PER_PAGE);
+        Ok(if page.is_compressed() {
+            &self.decoded[range]
+        } else {
+            &page.payload()[range]
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

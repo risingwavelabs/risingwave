@@ -7,6 +7,10 @@ keywords = { workspace = true }
 license = { workspace = true }
 repository = { workspace = true }
 
+[features]
+# Investigation only: build segments with Tantivy's SSTable term dictionary.
+bench-sstable-termdict = ["tantivy/quickwit"]
+
 [dependencies]
 bytes = "1"
 parking_lot = { workspace = true }

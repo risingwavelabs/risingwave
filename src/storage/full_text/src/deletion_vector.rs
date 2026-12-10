@@ -204,3 +204,31 @@ mod tests {
         );
     }
 }
+
+/// Prototype: a deletion vector decoded on its own, so that it can be cached apart from the
+/// segment it applies to.
+pub struct AliveDocs(AliveBitSet);
+
+impl AliveDocs {
+    pub fn decode(data: Bytes, max_doc: u32) -> FullTextResult<Self> {
+        let native = materialize_deletion_vector(data, max_doc)?;
+        let ram = RamDirectory::create();
+        let path = Path::new("alive.del");
+        ram.atomic_write(path, &native).map_err(full_text_error)?;
+        let index = Index::create(
+            ram,
+            crate::full_text_schema().schema.clone(),
+            crate::index_settings(),
+        )
+        .map_err(full_text_error)?;
+        Ok(Self(read_alive_bitset(&index, path, max_doc)?))
+    }
+
+    pub fn is_alive(&self, doc: u32) -> bool {
+        self.0.is_alive(doc)
+    }
+
+    pub fn heap_size(&self) -> usize {
+        self.0.bitset().max_value().div_ceil(8) as usize
+    }
+}

@@ -30,6 +30,9 @@ mod delete_file;
 mod deletion_vector;
 mod error;
 mod keys;
+mod lazy;
+#[cfg(test)]
+mod query_io_bench;
 mod segment;
 #[cfg(test)]
 mod tests;
@@ -44,8 +47,10 @@ use tantivy::store::Compressor;
 pub use self::builder::SegmentBuilder;
 pub use self::bundle::SegmentBundle;
 pub use self::delete_file::{decode_delete_file, encode_delete_file};
+pub use self::deletion_vector::AliveDocs;
 use self::error::full_text_error;
 pub use self::error::{FullTextError, FullTextResult};
+pub use self::lazy::{FetchFn, LazySegment, add_hotcache};
 pub use self::segment::{IsDeletedFn, OpenedSegment, merge_segments};
 
 /// Version of the on-object formats and of the Tantivy schema and settings used to write segments.

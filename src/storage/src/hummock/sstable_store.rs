@@ -166,6 +166,29 @@ fn new_full_text_segment_cache() -> Cache<HummockRawObjectId, CachedFullTextSegm
 // TODO: make it configurable.
 const FULL_TEXT_DELETE_FILE_CACHE_CAPACITY: usize = 64 << 20;
 
+/// Prototype: segments opened from their bundle tail, keyed by segment object id.
+fn new_full_text_lazy_segment_cache()
+-> Cache<HummockRawObjectId, Arc<risingwave_full_text::LazySegment>> {
+    CacheBuilder::new(FULL_TEXT_SEGMENT_CACHE_CAPACITY)
+        .with_weighter(
+            |_: &HummockRawObjectId, value: &Arc<risingwave_full_text::LazySegment>| {
+                value.memory_size()
+            },
+        )
+        .build()
+}
+
+/// Prototype: decoded deletion vectors, keyed by deletion vector object id.
+fn new_full_text_alive_cache() -> Cache<HummockRawObjectId, Arc<risingwave_full_text::AliveDocs>> {
+    CacheBuilder::new(FULL_TEXT_DELETE_FILE_CACHE_CAPACITY)
+        .with_weighter(
+            |_: &HummockRawObjectId, value: &Arc<risingwave_full_text::AliveDocs>| {
+                value.heap_size()
+            },
+        )
+        .build()
+}
+
 fn new_full_text_delete_file_cache() -> Cache<HummockRawObjectId, DecodedDeleteFileRef> {
     CacheBuilder::new(FULL_TEXT_DELETE_FILE_CACHE_CAPACITY)
         .with_weighter(|_: &HummockRawObjectId, value: &DecodedDeleteFileRef| value.memory_size)
@@ -278,6 +301,9 @@ pub struct SstableStore {
     pub full_text_segment_cache: Cache<HummockRawObjectId, CachedFullTextSegmentRef>,
     /// Decoded full-text delete files, keyed by object id.
     pub full_text_delete_file_cache: Cache<HummockRawObjectId, DecodedDeleteFileRef>,
+    pub full_text_lazy_segment_cache:
+        Cache<HummockRawObjectId, Arc<risingwave_full_text::LazySegment>>,
+    pub full_text_alive_cache: Cache<HummockRawObjectId, Arc<risingwave_full_text::AliveDocs>>,
 
     /// Recent filter for `(sst_obj_id, blk_idx)`.
     ///
@@ -317,6 +343,8 @@ impl SstableStore {
             vector_block_cache: config.vector_block_cache,
             full_text_segment_cache: new_full_text_segment_cache(),
             full_text_delete_file_cache: new_full_text_delete_file_cache(),
+            full_text_lazy_segment_cache: new_full_text_lazy_segment_cache(),
+            full_text_alive_cache: new_full_text_alive_cache(),
 
             recent_filter: config.recent_filter,
             prefetch_buffer_usage: Arc::new(AtomicUsize::new(0)),
@@ -379,6 +407,8 @@ impl SstableStore {
             vector_block_cache: CacheBuilder::new(1 << 10).build(),
             full_text_segment_cache: new_full_text_segment_cache(),
             full_text_delete_file_cache: new_full_text_delete_file_cache(),
+            full_text_lazy_segment_cache: new_full_text_lazy_segment_cache(),
+            full_text_alive_cache: new_full_text_alive_cache(),
         })
     }
 

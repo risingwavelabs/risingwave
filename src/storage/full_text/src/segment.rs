@@ -13,12 +13,12 @@
 // limitations under the License.
 
 use std::borrow::Borrow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use bytes::Bytes;
 use rw_loser_tree::LoserTree;
-use tantivy::directory::{Directory, RamDirectory};
+use tantivy::directory::{Directory, FileSlice, RamDirectory};
 use tantivy::index::{Segment, SegmentComponent};
 use tantivy::indexer::{merge_filtered_segments, merge_filtered_segments_with_doc_id_order};
 use tantivy::schema::{IndexRecordOption, Term};
@@ -53,8 +53,15 @@ impl OpenedSegment {
         bundle: Bytes,
         deletion_vector: Option<Bytes>,
     ) -> FullTextResult<Self> {
+        Self::open_files(segment_meta, decode_bundle(bundle)?, deletion_vector)
+    }
+
+    pub(crate) fn open_files(
+        segment_meta: &[u8],
+        mut files: HashMap<String, FileSlice>,
+        deletion_vector: Option<Bytes>,
+    ) -> FullTextResult<Self> {
         let meta = decode_segment_meta(segment_meta)?;
-        let mut files = decode_bundle(bundle)?;
         let keys = KeyArray::open(&mut files, meta.max_doc)?;
         let prefix = format!("{}.", meta.segment_id.uuid_string());
         if files.keys().any(|name| !name.starts_with(&prefix)) {
@@ -245,6 +252,83 @@ impl OpenedSegment {
             alive.intersect_update(current.bitset());
         }
         alive
+    }
+
+    /// Loads the term dictionary, as the first search does.
+    pub(crate) fn warm_termdict(&self) -> FullTextResult<()> {
+        self.reader
+            .inverted_index(full_text_schema().tokens)
+            .map_err(full_text_error)?;
+        Ok(())
+    }
+
+    /// Loads the term dictionary, as the first search does. Returns the number of terms.
+    #[cfg(test)]
+    pub(crate) fn load_termdict(&self) -> usize {
+        self.reader
+            .inverted_index(full_text_schema().tokens)
+            .unwrap()
+            .terms()
+            .num_terms()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn term_doc_freq(&self, token: &str) -> Option<u32> {
+        let schema = full_text_schema();
+        let inverted_index = self.reader.inverted_index(schema.tokens).unwrap();
+        let term = Term::from_field_bytes(schema.tokens, token.as_bytes());
+        inverted_index
+            .get_term_info(&term)
+            .unwrap()
+            .map(|t| t.doc_freq)
+    }
+
+    /// Alive doc ids containing all tokens, in doc id order (same loop as `search_filtered`).
+    #[cfg(test)]
+    pub(crate) fn matched_docs(&self, tokens: &[String]) -> Vec<tantivy::DocId> {
+        let schema = full_text_schema();
+        let inverted_index = self.reader.inverted_index(schema.tokens).unwrap();
+        let mut unique: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut term_infos = Vec::new();
+        for token in unique {
+            let term = Term::from_field_bytes(schema.tokens, token.as_bytes());
+            match inverted_index.get_term_info(&term).unwrap() {
+                Some(term_info) => term_infos.push(term_info),
+                None => return vec![],
+            }
+        }
+        term_infos.sort_by_key(|term_info| term_info.doc_freq);
+        let mut postings: Vec<_> = term_infos
+            .iter()
+            .map(|t| {
+                inverted_index
+                    .read_postings_from_terminfo(t, IndexRecordOption::Basic)
+                    .unwrap()
+            })
+            .collect();
+        let (lead, others) = postings.split_first_mut().unwrap();
+        let mut docs = Vec::new();
+        let mut candidate = lead.doc();
+        'outer: while candidate != TERMINATED {
+            for other in others.iter_mut() {
+                let doc = if other.doc() < candidate {
+                    other.seek(candidate)
+                } else {
+                    other.doc()
+                };
+                if doc > candidate {
+                    candidate = lead.seek(doc);
+                    continue 'outer;
+                }
+            }
+            if !self.reader.is_deleted(candidate) {
+                docs.push(candidate);
+            }
+            candidate = lead.advance();
+        }
+        docs
     }
 
     #[cfg(test)]

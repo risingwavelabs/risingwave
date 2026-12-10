@@ -205,6 +205,24 @@ pub fn decode_bundle(bundle: Bytes) -> FullTextResult<HashMap<String, FileSlice>
     Ok(files)
 }
 
+/// Returns `[(name, offset, len)]` of a bundle already verified by [`decode_bundle`].
+pub(crate) fn bundle_file_table(bundle: &[u8]) -> Vec<(String, usize, usize)> {
+    let footer = BundleFooter::decode(bundle).unwrap();
+    let table_end = bundle.len() - BundleFooter::ENCODED_LEN;
+    let mut table = &bundle[footer.table_offset as usize..table_end];
+    let num_files = table.get_u32_le() as usize;
+    let mut entries = Vec::with_capacity(num_files);
+    for _ in 0..num_files {
+        let name_len = table.get_u16_le() as usize;
+        let name = String::from_utf8(table[..name_len].to_vec()).unwrap();
+        table.advance(name_len);
+        let offset = table.get_u64_le() as usize;
+        let len = table.get_u64_le() as usize;
+        entries.push((name, offset, len));
+    }
+    entries
+}
+
 /// Collects the files of a freshly written segment from the directory it was written to.
 pub fn collect_segment_files(
     directory: &RamDirectory,

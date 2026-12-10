@@ -20,12 +20,14 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 use risingwave_full_text::{
-    BuiltSegment, FullTextResult, OpenedSegment, decode_delete_file, encode_delete_file,
+    AliveDocs, BuiltSegment, FullTextError, FullTextResult, IsDeletedFn, LazySegment,
+    OpenedSegment, decode_delete_file, encode_delete_file,
 };
 use risingwave_hummock_sdk::full_text_index::{
     FullTextDeleteFileInfo, FullTextDeletionVectorInfo, FullTextIndex, FullTextSegmentInfo,
 };
 use risingwave_hummock_sdk::{HummockEpoch, HummockObjectId};
+use risingwave_object_store::object::{ObjectRangeBounds, ObjectResult, ObjectStoreRef};
 use thiserror_ext::AsReport;
 
 use crate::hummock::store::object_index_writer::ObjectIndexFileIdManagerRef;
@@ -37,6 +39,42 @@ pub struct CachedFullTextSegment {
 }
 
 pub type CachedFullTextSegmentRef = Arc<CachedFullTextSegment>;
+
+/// Reads an object range. Tests count the request and may add simulated latency.
+pub(super) async fn read_object(
+    store: &ObjectStoreRef,
+    path: &str,
+    range: impl ObjectRangeBounds,
+) -> ObjectResult<Bytes> {
+    #[cfg(test)]
+    if let Some(cache) = super::query_io_bench::sim::RANGE_CACHE.get() {
+        let key = super::query_io_bench::sim::range_key(path, &range);
+        let (store, path) = (store.clone(), path.to_owned());
+        let entry = cache
+            .get_or_fetch(&key, move || async move {
+                read_from_store(&store, &path, range).await
+            })
+            .await
+            .map_err(|e| {
+                risingwave_object_store::object::ObjectError::internal(e.to_report_string())
+            })?;
+        return Ok(entry.value().clone());
+    }
+    read_from_store(store, path, range).await
+}
+
+async fn read_from_store(
+    store: &ObjectStoreRef,
+    path: &str,
+    range: impl ObjectRangeBounds,
+) -> ObjectResult<Bytes> {
+    #[cfg(test)]
+    let start = std::time::Instant::now();
+    let data = store.read(path, range).await?;
+    #[cfg(test)]
+    super::query_io_bench::sim::on_get(data.len(), start.elapsed()).await;
+    Ok(data)
+}
 
 pub(super) async fn spawn_blocking<T: Send + 'static>(
     f: impl FnOnce() -> FullTextResult<T> + Send + 'static,
@@ -71,9 +109,9 @@ pub async fn open_segment(
     let entry = sstable_store
         .full_text_segment_cache
         .get_or_fetch(&cache_key, || async move {
-            let bundle = store.read(&segment_path, ..).await?;
+            let bundle = read_object(&store, &segment_path, ..).await?;
             let deletion_vector = match dv_path {
-                Some(path) => Some(store.read(&path, ..).await?),
+                Some(path) => Some(read_object(&store, &path, ..).await?),
                 None => None,
             };
             let bundle_size = bundle.len();
@@ -90,6 +128,18 @@ pub async fn open_segment(
         .await
         .map_err(HummockError::foyer_error)?;
     Ok(entry.value().clone())
+}
+
+/// Segments searched at a time without a limit. Tests may change it to compare schedules.
+fn search_concurrency() -> usize {
+    #[cfg(test)]
+    {
+        super::query_io_bench::sim::TODAY_CONCURRENCY.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        8
+    }
 }
 
 /// Returns the de-duplicated keys of alive documents that contain all `tokens`, at most `limit`
@@ -154,13 +204,188 @@ pub async fn search(
         });
     // An unordered LIMIT can stop before opening later segments. Do not prefetch them: a
     // whole bundle may be large, and dropping spawn_blocking does not cancel running work.
-    let mut results =
-        stream::iter(futures).buffered(if limit.is_some() { 1 } else { READ_CONCURRENCY });
+    let mut results = stream::iter(futures).buffered(if limit.is_some() {
+        1
+    } else {
+        search_concurrency()
+    });
     let mut keys = BTreeSet::new();
     while let Some(batch) = results.try_next().await? {
         keys.extend(batch);
         if limit.is_some_and(|limit| keys.len() >= limit) {
             break;
+        }
+    }
+    Ok(keys.into_iter().take(limit.unwrap_or(usize::MAX)).collect())
+}
+
+/// Prototype: the segment meta of a bundle with a hotcache is the original meta followed by the
+/// tail length (u32, little-endian).
+pub fn split_lazy_segment_meta(meta: &Bytes) -> (Bytes, u64) {
+    let n = meta.len() - 4;
+    let tail_len = u32::from_le_bytes(meta[n..].try_into().unwrap());
+    (meta.slice(..n), tail_len as u64)
+}
+
+/// Prototype: opens a segment from its bundle tail with one range GET. The cache key is the
+/// segment, so a new deletion vector does not invalidate it.
+pub async fn open_lazy_segment(
+    sstable_store: &SstableStoreRef,
+    info: &FullTextSegmentInfo,
+) -> HummockResult<Arc<LazySegment>> {
+    let store = sstable_store.store();
+    let path = sstable_store.get_object_data_path(HummockObjectId::FullTextSegment(info.object_id));
+    let (segment_meta, tail_len) = split_lazy_segment_meta(&info.segment_meta);
+    let file_size = info.file_size;
+    let entry = sstable_store
+        .full_text_lazy_segment_cache
+        .get_or_fetch(&info.object_id.as_raw(), || async move {
+            let tail = read_object(
+                &store,
+                &path,
+                (file_size - tail_len) as usize..file_size as usize,
+            )
+            .await?;
+            let segment =
+                spawn_blocking(move || LazySegment::open(&segment_meta, file_size, tail)).await?;
+            Ok::<_, anyhow::Error>(Arc::new(segment))
+        })
+        .await
+        .map_err(HummockError::foyer_error)?;
+    Ok(entry.value().clone())
+}
+
+/// Prototype: a deletion vector, cached on its own.
+pub async fn open_alive_docs(
+    sstable_store: &SstableStoreRef,
+    info: &FullTextSegmentInfo,
+) -> HummockResult<Option<Arc<AliveDocs>>> {
+    let Some(dv) = &info.deletion_vector else {
+        return Ok(None);
+    };
+    let store = sstable_store.store();
+    let path =
+        sstable_store.get_object_data_path(HummockObjectId::FullTextDeletionVector(dv.object_id));
+    let max_doc = info.num_docs as u32;
+    let entry = sstable_store
+        .full_text_alive_cache
+        .get_or_fetch(&dv.object_id.as_raw(), || async move {
+            let data = read_object(&store, &path, ..).await?;
+            let alive = spawn_blocking(move || AliveDocs::decode(data, max_doc)).await?;
+            Ok::<_, anyhow::Error>(Arc::new(alive))
+        })
+        .await
+        .map_err(HummockError::foyer_error)?;
+    Ok(Some(entry.value().clone()))
+}
+
+/// Prototype of [`search`] with range reads. Without a limit, segments are searched
+/// `concurrency` at a time. With a limit, in batches of 1, 2, 4, ... up to `concurrency`, since a
+/// segment no longer costs a whole bundle. Fetched postings and PK pages are dropped after the
+/// query unless `keep_fetched`.
+pub async fn search_lazy(
+    sstable_store: &SstableStoreRef,
+    index: &FullTextIndex,
+    tokens: Vec<String>,
+    limit: Option<usize>,
+    concurrency: usize,
+    keep_fetched: bool,
+) -> HummockResult<Vec<Bytes>> {
+    assert!(
+        concurrency > 0,
+        "full-text search concurrency must be positive"
+    );
+    if tokens.is_empty() {
+        return Err(HummockError::other(
+            "full-text search requires at least one token",
+        ));
+    }
+    if limit == Some(0) {
+        return Ok(vec![]);
+    }
+    let delete_files: Vec<_> = stream::iter(&index.pending_delete_files)
+        .map(|info| async move {
+            let file = read_delete_file(sstable_store, info).await?;
+            Ok::<_, HummockError>((info, file))
+        })
+        .buffered(8)
+        .try_collect()
+        .await?;
+    let tokens = Arc::new(tokens);
+    let futures = index
+        .segments
+        .iter()
+        .filter(|segment| segment.num_alive() > 0)
+        .map(|info| {
+            let delete_files: Vec<DecodedDeleteFileRef> = delete_files
+                .iter()
+                .filter(|(file, _)| {
+                    file.epoch > info.epoch
+                        && file.min_key <= info.max_key
+                        && info.min_key <= file.max_key
+                })
+                .map(|(_, file)| file.clone())
+                .collect();
+            let tokens = tokens.clone();
+            async move {
+                let (segment, alive) = futures::try_join!(
+                    open_lazy_segment(sstable_store, info),
+                    open_alive_docs(sstable_store, info)
+                )?;
+                let store = sstable_store.store();
+                let path = sstable_store
+                    .get_object_data_path(HummockObjectId::FullTextSegment(info.object_id));
+                spawn_blocking(move || {
+                    let handle = tokio::runtime::Handle::current();
+                    let fetch = |ranges: &[std::ops::Range<u64>]| {
+                        handle
+                            .block_on(futures::future::try_join_all(ranges.iter().map(|r| {
+                                read_object(&store, &path, r.start as usize..r.end as usize)
+                            })))
+                            .map_err(|e| FullTextError::Other(e.to_report_string()))
+                    };
+                    let is_deleted =
+                        |key: &[u8]| delete_files.iter().any(|file| file.contains(key));
+                    let is_deleted =
+                        (!delete_files.is_empty()).then_some(&is_deleted as IsDeletedFn<'_>);
+                    segment.search(
+                        &tokens,
+                        alive.as_deref(),
+                        is_deleted,
+                        limit,
+                        &fetch,
+                        keep_fetched,
+                    )
+                })
+                .await
+            }
+        });
+    let mut keys = BTreeSet::new();
+    match limit {
+        None => {
+            let mut results = stream::iter(futures).buffered(concurrency);
+            while let Some(batch) = results.try_next().await? {
+                keys.extend(batch);
+            }
+        }
+        Some(limit) => {
+            // Start with one segment and double the batch up to `concurrency`: a common token is
+            // done after the first segment, a rare one soon searches many segments at a time.
+            let mut futures = futures;
+            let mut batch_size = 1;
+            loop {
+                let batch: Vec<_> = futures.by_ref().take(batch_size).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                for result in futures::future::try_join_all(batch).await? {
+                    keys.extend(result);
+                }
+                if keys.len() >= limit {
+                    break;
+                }
+                batch_size = (batch_size * 2).min(concurrency);
+            }
         }
     }
     Ok(keys.into_iter().take(limit.unwrap_or(usize::MAX)).collect())
@@ -194,7 +419,7 @@ pub async fn read_delete_file(
     let entry = sstable_store
         .full_text_delete_file_cache
         .get_or_fetch(&info.object_id.as_raw(), || async move {
-            let data = store.read(&path, ..).await?;
+            let data = read_object(&store, &path, ..).await?;
             let (epoch, keys) = decode_delete_file(&data)?;
             // The keys are slices of one buffer of the file's size.
             let memory_size = data.len() + keys.len() * size_of::<Bytes>();
