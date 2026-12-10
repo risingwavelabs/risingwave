@@ -454,7 +454,9 @@ message IcebergWithPkIndexPositionDeleteMergerNode {
 // fields were never persisted as part of an actor definition.
 message CompactionResolverNode {
   message PkColumn {
-    // Column position in the Iceberg data-file row.
+    // Column position in the Iceberg data-file row, kept in sync with the sink schema.
+    // Informational only: the executor locates PK columns per file by Iceberg field id (see
+    // column_desc), because files written before a schema change use the old positions.
     uint32 data_file_index = 1;
     // Type and identity of the corresponding primary-key column.
     plan_common.ColumnDesc column_desc = 2;

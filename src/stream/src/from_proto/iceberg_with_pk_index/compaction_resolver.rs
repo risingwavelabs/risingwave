@@ -48,16 +48,7 @@ impl ExecutorBuilder for CompactionResolverExecutorBuilder {
         let iceberg_config = IcebergConfig::from_btreemap(properties_with_secret)
             .map_err(|err| StreamExecutorError::from((err, sink_id)))?;
 
-        let pk_indices = node
-            .pk_columns
-            .iter()
-            .map(|column| column.data_file_index as usize)
-            .collect::<Vec<_>>();
-        if pk_indices.is_empty() {
-            return Err(anyhow!("missing primary-key columns in compaction resolver").into());
-        }
-
-        let pk_data_types = node
+        let pk_columns = node
             .pk_columns
             .iter()
             .map(|column| {
@@ -65,10 +56,16 @@ impl ExecutorBuilder for CompactionResolverExecutorBuilder {
                     .column_desc
                     .as_ref()
                     .map(ColumnDesc::from)
-                    .map(|column| column.data_type)
                     .ok_or_else(|| anyhow!("compaction resolver PK column missing column_desc"))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if pk_columns.is_empty() {
+            return Err(anyhow!("missing primary-key columns in compaction resolver").into());
+        }
+        let (pk_column_names, pk_data_types) = pk_columns
+            .into_iter()
+            .map(|column| (column.name, column.data_type))
+            .unzip();
 
         let barrier_receiver = params
             .local_barrier_manager
@@ -81,7 +78,7 @@ impl ExecutorBuilder for CompactionResolverExecutorBuilder {
             params.actor_context,
             sink_id,
             iceberg_config,
-            pk_indices,
+            pk_column_names,
             pk_data_types,
             params.config.developer.chunk_size,
             local_barrier_manager,
