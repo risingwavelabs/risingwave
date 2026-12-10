@@ -1243,7 +1243,7 @@ dependencies = [
  "hmac 0.13.0",
  "http",
  "http-body",
- "lru",
+ "lru 0.18.5",
  "percent-encoding",
  "regex-lite",
  "sha2 0.11.0",
@@ -8800,6 +8800,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lru"
+version = "0.19.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
+dependencies = [
+ "hashbrown 0.17.1",
+]
+
+[[package]]
 name = "lru-slab"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9457,7 +9466,7 @@ dependencies = [
  "futures-sink",
  "futures-util",
  "keyed_priority_queue",
- "lru",
+ "lru 0.18.5",
  "mysql_common",
  "native-tls",
  "pem 3.0.6",
@@ -13222,7 +13231,7 @@ dependencies = [
  "jni 0.21.1",
  "jsonbb",
  "linkme",
- "lru",
+ "lru 0.19.2",
  "madsim-tokio",
  "madsim-tonic",
  "memcomparable",
@@ -14501,7 +14510,7 @@ dependencies = [
  "either",
  "futures",
  "http",
- "lru",
+ "lru 0.19.2",
  "madsim-tokio",
  "madsim-tonic",
  "moka",
