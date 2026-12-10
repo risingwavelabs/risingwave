@@ -579,7 +579,11 @@ mod tests {
 
         use crate::source::SourceMessageEvent;
 
-        let (_cluster, reader) = mock_reader("eof_progress", 1, None, 0).await.unwrap();
+        let topic = "eof_progress";
+        let (_original, mut reader) = mock_reader(topic, 10, None, 0).await.unwrap();
+        // Keep the startup high watermark of 10, then read the last record of a shorter log.
+        let (_replacement, shorter_reader) = mock_reader(topic, 3, None, 2).await.unwrap();
+        reader.consumer = shorter_reader.consumer;
         tokio::time::timeout(Duration::from_secs(15), async {
             let events = reader.into_data_event_stream();
             pin_mut!(events);
@@ -587,14 +591,14 @@ mod tests {
                 panic!("expected data before EOF");
             };
             assert_eq!(batch.len(), 1);
-            assert_eq!(batch[0].offset, "0");
+            assert_eq!(batch[0].offset, "2");
             let SourceMessageEvent::SplitProgress(progress) = events.next().await.unwrap().unwrap()
             else {
                 panic!("expected EOF progress");
             };
             assert_eq!(
                 progress,
-                HashMap::from([(SplitId::from("0"), "0".to_owned())])
+                HashMap::from([(SplitId::from("0"), "2".to_owned())])
             );
         })
         .await
