@@ -36,6 +36,13 @@ pub struct MapArrayBuilder {
     inner: ListArrayBuilder,
 }
 
+impl MapArrayBuilder {
+    /// See [`crate::array::JsonbArrayBuilder::jsonb_limit_reached`].
+    pub fn jsonb_limit_reached(&self, limit: usize) -> bool {
+        self.inner.jsonb_limit_reached(limit)
+    }
+}
+
 impl ArrayBuilder for MapArrayBuilder {
     type ArrayType = MapArray;
 

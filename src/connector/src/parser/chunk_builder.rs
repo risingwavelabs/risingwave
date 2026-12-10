@@ -39,6 +39,13 @@ use crate::source::{SourceColumnDesc, SourceColumnType, SourceCtrlOpts, SourceMe
 /// committed to avoid potential OOM.
 const MAX_TRANSACTION_SIZE: usize = 4096;
 
+/// Maximum bytes written to a jsonb array in one chunk, including jsonb nested in structs, lists and
+/// maps. If a chunk (or transaction) reaches this, it will be force committed. This is half of the
+/// `2^29 - 1` bytes allowed by jsonbb's internal offsets, as all values of a jsonb array are encoded
+/// as a single jsonbb array value. The size is checked after each record, so the other half leaves
+/// room for the last record and finishing.
+const MAX_JSONB_ARRAY_BYTES: usize = 256 << 20;
+
 /// Represents an ongoing transaction.
 struct Transaction {
     id: Box<str>,
@@ -206,16 +213,21 @@ impl SourceStreamChunkBuilder {
 
         let curr_chunk_size = self.current_chunk_len();
         let max_chunk_size = self.source_ctrl_opts.chunk_size;
+        let jsonb_limit_reached = self
+            .builders
+            .iter()
+            .any(|builder| builder.jsonb_limit_reached(MAX_JSONB_ARRAY_BYTES));
 
         if let Some(ref mut txn) = self.ongoing_txn {
             txn.len += 1;
 
             if txn.len >= MAX_TRANSACTION_SIZE
+                || jsonb_limit_reached
                 || (self.source_ctrl_opts.split_txn && curr_chunk_size >= max_chunk_size)
             {
                 self.finish_current_chunk();
             }
-        } else if curr_chunk_size >= max_chunk_size {
+        } else if curr_chunk_size >= max_chunk_size || jsonb_limit_reached {
             self.finish_current_chunk();
         }
     }
