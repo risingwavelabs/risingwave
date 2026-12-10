@@ -123,7 +123,7 @@ impl KafkaConnection {
         let bootstrap_servers = &self.inner.brokers;
         let broker_rewrite_map = self.kafka_private_link_common.broker_rewrite_map.clone();
         config.set("bootstrap.servers", bootstrap_servers);
-        self.inner.set_security_properties(&mut config);
+        self.inner.set_client_properties(&mut config);
 
         // dup with Kafka Enumerator
         let ctx_common = KafkaContextCommon::new(
