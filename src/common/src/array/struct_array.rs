@@ -151,6 +151,15 @@ impl ArrayBuilder for StructArrayBuilder {
     }
 }
 
+impl StructArrayBuilder {
+    /// See [`crate::array::JsonbArrayBuilder::jsonb_limit_reached`].
+    pub fn jsonb_limit_reached(&self, limit: usize) -> bool {
+        self.children_array
+            .iter()
+            .any(|child| child.jsonb_limit_reached(limit))
+    }
+}
+
 impl EstimateSize for StructArrayBuilder {
     fn estimated_heap_size(&self) -> usize {
         self.bitmap.estimated_heap_size()
