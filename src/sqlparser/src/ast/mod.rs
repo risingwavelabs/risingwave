@@ -2639,6 +2639,7 @@ impl Display for IncludeOptionItem {
             inner_field,
             header_inner_expect_type,
             column_alias,
+            event,
         } = self;
         write!(f, "INCLUDE {}", column_type)?;
         if let Some(inner_field) = inner_field {
@@ -2649,6 +2650,9 @@ impl Display for IncludeOptionItem {
         }
         if let Some(alias) = column_alias {
             write!(f, " AS {}", alias)?;
+        }
+        if *event {
+            write!(f, " EVENT")?;
         }
         Ok(())
     }

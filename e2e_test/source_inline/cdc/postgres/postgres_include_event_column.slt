@@ -1,0 +1,209 @@
+# `INCLUDE ... EVENT` columns on a CDC table.
+#
+# A plain `INCLUDE timestamp` column is stored with the row, so the `Delete` emitted by the
+# table carries the commit timestamp of the last insert/update. An `EVENT` column instead
+# carries the delete event's own commit timestamp, which is only observable in a CHANGELOG
+# query or a sink.
+
+control substitution on
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+DROP SOURCE IF EXISTS pg_event_src CASCADE;
+
+statement ok
+DROP TABLE IF EXISTS pg_event_hist;
+
+statement ok
+DROP TABLE IF EXISTS pg_event_copy;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_event_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_event_slot';
+    DROP PUBLICATION IF EXISTS pg_event_pub;
+    DROP TABLE IF EXISTS public.pg_event_t CASCADE;
+    CREATE TABLE public.pg_event_t (id int PRIMARY KEY, v int);
+    CREATE PUBLICATION pg_event_pub FOR TABLE public.pg_event_t;
+"
+
+statement ok
+CREATE SOURCE pg_event_src WITH (
+    connector = 'postgres-cdc',
+    hostname = '${PGHOST:localhost}',
+    port = '${PGPORT:5432}',
+    username = '${PGUSER:$USER}',
+    password = '${PGPASSWORD:}',
+    database.name = '${PGDATABASE:postgres}',
+    schema.name = 'public',
+    publication.name = 'pg_event_pub',
+    publication.create.enable = 'false',
+    slot.name = 'pg_event_slot'
+);
+
+statement error INCLUDE \.\.\. EVENT is only supported on tables
+CREATE SOURCE pg_event_bad (id int PRIMARY KEY, v int)
+INCLUDE timestamp AS event_ts EVENT
+WITH (snapshot = 'false')
+FROM pg_event_src TABLE 'public.pg_event_t';
+
+statement ok
+CREATE TABLE pg_event_rw (*)
+INCLUDE timestamp AS commit_ts
+INCLUDE timestamp AS event_ts EVENT
+FROM pg_event_src TABLE 'public.pg_event_t';
+
+# An event column can only be consumed as an event.
+statement error can only be used in CHANGELOG queries or sinks
+CREATE MATERIALIZED VIEW pg_event_mv AS SELECT id, v, event_ts FROM pg_event_rw;
+
+# Used in a predicate but not in the output.
+statement error can only be used in CHANGELOG queries or sinks
+CREATE MATERIALIZED VIEW pg_event_mv AS SELECT id FROM pg_event_rw WHERE event_ts IS NULL;
+
+# Pruned event columns are fine.
+statement ok
+CREATE MATERIALIZED VIEW pg_event_mv AS SELECT id, v, commit_ts FROM pg_event_rw;
+
+# The default INCLUDE list of an index leaves event columns out.
+statement ok
+CREATE INDEX pg_event_idx ON pg_event_rw (v);
+
+query T
+SELECT column_name FROM information_schema.columns
+WHERE table_name = 'pg_event_idx' AND column_name = 'event_ts';
+----
+
+# Changelog and sinks consume the delete as an event.
+statement ok
+CREATE MATERIALIZED VIEW pg_event_cl AS
+WITH c AS CHANGELOG FROM pg_event_rw
+SELECT id, v, commit_ts, event_ts, changelog_op FROM c;
+
+statement ok
+CREATE TABLE pg_event_hist (id int, v int, commit_ts timestamptz, event_ts timestamptz, changelog_op smallint) APPEND ONLY;
+
+statement ok
+CREATE SINK pg_event_hist_sink INTO pg_event_hist AS
+WITH c AS CHANGELOG FROM pg_event_rw
+SELECT id, v, commit_ts, event_ts, changelog_op FROM c WITH (type = 'append-only');
+
+# Scan straight to a sink, including the event column.
+statement ok
+CREATE TABLE pg_event_copy (id int PRIMARY KEY, v int, commit_ts timestamptz, event_ts timestamptz);
+
+statement ok
+CREATE SINK pg_event_copy_sink INTO pg_event_copy FROM pg_event_rw;
+
+# Changes arriving during the table's snapshot backfill are folded into the snapshot, so wait
+# for the streaming phase with a probe row before the sequence under test.
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    INSERT INTO public.pg_event_t VALUES (0, 0);
+"
+
+query I retry 30 backoff 1s
+SELECT count(*) FROM pg_event_cl WHERE id = 0;
+----
+1
+
+# Each change must reach the table in its own chunk, otherwise the materialize executor
+# merges them per key (insert + delete of the same key nets out to nothing).
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    INSERT INTO public.pg_event_t VALUES (1, 10);
+"
+
+query I retry 20 backoff 1s
+SELECT count(*) FROM pg_event_cl WHERE id = 1;
+----
+1
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    UPDATE public.pg_event_t SET v = 11 WHERE id = 1;
+"
+
+query I retry 20 backoff 1s
+SELECT count(*) FROM pg_event_cl WHERE id = 1;
+----
+3
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    DELETE FROM public.pg_event_t WHERE id = 1;
+"
+
+query I retry 20 backoff 1s
+SELECT count(*) FROM pg_event_cl WHERE id = 1;
+----
+4
+
+# The stored commit_ts of the delete is the update's; the event_ts is the delete's own.
+# The U- of an update keeps the stored values.
+query IIIB
+SELECT id, v, changelog_op, event_ts = commit_ts FROM pg_event_cl WHERE id = 1 ORDER BY changelog_op;
+----
+1 10 1 t
+1 11 2 f
+1 11 3 t
+1 10 4 t
+
+query B
+SELECT d.event_ts > u.event_ts AND d.commit_ts = u.commit_ts
+FROM pg_event_cl d, pg_event_cl u
+WHERE d.id = 1 AND d.changelog_op = 2 AND u.id = 1 AND u.changelog_op = 3;
+----
+t
+
+query I retry 20 backoff 1s
+SELECT count(*) FROM pg_event_hist WHERE id = 1;
+----
+4
+
+query IIIB
+SELECT id, v, changelog_op, event_ts = commit_ts FROM pg_event_hist WHERE id = 1 ORDER BY changelog_op;
+----
+1 10 1 t
+1 11 2 f
+1 11 3 t
+1 10 4 t
+
+query I retry 20 backoff 1s
+SELECT id FROM pg_event_copy;
+----
+0
+
+query I
+SELECT id FROM pg_event_mv;
+----
+0
+
+statement ok
+DROP SOURCE pg_event_src CASCADE;
+
+statement ok
+DROP TABLE pg_event_hist;
+
+statement ok
+DROP TABLE pg_event_copy;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_event_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_event_slot';
+    DROP PUBLICATION IF EXISTS pg_event_pub;
+    DROP TABLE IF EXISTS public.pg_event_t CASCADE;
+"

@@ -1127,6 +1127,7 @@ HINT: use `CREATE TABLE <name> WITH (...)` instead of `CREATE TABLE <name> (<col
         include_column_options,
         &mut columns,
         false,
+        is_create_source,
     )?;
 
     if columns.is_empty() {
@@ -1562,6 +1563,7 @@ async fn handle_create_cdc_table_source(
         &cdc_with_options,
         stmt.include_column_options.clone(),
         &mut columns,
+        true,
         true,
     )?;
     let mut col_id_gen = ColumnIdGenerator::new_initial();

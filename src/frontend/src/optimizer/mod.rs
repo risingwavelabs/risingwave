@@ -94,8 +94,8 @@ use crate::optimizer::plan_node::{
     StreamUpstreamSinkUnion, StreamVectorIndexWrite, ToStream, VisitExprsRecursive,
 };
 use crate::optimizer::plan_visitor::{
-    LocalityBackfillScanEstimator, LocalityProviderCounter, SystemColumnValidator,
-    TemporalJoinValidator,
+    EventColumnValidator, LocalityBackfillScanEstimator, LocalityProviderCounter,
+    SystemColumnValidator, TemporalJoinValidator,
 };
 use crate::optimizer::property::Distribution;
 use crate::utils::{
@@ -643,6 +643,7 @@ impl LogicalPlanRoot {
         self,
         emit_on_window_close: bool,
         backfill_type: BackfillType,
+        root_is_sink: bool,
     ) -> Result<StreamOptimizedLogicalPlanRoot> {
         let ctx = self.plan.ctx();
         let _explain_trace = ctx.is_explain_trace();
@@ -734,6 +735,8 @@ impl LogicalPlanRoot {
                 format!("please run the sql in batch mode or remove the column `{column}` from the streaming query"),
             ).into());
         }
+
+        EventColumnValidator::validate(plan.clone(), !root_is_sink)?;
 
         Ok(optimized_plan.into_phase(plan))
     }
@@ -889,7 +892,7 @@ impl LogicalPlanRoot {
     ) -> Result<StreamMaterialize> {
         let backfill_type = self.derive_backfill_type(false);
         // Snapshot backfill is not allowed for create table
-        let stream_plan = self.gen_optimized_stream_plan(false, backfill_type)?;
+        let stream_plan = self.gen_optimized_stream_plan(false, backfill_type, false)?;
 
         assert!(!pk_column_ids.is_empty() || row_id_index.is_some());
 
@@ -1190,7 +1193,8 @@ impl LogicalPlanRoot {
         backfill_type: BackfillType,
     ) -> Result<StreamMaterialize> {
         let cardinality = self.compute_cardinality();
-        let stream_plan = self.gen_optimized_stream_plan(emit_on_window_close, backfill_type)?;
+        let stream_plan =
+            self.gen_optimized_stream_plan(emit_on_window_close, backfill_type, false)?;
         StreamMaterialize::create(
             stream_plan,
             mv_name,
@@ -1214,7 +1218,7 @@ impl LogicalPlanRoot {
     ) -> Result<StreamMaterialize> {
         let cardinality = self.compute_cardinality();
         let backfill_type = self.derive_backfill_type(false);
-        let stream_plan = self.gen_optimized_stream_plan(false, backfill_type)?;
+        let stream_plan = self.gen_optimized_stream_plan(false, backfill_type, false)?;
 
         StreamMaterialize::create(
             stream_plan,
@@ -1239,7 +1243,7 @@ impl LogicalPlanRoot {
     ) -> Result<StreamVectorIndexWrite> {
         let cardinality = self.compute_cardinality();
         let backfill_type = self.derive_backfill_type(false);
-        let stream_plan = self.gen_optimized_stream_plan(false, backfill_type)?;
+        let stream_plan = self.gen_optimized_stream_plan(false, backfill_type, false)?;
 
         StreamVectorIndexWrite::create(
             stream_plan,
@@ -1345,7 +1349,8 @@ impl LogicalPlanRoot {
             ))
             .into());
         }
-        let stream_plan = self.gen_optimized_stream_plan(emit_on_window_close, backfill_type)?;
+        let stream_plan =
+            self.gen_optimized_stream_plan(emit_on_window_close, backfill_type, true)?;
         let target_columns_to_plan_mapping = target_table.as_ref().map(|t| {
             let columns = t.columns_without_system_columns();
             stream_plan.target_columns_to_plan_mapping(&columns, user_specified_columns)

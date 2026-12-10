@@ -198,6 +198,7 @@ pub fn bind_sql_columns(
                 version: ColumnDescVersion::LATEST,
                 system_column: None,
                 nullable,
+                event_metadata: false,
             },
             is_hidden: false,
         });
@@ -867,6 +868,7 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
         include_column_options,
         &mut columns,
         true,
+        false,
     )?;
 
     for c in &mut columns {
