@@ -624,3 +624,47 @@ impl RowWriterAction for UpdateAction {
         builder.pop().unwrap();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::array::{JsonbArray, ListValue, MapValue};
+    use risingwave_common::catalog::ColumnId;
+    use risingwave_common::types::{DataType, JsonbVal, MapType, ScalarImpl};
+
+    use super::*;
+
+    #[test]
+    fn test_jsonb_bytes_split_transaction() {
+        // Jsonb nested in a map is checked through the map's list, struct and jsonb builders.
+        let ty = DataType::Map(MapType::from_kv(DataType::Varchar, DataType::Jsonb));
+        let columns = vec![SourceColumnDesc::simple("payload", ty, ColumnId::from(0))];
+        let mut builder = SourceStreamChunkBuilder::new(columns, SourceCtrlOpts::for_test());
+
+        // Each value takes exactly 1 MiB in the jsonbb buffer: a 4-byte length plus the string.
+        let jsonb = JsonbVal::from(serde_json::Value::String("a".repeat((1 << 20) - 4)));
+        let keys = ListValue::from_iter(["k"]);
+        let values = ListValue::new(JsonbArray::from_iter([jsonb]).into());
+        let value: Datum = Some(ScalarImpl::Map(
+            MapValue::try_from_kv(keys, values).unwrap(),
+        ));
+
+        // 520 rows in one transaction.
+        builder.begin_transaction("txn".into());
+        let mut chunk_lens = vec![];
+        for _ in 0..520 {
+            builder
+                .row_writer()
+                .do_insert(|_| Ok(value.clone()))
+                .unwrap();
+            let chunks = builder.consume_ready_chunks();
+            chunk_lens.extend(chunks.map(|c| c.cardinality()));
+        }
+        builder.commit_transaction("txn".into());
+        builder.finish_current_chunk();
+        let chunks = builder.consume_ready_chunks();
+        chunk_lens.extend(chunks.map(|c| c.cardinality()));
+
+        // 256 rows of 1 MiB reach `MAX_JSONB_ARRAY_BYTES`.
+        assert_eq!(chunk_lens, vec![256, 256, 8]);
+    }
+}
