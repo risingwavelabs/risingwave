@@ -651,8 +651,8 @@ mod tests {
                 ids.clone(),
                 0,
             );
-            for (id, document) in (0_u8..).zip(&documents) {
-                let key = Bytes::copy_from_slice(&[id]);
+            for (id, document) in documents.iter().enumerate() {
+                let key = Bytes::copy_from_slice(&[u8::try_from(id).unwrap()]);
                 writer
                     .insert_document(key, &mut |emit| {
                         tokenize_document(analyzer, document.as_scalar_ref_impl(), emit);
@@ -664,12 +664,13 @@ mod tests {
             for &(query, text_ids, jsonb_ids) in cases {
                 let expected = if is_jsonb { jsonb_ids } else { text_ids };
                 let tokens = analyze_query(analyzer, query);
-                let scanned = (0_u8..)
-                    .zip(&documents)
+                let scanned = documents
+                    .iter()
+                    .enumerate()
                     .filter(|(_, doc)| {
                         document_matches(analyzer, doc.as_scalar_ref_impl(), &tokens)
                     })
-                    .map(|(id, _)| id)
+                    .map(|(id, _)| u8::try_from(id).unwrap())
                     .collect::<Vec<_>>();
                 let mut indexed = search(&store, &index, tokens, None)
                     .await
