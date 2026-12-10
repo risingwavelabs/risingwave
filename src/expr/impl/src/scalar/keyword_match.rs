@@ -61,9 +61,9 @@ impl KeywordMatchQuery {
     }
 }
 
-/// Returns true if the document contains every token of the query. Both are tokenized with the
-/// same analyzer (`simple` by default). Matching is by token, not by substring, and token order
-/// does not matter. A query that produces no tokens matches nothing.
+/// Returns true if the document contains every query term. The selected analyzer (`simple` by
+/// default) may emit extra document terms for recall. Matching is by term, not by phrase or
+/// substring. A query that produces no terms matches nothing.
 #[function(
     "keyword_match(varchar, varchar) -> boolean",
     prebuild = "KeywordMatchQuery::with_default_analyzer($1)"
@@ -168,6 +168,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_keyword_match_simple_terms() {
+        let doc = "HTTPServer Straße 数据库连接超时";
+        for query in ["httpserver", "http server", "STRASSE", "库 超时"] {
+            assert!(eval_text(doc, query).await, "{query}");
+        }
+        for query in ["htt", "serverless", "数库"] {
+            assert!(!eval_text(doc, query).await, "{query}");
+        }
+        assert!(!eval_text("http server", "HTTPServer").await);
+    }
+
+    #[tokio::test]
     async fn test_keyword_match_explicit_analyzer() {
         let result = eval(
             DataType::Varchar,
@@ -181,11 +193,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_keyword_match_jsonb() {
-        let doc =
-            r#"{"error": {"message": "Database timeout", "code": 504}, "tags": ["Retry", 1]}"#;
+        let doc = r#"{"error":{"message":"Database timeout","code":504},
+                     "tags":["Retry",1,"数据库","超时"]}"#;
         for (query, expected) in [
             ("database timeout", true),
             ("retry database", true),
+            ("据库 超时", true),
+            ("库超", false),
             ("error", false),
             ("504", false),
             ("message", false),

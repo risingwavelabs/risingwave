@@ -567,6 +567,10 @@ async fn merge(
 mod tests {
     use std::sync::Arc;
 
+    use risingwave_common::fulltext::{
+        Analyzer, analyze_query, document_matches, tokenize_document,
+    };
+    use risingwave_common::types::ScalarImpl;
     use risingwave_common::util::epoch::test_epoch;
     use risingwave_pb::catalog::PbFullTextIndexInfo;
 
@@ -590,6 +594,94 @@ mod tests {
         search(store, index, vec![token.to_owned()], None)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_simple_analyzer_index_matches_scan() {
+        let analyzer = Analyzer::Simple;
+        let cases: &[(&str, &[u8], &[u8])] = &[
+            ("HTTPServer", &[0], &[0]),
+            ("http server", &[0, 1], &[0, 1]),
+            ("STRASSE", &[0, 1], &[0, 1]),
+            ("库", &[0, 1], &[0, 1]),
+            ("库连", &[0], &[]),
+            ("据库 超时", &[0, 1], &[0, 1]),
+            ("京タ", &[2], &[2]),
+            ("数库", &[], &[]),
+        ];
+        let store = mock_sstable_store().await;
+        let ids: ObjectIndexFileIdManagerRef = Arc::new(TestFileIds::default());
+        for (table_id, is_jsonb, documents) in [
+            (
+                1_u32,
+                false,
+                [
+                    ScalarImpl::Utf8("HTTPServer Straße 数据库连接超时".into()),
+                    ScalarImpl::Utf8("http server STRASSE 数据库 连接超时".into()),
+                    ScalarImpl::Utf8("東京タワー".into()),
+                ],
+            ),
+            (
+                2,
+                true,
+                [
+                    ScalarImpl::Jsonb(
+                        r#"["HTTPServer","Straße","数据库","连接超时"]"#.parse().unwrap(),
+                    ),
+                    ScalarImpl::Jsonb(
+                        r#"{"tag":"http server ＳＴＲＡＳＳＥ","msg":["数据库","连接超时"]}"#
+                            .parse()
+                            .unwrap(),
+                    ),
+                    ScalarImpl::Jsonb(r#"{"place":"東京タワー"}"#.parse().unwrap()),
+                ],
+            ),
+        ] {
+            let mut index = FullTextIndex::new(&PbFullTextIndexInfo {
+                analyzer: analyzer.name().into(),
+                analyzer_version: analyzer.version(),
+                is_jsonb,
+                format_version: FULL_TEXT_FORMAT_VERSION,
+            });
+            let mut writer = FullTextIndexWriter::new(
+                table_id.into(),
+                &index,
+                test_epoch(1),
+                store.clone(),
+                ids.clone(),
+                0,
+            );
+            for (id, document) in (0_u8..).zip(&documents) {
+                let key = Bytes::copy_from_slice(&[id]);
+                writer
+                    .insert_document(key, &mut |emit| {
+                        tokenize_document(analyzer, document.as_scalar_ref_impl(), emit);
+                    })
+                    .unwrap();
+            }
+            writer.flush().await.unwrap();
+            index.apply_add(&writer.seal_current_epoch(test_epoch(2)).unwrap());
+            for &(query, text_ids, jsonb_ids) in cases {
+                let expected = if is_jsonb { jsonb_ids } else { text_ids };
+                let tokens = analyze_query(analyzer, query);
+                let scanned = (0_u8..)
+                    .zip(&documents)
+                    .filter(|(_, doc)| {
+                        document_matches(analyzer, doc.as_scalar_ref_impl(), &tokens)
+                    })
+                    .map(|(id, _)| id)
+                    .collect::<Vec<_>>();
+                let mut indexed = search(&store, &index, tokens, None)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|key| key[0])
+                    .collect::<Vec<_>>();
+                indexed.sort_unstable();
+                assert_eq!(scanned, expected, "{query}");
+                assert_eq!(indexed, expected, "{query}");
+            }
+        }
     }
 
     #[tokio::test]

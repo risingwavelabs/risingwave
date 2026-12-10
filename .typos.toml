@@ -59,6 +59,7 @@ extend-exclude = [
     # Git submodule of the Debezium fork, we don't want to fix typos in upstream Debezium code
     "java/debezium",
     # These files are generated, we should fix the typos in the generation scripts instead
+    "src/common/src/fulltext/simple/casefold.rs",
     "docker/dashboards/*.json",
     "grafana/*.json",
 ]
