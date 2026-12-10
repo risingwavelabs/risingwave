@@ -16,7 +16,7 @@ use risingwave_common::id::{SchemaId, TableId, UserId};
 use risingwave_common::types::{Fields, Timestamptz};
 use risingwave_frontend_macro::system_catalog;
 
-use crate::catalog::system_catalog::{SysCatalogReaderImpl, get_acl_items};
+use crate::catalog::system_catalog::{CatalogAcl, SysCatalogReaderImpl};
 use crate::error::Result;
 
 #[derive(Fields)]
@@ -41,11 +41,10 @@ fn read_rw_table_info(reader: &SysCatalogReaderImpl) -> Result<Vec<RwTable>> {
     let catalog_reader = reader.catalog_reader.read_guard();
     let schemas = catalog_reader.iter_schemas(&reader.auth_context.database)?;
     let user_reader = reader.user_info_reader.read_guard();
-    let users = user_reader.get_all_users();
     let current_user = user_reader
         .get_user_by_name(&reader.auth_context.user_name)
         .expect("user not found");
-    let username_map = user_reader.get_user_name_map();
+    let acl = CatalogAcl::new(&user_reader);
 
     Ok(schemas
         .flat_map(|schema| {
@@ -59,7 +58,7 @@ fn read_rw_table_info(reader: &SysCatalogReaderImpl) -> Result<Vec<RwTable>> {
                     definition: table.create_sql_purified(),
                     append_only: table.append_only,
                     refreshable: table.refreshable,
-                    acl: get_acl_items(table.id, true, &users, username_map),
+                    acl: acl.for_object(table.id, true),
                     initialized_at: table.initialized_at_epoch.map(|e| e.as_timestamptz()),
                     created_at: table.created_at_epoch.map(|e| e.as_timestamptz()),
                     initialized_at_cluster_version: table.initialized_at_cluster_version.clone(),
