@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,13 +22,11 @@ use risingwave_common::catalog::{DatabaseId, FragmentTypeFlag, TableId};
 use risingwave_common::id::{JobId, PartialGraphId, SinkId};
 use risingwave_common::util::epoch::EpochPair;
 use risingwave_hummock_sdk::change_log::TableChangeLogs;
-use risingwave_meta_model::ActorId;
 use risingwave_meta_model::streaming_job::BackfillOrders;
 use risingwave_pb::common::WorkerNode;
 use risingwave_pb::hummock::HummockVersionStats;
 use risingwave_pb::meta::PbTableRefillRuntimeConfig;
 use risingwave_pb::meta::subscribe_response::{Info, Operation};
-use risingwave_pb::stream_service::barrier_complete_response::PbRefreshFinishedActor;
 use risingwave_rpc_client::StreamingControlHandle;
 use thiserror_ext::AsReport;
 
@@ -39,7 +36,7 @@ use crate::barrier::command::{
     PostCollectCommand, ResumeBackfillTarget, SinceTimestampResolvedEpoch,
 };
 use crate::barrier::context::{GlobalBarrierWorkerContext, GlobalBarrierWorkerContextImpl};
-use crate::barrier::load_progress::{LoadProgress, LoadReport};
+use crate::barrier::load_tracker::{LoadOwner, LoadUpdate};
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::schedule::MarkReadyOptions;
 use crate::barrier::{
@@ -56,7 +53,7 @@ use crate::manager::sink_coordination::{RecoveryStart, RecoverySucceeded};
 use crate::manager::{LocalNotification, StreamingJob};
 use crate::model::FragmentDownstreamRelation;
 use crate::serving::{fetch_serving_infos, sync_serving_table_vnode_mappings_to_hummock};
-use crate::stream::{RefreshStage, SourceChange, cleanup_dropped_streaming_jobs};
+use crate::stream::{SourceChange, cleanup_dropped_streaming_jobs};
 use crate::{MetaError, MetaResult};
 
 const DRAIN_OLD_SINK_COMMITS_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -348,51 +345,10 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         self.reload_database_runtime_info_impl(database_id).await
     }
 
-    async fn handle_refresh_load_progress(
-        &self,
-        refresh_load_progress: Vec<LoadReport>,
-    ) -> MetaResult<()> {
-        let mut list_finished = vec![];
-        let mut read_finished = vec![];
-
-        for report in refresh_load_progress {
-            let reporter = (report.source_id, report.actor_id);
-
-            match report.progress {
-                LoadProgress::ListFinished => list_finished.push(reporter),
-                LoadProgress::ReaderDone => read_finished.push(reporter),
-                // A refresh load retries forever, so its actors never report `Failed`.
-                LoadProgress::Failed => {
-                    tracing::warn!(?report, "ignore unexpected refresh load progress")
-                }
-            }
+    async fn apply_load_update(&self, update: LoadUpdate) -> MetaResult<()> {
+        match update.spec.owner {
+            LoadOwner::Refresh(_) => self.refresh_manager.apply_load_update(update),
         }
-
-        for (stage, reports) in [
-            (RefreshStage::List, list_finished),
-            (RefreshStage::Fetch, read_finished),
-        ] {
-            for (source_id, actors) in group_reporters(reports.into_iter()) {
-                self.refresh_manager
-                    .report_source_stage(source_id, stage, actors)?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn handle_refresh_finished_actors(
-        &self,
-        refresh_finished: Vec<PbRefreshFinishedActor>,
-    ) -> MetaResult<()> {
-        for (table_id, actors) in group_reporters(
-            refresh_finished
-                .into_iter()
-                .map(|report| (report.table_id, report.reporter_actor_id)),
-        ) {
-            self.refresh_manager
-                .report_stage(table_id, RefreshStage::Mview, actors)?;
-        }
-        Ok(())
     }
 
     async fn load_batch_refresh_trigger_context(
@@ -707,21 +663,12 @@ impl PostCollectCommand {
             PostCollectCommand::RefreshStarted {
                 table_id,
                 database_id,
-                associated_source_id,
-                staging_table_id,
                 trigger_time,
-                actors,
+                ..
             } => {
                 barrier_manager_context
                     .refresh_manager
-                    .cycle_started(
-                        table_id,
-                        database_id,
-                        associated_source_id,
-                        staging_table_id,
-                        trigger_time,
-                        actors,
-                    )
+                    .cycle_started(table_id, database_id, trigger_time)
                     .await?;
             }
             PostCollectCommand::FinishRefresh {
@@ -1035,16 +982,6 @@ impl PostCollectCommand {
 
         Ok(())
     }
-}
-
-fn group_reporters<K: Hash + Eq>(
-    reports: impl Iterator<Item = (K, ActorId)>,
-) -> HashMap<K, HashSet<ActorId>> {
-    let mut grouped: HashMap<K, HashSet<ActorId>> = HashMap::new();
-    for (key, actor_id) in reports {
-        grouped.entry(key).or_default().insert(actor_id);
-    }
-    grouped
 }
 
 #[cfg(test)]

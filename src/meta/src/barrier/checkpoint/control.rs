@@ -35,6 +35,7 @@ use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{DispatcherType as PbDispatcherType, PbSubscriptionUpstreamInfo};
 use risingwave_pb::stream_service::BarrierCompleteResponse;
 use risingwave_pb::stream_service::streaming_control_stream_response::ResetPartialGraphResponse;
+use thiserror_ext::AsReport;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -49,7 +50,7 @@ use crate::barrier::checkpoint::recovery::{
 use crate::barrier::checkpoint::state::{ApplyCommandInfo, BarrierWorkerState};
 use crate::barrier::complete_task::{BarrierCompleteOutput, CompleteBarrierTask};
 use crate::barrier::info::{InflightDatabaseInfo, SharedActorInfos};
-use crate::barrier::load_progress::LoadReport;
+use crate::barrier::load_tracker::LoadSpec;
 use crate::barrier::partial_graph::{CollectedBarrier, PartialGraphManager, PartialGraphStat};
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::rpc::{from_partial_graph_id, to_partial_graph_id};
@@ -1121,7 +1122,6 @@ impl DatabaseCheckpointControl {
             epoch_end_bound,
             |_, resps, post_collect_command| {
                 observed_non_checkpoint = true;
-                self.handle_refresh_table_info(task, &resps);
                 self.database_info.apply_collected_command(
                     &post_collect_command,
                     &resps,
@@ -1129,7 +1129,6 @@ impl DatabaseCheckpointControl {
                 );
             },
         ) {
-            self.handle_refresh_table_info(task, &resps);
             self.database_info.apply_collected_command(
                 &info.post_collect_command,
                 &resps,
@@ -1164,6 +1163,7 @@ impl DatabaseCheckpointControl {
                 task.finished_jobs.extend(staging_commit_info.finished_jobs);
                 task.finished_cdc_table_backfill
                     .extend(staging_commit_info.finished_cdc_table_backfill);
+                task.load_updates.extend(staging_commit_info.load_updates);
                 task.epoch_infos
                     .try_insert(self.partial_graph_id, info)
                     .expect("non duplicate");
@@ -1225,27 +1225,6 @@ impl DatabaseCheckpointControl {
             }
         }
         Ok(())
-    }
-
-    fn handle_refresh_table_info(
-        &self,
-        task: &mut Option<CompleteBarrierTask>,
-        resps: &HashMap<WorkerId, BarrierCompleteResponse>,
-    ) {
-        let refresh_load_progress = LoadReport::from_responses(resps).collect::<Vec<_>>();
-        if !refresh_load_progress.is_empty() {
-            let task = task.get_or_insert_default();
-            task.refresh_load_progress.extend(refresh_load_progress);
-        }
-
-        let refresh_finished_actors = resps
-            .values()
-            .flat_map(|resp| resp.refresh_finished_actors.clone())
-            .collect::<Vec<_>>();
-        if !refresh_finished_actors.is_empty() {
-            let task = task.get_or_insert_default();
-            task.refresh_finished_actors.extend(refresh_finished_actors);
-        }
     }
 }
 
@@ -1356,6 +1335,32 @@ impl DatabaseCheckpointControl {
                             .into(),
                     );
                 }
+                return Ok(());
+            }
+        }
+
+        if let Some(Command::Refresh {
+            table_id,
+            associated_source_id,
+            staging_table_id,
+            trigger_time,
+        }) = &command
+        {
+            let spec = LoadSpec::refresh(
+                self.database_info.database_id,
+                *table_id,
+                *associated_source_id,
+                *staging_table_id,
+                *trigger_time,
+            );
+
+            if let Err(err) = self.database_info.track_load(spec) {
+                warn!(%table_id, error = %err.as_report(), "reject refresh before injecting its barrier");
+
+                if let Some(notifier) = notifier_start {
+                    notifier.notify_start_failed(err);
+                }
+
                 return Ok(());
             }
         }

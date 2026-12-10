@@ -96,14 +96,15 @@ message BarrierCompleteResponse {
   reserved "database_id";
   map<uint32, hummock.VectorIndexDelta.VectorIndexAdds> vector_index_adds = 12;
   repeated CdcTableBackfillProgress cdc_table_backfill_progress = 13;
-  reserved 11, 14, 15, 16;
-  reserved "load_finished_sources", "truncate_tables", "refresh_finished_tables", "list_finished_sources";
+  reserved 11, 14, 15, 16, 19;
+  reserved "load_finished_sources", "truncate_tables", "refresh_finished_tables", "list_finished_sources", "refresh_finished_actors";
   // Progress of a finite load, reported by its actors.
   message LoadProgress {
     // Lister only: all input has been assigned to the readers.
     message ListFinished {}
     // Reader only: all input assigned to this actor has been read.
     message ReaderDone {}
+    message MergeDone {}
     message Failed {}
 
     uint32 reporter_actor_id = 1;
@@ -112,6 +113,7 @@ message BarrierCompleteResponse {
       ListFinished list_finished = 3;
       ReaderDone reader_done = 4;
       Failed failed = 5;
+      MergeDone merge_done = 6;
     }
   }
   repeated LoadProgress load_progress = 21;
@@ -132,13 +134,6 @@ message BarrierCompleteResponse {
     connector_service.SinkMetadata metadata = 5;
   }
   repeated IcebergPkIndexSinkMetadata iceberg_pk_index_sink_metadata = 18;
-  // A materialize actor has finished its part of a table refresh. Once all materialize actors
-  // of the table have reported, meta finishes the refresh cycle.
-  message RefreshFinishedActor {
-    uint32 reporter_actor_id = 1;
-    uint32 table_id = 2;
-  }
-  repeated RefreshFinishedActor refresh_finished_actors = 19;
   message TableChangeLogProgress {
     uint32 fragment_id = 1;
     uint32 upstream_table_id = 2;
