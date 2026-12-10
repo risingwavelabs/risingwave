@@ -214,18 +214,13 @@ pub async fn handle_execute(
         Statement::DeclareCursor { stmt } => match stmt.declare_cursor {
             risingwave_sqlparser::ast::DeclareCursor::Query(_) => {
                 let session = handler_args.session.clone();
-                let plan_fragmenter_result = {
-                    let context = OptimizerContext::from_handler_args(handler_args.clone())?;
-                    let plan_result =
-                        gen_rw_batch_query_plan(&session, context.into(), bound_result)?;
-                    gen_batch_plan_fragmenter(&session, plan_result)?
-                };
-                declare_cursor::handle_bound_declare_query_cursor(
-                    handler_args,
+                let context = OptimizerContext::from_handler_args(handler_args)?;
+                let declare = declare_cursor::declare_query_cursor(
+                    session.clone(),
                     stmt.cursor_name,
-                    plan_fragmenter_result,
-                )
-                .await
+                    gen_batch_query_plan(&session, context.into(), bound_result)?,
+                )?;
+                declare.await
             }
             risingwave_sqlparser::ast::DeclareCursor::Subscription(sub_name, rw_timestamp) => {
                 declare_cursor::handle_declare_subscription_cursor(
@@ -249,17 +244,6 @@ pub fn gen_batch_plan_by_statement(
     let binder = Binder::new_for_batch(session);
     let bound_result = gen_bound(binder, stmt)?;
     gen_batch_query_plan(session, context, bound_result)
-}
-
-/// Like [`gen_batch_plan_by_statement`], but never chooses the `DataFusion` engine.
-pub fn gen_rw_batch_plan_by_statement(
-    session: &SessionImpl,
-    context: OptimizerContextRef,
-    stmt: Statement,
-) -> Result<RwBatchQueryPlanResult> {
-    let binder = Binder::new_for_batch(session);
-    let bound_result = gen_bound(binder, stmt)?;
-    gen_rw_batch_query_plan(session, context, bound_result)
 }
 
 #[derive(Clone)]
@@ -344,28 +328,14 @@ fn gen_batch_query_plan(
         .map(BatchPlanChoice::Rw)
 }
 
-/// Like [`gen_batch_query_plan`], but never chooses the `DataFusion` engine. Used by callers that
-/// can only execute RisingWave plans, such as query cursors.
-fn gen_rw_batch_query_plan(
-    session: &SessionImpl,
-    context: OptimizerContextRef,
-    bind_result: BoundResult,
-) -> Result<RwBatchQueryPlanResult> {
-    let BoundResult {
-        stmt_type,
-        must_dist,
-        bound,
-        ..
-    } = bind_result;
-    let (optimized_logical, schema) = gen_optimized_logical_plan(context, bound)?;
-    gen_rw_batch_plan(session, optimized_logical, schema, stmt_type, must_dist)
-}
-
 fn gen_optimized_logical_plan(
     context: OptimizerContextRef,
     bound: BoundStatement,
 ) -> Result<(BatchOptimizedLogicalPlanRoot, Schema)> {
-    let mut planner = if matches!(bound, BoundStatement::Query(_)) {
+    let mut planner = if matches!(
+        bound,
+        BoundStatement::Query(_) | BoundStatement::DeclareCursor(_)
+    ) {
         Planner::new_for_batch_dql(context)
     } else {
         Planner::new_for_batch(context)

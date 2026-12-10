@@ -1,6 +1,6 @@
 # Queries on Iceberg tables that are planned for DataFusion must work through both the simple and
 # the extended query protocol. CI runs this file with both `postgres` and `postgres-extended`.
-# Query cursors cannot run DataFusion plans and must fall back to RisingWave's batch engine.
+# Query cursors use the same engine selection as ordinary batch queries.
 
 statement ok
 set enable_datafusion_engine = true;
@@ -67,8 +67,70 @@ fetch 2 from df_protocol_cur;
 ----
 3 c
 
+query IT
+fetch 2 from df_protocol_cur;
+----
+
 statement ok
 close df_protocol_cur;
+
+# Produce more chunks than the local output channel can hold. The cursor must keep
+# producing after being idle longer than the statement timeout set during DECLARE.
+# Force local mode so falling back to RisingWave's DECLARE-time timeout would fail.
+statement ok
+set query_mode = local;
+
+statement ok
+set statement_timeout = '1s';
+
+statement ok
+declare df_protocol_idle_cur cursor for
+  select generate_series(1, 32768) as g from df_protocol_t where id = 1 order by g;
+
+statement ok
+set statement_timeout to default;
+
+query I
+fetch 1 from df_protocol_idle_cur;
+----
+1
+
+sleep 2s
+
+hash-threshold 100
+
+query I
+fetch 32768 from df_protocol_idle_cur;
+----
+32767 values hashing to 525ae0df4b5359fa72a437e11c56e7d4
+
+hash-threshold 0
+
+statement ok
+close df_protocol_idle_cur;
+
+statement ok
+set query_mode to default;
+
+# Set the timeout after DECLARE so it applies only to FETCH.
+statement ok
+declare df_protocol_slow_cur cursor for
+  select pg_sleep(30::float8), generate_series(1, id) from df_protocol_t where id = 1;
+
+statement ok
+set statement_timeout = '50ms';
+
+statement error timeout after 50 ms
+fetch 1 from df_protocol_slow_cur;
+
+statement ok
+set statement_timeout to default;
+
+statement error Cannot fetch from a cancelled query cursor
+fetch 1 from df_protocol_slow_cur;
+
+statement ok
+close df_protocol_slow_cur;
 
 statement ok
 drop table df_protocol_t;
