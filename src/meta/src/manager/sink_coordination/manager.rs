@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::pin::pin;
 use std::sync::Arc;
 
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use futures::future::{BoxFuture, Either, select};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
@@ -27,6 +27,7 @@ use risingwave_connector::sink::catalog::SinkId;
 use risingwave_connector::sink::{SinkCommittedEpochSubscriber, SinkError, SinkParam};
 use risingwave_pb::connector_service::coordinate_request::Msg;
 use risingwave_pb::connector_service::{CoordinateRequest, CoordinateResponse, coordinate_request};
+use risingwave_pb::stream_plan::PbSinkSchemaChange;
 use rw_futures_util::pending_on_none;
 use sea_orm::DatabaseConnection;
 use thiserror_ext::AsReport;
@@ -42,7 +43,7 @@ use crate::hummock::HummockManagerRef;
 use crate::manager::MetadataManager;
 use crate::manager::sink_coordination::SinkWriterRequestStream;
 use crate::manager::sink_coordination::coordinator_worker::{
-    CoordinatorStopRequest, CoordinatorWorker,
+    CoordinatorRequest, CoordinatorStopRequest, CoordinatorWorker,
 };
 use crate::manager::sink_coordination::handle::SinkWriterCoordinationHandle;
 use crate::notification::{
@@ -61,10 +62,14 @@ const BOUNDED_CHANNEL_SIZE: usize = 16;
 
 enum ManagerRequest {
     NewSinkWriter(SinkWriterCoordinationHandle),
+    CoordinatorRequest {
+        sink_id: SinkId,
+        request: CoordinatorRequest,
+    },
     DrainAndStopCoordinator {
         sink_id: SinkId,
         target_epoch: u64,
-        reply: Sender<anyhow::Result<()>>,
+        reply_tx: Sender<anyhow::Result<()>>,
     },
     StopCoordinator {
         notifier: Notifier,
@@ -140,10 +145,15 @@ impl SinkCoordinatorManager {
         let (stop_tx, stop_rx) = unbounded_channel();
         tokio::spawn(async move {
             while let Some(request) = request_rx.recv().await {
-                let ManagerRequest::StopCoordinator { notifier, job_ids } = request else {
-                    panic!("expected a coordinator stop request");
-                };
-                stop_tx.send((job_ids, notifier)).unwrap();
+                match request {
+                    ManagerRequest::StopCoordinator { notifier, job_ids } => {
+                        stop_tx.send((job_ids, notifier)).unwrap();
+                    }
+                    ManagerRequest::CoordinatorRequest { request, .. } => {
+                        request.reject(anyhow!("sink coordinator is not ready"))
+                    }
+                    _ => panic!("unexpected test coordinator request"),
+                }
             }
         });
         (Self { request_tx }, stop_rx)
@@ -158,11 +168,12 @@ impl SinkCoordinatorManager {
     ) -> (Self, (JoinHandle<()>, Sender<()>)) {
         let subscriber = new_committed_epoch_subscriber(hummock_manager, metadata_manager);
         Self::start_worker_with_spawn_worker({
-            move |param, manager_request_stream, stop_rx| {
+            move |param, new_writer_rx, control_rx, stop_rx| {
                 let sink_id = param.sink_id;
                 let fut = CoordinatorWorker::run(
                     param,
-                    manager_request_stream,
+                    new_writer_rx,
+                    control_rx,
                     stop_rx,
                     db.clone(),
                     subscriber.clone(),
@@ -224,6 +235,28 @@ impl SinkCoordinatorManager {
         Ok(UnboundedReceiverStream::new(response_rx))
     }
 
+    /// Check through the running coordinator without scheduling a barrier or starting a worker.
+    pub async fn check_schema_change(
+        &self,
+        sink_id: SinkId,
+        schema_change: PbSinkSchemaChange,
+    ) -> anyhow::Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.request_tx
+            .send(ManagerRequest::CoordinatorRequest {
+                sink_id,
+                request: CoordinatorRequest::CheckSchemaChange {
+                    schema_change,
+                    reply_tx,
+                },
+            })
+            .await
+            .map_err(|_| anyhow!("sink coordinator manager has stopped"))?;
+        reply_rx
+            .await
+            .context("sink coordinator exited before replying to schema change precheck")?
+    }
+
     /// Commit the pending epochs of a sink up to `target_epoch` and stop its coordinator.
     ///
     /// Used for the old sink of `REPLACE SINK` after the cutover barrier has been committed to
@@ -238,7 +271,7 @@ impl SinkCoordinatorManager {
             .send(ManagerRequest::DrainAndStopCoordinator {
                 sink_id,
                 target_epoch,
-                reply: tx,
+                reply_tx: tx,
             })
             .await
             .map_err(|_| {
@@ -298,11 +331,12 @@ impl SinkCoordinatorManager {
 }
 
 struct CoordinatorWorkerHandle {
-    /// Sender of new sink writers to the coordinator worker.
-    request_sender: UnboundedSender<SinkWriterCoordinationHandle>,
+    /// Writer registrations are kept independent of coordinator control requests.
+    new_writer_tx: UnboundedSender<SinkWriterCoordinationHandle>,
+    control_tx: UnboundedSender<CoordinatorRequest>,
     /// Sender of the terminal stop request. Taken once the worker is asked to stop, after which
     /// new sink writers are rejected.
-    stop_sender: Option<oneshot::Sender<CoordinatorStopRequest>>,
+    stop_tx: Option<oneshot::Sender<CoordinatorStopRequest>>,
     /// Notify when the coordinator worker stops
     finish_notifiers: Vec<CollectionNotifier>,
 }
@@ -329,6 +363,7 @@ enum ManagerEvent {
 trait SpawnCoordinatorFn = FnMut(
         SinkParam,
         UnboundedReceiver<SinkWriterCoordinationHandle>,
+        UnboundedReceiver<CoordinatorRequest>,
         oneshot::Receiver<CoordinatorStopRequest>,
     ) -> JoinHandle<()>
     + Send
@@ -352,11 +387,14 @@ impl ManagerWorker {
                     ManagerRequest::NewSinkWriter(request) => {
                         self.handle_new_sink_writer(request, &mut spawn_coordinator_worker)
                     }
+                    ManagerRequest::CoordinatorRequest { sink_id, request } => {
+                        self.handle_coordinator_request(sink_id, request);
+                    }
                     ManagerRequest::DrainAndStopCoordinator {
                         sink_id,
                         target_epoch,
-                        reply,
-                    } => self.handle_drain_and_stop_coordinator(sink_id, target_epoch, reply),
+                        reply_tx,
+                    } => self.handle_drain_and_stop_coordinator(sink_id, target_epoch, reply_tx),
                     ManagerRequest::StopCoordinator { notifier, job_ids } => {
                         let mut notifier = notifier.start();
                         for job_id in job_ids {
@@ -438,9 +476,9 @@ impl ManagerWorker {
         notifier: &mut NotifierStarter,
     ) {
         worker_handle.finish_notifiers.push(notifier.add_notify());
-        if let Some(stop_sender) = worker_handle.stop_sender.take() {
+        if let Some(stop_tx) = worker_handle.stop_tx.take() {
             // A worker that has already exited is reported by its join handle.
-            let _ = stop_sender.send(CoordinatorStopRequest::Stop);
+            let _ = stop_tx.send(CoordinatorStopRequest::Stop);
         }
     }
 
@@ -504,8 +542,8 @@ impl ManagerWorker {
     async fn clean_up(&mut self) {
         info!("sink manager worker start cleaning up");
         for worker_handle in self.running_coordinator_worker.values_mut() {
-            if let Some(stop_sender) = worker_handle.stop_sender.take() {
-                let _ = stop_sender.send(CoordinatorStopRequest::Stop);
+            if let Some(stop_tx) = worker_handle.stop_tx.take() {
+                let _ = stop_tx.send(CoordinatorStopRequest::Stop);
             }
         }
         while let Some((sink_id, join_result)) =
@@ -541,11 +579,30 @@ impl ManagerWorker {
         }
     }
 
+    fn handle_coordinator_request(&self, sink_id: SinkId, request: CoordinatorRequest) {
+        let worker = self
+            .running_coordinator_worker
+            .get(&sink_id)
+            .filter(|worker| worker.stop_tx.is_some() && !self.is_sink_fenced(sink_id));
+        let Some(worker) = worker else {
+            request.reject(anyhow!(
+                "sink coordinator is not ready for schema change: sink_id={}",
+                sink_id
+            ));
+            return;
+        };
+        if let Err(error) = worker.control_tx.send(request) {
+            error
+                .0
+                .reject(anyhow!("sink coordinator has stopped: sink_id={}", sink_id));
+        }
+    }
+
     fn handle_drain_and_stop_coordinator(
         &mut self,
         sink_id: SinkId,
         target_epoch: u64,
-        reply: Sender<anyhow::Result<()>>,
+        reply_tx: Sender<anyhow::Result<()>>,
     ) {
         // For a sink that commits through a coordinator, the worker is expected to exist here. The
         // cutover epoch has just completed, so the old writers have initialized the coordinator and
@@ -554,12 +611,12 @@ impl ManagerWorker {
         // the worker has exited on an error, the caller's final check of `pending_sink_state`
         // catches any epoch left uncommitted.
         let Some(worker_handle) = self.running_coordinator_worker.get_mut(&sink_id) else {
-            send_with_err_check!(reply, Ok(()));
+            send_with_err_check!(reply_tx, Ok(()));
             return;
         };
-        let Some(stop_sender) = worker_handle.stop_sender.take() else {
+        let Some(stop_tx) = worker_handle.stop_tx.take() else {
             send_with_err_check!(
-                reply,
+                reply_tx,
                 Err(anyhow!(
                     "sink coordinator is already being stopped: sink_id={}",
                     sink_id
@@ -567,15 +624,15 @@ impl ManagerWorker {
             );
             return;
         };
-        if let Err(request) = stop_sender.send(CoordinatorStopRequest::DrainAndStop {
+        if let Err(request) = stop_tx.send(CoordinatorStopRequest::DrainAndStop {
             target_epoch,
-            reply,
+            reply_tx,
         }) {
-            let CoordinatorStopRequest::DrainAndStop { reply, .. } = request else {
+            let CoordinatorStopRequest::DrainAndStop { reply_tx, .. } = request else {
                 unreachable!("returned the request that was sent");
             };
             send_with_err_check!(
-                reply,
+                reply_tx,
                 Err(anyhow!(
                     "sink coordinator exited before accepting the drain request: sink_id={}",
                     sink_id
@@ -605,23 +662,26 @@ impl ManagerWorker {
             .entry(param.sink_id)
             .or_insert_with(|| {
                 // Launch the coordinator worker task if it is the first
-                let (request_tx, request_rx) = unbounded_channel();
+                let (new_writer_tx, new_writer_rx) = unbounded_channel();
+                let (control_tx, control_rx) = unbounded_channel();
                 let (stop_tx, stop_rx) = oneshot::channel();
-                let join_handle = spawn_coordinator_worker(param.clone(), request_rx, stop_rx);
+                let join_handle =
+                    spawn_coordinator_worker(param.clone(), new_writer_rx, control_rx, stop_rx);
                 self.running_coordinator_worker_join_handles.push(
                     join_handle
                         .map(move |join_result| (sink_id, join_result))
                         .boxed(),
                 );
                 CoordinatorWorkerHandle {
-                    request_sender: request_tx,
-                    stop_sender: Some(stop_tx),
+                    new_writer_tx,
+                    control_tx,
+                    stop_tx: Some(stop_tx),
                     finish_notifiers: Vec::new(),
                 }
             });
 
-        if handle.stop_sender.is_some() {
-            send_with_err_check!(handle.request_sender, new_writer);
+        if handle.stop_tx.is_some() {
+            send_with_err_check!(handle.new_writer_tx, new_writer);
         } else {
             warn!(
                 "handle a new request while the sink coordinator is being stopped: {:?}",
@@ -680,6 +740,64 @@ mod tests {
         CoordinatorStopRequest, CoordinatorWorker,
     };
     use crate::manager::sink_coordination::manager::SinkCommittedEpochSubscriber;
+
+    #[tokio::test]
+    async fn test_schema_precheck_routes_control_channel_existing_worker_only() {
+        use super::CoordinatorWorkerHandle;
+        use crate::manager::sink_coordination::coordinator_worker::CoordinatorRequest;
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let (_stop, stop_rx) = tokio::sync::oneshot::channel();
+        let mut worker = ManagerWorker::new(rx, stop_rx);
+        let sink_id = SinkId::new(1);
+        let request = || {
+            let (reply_tx, result) = tokio::sync::oneshot::channel();
+            (
+                CoordinatorRequest::CheckSchemaChange {
+                    schema_change: PbSinkSchemaChange::default(),
+                    reply_tx,
+                },
+                result,
+            )
+        };
+        let (check, result) = request();
+        worker.handle_coordinator_request(sink_id, check);
+        assert!(result.await.unwrap().is_err());
+        assert!(worker.running_coordinator_worker.is_empty());
+        let (writer_tx, mut writer_rx) = unbounded_channel();
+        let (control_tx, mut control_rx) = unbounded_channel();
+        let (stop_tx, _stop_rx) = tokio::sync::oneshot::channel();
+        worker.running_coordinator_worker.insert(
+            sink_id,
+            CoordinatorWorkerHandle {
+                new_writer_tx: writer_tx,
+                control_tx,
+                stop_tx: Some(stop_tx),
+                finish_notifiers: vec![],
+            },
+        );
+        worker.recovery_fence = Some(RecoveryFence::Global);
+        let (check, result) = request();
+        worker.handle_coordinator_request(sink_id, check);
+        assert!(result.await.unwrap().is_err());
+        assert!(control_rx.try_recv().is_err());
+        worker.recovery_fence = None;
+        let (check, result) = request();
+        worker.handle_coordinator_request(sink_id, check);
+        assert!(writer_rx.try_recv().is_err());
+        let CoordinatorRequest::CheckSchemaChange { reply_tx, .. } =
+            control_rx.recv().await.unwrap();
+        reply_tx.send(Ok(())).unwrap();
+        result.await.unwrap().unwrap();
+        worker
+            .running_coordinator_worker
+            .get_mut(&sink_id)
+            .unwrap()
+            .stop_tx
+            .take();
+        let (check, result) = request();
+        worker.handle_coordinator_request(sink_id, check);
+        assert!(result.await.unwrap().is_err());
+    }
 
     fn test_writer_handle(
         param: SinkParam,
@@ -818,13 +936,14 @@ mod tests {
                 let spawned = spawned.clone();
                 let stopping = stopping.clone();
                 let allow_exit = allow_exit.clone();
-                move |_param, request_rx, stop_rx| {
+                move |_param, new_writer_rx, control_rx, stop_rx| {
                     spawn_count.fetch_add(1, Ordering::SeqCst);
                     spawned.notify_one();
                     let stopping = stopping.clone();
                     let allow_exit = allow_exit.clone();
                     tokio::spawn(async move {
-                        let _request_rx = request_rx;
+                        let _new_writer_rx = new_writer_rx;
+                        let _control_rx = control_rx;
                         assert!(matches!(stop_rx.await, Ok(CoordinatorStopRequest::Stop)));
                         stopping.notify_one();
                         allow_exit.notified().await;
@@ -1015,7 +1134,7 @@ mod tests {
                 let expected_param = param.clone();
                 let metadata = metadata.clone();
                 let db = db.clone();
-                move |param, new_writer_rx, stop_rx| {
+                move |param, new_writer_rx, control_rx, stop_rx| {
                     let metadata = metadata.clone();
                     let expected_param = expected_param.clone();
                     let db = db.clone();
@@ -1028,6 +1147,7 @@ mod tests {
                                 db,
                                 param.clone(),
                                 new_writer_rx,
+                                control_rx,
                                 stop_rx,
                                 MockSinglePhaseCoordinator::new_coordinator(
                                     0,
@@ -1137,6 +1257,14 @@ mod tests {
             .await;
         }
 
+        // A rejected precheck travels through the live worker's control channel. It must not
+        // terminate coordination: the next epoch still commits through both writer handles.
+        let error = manager
+            .check_schema_change(param.sink_id, PbSinkSchemaChange::default())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("precheck is not implemented"));
+
         // commit epoch2
         let mut commit_future = pin!(
             client1
@@ -1222,7 +1350,7 @@ mod tests {
                 let expected_param = param.clone();
                 let metadata = metadata.clone();
                 let db = db.clone();
-                move |param, new_writer_rx, stop_rx| {
+                move |param, new_writer_rx, control_rx, stop_rx| {
                     let metadata = metadata.clone();
                     let expected_param = expected_param.clone();
                     let db = db.clone();
@@ -1235,6 +1363,7 @@ mod tests {
                                 db,
                                 param.clone(),
                                 new_writer_rx,
+                                control_rx,
                                 stop_rx,
                                 MockSinglePhaseCoordinator::new_coordinator(
                                     0,
@@ -1374,7 +1503,7 @@ mod tests {
             SinkCoordinatorManager::start_worker_with_spawn_worker({
                 let expected_param = param.clone();
                 let db = db.clone();
-                move |param, new_writer_rx, stop_rx| {
+                move |param, new_writer_rx, control_rx, stop_rx| {
                     let expected_param = expected_param.clone();
                     let db = db.clone();
                     tokio::spawn({
@@ -1386,6 +1515,7 @@ mod tests {
                                 db,
                                 param,
                                 new_writer_rx,
+                                control_rx,
                                 stop_rx,
                                 MockSinglePhaseCoordinator::new_coordinator(
                                     (),
@@ -1483,7 +1613,7 @@ mod tests {
             SinkCoordinatorManager::start_worker_with_spawn_worker({
                 let expected_param = param.clone();
                 let db = db.clone();
-                move |param, new_writer_rx, stop_rx| {
+                move |param, new_writer_rx, control_rx, stop_rx| {
                     let expected_param = expected_param.clone();
                     let db = db.clone();
                     tokio::spawn({
@@ -1496,6 +1626,7 @@ mod tests {
                                     db,
                                     param,
                                     new_writer_rx,
+                                    control_rx,
                                     stop_rx,
                                     MockSinglePhaseCoordinator::new_coordinator((), |_, _, _| {
                                         Err(SinkError::Coordinator(anyhow!("failed to commit")))
@@ -1620,7 +1751,7 @@ mod tests {
                 let metadata_scale_out = metadata_scale_out.clone();
                 let metadata_scale_in = metadata_scale_in.clone();
                 let db = db.clone();
-                move |param, new_writer_rx, stop_rx| {
+                move |param, new_writer_rx, control_rx, stop_rx| {
                     let metadata = metadata.clone();
                     let metadata_scale_out = metadata_scale_out.clone();
                     let metadata_scale_in = metadata_scale_in.clone();
@@ -1635,6 +1766,7 @@ mod tests {
                                 db,
                                 param.clone(),
                                 new_writer_rx,
+                                control_rx,
                                 stop_rx,
                                 MockSinglePhaseCoordinator::new_coordinator(
                                     0,
@@ -2133,7 +2265,7 @@ mod tests {
                 let db = db.clone();
                 let pre_commit_attempt = pre_commit_attempt.clone();
                 let commit_attempt = commit_attempt.clone();
-                move |param, new_writer_rx, stop_rx| {
+                move |param, new_writer_rx, control_rx, stop_rx| {
                     let expected_param = expected_param.clone();
                     let db = db.clone();
                     let pre_commit_attempt = pre_commit_attempt.clone();
@@ -2146,6 +2278,7 @@ mod tests {
                                 db,
                                 param.clone(),
                                 new_writer_rx,
+                                control_rx,
                                 stop_rx,
                                 MockTwoPhaseCoordinator::new_coordinator(
                                     move |_epoch, _metadata_list, _schema_change| {
@@ -2281,7 +2414,7 @@ mod tests {
             SinkCoordinatorManager::start_worker_with_spawn_worker({
                 let db = db.clone();
                 let commits = commits.clone();
-                move |param, new_writer_rx, stop_rx| {
+                move |param, new_writer_rx, control_rx, stop_rx| {
                     let db = db.clone();
                     let metadata = metadata.clone();
                     let schema_change = schema_change.clone();
@@ -2294,6 +2427,7 @@ mod tests {
                                 db,
                                 param,
                                 new_writer_rx,
+                                control_rx,
                                 stop_rx,
                                 MockTwoPhaseCoordinator::new_coordinator(
                                     move |_epoch, _metadata_list, _schema_change| {
@@ -2404,7 +2538,7 @@ mod tests {
             SinkCoordinatorManager::start_worker_with_spawn_worker({
                 let expected_param = param.clone();
                 let db = db.clone();
-                move |param, new_writer_rx, stop_rx| {
+                move |param, new_writer_rx, control_rx, stop_rx| {
                     let expected_param = expected_param.clone();
                     let db = db.clone();
                     tokio::spawn({
@@ -2416,6 +2550,7 @@ mod tests {
                                 db,
                                 param.clone(),
                                 new_writer_rx,
+                                control_rx,
                                 stop_rx,
                                 MockTwoPhaseCoordinator::new_coordinator(
                                     move |_epoch, _metadata_list, _schema_change| {
@@ -2520,7 +2655,7 @@ mod tests {
             SinkCoordinatorManager::start_worker_with_spawn_worker({
                 let expected_param = param.clone();
                 let db = db.clone();
-                move |param, new_writer_rx, stop_rx| {
+                move |param, new_writer_rx, control_rx, stop_rx| {
                     let expected_param = expected_param.clone();
                     let db = db.clone();
                     tokio::spawn({
@@ -2532,6 +2667,7 @@ mod tests {
                                 db,
                                 param.clone(),
                                 new_writer_rx,
+                                control_rx,
                                 stop_rx,
                                 MockTwoPhaseCoordinator::new_coordinator(
                                     move |_epoch, metadata_list, _schema_change| {
@@ -2665,7 +2801,7 @@ mod tests {
                 let metadata = metadata.clone();
                 let db = db.clone();
                 let commit_attempt = commit_attempt.clone();
-                move |param, new_writer_rx, stop_rx| {
+                move |param, new_writer_rx, control_rx, stop_rx| {
                     let metadata = metadata.clone();
                     let expected_param = expected_param.clone();
                     let db = db.clone();
@@ -2679,6 +2815,7 @@ mod tests {
                                 db,
                                 param.clone(),
                                 new_writer_rx,
+                                control_rx,
                                 stop_rx,
                                 MockTwoPhaseCoordinator::new_coordinator(
                                     move |_epoch, metadata_list, _schema_change| {
@@ -2808,7 +2945,7 @@ mod tests {
                 let expected_param = param.clone();
                 let db = db.clone();
                 let committed_epochs = committed_epochs.clone();
-                move |param, new_writer_rx, stop_rx| {
+                move |param, new_writer_rx, control_rx, stop_rx| {
                     let expected_param = expected_param.clone();
                     let db = db.clone();
                     let committed_epochs = committed_epochs.clone();
@@ -2820,6 +2957,7 @@ mod tests {
                                 db,
                                 param.clone(),
                                 new_writer_rx,
+                                control_rx,
                                 stop_rx,
                                 MockTwoPhaseCoordinator::new_coordinator(
                                     move |epoch, _metadata_list, _schema_change| {
@@ -2928,7 +3066,7 @@ mod tests {
         let (manager, (_join_handle, _stop_tx)) =
             SinkCoordinatorManager::start_worker_with_spawn_worker({
                 let db = db.clone();
-                move |param, new_writer_rx, stop_rx| {
+                move |param, new_writer_rx, control_rx, stop_rx| {
                     let db = db.clone();
                     tokio::spawn({
                         let subscriber = mock_subscriber.clone();
@@ -2937,6 +3075,7 @@ mod tests {
                                 db,
                                 param,
                                 new_writer_rx,
+                                control_rx,
                                 stop_rx,
                                 MockSinglePhaseCoordinator::new_coordinator(
                                     (),
@@ -3059,7 +3198,7 @@ mod tests {
         let (manager, (_join_handle, _stop_tx)) =
             SinkCoordinatorManager::start_worker_with_spawn_worker({
                 let db = db.clone();
-                move |param, new_writer_rx, stop_rx| {
+                move |param, new_writer_rx, control_rx, stop_rx| {
                     let db = db.clone();
                     tokio::spawn({
                         let subscriber = mock_subscriber.clone();
@@ -3068,6 +3207,7 @@ mod tests {
                                 db,
                                 param,
                                 new_writer_rx,
+                                control_rx,
                                 stop_rx,
                                 SinkCommitCoordinator::TwoPhase(Box::new(HangingCommitCoordinator)),
                                 subscriber.clone(),
@@ -3186,7 +3326,7 @@ mod tests {
                 let expected_param = param.clone();
                 let metadata = metadata.clone();
                 let db = db.clone();
-                move |param, new_writer_rx, stop_rx| {
+                move |param, new_writer_rx, control_rx, stop_rx| {
                     let metadata = metadata.clone();
                     let expected_param = expected_param.clone();
                     let db = db.clone();
@@ -3199,6 +3339,7 @@ mod tests {
                                 db,
                                 param.clone(),
                                 new_writer_rx,
+                                control_rx,
                                 stop_rx,
                                 MockTwoPhaseCoordinator::new_coordinator(
                                     move |_epoch, metadata_list, _schema_change| {
@@ -3358,7 +3499,7 @@ mod tests {
                 let metadata = metadata.clone();
                 let schema_change = schema_change.clone();
                 let db = db.clone();
-                move |param, new_writer_rx, stop_rx| {
+                move |param, new_writer_rx, control_rx, stop_rx| {
                     let metadata = metadata.clone();
                     let schema_change_for_pre_commit = schema_change.clone();
                     let schema_change_for_commit = schema_change.clone();
@@ -3372,6 +3513,7 @@ mod tests {
                                 db,
                                 param.clone(),
                                 new_writer_rx,
+                                control_rx,
                                 stop_rx,
                                 MockTwoPhaseCoordinator::new_coordinator(
                                     move |_epoch, metadata_list, schema_change| {

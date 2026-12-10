@@ -57,6 +57,7 @@ impl TryFrom<SinkParam> for TestSink {
 impl Sink for TestSink {
     type LogSinker = BoxLogSinker;
 
+    const AUTO_SCHEMA_CHANGE_REQUIRES_PRECHECK: bool = false;
     const SINK_NAME: &'static str = "test";
 
     fn support_schema_change() -> bool {
