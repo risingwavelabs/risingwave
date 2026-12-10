@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import oracle.jdbc.OracleConnection;
@@ -57,6 +58,7 @@ final class OracleExternalTable {
     private static final int INACTIVE_CONNECTION_TIMEOUT_SECONDS = 300;
     // Must be longer than the slowest legitimate single socket read, such as a query's first fetch.
     private static final long READ_TIMEOUT_MILLIS = TimeUnit.MINUTES.toMillis(10);
+    private static final long DISCOVER_READ_TIMEOUT_MILLIS = TimeUnit.SECONDS.toMillis(60);
     private static final int CANCEL_TIMEOUT_SECONDS = 10;
     private static final AtomicLong NEXT_POOL_ID = new AtomicLong(1);
 
@@ -178,11 +180,14 @@ final class OracleExternalTable {
     static ConnectorServiceProto.TableSchema discover(
             ConnectorServiceProto.OracleConnectionProperties properties) throws SQLException {
         var propertiesMap = properties.getPropertiesMap();
+        var connectionProperties = new Properties();
+        connectionProperties.setProperty("user", propertiesMap.get(DbzConnectorConfig.USER));
+        connectionProperties.setProperty(
+                "password", propertiesMap.get(DbzConnectorConfig.PASSWORD));
+        connectionProperties.setProperty(
+                "oracle.jdbc.ReadTimeout", String.valueOf(DISCOVER_READ_TIMEOUT_MILLIS));
         try (var connection =
-                DriverManager.getConnection(
-                        jdbcUrl(propertiesMap),
-                        propertiesMap.get(DbzConnectorConfig.USER),
-                        propertiesMap.get(DbzConnectorConfig.PASSWORD))) {
+                DriverManager.getConnection(jdbcUrl(propertiesMap), connectionProperties)) {
             initializeSession(connection, pdbName(propertiesMap));
             var schemaName = propertiesMap.get(DbzConnectorConfig.SCHEMA_NAME);
             var tableName = propertiesMap.get(DbzConnectorConfig.TABLE_NAME);
