@@ -67,7 +67,7 @@ use risingwave_pb::plan_common::PbColumnCatalog;
 use risingwave_pb::secret::PbSecretRef;
 use risingwave_pb::stream_plan::stream_fragment_graph::Parallelism;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
-use risingwave_pb::stream_plan::{PbSinkLogStoreType, PbStreamNode, StreamScanType};
+use risingwave_pb::stream_plan::{PbSinkDesc, PbSinkLogStoreType, PbStreamNode, StreamScanType};
 use risingwave_pb::user::PbUserInfo;
 use risingwave_sqlparser::ast::{Engine, SqlOption, Statement};
 use risingwave_sqlparser::parser::{Parser, ParserError};
@@ -2504,35 +2504,27 @@ impl CatalogController {
                     Default::default(),
                 )
                 .await?;
-                let (mut sink, sink_obj) = Sink::find_by_id(finish_sink_context.original_sink_id)
-                    .find_also_related(Object)
-                    .one(txn)
-                    .await?
-                    .ok_or_else(|| MetaError::catalog_id_not_found("sink", original_job_id))?;
-                let sink_streaming_job =
-                    streaming_job::Entity::find_by_id(sink.sink_id.as_job_id())
-                        .one(txn)
-                        .await?;
-                let columns = ColumnCatalogArray::from(finish_sink_context.columns);
-                Sink::update(sink::ActiveModel {
-                    sink_id: Set(finish_sink_context.original_sink_id),
-                    columns: Set(columns.clone()),
-                    ..Default::default()
-                })
-                .exec(txn)
-                .await?;
-                sink.columns = columns;
-                objects.push(PbObject {
-                    object_info: Some(PbObjectInfo::Sink(
-                        ObjectModel(sink, sink_obj.unwrap(), sink_streaming_job.clone()).into(),
-                    )),
-                });
+                objects.push(
+                    update_sink_schema(
+                        txn,
+                        finish_sink_context.original_sink_id,
+                        &finish_sink_context.sink_desc,
+                    )
+                    .await?,
+                );
                 if let Some(new_log_store_table) = finish_sink_context.new_log_store_table {
+                    let sink_streaming_job = streaming_job::Entity::find_by_id(
+                        finish_sink_context.original_sink_id.as_job_id(),
+                    )
+                    .one(txn)
+                    .await?;
                     let log_store_table_id = new_log_store_table.id;
                     let new_log_store_table_columns: ColumnCatalogArray =
                         new_log_store_table.columns.clone().into();
                     let new_log_store_table_value_indices =
                         new_log_store_table.value_indices.clone();
+                    let new_log_store_table_distribution_key =
+                        new_log_store_table.distribution_key.clone();
                     let (mut table, table_obj) = Table::find_by_id(log_store_table_id)
                         .find_also_related(Object)
                         .one(txn)
@@ -2542,12 +2534,14 @@ impl CatalogController {
                         table_id: Set(log_store_table_id),
                         columns: Set(new_log_store_table_columns.clone()),
                         value_indices: Set(new_log_store_table_value_indices.clone().into()),
+                        distribution_key: Set(new_log_store_table_distribution_key.clone().into()),
                         ..Default::default()
                     })
                     .exec(txn)
                     .await?;
                     table.columns = new_log_store_table_columns;
                     table.value_indices = new_log_store_table_value_indices.into();
+                    table.distribution_key = new_log_store_table_distribution_key.into();
                     objects.push(PbObject {
                         object_info: Some(PbObjectInfo::Table(
                             ObjectModel(table, table_obj.unwrap(), sink_streaming_job.clone())
@@ -3339,7 +3333,15 @@ impl CatalogController {
             .ok_or_else(|| MetaError::catalog_id_not_found(ObjectType::Sink.as_str(), sink_id))?;
         validate_sink_props(&sink, &props, &props.keys().cloned().collect_vec())?;
 
-        let definition = sink.definition.clone();
+        // The sink definition can lag behind a schema change, while the table definition is
+        // regenerated on every ALTER TABLE. Derive the statement to update from the table so
+        // that added or dropped columns are not lost when the new definition is written back
+        // to the table and the source below.
+        let table = Table::find_by_id(table_id)
+            .one(&txn)
+            .await?
+            .ok_or_else(|| MetaError::catalog_id_not_found(ObjectType::Table.as_str(), table_id))?;
+        let definition = table.definition.clone();
         let [mut stmt]: [_; 1] = Parser::parse_sql(&definition)
             .map_err(|e| SinkError::Config(anyhow!(e)))?
             .try_into()
@@ -4233,8 +4235,43 @@ pub struct SinkIntoTableContext {
 pub struct FinishAutoRefreshSchemaSinkContext {
     pub tmp_sink_id: SinkId,
     pub original_sink_id: SinkId,
-    pub columns: Vec<PbColumnCatalog>,
+    /// The new sink descriptor, which holds the new sink columns and keys.
+    pub sink_desc: PbSinkDesc,
     pub new_log_store_table: Option<Box<PbTable>>,
+}
+
+/// Persist the columns and keys of a sink whose schema follows its upstream table, and return
+/// the updated sink for notification.
+async fn update_sink_schema(
+    txn: &DatabaseTransaction,
+    sink_id: SinkId,
+    desc: &PbSinkDesc,
+) -> MetaResult<PbObject> {
+    let to_i32_array =
+        |indices: &[u32]| -> I32Array { indices.iter().map(|&i| i as i32).collect_vec().into() };
+    Sink::update(sink::ActiveModel {
+        sink_id: Set(sink_id),
+        columns: Set(desc.column_catalogs.clone().into()),
+        plan_pk: Set(desc.plan_pk.clone().into()),
+        distribution_key: Set(to_i32_array(&desc.distribution_key)),
+        downstream_pk: Set(to_i32_array(&desc.downstream_pk)),
+        ..Default::default()
+    })
+    .exec(txn)
+    .await?;
+    let (sink, object) = Sink::find_by_id(sink_id)
+        .find_also_related(Object)
+        .one(txn)
+        .await?
+        .ok_or_else(|| MetaError::catalog_id_not_found("sink", sink_id))?;
+    let job = StreamingJobModel::find_by_id(sink_id.as_job_id())
+        .one(txn)
+        .await?;
+    Ok(PbObject {
+        object_info: Some(PbObjectInfo::Sink(
+            ObjectModel(sink, object.unwrap(), job).into(),
+        )),
+    })
 }
 
 async fn update_connector_props_fragments<F>(

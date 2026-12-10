@@ -31,7 +31,9 @@ use risingwave_common::id::{JobId, TableId};
 use risingwave_common::secret::{LocalSecretManager, SecretEncryption};
 use risingwave_common::system_param::adaptive_parallelism_strategy::parse_strategy;
 use risingwave_common::system_param::reader::SystemParamsRead;
+use risingwave_common::types::Datum;
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_cont_mut;
+use risingwave_common::util::value_encoding::DatumFromProtoExt;
 use risingwave_common::{bail, bail_not_implemented};
 use risingwave_connector::WithOptionsSecResolved;
 use risingwave_connector::connector_common::validate_connection;
@@ -58,6 +60,7 @@ use risingwave_pb::ddl_service::{
     alter_swap_rename_request, streaming_job_resource_type,
 };
 use risingwave_pb::meta::table_fragments::fragment::FragmentDistributionType as PbFragmentDistributionType;
+use risingwave_pb::plan_common::column_desc::GeneratedOrDefaultColumn;
 use risingwave_pb::plan_common::{PbColumnCatalog, PbExternalTableDesc};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{
@@ -1659,6 +1662,25 @@ impl DdlController {
                     .filter(|col| !new_table_column_ids.contains(&col.column_id()))
                     .cloned()
                     .collect_vec();
+                if table.engine() == risingwave_pb::catalog::table::PbEngine::Iceberg {
+                    for column in &newly_added_columns {
+                        // Hummock uses the snapshot default for missing columns in old rows,
+                        // but Iceberg's batch scan does not consistently apply non-NULL
+                        // defaults to both projections and pushed-down predicates.
+                        if let Some(GeneratedOrDefaultColumn::DefaultColumn(default)) =
+                            &column.column_desc.generated_or_default_column
+                            && let Some(value) = &default.snapshot_value
+                            && Datum::from_protobuf(value, column.data_type())
+                                .map_err(|e| MetaError::invalid_parameter(e.to_report_string()))?
+                                .is_some()
+                        {
+                            return Err(MetaError::invalid_parameter(format!(
+                                "cannot add column `{}` with a non-NULL default to an Iceberg engine table",
+                                column.name(),
+                            )));
+                        }
+                    }
+                }
                 // Fail before any fragment rewrite or catalog persistence so a rejected ALTER
                 // leaves no partial state.
                 if let Some(variant_column) = first_variant_column(&newly_added_columns) {
@@ -1706,7 +1728,7 @@ impl DdlController {
                     let sink_ctx = sink_job_fragments.ctx;
                     let original_sink_fragment =
                         sink_job_fragments.fragments.into_values().next().unwrap();
-                    let (new_sink_fragment, new_schema, new_log_store_table) =
+                    let (new_sink_fragment, new_log_store_table) =
                         rewrite_refresh_schema_sink_fragment(
                             &original_sink_fragment,
                             &sink,
@@ -1733,7 +1755,6 @@ impl DdlController {
                         tmp_sink_id,
                         original_sink: sink,
                         original_fragment: original_sink_fragment,
-                        new_schema,
                         newly_add_fields: newly_added_columns
                             .iter()
                             .map(|col| Field::from(&col.column_desc))
@@ -1797,7 +1818,7 @@ impl DdlController {
                         .map(|sink| FinishAutoRefreshSchemaSinkContext {
                             tmp_sink_id: sink.tmp_sink_id,
                             original_sink_id: sink.original_sink.id,
-                            columns: sink.new_schema.clone(),
+                            sink_desc: sink.sink_desc().clone(),
                             new_log_store_table: sink.new_log_store_table.clone(),
                         })
                         .collect()

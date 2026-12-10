@@ -1539,6 +1539,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_recovery_discards_staged_replacement_but_keeps_original() -> MetaResult<()> {
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let (original_id, table_id) = insert_dirty_creating_job_with_fragment(
+            &mgr,
+            FragmentId::new(43),
+            1,
+            FragmentTypeMask::empty(),
+        )
+        .await?;
+        let original_fragment_id = FragmentId::new(43);
+        {
+            let inner = mgr.inner.write().await;
+            streaming_job::ActiveModel {
+                job_id: Set(original_id),
+                job_status: Set(JobStatus::Created),
+                ..Default::default()
+            }
+            .update(&inner.db)
+            .await?;
+            fragment::ActiveModel {
+                fragment_id: Set(original_fragment_id),
+                state_table_ids: Set(vec![table_id].into()),
+                ..Default::default()
+            }
+            .update(&inner.db)
+            .await?;
+        }
+
+        let replacement = crate::manager::StreamingJob::MaterializedView(PbTable {
+            id: table_id,
+            name: "mv_dirty_serving_mapping".to_owned(),
+            database_id: TEST_DATABASE_ID,
+            schema_id: TEST_SCHEMA_ID,
+            owner: TEST_OWNER_ID,
+            ..Default::default()
+        });
+        let staged_job_id = mgr
+            .create_job_catalog_for_replace(&replacement, None, None, None)
+            .await?
+            .job_id;
+        let staged_fragment_id = FragmentId::new(44);
+        {
+            let inner = mgr.inner.write().await;
+            let txn = inner.db.begin().await?;
+            insert_test_fragment(
+                &txn,
+                staged_fragment_id,
+                staged_job_id,
+                vec![table_id].into(),
+            )
+            .await?;
+            txn.commit().await?;
+        }
+        mgr.post_collect_job_fragments(staged_job_id, &Default::default(), None, None, None, false)
+            .await?;
+
+        let cleaned = mgr.clean_dirty_creating_jobs(None).await?;
+        assert_eq!(cleaned.streaming_job_ids, [staged_job_id]);
+        assert!(cleaned.dropped_table_ids.is_empty());
+        let db = &mgr.inner.read().await.db;
+        assert!(Object::find_by_id(staged_job_id).one(db).await?.is_none());
+        assert!(
+            risingwave_meta_model::prelude::Fragment::find_by_id(staged_fragment_id)
+                .one(db)
+                .await?
+                .is_none()
+        );
+        assert!(
+            risingwave_meta_model::prelude::Fragment::find_by_id(original_fragment_id)
+                .one(db)
+                .await?
+                .is_some()
+        );
+        assert!(Table::find_by_id(table_id).one(db).await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_clean_dirty_creating_jobs_cleans_foreground_job_in_legacy_mode() -> MetaResult<()>
     {
         let mut opts = MetaOpts::test(false);

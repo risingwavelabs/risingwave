@@ -292,6 +292,65 @@ set sink_decouple to default;
 
 #end
 
+# test dropping a column before the primary key
+# The sink keys, the stream key and the log store distribution key must follow the new column positions.
+
+statement ok
+set sink_decouple to true;
+
+statement ok
+create table t3 (name string, id int primary key, v int);
+
+statement ok
+create sink s from t3 with (connector = 'blackhole', primary_key = 'id', auto.schema.change = 'true');
+
+statement ok
+insert into t3 values ('a', 1, 10), ('b', 2, 20);
+
+statement ok
+flush;
+
+statement ok
+alter table t3 drop column name;
+
+query TTTT
+describe s;
+----
+id                  integer             false     NULL
+v                   integer             false     NULL
+primary key         id                  NULL      NULL
+distribution key    id                  NULL      NULL
+table description   s                   NULL      NULL
+
+statement ok
+insert into t3 values (3, 30);
+
+statement ok
+update t3 set v = 11 where id = 1;
+
+statement ok
+delete from t3 where id = 2;
+
+statement ok
+flush;
+
+query II rowsort
+select * from t3;
+----
+1 11
+3 30
+
+statement ok
+drop sink s;
+
+statement ok
+drop table t3;
+
+statement ok
+set sink_decouple to default;
+
+#end
+
 # error on auto schema change on cross database table
 statement ok
 create database d1;

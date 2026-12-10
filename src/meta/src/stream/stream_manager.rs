@@ -33,6 +33,7 @@ use risingwave_pb::plan_common::{PbColumnCatalog, PbField};
 use risingwave_pb::serverless_backfill_controller::{
     ProvisionRequest, node_group_controller_service_client,
 };
+use risingwave_pb::stream_plan::PbSinkDesc;
 use risingwave_rpc_client::error::TonicStatusWrapper;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use thiserror_ext::AsReport;
@@ -273,7 +274,6 @@ pub struct AutoRefreshSchemaSinkContext {
     pub tmp_sink_id: SinkId,
     pub original_sink: PbSink,
     pub original_fragment: Fragment,
-    pub new_schema: Vec<PbColumnCatalog>,
     pub newly_add_fields: Vec<Field>,
     pub removed_column_names: Vec<String>,
     pub new_fragment: Fragment,
@@ -283,6 +283,17 @@ pub struct AutoRefreshSchemaSinkContext {
 }
 
 impl AutoRefreshSchemaSinkContext {
+    /// The new sink descriptor, which holds the new sink columns and keys.
+    pub fn sink_desc(&self) -> &PbSinkDesc {
+        self.new_fragment
+            .nodes
+            .node_body
+            .as_ref()
+            .and_then(|body| body.as_sink())
+            .and_then(|sink| sink.sink_desc.as_ref())
+            .expect("the sink fragment root is a sink with a descriptor")
+    }
+
     pub fn new_fragment_info(
         &self,
         stream_actors: &HashMap<FragmentId, Vec<StreamActor>>,

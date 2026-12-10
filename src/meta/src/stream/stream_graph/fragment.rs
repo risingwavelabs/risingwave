@@ -23,7 +23,7 @@ use itertools::Itertools;
 use risingwave_common::bail;
 use risingwave_common::catalog::{
     CDC_SOURCE_COLUMN_NUM, ColumnCatalog, ColumnId, Field, FragmentTypeFlag, FragmentTypeMask,
-    TableId, generate_internal_table_name_with_type,
+    TableDesc, TableId, generate_internal_table_name_with_type,
 };
 use risingwave_common::hash::VnodeCount;
 use risingwave_common::id::JobId;
@@ -43,9 +43,9 @@ use risingwave_pb::stream_plan::stream_fragment_graph::{
 };
 use risingwave_pb::stream_plan::stream_node::{NodeBody, PbNodeBody};
 use risingwave_pb::stream_plan::{
-    BackfillOrder, DispatchOutputMapping, DispatchStrategy, DispatcherType, PbStreamNode,
-    PbStreamScanType, StreamFragmentGraph as StreamFragmentGraphProto, StreamNode, StreamScanNode,
-    StreamScanType,
+    BackfillOrder, DispatchOutputMapping, DispatchStrategy, DispatcherType, PbSinkDesc,
+    PbStreamNode, PbStreamScanType, StreamFragmentGraph as StreamFragmentGraphProto, StreamNode,
+    StreamScanNode, StreamScanType,
 };
 
 use crate::barrier::SnapshotBackfillInfo;
@@ -471,7 +471,78 @@ pub fn check_sink_fragments_support_refresh_schema(
 struct ScanRewriteResult {
     old_output_index_to_new_output_index: HashMap<u32, u32>,
     new_output_index_by_column_id: HashMap<ColumnId, u32>,
-    output_fields: Vec<risingwave_pb::plan_common::Field>,
+}
+
+/// Remap a stream key after the columns of its node are rewritten.
+fn remap_stream_key(stream_key: &mut [u32], new_index: &HashMap<u32, u32>) -> MetaResult<()> {
+    for index in stream_key {
+        *index = *new_index
+            .get(index)
+            .context("cannot drop a stream key column of the sink input")?;
+    }
+    Ok(())
+}
+
+/// New sink columns after an upstream schema change, with the mapping from old sink column
+/// indices to new ones.
+struct SinkColumnsRewrite<'a> {
+    old_columns: &'a [PbColumnCatalog],
+    columns: Vec<PbColumnCatalog>,
+    new_index_by_name: HashMap<String, u32>,
+    drops_columns: bool,
+}
+
+impl<'a> SinkColumnsRewrite<'a> {
+    fn new(sink: &'a PbSink, removed: &[ColumnCatalog], added: &[ColumnCatalog]) -> Self {
+        let removed_names = removed.iter().map(|col| col.name().to_owned()).collect();
+        let columns = build_new_sink_columns(sink, &removed_names, added);
+        let new_index_by_name = columns
+            .iter()
+            .enumerate()
+            .map(|(i, col)| (col.column_desc.as_ref().unwrap().name.clone(), i as u32))
+            .collect();
+        Self {
+            old_columns: &sink.columns,
+            columns,
+            new_index_by_name,
+            drops_columns: !removed.is_empty(),
+        }
+    }
+
+    fn remap(&self, index: u32) -> MetaResult<u32> {
+        let Some(column) = self.old_columns.get(index as usize) else {
+            // An index past the sink columns refers to the extra partition column at the end of
+            // the sink input. New columns are appended after it, so it moves only on drops.
+            if self.drops_columns {
+                return Err(anyhow!(
+                    "cannot drop columns from a sink with an extra partition column"
+                )
+                .into());
+            }
+            return Ok(index);
+        };
+        let name = &column.column_desc.as_ref().unwrap().name;
+        self.new_index_by_name.get(name).copied().ok_or_else(|| {
+            crate::MetaError::invalid_parameter(format!(
+                "cannot drop column `{name}` used by the sink key"
+            ))
+        })
+    }
+
+    fn rewrite_desc(&self, desc: &mut PbSinkDesc) -> MetaResult<()> {
+        desc.column_catalogs.clone_from(&self.columns);
+        for index in desc
+            .downstream_pk
+            .iter_mut()
+            .chain(&mut desc.distribution_key)
+        {
+            *index = self.remap(*index)?;
+        }
+        for order in &mut desc.plan_pk {
+            order.column_index = self.remap(order.column_index)?;
+        }
+        Ok(())
+    }
 }
 
 /// Append new columns to a sink/log-store column list with updated names/ids.
@@ -513,20 +584,35 @@ fn build_new_sink_columns(
     columns
 }
 
-/// Rewrite log store table columns for schema change.
+/// Rewrite log store table columns and distribution key for schema change.
 fn rewrite_log_store_table(
     log_store_table: &mut PbTable,
     removed_log_store_column_names: &HashSet<String>,
     newly_added_columns: &[ColumnCatalog],
     upstream_table_name: &str,
-) {
-    log_store_table.columns.retain(|col| {
-        !removed_log_store_column_names.contains(&col.column_desc.as_ref().unwrap().name)
-    });
+) -> MetaResult<()> {
+    let mut new_index = HashMap::new();
+    let mut columns = Vec::with_capacity(log_store_table.columns.len());
+    for (old_index, col) in std::mem::take(&mut log_store_table.columns)
+        .into_iter()
+        .enumerate()
+    {
+        if !removed_log_store_column_names.contains(&col.column_desc.as_ref().unwrap().name) {
+            new_index.insert(old_index as i32, columns.len() as i32);
+            columns.push(col);
+        }
+    }
+    log_store_table.columns = columns;
+    for index in &mut log_store_table.distribution_key {
+        *index = *new_index
+            .get(index)
+            .context("cannot drop a distribution key column of the sink log store")?;
+    }
     extend_sink_columns(&mut log_store_table.columns, newly_added_columns, |name| {
         format!("{}_{}", upstream_table_name, name)
     });
     log_store_table.value_indices = (0..log_store_table.columns.len() as i32).collect();
+    Ok(())
 }
 
 /// Rewrite `StreamScan` + Merge to match the new upstream schema.
@@ -535,7 +621,7 @@ fn rewrite_stream_scan_and_merge(
     removed_column_ids: &HashSet<ColumnId>,
     newly_added_columns: &[ColumnCatalog],
     upstream_table: &PbTable,
-    upstream_table_fragment_id: FragmentId,
+    upstream_table_fragment_id: Option<FragmentId>,
 ) -> MetaResult<ScanRewriteResult> {
     let PbNodeBody::StreamScan(scan) = stream_scan_node.node_body.as_mut().unwrap() else {
         return Err(anyhow!(
@@ -544,7 +630,7 @@ fn rewrite_stream_scan_and_merge(
         )
         .into());
     };
-    let [merge_node, _batch_plan_node] = stream_scan_node.input.as_mut_slice() else {
+    let [merge_node, batch_plan_node] = stream_scan_node.input.as_mut_slice() else {
         panic!(
             "the number of StreamScan inputs is not 2: {:?}",
             stream_scan_node.input
@@ -559,7 +645,12 @@ fn rewrite_stream_scan_and_merge(
     };
 
     let stream_scan_type = PbStreamScanType::try_from(scan.stream_scan_type).unwrap();
-    if stream_scan_type != PbStreamScanType::ArrangementBackfill {
+    let expected_scan_type = if upstream_table_fragment_id.is_some() {
+        PbStreamScanType::ArrangementBackfill
+    } else {
+        PbStreamScanType::SnapshotBackfill
+    };
+    if stream_scan_type != expected_scan_type {
         return Err(anyhow!(
             "unsupported stream_scan_type for auto refresh schema: {:?}",
             stream_scan_type
@@ -615,20 +706,27 @@ fn rewrite_stream_scan_and_merge(
         }
     }
 
-    scan.arrangement_table = Some(upstream_table.clone());
+    if upstream_table_fragment_id.is_some() {
+        scan.arrangement_table = Some(upstream_table.clone());
+    }
     scan.upstream_column_ids = new_upstream_column_ids;
     scan.output_indices = new_output_indices;
-    let table_desc = scan.table_desc.as_mut().unwrap();
-    table_desc.columns = scan
-        .upstream_column_ids
-        .iter()
-        .map(|column_id| {
-            upstream_columns_by_id
-                .get(column_id)
-                .unwrap_or_else(|| panic!("upstream column id not found: {}", column_id))
-                .clone()
-        })
-        .collect();
+    if upstream_table_fragment_id.is_none() {
+        // Snapshot/log-store reads use the full physical table descriptor to decode rows.
+        let desc = TableDesc::from_pb_table(upstream_table).try_to_protobuf()?;
+        scan.table_desc = Some(desc.clone());
+        let Some(PbNodeBody::BatchPlan(batch)) = &mut batch_plan_node.node_body else {
+            return Err(anyhow!("snapshot backfill has no batch plan").into());
+        };
+        batch.table_desc = Some(desc);
+        batch.column_ids.clone_from(&scan.upstream_column_ids);
+    } else {
+        scan.table_desc.as_mut().unwrap().columns = scan
+            .upstream_column_ids
+            .iter()
+            .map(|column_id| upstream_columns_by_id[column_id].clone())
+            .collect();
+    }
 
     stream_scan_node.fields = new_output_column_ids
         .iter()
@@ -668,23 +766,32 @@ fn rewrite_stream_scan_and_merge(
             .to_prost()
         })
         .collect();
-    merge.upstream_fragment_id = upstream_table_fragment_id;
+    if let Some(id) = upstream_table_fragment_id {
+        merge.upstream_fragment_id = id;
+    } else {
+        batch_plan_node.fields.clone_from(&merge_node.fields);
+    }
+    remap_stream_key(
+        &mut stream_scan_node.stream_key,
+        &old_output_index_to_new_output_index,
+    )?;
 
     Ok(ScanRewriteResult {
         old_output_index_to_new_output_index,
         new_output_index_by_column_id,
-        output_fields: stream_scan_node.fields.clone(),
     })
 }
 
 /// Rewrite Project node input refs and extend with newly added columns.
+///
+/// Returns the mapping from old output indices to new ones.
 fn rewrite_project_node(
     project_node: &mut StreamNode,
     scan_rewrite: &ScanRewriteResult,
     newly_added_columns: &[ColumnCatalog],
     removed_column_ids: &HashSet<ColumnId>,
     upstream_table_name: &str,
-) -> MetaResult<()> {
+) -> MetaResult<HashMap<u32, u32>> {
     let PbNodeBody::Project(project_node_body) = project_node.node_body.as_mut().unwrap() else {
         return Err(anyhow!(
             "expect PbNodeBody::Project but got: {:?}",
@@ -705,6 +812,7 @@ fn rewrite_project_node(
 
     let mut new_select_list = Vec::with_capacity(project_node_body.select_list.len());
     let mut new_project_fields = Vec::with_capacity(project_node.fields.len());
+    let mut new_output_index = HashMap::new();
     for (index, expr) in project_node_body.select_list.iter().enumerate() {
         let mut new_expr = expr.clone();
         if let Some(expr_node::RexNode::InputRef(old_index)) = new_expr.rex_node {
@@ -721,6 +829,7 @@ fn rewrite_project_node(
             )
             .into());
         }
+        new_output_index.insert(index as u32, new_select_list.len() as u32);
         new_select_list.push(new_expr);
         new_project_fields.push(project_node.fields[index].clone());
     }
@@ -748,9 +857,57 @@ fn rewrite_project_node(
 
     project_node_body.select_list = new_select_list;
     project_node.fields = new_project_fields;
-    Ok(())
+    remap_stream_key(&mut project_node.stream_key, &new_output_index)?;
+    Ok(new_output_index)
 }
 
+/// Rewrite a sink input, a `StreamScan` optionally under a `Project`, to the new upstream
+/// schema. `upstream_table_fragment_id` is set for arrangement backfill and unset for snapshot
+/// backfill.
+///
+/// Returns the mapping from old output indices of the input to new ones.
+fn rewrite_sink_input(
+    input: &mut StreamNode,
+    removed_column_ids: &HashSet<ColumnId>,
+    newly_added_columns: &[ColumnCatalog],
+    upstream_table: &PbTable,
+    upstream_table_fragment_id: Option<FragmentId>,
+) -> MetaResult<HashMap<u32, u32>> {
+    if !matches!(input.node_body, Some(PbNodeBody::Project(_))) {
+        let scan_rewrite = rewrite_stream_scan_and_merge(
+            input,
+            removed_column_ids,
+            newly_added_columns,
+            upstream_table,
+            upstream_table_fragment_id,
+        )?;
+        return Ok(scan_rewrite.old_output_index_to_new_output_index);
+    }
+    let [scan] = input.input.as_mut_slice() else {
+        return Err(anyhow!(
+            "Project node must have exactly 1 input for auto schema change, but got {:?}",
+            input.input.len()
+        )
+        .into());
+    };
+    let scan_rewrite = rewrite_stream_scan_and_merge(
+        scan,
+        removed_column_ids,
+        newly_added_columns,
+        upstream_table,
+        upstream_table_fragment_id,
+    )?;
+    rewrite_project_node(
+        input,
+        &scan_rewrite,
+        newly_added_columns,
+        removed_column_ids,
+        &upstream_table.name,
+    )
+}
+
+/// Returns the new sink fragment, with new IDs, and the new log store table if any. The sink
+/// descriptor in the fragment carries the new sink columns and keys.
 pub fn rewrite_refresh_schema_sink_fragment(
     original_sink_fragment: &Fragment,
     sink: &PbSink,
@@ -759,19 +916,14 @@ pub fn rewrite_refresh_schema_sink_fragment(
     upstream_table: &PbTable,
     upstream_table_fragment_id: FragmentId,
     id_generator_manager: &IdGeneratorManager,
-) -> MetaResult<(Fragment, Vec<PbColumnCatalog>, Option<PbTable>)> {
+) -> MetaResult<(Fragment, Option<PbTable>)> {
     let removed_column_ids: HashSet<_> =
         removed_columns.iter().map(|col| col.column_id()).collect();
     let removed_log_store_column_names: HashSet<_> = removed_columns
         .iter()
         .map(|col| format!("{}_{}", upstream_table.name, col.column_desc.name))
         .collect();
-    let removed_sink_column_names: HashSet<_> = removed_columns
-        .iter()
-        .map(|col| col.column_desc.name.clone())
-        .collect();
-    let new_sink_columns =
-        build_new_sink_columns(sink, &removed_sink_column_names, newly_added_columns);
+    let sink_columns = SinkColumnsRewrite::new(sink, removed_columns, newly_added_columns);
 
     let mut new_sink_fragment = clone_fragment(original_sink_fragment, id_generator_manager);
     let sink_node = &mut new_sink_fragment.nodes;
@@ -779,25 +931,26 @@ pub fn rewrite_refresh_schema_sink_fragment(
         return Err(anyhow!("expect PbNodeBody::Sink but got: {:?}", sink_node.node_body).into());
     };
     let [stream_input_node] = sink_node.input.as_mut_slice() else {
-        panic!("Sink has more than 1 input: {:?}", sink_node.input);
+        return Err(anyhow!("Sink has more than 1 input: {:?}", sink_node.input).into());
     };
-    let stream_input_body = stream_input_node.node_body.as_ref().unwrap();
-    let stream_input_is_project = matches!(stream_input_body, PbNodeBody::Project(_));
-    let stream_input_is_scan = matches!(stream_input_body, PbNodeBody::StreamScan(_));
-    if !stream_input_is_project && !stream_input_is_scan {
-        return Err(anyhow!(
-            "expect PbNodeBody::StreamScan or PbNodeBody::Project but got: {:?}",
-            stream_input_body
-        )
-        .into());
-    }
+    let new_output_index = rewrite_sink_input(
+        stream_input_node,
+        &removed_column_ids,
+        newly_added_columns,
+        upstream_table,
+        Some(upstream_table_fragment_id),
+    )?;
+    sink_node.fields = stream_input_node.fields.clone();
+    remap_stream_key(&mut sink_node.stream_key, &new_output_index)?;
 
-    // update sink_node
+    let sink_desc = sink_node_body.sink_desc.as_mut().unwrap();
+    sink_columns.rewrite_desc(sink_desc)?;
     // following logic in <StreamSink as Explain>::distill
     sink_node.identity = {
         let sink_type = SinkType::from_proto(sink.sink_type());
         let sink_type_str = sink_type.type_str();
-        let column_names = new_sink_columns
+        let column_names = sink_desc
+            .column_catalogs
             .iter()
             .map(|col| {
                 ColumnCatalog::from(col.clone())
@@ -806,10 +959,16 @@ pub fn rewrite_refresh_schema_sink_fragment(
             })
             .join(", ");
         let downstream_pk = if !sink_type.is_append_only() {
-            let downstream_pk = sink
+            let downstream_pk = sink_desc
                 .downstream_pk
                 .iter()
-                .map(|i| &sink.columns[*i as usize].column_desc.as_ref().unwrap().name)
+                .map(|i| {
+                    &sink_desc.column_catalogs[*i as usize]
+                        .column_desc
+                        .as_ref()
+                        .unwrap()
+                        .name
+                })
                 .collect_vec();
             format!(", downstream_pk: {downstream_pk:?}")
         } else {
@@ -823,49 +982,12 @@ pub fn rewrite_refresh_schema_sink_fragment(
             &removed_log_store_column_names,
             newly_added_columns,
             &upstream_table.name,
-        );
+        )?;
         Some(log_store_table.clone())
     } else {
         None
     };
-    sink_node_body.sink_desc.as_mut().unwrap().column_catalogs = new_sink_columns.clone();
-
-    let stream_scan_node = if stream_input_is_project {
-        let [stream_scan_node] = stream_input_node.input.as_mut_slice() else {
-            return Err(anyhow!(
-                "Project node must have exactly 1 input for auto schema change, but got {:?}",
-                stream_input_node.input.len()
-            )
-            .into());
-        };
-        stream_scan_node
-    } else {
-        stream_input_node
-    };
-    let scan_rewrite = rewrite_stream_scan_and_merge(
-        stream_scan_node,
-        &removed_column_ids,
-        newly_added_columns,
-        upstream_table,
-        upstream_table_fragment_id,
-    )?;
-
-    if stream_input_is_project {
-        let [project_node] = sink_node.input.as_mut_slice() else {
-            panic!("Sink has more than 1 input: {:?}", sink_node.input);
-        };
-        rewrite_project_node(
-            project_node,
-            &scan_rewrite,
-            newly_added_columns,
-            &removed_column_ids,
-            &upstream_table.name,
-        )?;
-        sink_node.fields = project_node.fields.clone();
-    } else {
-        sink_node.fields = scan_rewrite.output_fields;
-    }
-    Ok((new_sink_fragment, new_sink_columns, new_log_store_table))
+    Ok((new_sink_fragment, new_log_store_table))
 }
 
 /// Adjacency list (G) of backfill orders.
@@ -2390,6 +2512,7 @@ fn match_internal_tables_by_kind(
 mod tests {
     use risingwave_common::catalog::{ColumnDesc, ColumnId};
     use risingwave_common::types::DataType;
+    use risingwave_common::util::sort_util::{ColumnOrder, OrderType};
     use risingwave_pb::catalog::SinkType as PbSinkType;
     use risingwave_pb::meta::table_fragments::fragment::PbFragmentDistributionType;
     use risingwave_pb::plan_common::StorageTableDesc;
@@ -2566,7 +2689,7 @@ mod tests {
             },
         };
 
-        let (new_fragment, _, _) = rewrite_refresh_schema_sink_fragment(
+        let (new_fragment, _) = rewrite_refresh_schema_sink_fragment(
             &original_fragment,
             &sink,
             std::slice::from_ref(&new_column),
@@ -2690,7 +2813,7 @@ mod tests {
             },
         };
 
-        let (new_fragment, new_schema, new_log_store_table) = rewrite_refresh_schema_sink_fragment(
+        let (new_fragment, new_log_store_table) = rewrite_refresh_schema_sink_fragment(
             &original_fragment,
             &sink,
             &[],
@@ -2701,6 +2824,14 @@ mod tests {
         )
         .unwrap();
 
+        let new_schema = &new_fragment
+            .nodes
+            .node_body
+            .as_ref()
+            .and_then(|body| body.as_sink())
+            .and_then(|sink| sink.sink_desc.as_ref())
+            .unwrap()
+            .column_catalogs;
         assert_eq!(new_schema.len(), 2);
         assert!(
             new_schema.iter().all(|col| {
@@ -2779,5 +2910,163 @@ mod tests {
             vec![table("Source", 1)],
         )
         .unwrap_err();
+    }
+
+    fn make_upstream_table(table_name: &str, columns: &[ColumnCatalog], key: i32) -> PbTable {
+        PbTable {
+            id: 1.into(),
+            name: table_name.to_owned(),
+            columns: columns.iter().map(|col| col.to_protobuf()).collect(),
+            pk: vec![ColumnOrder::new(key as usize, OrderType::ascending()).to_protobuf()],
+            distribution_key: vec![key],
+            stream_key: vec![key],
+            value_indices: (0..columns.len() as i32).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn make_keyed_sink_fragment(
+        table_name: &str,
+        columns: &[ColumnCatalog],
+        key: u32,
+    ) -> (PbSink, Fragment) {
+        let sink = PbSink {
+            columns: columns.iter().map(|col| col.to_protobuf()).collect(),
+            sink_type: PbSinkType::Upsert as i32,
+            downstream_pk: vec![key as i32],
+            ..Default::default()
+        };
+        let sink_desc = SinkDesc {
+            sink_type: PbSinkType::Upsert as i32,
+            column_catalogs: sink.columns.clone(),
+            downstream_pk: vec![key],
+            distribution_key: vec![key],
+            plan_pk: vec![ColumnOrder::new(key as usize, OrderType::ascending()).to_protobuf()],
+            ..Default::default()
+        };
+        let mut scan = make_stream_scan_node(table_name, 1, columns);
+        scan.stream_key = vec![key];
+        let mut project = make_project_node(table_name, columns, scan);
+        project.stream_key = vec![key];
+
+        let predefined = [
+            make_column("epoch", 100, DataType::Int64),
+            make_column("seq_id", 101, DataType::Int32),
+        ];
+        let log_store_columns = predefined
+            .iter()
+            .cloned()
+            .chain(columns.iter().cloned().map(|mut col| {
+                col.column_desc.name = format!("{}_{}", table_name, col.column_desc.name);
+                col
+            }))
+            .map(|col| col.to_protobuf())
+            .collect_vec();
+        let log_store_table = PbTable {
+            value_indices: (0..log_store_columns.len() as i32).collect(),
+            columns: log_store_columns,
+            distribution_key: vec![(predefined.len() as u32 + key) as i32],
+            ..Default::default()
+        };
+
+        let fragment = Fragment {
+            fragment_id: 1.into(),
+            fragment_type_mask: FragmentTypeMask::default(),
+            distribution_type: PbFragmentDistributionType::Hash,
+            state_table_ids: vec![],
+            maybe_vnode_count: None,
+            nodes: StreamNode {
+                node_body: Some(NodeBody::Sink(Box::new(SinkNode {
+                    sink_desc: Some(sink_desc),
+                    table: Some(log_store_table),
+                    log_store_type: SinkLogStoreType::KvLogStore as i32,
+                    ..Default::default()
+                }))),
+                fields: project.fields.clone(),
+                stream_key: vec![key],
+                input: vec![project],
+                ..Default::default()
+            },
+        };
+        (sink, fragment)
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_refresh_schema_sink_fragment_drop_column_before_key() {
+        let env = MetaSrvEnv::for_test().await;
+        let table_name = "t";
+        let payload = make_column("payload", 1, DataType::Varchar);
+        let id = make_column("id", 2, DataType::Int32);
+        let (sink, fragment) =
+            make_keyed_sink_fragment(table_name, &[payload.clone(), id.clone()], 1);
+        let table = make_upstream_table(table_name, std::slice::from_ref(&id), 0);
+
+        let (new_fragment, new_log_store_table) = rewrite_refresh_schema_sink_fragment(
+            &fragment,
+            &sink,
+            &[],
+            std::slice::from_ref(&payload),
+            &table,
+            7.into(),
+            env.id_gen_manager().as_ref(),
+        )
+        .unwrap();
+
+        let sink_node = &new_fragment.nodes;
+        assert_eq!(sink_node.stream_key, vec![0]);
+        assert_eq!(sink_node.fields, vec![make_field(table_name, &id)]);
+        let project = &sink_node.input[0];
+        assert_eq!(project.stream_key, vec![0]);
+        assert_eq!(project.input[0].stream_key, vec![0]);
+
+        let desc = sink_node
+            .node_body
+            .as_ref()
+            .and_then(|body| body.as_sink())
+            .and_then(|sink| sink.sink_desc.as_ref())
+            .unwrap();
+        assert_eq!(desc.column_catalogs, vec![id.to_protobuf()]);
+        assert_eq!(desc.downstream_pk, vec![0]);
+        assert_eq!(desc.distribution_key, vec![0]);
+        assert_eq!(desc.plan_pk[0].column_index, 0);
+        assert!(sink_node.identity.contains("downstream_pk: [\"id\"]"));
+
+        let log_store_table = new_log_store_table.unwrap();
+        assert_eq!(log_store_table.columns.len(), 3);
+        assert_eq!(log_store_table.distribution_key, vec![2]);
+        assert_eq!(log_store_table.value_indices, vec![0, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_refresh_schema_sink_fragment_rejects_dropping_key() {
+        let env = MetaSrvEnv::for_test().await;
+        let table_name = "t";
+        let id = make_column("id", 1, DataType::Int32);
+        let payload = make_column("payload", 2, DataType::Varchar);
+        // The sink is keyed by `payload` while the stream is keyed by the table key `id`.
+        let (sink, mut fragment) =
+            make_keyed_sink_fragment(table_name, &[id.clone(), payload.clone()], 1);
+        let sink_node = &mut fragment.nodes;
+        sink_node.stream_key = vec![0];
+        let project = &mut sink_node.input[0];
+        project.stream_key = vec![0];
+        project.input[0].stream_key = vec![0];
+        let table = make_upstream_table(table_name, std::slice::from_ref(&id), 0);
+
+        let err = rewrite_refresh_schema_sink_fragment(
+            &fragment,
+            &sink,
+            &[],
+            std::slice::from_ref(&payload),
+            &table,
+            7.into(),
+            env.id_gen_manager().as_ref(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot drop column `payload` used by the sink key"),
+            "{err}"
+        );
     }
 }

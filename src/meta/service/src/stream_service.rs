@@ -740,6 +740,10 @@ impl StreamManagerService for StreamServiceImpl {
         request: Request<AlterConnectorPropsRequest>,
     ) -> Result<Response<AlterConnectorPropsResponse>, Status> {
         let request = request.into_inner();
+        // Serialize against replace jobs (for example ALTER TABLE ADD COLUMN), which rewrite
+        // fragment plans under the reschedule write lock. Without this a concurrent replace
+        // job can persist a stale plan that was read before this property update.
+        let _reschedule_job_lock = self.stream_manager.reschedule_lock_read_guard().await;
         let secret_manager = LocalSecretManager::global();
         let (new_props_plaintext, object_id) = match AlterConnectorPropsObject::try_from(
             request.object_type,

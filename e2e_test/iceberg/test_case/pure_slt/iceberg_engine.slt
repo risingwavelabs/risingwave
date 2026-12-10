@@ -83,6 +83,9 @@ select * from t for system_time as of '2222-12-10 11:48:06';
 statement error time travel in a streaming job
 create materialized view mv_time_travel as select * from t for system_time as of '2222-12-10 11:48:06';
 
+statement error cannot add column `score` with a non-NULL default to an Iceberg engine table
+alter table t add column score int default 42;
+
 statement ok
 alter table t drop column extra;
 

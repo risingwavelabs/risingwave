@@ -701,8 +701,8 @@ impl CatalogController {
     }
 
     /// Cleans up jobs in `Initial` status. Creating jobs are cleaned up when their creation
-    /// progress cannot be recovered, or when `clean_all_foreground_jobs_on_recovery` is enabled
-    /// and they use foreground creation.
+    /// progress cannot be recovered, they stage an unfinished replacement, or when
+    /// `clean_all_foreground_jobs_on_recovery` is enabled and they use foreground creation.
     pub(crate) async fn clean_dirty_creating_jobs(
         &self,
         database_id: Option<DatabaseId>,
@@ -726,6 +726,9 @@ impl CatalogController {
             ObjectType,
             Option<SchemaId>,
             Option<DatabaseId>,
+            Option<TableId>,
+            Option<SourceId>,
+            Option<SinkId>,
         );
         let candidate_jobs: Vec<CandidateJob> = streaming_job::Entity::find()
             .select_only()
@@ -740,7 +743,13 @@ impl CatalogController {
                 object::Column::SchemaId,
                 object::Column::DatabaseId,
             ])
+            .column(table::Column::TableId)
+            .column(source::Column::SourceId)
+            .column(sink::Column::SinkId)
             .join(JoinType::InnerJoin, streaming_job::Relation::Object.def())
+            .join(JoinType::LeftJoin, object::Relation::Table.def())
+            .join(JoinType::LeftJoin, object::Relation::Source.def())
+            .join(JoinType::LeftJoin, object::Relation::Sink.def())
             .filter(candidate_job_filter)
             .into_tuple()
             .all(&txn)
@@ -772,15 +781,37 @@ impl CatalogController {
 
         let mut dirty_job_objs = candidate_jobs
             .into_iter()
-            .filter(|(job_id, job_status, ..)| {
-                *job_status == JobStatus::Initial || dirty_creating_job_ids.contains(job_id)
-            })
-            .map(
-                |(_, _, _, oid, obj_type, schema_id, database_id)| PartialObject {
+            .filter_map(
+                |(
+                    job_id,
+                    job_status,
+                    _,
                     oid,
                     obj_type,
                     schema_id,
                     database_id,
+                    table_id,
+                    source_id,
+                    sink_id,
+                )| {
+                    // A normal CREATE inserts its catalog in the same transaction as its job.
+                    // Replacement staging jobs have no catalog of their own and may share state
+                    // table IDs with the original job. Never render both during recovery.
+                    let is_staged_replace = match obj_type {
+                        ObjectType::Table => table_id.is_none(),
+                        ObjectType::Source => source_id.is_none(),
+                        ObjectType::Sink => sink_id.is_none(),
+                        _ => false,
+                    };
+                    (job_status == JobStatus::Initial
+                        || dirty_creating_job_ids.contains(&job_id)
+                        || is_staged_replace)
+                        .then_some(PartialObject {
+                            oid,
+                            obj_type,
+                            schema_id,
+                            database_id,
+                        })
                 },
             )
             .collect_vec();
