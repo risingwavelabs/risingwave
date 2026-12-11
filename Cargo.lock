@@ -7596,8 +7596,8 @@ dependencies = [
 
 [[package]]
 name = "jsonbb"
-version = "0.2.3"
-source = "git+https://github.com/risingwavelabs/jsonbb.git?rev=f618cd8c9bc517f35dec192d4e7553650894a011#f618cd8c9bc517f35dec192d4e7553650894a011"
+version = "0.2.4"
+source = "git+https://github.com/risingwavelabs/jsonbb.git?rev=c1e8ff188128cc2647162ee40e8495d28d1a31d9#c1e8ff188128cc2647162ee40e8495d28d1a31d9"
 dependencies = [
  "bytes",
  "serde",

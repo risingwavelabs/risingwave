@@ -185,7 +185,7 @@ iceberg-storage-opendal = { git = "https://github.com/risingwavelabs/iceberg-rus
 indexmap = { version = "2.12.0", features = ["serde"] }
 itertools = "0.14.0"
 jni = { version = "0.21.1", features = ["invocation"] }
-jsonbb = { version = "0.2.3", features = ["float_roundtrip"] }
+jsonbb = { version = "0.2.4", features = ["float_roundtrip"] }
 jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
 # Keep the direct Lance dependencies aligned with the version pinned by LanceDB.
 lance = { version = "=9.0.0", default-features = false }
@@ -477,8 +477,8 @@ tokio-retry = { git = "https://github.com/madsim-rs/rust-tokio-retry.git", rev =
 sqlx = { git = "https://github.com/madsim-rs/sqlx.git", rev = "d43f1f28c0a2ec28144d81fdf78706ce30002b59" }
 # patch to remove preserve_order from serde_json
 bson = { git = "https://github.com/risingwavelabs/bson-rust", tag = "v2.15.0-json-no-preserve_order" }
-# patch to revert `Hash for StringRef` for compatibility with `&str` in vnode
-jsonbb = { git = "https://github.com/risingwavelabs/jsonbb.git", rev = "f618cd8c9bc517f35dec192d4e7553650894a011" }
+# patch for `Builder::buffer_len`, which is under review for the jsonbb 0.2.5 release
+jsonbb = { git = "https://github.com/risingwavelabs/jsonbb.git", rev = "c1e8ff188128cc2647162ee40e8495d28d1a31d9" }
 # patch to print positive exponents as `e` instead of `e+`, matching ryu
 zmij = { git = "https://github.com/risingwavelabs/zmij.git", tag = "1.0.23-ryu" }
 # keep timezone data up to date while upstream is unmaintained
