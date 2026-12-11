@@ -12,6 +12,7 @@ def section(func: Callable[[Panels], list]):
 
 # NOTE: The import order determines the order of the sections in the dashboard.
 from . import overview as _
+from . import push_ingest as _
 from . import cpu as _
 from . import memory as _
 from . import network as _

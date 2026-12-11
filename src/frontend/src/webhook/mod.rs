@@ -15,6 +15,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
+use std::time::Instant;
 
 use anyhow::{Context, anyhow};
 use axum::Router;
@@ -44,6 +45,8 @@ use crate::scheduler::choose_fast_insert_client;
 use crate::session::SESSION_MANAGER;
 use crate::webhook::payload::{build_json_access_builder, owned_row_from_payload_row};
 use crate::webhook::utils::{Result, authenticate_webhook_payload, err, header_map_to_json};
+
+mod metrics;
 pub(crate) mod payload;
 pub(crate) mod utils;
 pub(crate) mod websocket;
@@ -100,6 +103,7 @@ pub(super) mod handlers {
     use risingwave_common::array::JsonbArrayBuilder;
     use risingwave_pb::task_service::fast_insert_response;
 
+    use super::metrics::{AckMode, ErrorKind, INGEST_METRICS, Protocol};
     use super::*;
 
     pub async fn handle_post_request(
@@ -108,6 +112,7 @@ pub(super) mod handlers {
         Path((database, schema, table)): Path<(String, String, String)>,
         body: Bytes,
     ) -> Result<()> {
+        let started = Instant::now();
         let request_id = srv
             .counter
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -118,67 +123,92 @@ pub(super) mod handlers {
             row_id_index,
             compute_client,
             payload_schema,
-        } = acquire_table_info(request_id, &database, &schema, &table).await?;
-        authenticate_webhook_payload(
-            header_map_to_json(&headers),
-            body.as_ref(),
-            &webhook_source_info,
-        )
-        .await?;
-
-        let data_chunk = match &payload_schema {
-            PayloadSchema::SingleJsonb => {
-                generate_data_chunk(webhook_source_info.is_batched, &body)?
-            }
-            PayloadSchema::FullSchema { columns } => {
-                let rows: Vec<_> = if webhook_source_info.is_batched {
-                    body.split(|&byte| byte == b'\n')
-                        .filter(|b| !b.is_empty())
-                        .collect()
-                } else {
-                    vec![body.as_ref()]
-                };
-                let mut access_builder = build_json_access_builder(&headers)?;
-                let mut chunk_builder = DataChunkBuilder::new(
-                    columns
-                        .iter()
-                        .map(|column| column.data_type.clone())
-                        .collect_vec(),
-                    rows.len().saturating_add(1).max(1),
-                );
-
-                for row in rows {
-                    let owned_row = owned_row_from_payload_row(&mut access_builder, columns, row)?;
-                    assert!(chunk_builder.append_one_row(owned_row).is_none());
-                }
-
-                let Some(chunk) = chunk_builder.consume_all() else {
-                    return Ok(());
-                };
-
-                chunk
-            }
-        };
-
-        let fast_insert_request = FastInsertRequest {
+        } = acquire_table_info(request_id, &database, &schema, &table)
+            .await
+            .inspect_err(|_| {
+                INGEST_METRICS.unresolved_error(Protocol::Webhook, ErrorKind::Lookup)
+            })?;
+        let metrics = INGEST_METRICS.for_table(
+            Protocol::Webhook,
             table_id,
-            table_version_id,
-            data_chunk: Some(data_chunk.to_protobuf()),
-            row_id_index,
-            request_id,
-            wait_for_persistence: webhook_source_info.wait_for_persistence,
-        };
-        // execute on the compute node
-        let res = execute(fast_insert_request, compute_client).await?;
+            AckMode::for_webhook(webhook_source_info.wait_for_persistence),
+        );
+        let mut batch = metrics.start_batch(started);
+        batch.stage(ErrorKind::Auth);
+        let result = async {
+            authenticate_webhook_payload(
+                header_map_to_json(&headers),
+                body.as_ref(),
+                &webhook_source_info,
+            )
+            .await?;
 
-        if res.status == fast_insert_response::Status::Succeeded as i32 {
-            Ok(())
-        } else {
-            Err(err(
-                anyhow!("Fast insert failed: {}", res.error_message),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ))
+            batch.stage(ErrorKind::Payload);
+            let data_chunk = match &payload_schema {
+                PayloadSchema::SingleJsonb => {
+                    generate_data_chunk(webhook_source_info.is_batched, &body)?
+                }
+                PayloadSchema::FullSchema { columns } => {
+                    let rows: Vec<_> = if webhook_source_info.is_batched {
+                        body.split(|&byte| byte == b'\n')
+                            .filter(|b| !b.is_empty())
+                            .collect()
+                    } else {
+                        vec![body.as_ref()]
+                    };
+                    let mut access_builder = build_json_access_builder(&headers)?;
+                    let mut chunk_builder = DataChunkBuilder::new(
+                        columns
+                            .iter()
+                            .map(|column| column.data_type.clone())
+                            .collect_vec(),
+                        rows.len().saturating_add(1).max(1),
+                    );
+
+                    for row in rows {
+                        let owned_row =
+                            owned_row_from_payload_row(&mut access_builder, columns, row)?;
+                        assert!(chunk_builder.append_one_row(owned_row).is_none());
+                    }
+
+                    let Some(chunk) = chunk_builder.consume_all() else {
+                        batch.accept(0, body.len());
+                        return Ok(());
+                    };
+
+                    chunk
+                }
+            };
+
+            batch.accept(data_chunk.cardinality(), body.len());
+            batch.stage(ErrorKind::Write);
+            let fast_insert_request = FastInsertRequest {
+                table_id,
+                table_version_id,
+                data_chunk: Some(data_chunk.to_protobuf()),
+                row_id_index,
+                request_id,
+                wait_for_persistence: webhook_source_info.wait_for_persistence,
+            };
+            // execute on the compute node
+            let res = execute(fast_insert_request, compute_client).await?;
+
+            if res.status == fast_insert_response::Status::Succeeded as i32 {
+                Ok(())
+            } else {
+                Err(err(
+                    anyhow!("Fast insert failed: {}", res.error_message),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                ))
+            }
         }
+        .await;
+        if result.is_ok() {
+            batch.complete();
+        } else {
+            batch.fail();
+        }
+        result
     }
 
     fn generate_data_chunk(is_batched: bool, body: &Bytes) -> Result<DataChunk> {
