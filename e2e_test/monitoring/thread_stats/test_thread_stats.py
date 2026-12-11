@@ -51,7 +51,7 @@ def check_snapshots(target, other):
     )
     for _ in range(2):
         before = tids(target)
-        dump = ctl("compute", "thread-stats", "--worker-id", worker_id).stdout
+        dump = ctl("profile", "thread-stats", "--worker-id", worker_id).stdout
         headers = re.findall(r"^Thread \d+ .*?LWP (\d+)\b", dump, re.M)
         captured = {int(tid) for tid in headers}
         # Threads that existed throughout the RPC must appear. GDB can also see transient threads.
@@ -72,7 +72,7 @@ def check_snapshots(target, other):
         assert '"rw-stats-other"' not in dump
         status = Path(f"/proc/{target}/status").read_text()
         assert re.search(r"^TracerPid:\s+0$", status, re.M)
-    unknown = ctl("compute", "thread-stats", "--worker-id", "4294967295", check=False)
+    unknown = ctl("profile", "thread-stats", "--worker-id", "4294967295", check=False)
     assert unknown.returncode and "unknown worker ID 4294967295" in unknown.stderr
 
 
