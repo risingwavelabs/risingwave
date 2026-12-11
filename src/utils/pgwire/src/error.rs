@@ -16,6 +16,7 @@ use std::fmt;
 use std::io::Error as IoError;
 
 use risingwave_common::error::code::PostgresErrorCode;
+use risingwave_sqlparser::parser::ParserError;
 use thiserror::Error;
 
 use crate::pg_server::BoxedError;
@@ -100,6 +101,27 @@ impl fmt::Display for ProtocolViolationError {
 impl std::error::Error for ProtocolViolationError {
     fn provide<'a>(&'a self, request: &mut std::error::Request<'a>) {
         request.provide_value(PostgresErrorCode::ProtocolViolation);
+    }
+}
+
+#[derive(Debug)]
+pub struct SqlSyntaxError(ParserError);
+
+impl From<ParserError> for SqlSyntaxError {
+    fn from(error: ParserError) -> Self {
+        Self(error)
+    }
+}
+
+impl fmt::Display for SqlSyntaxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for SqlSyntaxError {
+    fn provide<'a>(&'a self, request: &mut std::error::Request<'a>) {
+        request.provide_value(PostgresErrorCode::SyntaxError);
     }
 }
 

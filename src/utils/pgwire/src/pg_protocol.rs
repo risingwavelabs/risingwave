@@ -40,7 +40,7 @@ use tokio::sync::Mutex;
 use tokio_openssl::SslStream;
 use tracing::Instrument;
 
-use crate::error::{PsqlError, PsqlResult};
+use crate::error::{PsqlError, PsqlResult, SqlSyntaxError};
 use crate::error_or_notice::Severity;
 use crate::memory_manager::{MessageMemoryGuard, MessageMemoryManagerRef};
 use crate::net::AddressRef;
@@ -860,8 +860,8 @@ where
         session: Arc<SM::Session>,
     ) -> PsqlResult<()> {
         // Parse sql.
-        let stmts =
-            Parser::parse_sql(&sql).map_err(|err| PsqlError::SimpleQueryError(err.into()))?;
+        let stmts = Parser::parse_sql(&sql)
+            .map_err(|err| PsqlError::SimpleQueryError(SqlSyntaxError::from(err).into()))?;
         // The following inner_process_query_msg_one_stmt can be slow. Release potential large String early.
         drop(sql);
         if stmts.is_empty() {
@@ -1039,7 +1039,7 @@ where
 
         let stmt = {
             let stmts = Parser::parse_sql(&sql)
-                .map_err(|err| PsqlError::ExtendedPrepareError(err.into()))?;
+                .map_err(|err| PsqlError::ExtendedPrepareError(SqlSyntaxError::from(err).into()))?;
             if stmts.len() > 1 {
                 return Err(PsqlError::ExtendedPrepareError(
                     "Only one statement is allowed in extended query mode".into(),
