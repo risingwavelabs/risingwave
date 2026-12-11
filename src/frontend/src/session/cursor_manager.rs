@@ -31,11 +31,13 @@ use risingwave_common::catalog::{ColumnCatalog, Field};
 use risingwave_common::error::BoxedError;
 use risingwave_common::session_config::QueryMode;
 use risingwave_common::types::{DataType, ScalarImpl, StructType, StructValue};
+use risingwave_common::util::epoch::Epoch;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_hummock_sdk::HummockVersionId;
 
 use super::SessionImpl;
-use crate::catalog::{SchemaId, TableId};
+use super::subscription_resume::{self, ResumePosition};
+use crate::catalog::{SchemaId, SubscriptionId, TableId};
 use crate::error::{ErrorCode, Result};
 use crate::expr::{ExprType, FunctionCall, InputRef, Literal};
 use crate::handler::HandlerArgs;
@@ -286,6 +288,7 @@ impl Display for State {
 }
 
 struct FieldsManager {
+    resume_metadata: bool,
     columns_catalog: Vec<ColumnCatalog>,
     // All row fields, including hidden pk, op, rw_timestamp and all non-hidden columns in the upstream table.
     row_fields: Vec<Field>,
@@ -303,7 +306,7 @@ impl FieldsManager {
     // pub const OP_FIELD: Field = Field::with_name(DataType::Varchar, "op".to_owned());
     // pub const RW_TIMESTAMP_FIELD: Field = Field::with_name(DataType::Int64, "rw_timestamp".to_owned());
 
-    pub fn new(catalog: &TableCatalog) -> Self {
+    pub fn new(catalog: &TableCatalog, resume_metadata: bool) -> Self {
         let mut row_fields = Vec::new();
         let mut row_output_col_indices = Vec::new();
         let mut row_pk_indices = Vec::new();
@@ -338,7 +341,13 @@ impl FieldsManager {
         output_idx += 1;
         row_fields.push(Field::with_name(DataType::Int64, "rw_timestamp".to_owned()));
         row_output_col_indices.push(output_idx);
+        if resume_metadata {
+            row_fields.push(Field::with_name(DataType::Int16, "_rw_vnode"));
+            row_fields.push(Field::with_name(DataType::Varchar, "resume_token"));
+            row_output_col_indices.extend([output_idx + 1, output_idx + 2]);
+        }
         Self {
+            resume_metadata,
             columns_catalog: catalog.columns.clone(),
             row_fields,
             row_output_col_indices,
@@ -350,7 +359,7 @@ impl FieldsManager {
 
     pub fn try_refill_fields(&mut self, catalog: &TableCatalog) -> bool {
         if self.columns_catalog.ne(&catalog.columns) {
-            *self = Self::new(catalog);
+            *self = Self::new(catalog, self.resume_metadata);
             true
         } else {
             false
@@ -358,10 +367,12 @@ impl FieldsManager {
     }
 
     pub fn process_output_desc_row(&self, mut rows: Vec<Row>) -> (Vec<Row>, Option<Row>) {
-        let last_row = rows.last_mut().map(|row| {
-            let mut row = row.clone();
-            row.project(&self.row_pk_indices)
-        });
+        let last_row = if self.resume_metadata {
+            None
+        } else {
+            rows.last()
+                .map(|row| row.clone().project(&self.row_pk_indices))
+        };
         let rows = rows
             .iter_mut()
             .map(|row| row.project(&self.row_output_col_indices))
@@ -383,6 +394,26 @@ impl FieldsManager {
         formats: &Vec<Format>,
         from_snapshot: bool,
     ) -> (Vec<Field>, Vec<Format>) {
+        if self.resume_metadata {
+            let indices = self
+                .stream_chunk_row_indices
+                .iter()
+                .copied()
+                .chain([self.op_index]);
+            let (mut fields, mut internal_formats): (Vec<_>, Vec<_>) = indices
+                .map(|index| {
+                    let format = self
+                        .row_output_col_indices
+                        .iter()
+                        .position(|i| *i == index)
+                        .map_or(Format::Text, |i| self.output_format(formats, i));
+                    (self.row_fields[index].clone(), format)
+                })
+                .unzip();
+            fields.push(Field::with_name(DataType::Bytea, "_rw_resume_position"));
+            internal_formats.push(Format::Binary);
+            return (fields, internal_formats);
+        }
         let mut fields = Vec::new();
         let need_format = !(formats.is_empty() || formats.len() == 1);
         let mut new_formats = formats.clone();
@@ -401,6 +432,61 @@ impl FieldsManager {
         }
         (fields, new_formats)
     }
+
+    fn output_format(&self, formats: &[Format], index: usize) -> Format {
+        match formats {
+            [] => Format::Text,
+            [format] => *format,
+            formats => formats.get(index).copied().unwrap_or(Format::Text),
+        }
+    }
+
+    fn build_resume_row(
+        &self,
+        row: Row,
+        epoch: u64,
+        scope: &[u8; 32],
+        formats: &[Format],
+        session: &StaticSessionData,
+    ) -> Result<Row> {
+        let mut row = row.take();
+        let metadata = row
+            .pop()
+            .flatten()
+            .filter(|data| data.len() >= 3)
+            .ok_or_else(|| anyhow!("missing subscription resume metadata"))?;
+        let vnode = i16::from_be_bytes([metadata[0], metadata[1]]);
+        let token = ResumePosition {
+            epoch,
+            op: metadata[2],
+            pk: metadata[3..].to_vec(),
+        }
+        .encode(scope)?;
+        let ts_index = self.row_output_col_indices.len() - 3;
+        let tail = [
+            (
+                DataType::Int64,
+                ScalarImpl::Int64(convert_logstore_u64_to_unix_millis(epoch) as i64),
+            ),
+            (DataType::Int16, ScalarImpl::Int16(vnode)),
+            (DataType::Varchar, ScalarImpl::Utf8(token.into())),
+        ];
+        for (offset, (ty, value)) in tail.into_iter().enumerate() {
+            row.push(Some(pg_value_format(
+                &ty,
+                value.as_scalar_ref_impl(),
+                self.output_format(formats, ts_index + offset),
+                session,
+            )?));
+        }
+        Ok(Row::new(row))
+    }
+}
+
+struct CursorResume {
+    subscription_id: SubscriptionId,
+    scope: [u8; 32],
+    start: Option<ResumePosition>,
 }
 
 pub struct SubscriptionCursor {
@@ -417,6 +503,7 @@ pub struct SubscriptionCursor {
     cursor_metrics: Arc<CursorMetrics>,
     last_fetch: Instant,
     seek_pk_row: Option<Row>,
+    resume: Option<CursorResume>,
 }
 
 impl SubscriptionCursor {
@@ -427,17 +514,49 @@ impl SubscriptionCursor {
         subscription_name: String,
         dependent_table_id: TableId,
         retention_seconds: u64,
+        resume: Option<(SubscriptionId, Option<String>)>,
         handler_args: &HandlerArgs,
         cursor_metrics: Arc<CursorMetrics>,
     ) -> Result<Self> {
-        let (state, fields_manager) = if let Some(start_timestamp) = start_timestamp {
+        let resume = resume
+            .map(|(subscription_id, token)| -> Result<_> {
+                let table = handler_args.session.get_table_by_id(dependent_table_id)?;
+                let scope =
+                    subscription_resume::scope(&handler_args.session, subscription_id, &table)?;
+                let start = token
+                    .as_deref()
+                    .map(|token| ResumePosition::decode(token, &scope))
+                    .transpose()?;
+                Ok(CursorResume {
+                    subscription_id,
+                    scope,
+                    start,
+                })
+            })
+            .transpose()?;
+        let resume_epoch = resume
+            .as_ref()
+            .and_then(|resume| resume.start.as_ref())
+            .map(|start| start.epoch);
+        let min_resume_millis = Epoch::now()
+            .as_unix_millis()
+            .saturating_sub(retention_seconds.saturating_mul(1000));
+        if resume_epoch.is_some_and(|epoch| Epoch(epoch).as_unix_millis() < min_resume_millis) {
+            return Err(ErrorCode::CatalogError(
+                "subscription resume epoch is no longer retained".into(),
+            )
+            .into());
+        }
+        let (state, fields_manager) = if let Some(start_timestamp) =
+            resume_epoch.or(start_timestamp)
+        {
             let table_catalog = handler_args.session.get_table_by_id(dependent_table_id)?;
             (
                 State::InitLogStoreQuery {
                     seek_timestamp: start_timestamp,
-                    expected_timestamp: None,
+                    expected_timestamp: resume_epoch,
                 },
-                FieldsManager::new(&table_catalog),
+                FieldsManager::new(&table_catalog, resume.is_some()),
             )
         } else {
             // The query stream needs to initiated on cursor creation to make sure
@@ -483,6 +602,7 @@ impl SubscriptionCursor {
                 handler_args.clone(),
                 None,
                 Some(snapshot),
+                None,
             )
             .await?;
             let start_timestamp = pinned_epoch;
@@ -496,7 +616,7 @@ impl SubscriptionCursor {
                     expected_timestamp: None,
                     init_query_timer,
                 },
-                FieldsManager::new(&table_catalog),
+                FieldsManager::new(&table_catalog, resume.is_some()),
             )
         };
 
@@ -513,6 +633,7 @@ impl SubscriptionCursor {
             cursor_metrics,
             last_fetch: Instant::now(),
             seek_pk_row: None,
+            resume,
         })
     }
 
@@ -537,6 +658,7 @@ impl SubscriptionCursor {
                         handler_args.clone(),
                         self.subscription_schema_id,
                         &self.subscription_name,
+                        self.resume.as_ref().map(|resume| resume.subscription_id),
                     )
                     .await
                     {
@@ -548,6 +670,7 @@ impl SubscriptionCursor {
                                     handler_args.clone(),
                                     None,
                                     None,
+                                    self.resume.as_ref(),
                                 )
                                 .await?;
                             let table_schema_changed =
@@ -575,6 +698,9 @@ impl SubscriptionCursor {
                                 expected_timestamp,
                                 init_query_timer,
                             };
+                            if let Some(resume) = &mut self.resume {
+                                resume.start = None;
+                            }
                             if table_schema_changed {
                                 return Ok(None);
                             }
@@ -605,6 +731,21 @@ impl SubscriptionCursor {
 
                     if let Some(row) = remaining_rows.pop_front() {
                         // 1. Fetch the next row
+                        if let Some(resume) = &self.resume {
+                            return match self.fields_manager.build_resume_row(
+                                row,
+                                rw_timestamp,
+                                &resume.scope,
+                                formats,
+                                &session_data,
+                            ) {
+                                Ok(row) => Ok(Some(row)),
+                                Err(error) => {
+                                    self.state = State::Invalid;
+                                    Err(error)
+                                }
+                            };
+                        }
                         if from_snapshot {
                             return Ok(Some(Self::build_row(
                                 row.take(),
@@ -770,17 +911,34 @@ impl SubscriptionCursor {
         handler_args: HandlerArgs,
         subscription_schema_id: SchemaId,
         subscription_name: &str,
+        subscription_id: Option<SubscriptionId>,
     ) -> Result<(Option<u64>, Option<u64>)> {
         let session = handler_args.session;
         // Re-resolve the subscription before each log query. A cursor must not continue after
         // `DROP SUBSCRIPTION` removes the retention guarantee that protects its unread epochs.
-        session.get_subscription_by_schema_id_name(subscription_schema_id, subscription_name)?;
+        let subscription = session
+            .get_subscription_by_schema_id_name(subscription_schema_id, subscription_name)?;
+        if let Some(id) = subscription_id {
+            if id != subscription.id {
+                return Err(ErrorCode::InvalidInputSyntax(
+                    "subscription was dropped and recreated".to_owned(),
+                )
+                .into());
+            }
+            session.check_subscription_read_privilege(&subscription)?;
+        }
 
         // The epoch here must be pulled every time, otherwise there will be cache consistency issues
         let Some(new_epochs) = session
             .list_change_log_epochs(table_id, seek_timestamp, 2)
             .await?
         else {
+            if subscription_id.is_some() && expected_timestamp.is_some() {
+                return Err(ErrorCode::CatalogError(
+                    "subscription resume epoch is no longer retained".into(),
+                )
+                .into());
+            }
             return Ok((None, None));
         };
         if let Some(expected_timestamp) = expected_timestamp
@@ -809,6 +967,7 @@ impl SubscriptionCursor {
                 self.dependent_table_id,
                 handler_args,
                 self.seek_pk_row.clone(),
+                self.resume.as_ref(),
             ),
             State::Fetch {
                 from_snapshot,
@@ -821,6 +980,7 @@ impl SubscriptionCursor {
                         self.dependent_table_id,
                         handler_args,
                         self.seek_pk_row.clone(),
+                        self.resume.as_ref(),
                     )
                 } else {
                     Self::init_batch_plan_for_subscription_cursor(
@@ -828,6 +988,7 @@ impl SubscriptionCursor {
                         self.dependent_table_id,
                         handler_args,
                         self.seek_pk_row.clone(),
+                        self.resume.as_ref(),
                     )
                 }
             }
@@ -843,9 +1004,19 @@ impl SubscriptionCursor {
         dependent_table_id: TableId,
         handler_args: HandlerArgs,
         seek_pk_row: Option<Row>,
+        resume: Option<&CursorResume>,
     ) -> Result<RwBatchQueryPlanResult> {
         let session = handler_args.clone().session;
         let table_catalog = session.get_table_by_id(dependent_table_id)?;
+        if let Some(resume) = resume
+            && subscription_resume::scope(&session, resume.subscription_id, &table_catalog)?
+                != resume.scope
+        {
+            return Err(ErrorCode::InvalidInputSyntax(
+                "subscription table layout has changed since declaring the cursor".to_owned(),
+            )
+            .into());
+        }
         let context = OptimizerContext::from_handler_args(handler_args)?;
         let version_id = {
             let version = session.env.hummock_snapshot_manager.acquire();
@@ -866,6 +1037,7 @@ impl SubscriptionCursor {
             rw_timestamp.map(|rw_timestamp| (rw_timestamp, rw_timestamp)),
             version_id,
             seek_pk_row,
+            resume,
         )
     }
 
@@ -875,6 +1047,7 @@ impl SubscriptionCursor {
         handler_args: HandlerArgs,
         seek_pk_row: Option<Row>,
         snapshot_override: Option<ReadSnapshot>,
+        resume: Option<&CursorResume>,
     ) -> Result<(CursorDataChunkStream, Instant, Arc<TableCatalog>)> {
         let init_query_timer = Instant::now();
         let session = handler_args.clone().session;
@@ -884,6 +1057,7 @@ impl SubscriptionCursor {
             dependent_table_id,
             handler_args.clone(),
             seek_pk_row,
+            resume,
         )?;
         let plan_fragmenter_result = gen_batch_plan_fragmenter_with_snapshot(
             &handler_args.session,
@@ -946,13 +1120,14 @@ impl SubscriptionCursor {
         descs
     }
 
-    pub fn create_batch_plan_for_cursor(
+    fn create_batch_plan_for_cursor(
         table_catalog: Arc<TableCatalog>,
         session: &SessionImpl,
         context: OptimizerContextRef,
         epoch_range: Option<(u64, u64)>,
         version_id: HummockVersionId,
         seek_pk_rows: Option<Row>,
+        resume: Option<&CursorResume>,
     ) -> Result<RwBatchQueryPlanResult> {
         // pk + all column without hidden
         let output_col_idx = table_catalog
@@ -976,7 +1151,9 @@ impl SubscriptionCursor {
                 (pk.data_type(), f.column_index)
             })
             .collect_vec();
-        let (scan, predicate) = if let Some(seek_pk_rows) = seek_pk_rows {
+        let (scan, predicate) = if let Some(seek_pk_rows) =
+            seek_pk_rows.filter(|_| resume.is_none())
+        {
             let mut pk_rows = vec![];
             let mut values = vec![];
             for (seek_pk, (data_type, column_index)) in
@@ -1023,8 +1200,9 @@ impl SubscriptionCursor {
             (None, None)
         };
 
+        let mut order = Order::new(table_catalog.pk().to_vec());
         let (seq_scan, out_fields, out_names) = if let Some(epoch_range) = epoch_range {
-            let core = generic::LogScan::new(
+            let mut core = generic::LogScan::new(
                 table_catalog.name.clone(),
                 output_col_idx,
                 table_catalog.clone(),
@@ -1032,6 +1210,14 @@ impl SubscriptionCursor {
                 epoch_range,
                 version_id,
             );
+            if let Some(resume) = resume {
+                core.emit_resume_metadata = true;
+                core.resume_after = resume
+                    .start
+                    .as_ref()
+                    .map(|start| (start.pk.clone(), start.op));
+                order = core.get_out_column_index_order();
+            }
             let batch_log_seq_scan = BatchLogSeqScan::new(core, scan);
             let out_fields = batch_log_seq_scan.core().out_fields();
             let out_names = batch_log_seq_scan.core().column_names();
@@ -1065,9 +1251,6 @@ impl SubscriptionCursor {
         } else {
             seq_scan
         };
-
-        // order by pk, so don't need to sort
-        let order = Order::new(table_catalog.pk().to_vec());
 
         // Here we just need a plan_root to call the method, only out_fields and out_names will be used
         let plan_root = PlanRoot::new_with_batch_plan(
@@ -1129,6 +1312,7 @@ impl CursorManager {
         retention_seconds: u64,
         subscription_schema_id: SchemaId,
         subscription_name: String,
+        resume: Option<(SubscriptionId, Option<String>)>,
         handler_args: &HandlerArgs,
     ) -> Result<()> {
         let create_cursor_timer = Instant::now();
@@ -1139,6 +1323,7 @@ impl CursorManager {
             subscription_name.clone(),
             dependent_table_id,
             retention_seconds,
+            resume,
             handler_args,
             self.cursor_metrics.clone(),
         )

@@ -15,15 +15,17 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
+use bytes::Bytes;
+use futures::future::Either;
 use futures::prelude::stream::StreamExt;
 use futures_async_stream::try_stream;
-use futures_util::pin_mut;
+use futures_util::{TryStreamExt, pin_mut};
 use prometheus::Histogram;
-use risingwave_common::array::{DataChunk, Op};
+use risingwave_common::array::DataChunk;
 use risingwave_common::bitmap::Bitmap;
 use risingwave_common::catalog::{ColumnId, Field, Schema};
 use risingwave_common::hash::VnodeCountCompat;
-use risingwave_common::row::{Row, RowExt};
+use risingwave_common::row::RowExt;
 use risingwave_common::types::ScalarImpl;
 use risingwave_hummock_sdk::{HummockReadEpoch, HummockVersionId};
 use risingwave_pb::batch_plan::plan_node::NodeBody;
@@ -56,10 +58,16 @@ pub struct LogRowSeqScanExecutor<S: StateStore> {
     version_id: HummockVersionId,
     ordered: bool,
     scan_range: ScanRange,
+    resume: Option<ResumeScan>,
+}
+
+struct ResumeScan {
+    pk: Option<Bytes>,
+    after_op: u32,
 }
 
 impl<S: StateStore> LogRowSeqScanExecutor<S> {
-    pub fn new(
+    fn new(
         table: BatchTable<S>,
         old_epoch: u64,
         new_epoch: u64,
@@ -69,12 +77,19 @@ impl<S: StateStore> LogRowSeqScanExecutor<S> {
         metrics: Option<BatchMetrics>,
         ordered: bool,
         scan_range: ScanRange,
+        resume: Option<ResumeScan>,
     ) -> Self {
         let mut schema = table.schema().clone();
         schema.fields.push(Field::with_name(
             risingwave_common::types::DataType::Varchar,
             "op",
         ));
+        if resume.is_some() {
+            schema.fields.push(Field::with_name(
+                risingwave_common::types::DataType::Bytea,
+                "_rw_resume_position",
+            ));
+        }
         Self {
             chunk_size,
             identity,
@@ -86,6 +101,7 @@ impl<S: StateStore> LogRowSeqScanExecutor<S> {
             version_id,
             ordered,
             scan_range,
+            resume,
         }
     }
 }
@@ -142,6 +158,14 @@ impl BoxedExecutorBuilder for LogStoreRowSeqScanExecutorBuilder {
         let version_id = old_epoch.hummock_version_id;
         let old_epoch = old_epoch.epoch;
         let new_epoch = new_epoch.epoch;
+        ensure!(
+            !log_store_seq_scan_node.emit_resume_metadata || old_epoch == new_epoch,
+            "subscription resume scans must read exactly one epoch"
+        );
+        ensure!(
+            log_store_seq_scan_node.resume_after_op <= 1,
+            "invalid subscription resume operation index"
+        );
 
         let scan_range = log_store_seq_scan_node
             .scan_range
@@ -161,6 +185,12 @@ impl BoxedExecutorBuilder for LogStoreRowSeqScanExecutorBuilder {
                 metrics,
                 log_store_seq_scan_node.ordered,
                 scan_range,
+                log_store_seq_scan_node
+                    .emit_resume_metadata
+                    .then(|| ResumeScan {
+                        pk: log_store_seq_scan_node.resume_pk.clone().map(Into::into),
+                        after_op: log_store_seq_scan_node.resume_after_op,
+                    }),
             )))
         })
     }
@@ -192,6 +222,7 @@ impl<S: StateStore> LogRowSeqScanExecutor<S> {
             schema,
             ordered,
             scan_range,
+            resume,
             ..
         } = *self;
         let table = std::sync::Arc::new(table);
@@ -213,6 +244,7 @@ impl<S: StateStore> LogRowSeqScanExecutor<S> {
             Arc::new(schema.clone()),
             ordered,
             scan_range,
+            resume,
         );
         #[for_await]
         for chunk in stream {
@@ -232,39 +264,74 @@ impl<S: StateStore> LogRowSeqScanExecutor<S> {
         schema: Arc<Schema>,
         ordered: bool,
         scan_range: ScanRange,
+        resume: Option<ResumeScan>,
     ) {
         let pk_prefix = scan_range.pk_prefix.clone();
         let range_bounds = scan_range.convert_to_range_bounds(&table);
         // Range Scan.
-        let iter = table
-            .batch_iter_log_with_pk_bounds(
-                old_epoch,
-                HummockReadEpoch::BatchQueryCommitted(new_epoch, version_id),
-                ordered,
-                range_bounds,
-                pk_prefix,
+        let read_epoch = HummockReadEpoch::BatchQueryCommitted(new_epoch, version_id);
+        let iter = if let Some(resume) = &resume {
+            Either::Left(
+                table
+                    .batch_iter_keyed_log(old_epoch, read_epoch, resume.pk.as_ref())
+                    .await?
+                    .map_ok(|row| {
+                        let (key, row) = row.into_parts();
+                        (Some(key), row)
+                    }),
             )
-            .await?
-            .flat_map(|r| {
-                futures::stream::iter(std::iter::from_coroutine(
-                    #[coroutine]
-                    move || {
-                        match r {
-                            Ok(change_log_row) => {
-                                fn with_op(op: Op, row: impl Row) -> impl Row {
-                                    row.chain([Some(ScalarImpl::Utf8(op.to_varchar().into()))])
+        } else {
+            Either::Right(
+                table
+                    .batch_iter_log_with_pk_bounds(
+                        old_epoch,
+                        read_epoch,
+                        ordered,
+                        range_bounds,
+                        pk_prefix,
+                    )
+                    .await?
+                    .map_ok(|row| (None, row)),
+            )
+        };
+        let iter = iter.flat_map(|r| {
+            let resume = &resume;
+            futures::stream::iter(std::iter::from_coroutine(
+                #[coroutine]
+                move || {
+                    match r {
+                        Ok((key, change_log_row)) => {
+                            let skip = resume.as_ref().filter(|resume| {
+                                resume
+                                    .pk
+                                    .as_deref()
+                                    .zip(key.as_ref())
+                                    .is_some_and(|(pk, key)| pk == key.key_part())
+                            });
+                            for (index, (op, row)) in
+                                change_log_row.into_op_value_iter().enumerate()
+                            {
+                                if skip.is_some_and(|resume| index as u32 <= resume.after_op) {
+                                    continue;
                                 }
-                                for (op, row) in change_log_row.into_op_value_iter() {
-                                    yield Ok(with_op(op, row));
-                                }
+                                let op = Some(ScalarImpl::Utf8(op.to_varchar().into()));
+                                let metadata = key.as_ref().map(|key| {
+                                    let mut bytes = Vec::with_capacity(3 + key.key_part().len());
+                                    bytes.extend(key.vnode_part().to_scalar().to_be_bytes());
+                                    bytes.push(index as u8);
+                                    bytes.extend(key.key_part());
+                                    [Some(ScalarImpl::Bytea(bytes.into()))]
+                                });
+                                yield Ok(row.chain([op]).chain(metadata));
                             }
-                            Err(e) => {
-                                yield Err(e);
-                            }
-                        };
-                    },
-                ))
-            });
+                        }
+                        Err(e) => {
+                            yield Err(e);
+                        }
+                    };
+                },
+            ))
+        });
 
         pin_mut!(iter);
         loop {

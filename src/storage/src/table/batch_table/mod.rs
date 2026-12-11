@@ -39,7 +39,8 @@ use risingwave_common::util::value_encoding::column_aware_row_encoding::ColumnAw
 use risingwave_common::util::value_encoding::{BasicSerde, EitherSerde, deserialize_datum};
 use risingwave_hummock_sdk::HummockReadEpoch;
 use risingwave_hummock_sdk::key::{
-    CopyFromSlice, TableKeyRange, end_bound_of_prefix, next_key, prefixed_range_with_vnode,
+    CopyFromSlice, TableKey, TableKeyRange, end_bound_of_prefix, next_key,
+    prefixed_range_with_vnode,
 };
 use risingwave_pb::batch_plan::{PbScanRange, scan_range};
 use risingwave_pb::plan_common::StorageTableDesc;
@@ -1282,6 +1283,7 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
                 end_epoch,
                 (start_bound.as_ref(), Unbounded),
                 vnode,
+                false,
             )
             .await?;
         Ok(stream.map_ok(|(_, row)| row))
@@ -1304,6 +1306,7 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
                     end_epoch,
                     (start_key.as_ref(), end_key.as_ref()),
                     vnode,
+                    false,
                 )
             },
             |vnode| {
@@ -1312,6 +1315,7 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
                     end_epoch,
                     (start_key.as_ref(), end_key.as_ref()),
                     vnode,
+                    false,
                 )
             },
             &vnodes,
@@ -1320,17 +1324,48 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         .await
     }
 
+    /// Read one epoch's changelog in storage PK order, retaining the stored key.
+    pub async fn batch_iter_keyed_log(
+        &self,
+        epoch: u64,
+        end_epoch: HummockReadEpoch,
+        resume_pk: Option<&Bytes>,
+    ) -> StorageResult<
+        impl Stream<Item = StorageResult<super::KeyedChangeLogRow<Bytes>>> + Send + use<S, SD>,
+    > {
+        let streams = try_join_all(self.distribution.vnodes().iter_vnodes().map(
+            |vnode| async move {
+                let stream = self
+                    .batch_iter_log_inner::<Bytes>(
+                        epoch,
+                        end_epoch,
+                        (resume_pk.map_or(Unbounded, Included), Unbounded),
+                        vnode,
+                        true,
+                    )
+                    .await?;
+                Ok::<_, crate::error::StorageError>(Box::pin(
+                    stream.map_ok(|(key, row)| super::KeyedRow::new(TableKey(key), row)),
+                ))
+            },
+        ))
+        .await?;
+        Ok(super::merge_sort::merge_sort(streams))
+    }
+
     async fn batch_iter_log_inner<K: CopyFromSlice>(
         &self,
         start_epoch: u64,
         end_epoch: HummockReadEpoch,
         encoded_key_range: (Bound<&Bytes>, Bound<&Bytes>),
         vnode: VirtualNode,
+        require_end_epoch: bool,
     ) -> StorageResult<impl Stream<Item = StorageResult<(K, ChangeLogRow)>> + Send + use<K, S, SD>>
     {
         let table_key_range = prefixed_range_with_vnode::<&Bytes>(encoded_key_range, vnode);
         let read_options = ReadLogOptions {
             table_id: self.table_id,
+            require_end_epoch,
         };
         let iter = BatchTableInnerIterLogInner::<S, SD>::new(
             &self.store,
