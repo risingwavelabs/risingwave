@@ -70,6 +70,8 @@ use crate::for_all_params;
 /// Use the maximum value for HTTP/2 connection window size to avoid deadlock among multiplexed
 /// streams on the same connection.
 pub const MAX_CONNECTION_WINDOW_SIZE: u32 = (1 << 31) - 1;
+/// Initial HTTP/2 stream window on the compute server and default for compute clients.
+pub const STREAM_WINDOW_SIZE: u32 = 32 * 1024 * 1024; // 32 MiB
 
 /// [`RwConfig`] corresponds to the whole config file `risingwave.toml`. Each field corresponds to a
 /// section.
@@ -133,8 +135,8 @@ pub struct RpcClientConfig {
     /// Set to 0 to keep the previous unlimited behavior.
     #[serde(default = "default::developer::rpc_client_pool_setup_concurrency")]
     pub pool_setup_concurrency: usize,
-    /// Initial HTTP/2 receive window in bytes per stream on streaming exchange clients and the
-    /// compute node's gRPC server. Valid values are 1 through 2147483647.
+    /// Initial HTTP/2 receive window in bytes per streaming exchange response stream.
+    /// Valid values are 1 through 2147483647.
     #[serde(skip, default = "default::developer::stream_window_size")]
     pub stream_window_size: u32,
 }
@@ -230,7 +232,7 @@ pub mod default {
         }
 
         pub fn stream_window_size() -> u32 {
-            32 * 1024 * 1024 // 32 MiB
+            crate::config::STREAM_WINDOW_SIZE
         }
 
         pub fn stream_exchange_initial_permits() -> usize {
@@ -588,6 +590,14 @@ pub mod tests {
             .unwrap();
             let client = &config.streaming.developer.compute_client_config;
             assert_eq!(client.stream_window_size, size);
+            assert_eq!(
+                config
+                    .batch
+                    .developer
+                    .compute_client_config
+                    .stream_window_size,
+                STREAM_WINDOW_SIZE
+            );
             assert_eq!(client.connect_timeout_secs, 17);
             assert_eq!(client.pool_setup_concurrency, 3);
             assert_eq!(config.validate().is_ok(), valid);
