@@ -382,6 +382,12 @@ pub enum ProfileCommands {
     ThreadStats {
         #[arg(long)]
         worker_id: u32,
+        /// Include native lock addresses, ownership evidence and suspected lock inversions.
+        ///
+        /// Reports available pthread and librdkafka pointers from this snapshot. An inferred
+        /// reader is labeled with its source path. Unavailable values are shown as unknown.
+        #[arg(long)]
+        lock_details: bool,
     },
 }
 
@@ -807,9 +813,10 @@ async fn start_impl(opts: CliOpts, context: &CtlContext) -> Result<()> {
         Commands::Profile(ProfileCommands::Heap { dir, worker_types }) => {
             cmd_impl::profile::heap_profile(context, dir, worker_types).await?
         }
-        Commands::Profile(ProfileCommands::ThreadStats { worker_id }) => {
-            cmd_impl::profile::thread_stats(context, worker_id).await?
-        }
+        Commands::Profile(ProfileCommands::ThreadStats {
+            worker_id,
+            lock_details,
+        }) => cmd_impl::profile::thread_stats(context, worker_id, lock_details).await?,
         Commands::Throttle(ThrottleCommands::Source(args)) => {
             apply_throttle(context, risingwave_pb::meta::PbThrottleTarget::Source, args).await?
         }

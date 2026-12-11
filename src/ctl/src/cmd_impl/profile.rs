@@ -154,7 +154,11 @@ pub async fn heap_profile(
     Ok(())
 }
 
-pub async fn thread_stats(context: &CtlContext, worker_id: u32) -> anyhow::Result<()> {
+pub async fn thread_stats(
+    context: &CtlContext,
+    worker_id: u32,
+    lock_details: bool,
+) -> anyhow::Result<()> {
     let worker = context
         .meta_client()
         .await?
@@ -169,9 +173,18 @@ pub async fn thread_stats(context: &CtlContext, worker_id: u32) -> anyhow::Resul
         worker.r#type()
     );
     let client = MonitorClientPool::adhoc().get(&worker).await?;
-    let response = client.get_thread_stats().await.with_context(|| {
-        format!("failed to capture thread stacks on compute worker {worker_id}")
-    })?;
+    let response = client
+        .get_thread_stats_with_options(lock_details)
+        .await
+        .with_context(|| {
+            format!("failed to capture thread stacks on compute worker {worker_id}")
+        })?;
+    if lock_details {
+        let details = response
+            .lock_details
+            .context("this worker does not support lock details")?;
+        println!("{details}");
+    }
     print!("{}", response.thread_dump);
     Ok(())
 }

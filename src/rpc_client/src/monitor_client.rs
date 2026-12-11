@@ -93,10 +93,18 @@ impl MonitorClient {
 
     /// Capture the native thread stacks of a Linux compute process.
     pub async fn get_thread_stats(&self) -> Result<GetThreadStatsResponse> {
+        self.get_thread_stats_with_options(false).await
+    }
+
+    /// Optionally inspect lock arguments and owners in the same stopped process.
+    pub async fn get_thread_stats_with_options(
+        &self,
+        lock_details: bool,
+    ) -> Result<GetThreadStatsResponse> {
         Ok(self
             .monitor_client
             .clone()
-            .get_thread_stats(GetThreadStatsRequest {})
+            .get_thread_stats(GetThreadStatsRequest { lock_details })
             .await
             .map_err(RpcError::from_monitor_status)?
             .into_inner())

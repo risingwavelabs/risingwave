@@ -143,7 +143,7 @@ LABEL org.opencontainers.image.source=https://github.com/risingwavelabs/risingwa
 RUN apt-get update && apt-get -y install linux-tools-generic \
   && ln -s "$(find /usr/lib/linux-tools/*/perf | head -1)" /usr/local/bin/perf
 
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y install gdb libpam-krb5 krb5-user telnet kafkacat less rustup \
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y install gdb libc6-dbg libpam-krb5 krb5-user telnet kafkacat less rustup \
   && rm -rf /var/lib/{apt,dpkg,cache,log}/
 
 # Set default Rust toolchain but don't install it to keep the image size small
@@ -154,6 +154,16 @@ RUN rustup show && sed -i '1s/^/default_toolchain = "stable"\n/' ~/.rustup/setti
 RUN mkdir -p /risingwave/bin/connector-node && mkdir -p /risingwave/lib
 
 COPY --from=rust-builder /risingwave/bin/risingwave /risingwave/bin/risingwave
+# Build a dedicated GDB index for native lock inspection before adding split Rust debuginfo.
+# GDB keys it by ELF build ID. Leave the default debugger index cache independent.
+RUN set -e; mkdir -p /risingwave/lib/native-gdb-index; \
+  gdb -nx -batch -iex "set auto-load off" -iex "set debuginfod enabled off" \
+    -iex "set index-cache directory /risingwave/lib/native-gdb-index" \
+    -iex "set index-cache enabled on" /risingwave/bin/risingwave \
+    -ex "info files" >/tmp/native-index.log 2>&1 || \
+  { tail -20 /tmp/native-index.log; exit 1; }; \
+  rm -f /tmp/native-index.log && \
+  test -s /risingwave/lib/native-gdb-index/*.gdb-index && chmod -R a+rX /risingwave/lib/native-gdb-index
 COPY --from=java-builder /risingwave/bin/connector-node /risingwave/bin/connector-node
 COPY --from=rust-builder /risingwave/bin/jeprof /usr/local/bin/jeprof
 COPY --from=debug-tools /root/.cargo/bin/flamegraph /usr/local/bin/flamegraph

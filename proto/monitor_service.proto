@@ -48,10 +48,14 @@ message StackTraceResponse {
 }
 
 // Native thread stacks for the process serving this compute monitor endpoint.
-message GetThreadStatsRequest {}
+message GetThreadStatsRequest {
+  bool lock_details = 1;
+}
 
 message GetThreadStatsResponse {
   string thread_dump = 1;
+  // Present when the worker collected lock evidence during this snapshot.
+  optional string lock_details = 2;
 }
 
 // CPU profiling

@@ -105,8 +105,8 @@ impl MonitorService for MonitorServiceImpl {
     ) -> Result<Response<GetThreadStatsResponse>, Status> {
         #[cfg(target_os = "linux")]
         {
-            let thread_dump = super::thread_stats::capture().await?;
-            Ok(Response::new(GetThreadStatsResponse { thread_dump }))
+            let snapshot = super::thread_stats::capture(_request.into_inner().lock_details).await?;
+            Ok(Response::new(snapshot))
         }
         #[cfg(not(target_os = "linux"))]
         Err(Status::unimplemented(
