@@ -67,9 +67,9 @@ pub use utils::*;
 
 use crate::for_all_params;
 
-/// HTTP/2 flow-control limit and default receive window for compute connections.
+/// Maximum flow-control window in bytes permitted by HTTP/2 for a connection or stream.
 pub const MAX_CONNECTION_WINDOW_SIZE: u32 = (1 << 31) - 1;
-/// Initial HTTP/2 stream window on the compute server and default for compute clients.
+/// RisingWave's default initial receive window in bytes for an individual HTTP/2 stream.
 pub const STREAM_WINDOW_SIZE: u32 = 32 * 1024 * 1024; // 32 MiB
 
 /// [`RwConfig`] corresponds to the whole config file `risingwave.toml`. Each field corresponds to a
