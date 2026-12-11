@@ -91,7 +91,7 @@ impl MonitorClient {
             .into_inner())
     }
 
-    /// Capture native thread stacks and available lock evidence from a Linux compute process.
+    /// Capture native thread stacks, registers, and memory mappings from a Linux compute process.
     pub async fn get_thread_stats(&self) -> Result<GetThreadStatsResponse> {
         Ok(self
             .monitor_client

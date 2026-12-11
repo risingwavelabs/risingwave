@@ -375,10 +375,10 @@ pub enum ProfileCommands {
         #[clap(long = "worker-type", value_name = "TYPE")]
         worker_types: Vec<ProfileWorkerType>,
     },
-    /// Dump native thread stacks and lock evidence for offline analysis.
+    /// Dump a raw GDB snapshot of every native thread in the Linux compute process.
     ///
-    /// The snapshot ends with JSON Lines keyed by Linux TID and GDB frame number.
-    /// Unavailable pointers and owners are null. GDB pauses the entire Linux compute process.
+    /// Includes thread IDs, up to 64 frames per thread with available scalar arguments,
+    /// integer registers, and process memory mappings. GDB pauses the entire compute process.
     /// In single-node mode this pauses all services in the shared process. The worker needs
     /// ptrace permission for GDB to attach. Each capture has a 10-second deadline.
     ThreadStats {

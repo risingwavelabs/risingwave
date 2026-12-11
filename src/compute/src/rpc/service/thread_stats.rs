@@ -19,7 +19,6 @@ use thiserror_ext::AsReport;
 use tokio::sync::Semaphore;
 use tonic::Status;
 
-const EVIDENCE_SECTION: &str = "\nNative lock evidence (JSON Lines):\n";
 const MAX_DUMP_BYTES: u64 = 16 * 1024 * 1024;
 static CAPTURE_PERMIT: Semaphore = Semaphore::const_new(1);
 
@@ -46,17 +45,17 @@ fn capture_with_gdb() -> Result<String, Status> {
     // successful detach could mask a backtrace error and return a partial dump.
     let mut commands = tempfile::tempfile()?;
     let pid = std::process::id();
-    writeln!(commands, "file -readnever /proc/{pid}/exe")?;
-    writeln!(commands, "python\n{}\nend", include_str!("lock_details.py"))?;
-    writeln!(commands, "python load_native_symbols('/proc/{pid}/exe')")?;
+    // Avoid loading the release executable's multi-GiB split DWARF during a capture.
+    // Shared libraries can still load their own debug symbols when GDB attaches.
+    if std::env::current_exe()?
+        .with_added_extension("dwp")
+        .is_file()
+    {
+        writeln!(commands, "file -readnever /proc/{pid}/exe")?;
+    }
     writeln!(commands, "attach {pid}")?;
     commands.write_all(
-        b"thread apply all bt 64\npython evidence = collect_lock_evidence()\ndetach\n",
-    )?;
-    // Emit the evidence after detach so debugger output does not interrupt the JSON Lines.
-    writeln!(
-        commands,
-        "python gdb.write({EVIDENCE_SECTION:?} + evidence)"
+        b"thread apply all bt 64\nthread apply all info registers\ninfo proc mappings\ndetach\n",
     )?;
     commands.rewind()?;
 
@@ -70,7 +69,9 @@ fn capture_with_gdb() -> Result<String, Status> {
         .args(["-iex", "set may-call-functions off"])
         .args(["-iex", "set auto-load off"])
         .args(["-iex", "set debuginfod enabled off"])
-        .args(["-iex", "set print frame-arguments none"])
+        .args(["-iex", "set print frame-info location-and-address"])
+        .args(["-iex", "set print frame-arguments scalars"])
+        .args(["-iex", "set print raw-frame-arguments on"])
         .args(["-x", "/dev/stdin"])
         .env("LC_ALL", "C")
         .env("DEBUGINFOD_URLS", "")
@@ -123,10 +124,7 @@ fn capture_with_gdb() -> Result<String, Status> {
             "UTF-8 thread dump exceeds the 16 MiB limit",
         ));
     }
-    let (stacks, _) = dump
-        .rsplit_once(EVIDENCE_SECTION)
-        .ok_or_else(|| Status::internal("GDB returned no lock evidence section"))?;
-    if !stacks.lines().any(|line| line.starts_with("#0 ")) {
+    if !dump.lines().any(|line| line.starts_with("#0 ")) {
         return Err(Status::internal("GDB returned no native thread stacks"));
     }
     Ok(dump)
