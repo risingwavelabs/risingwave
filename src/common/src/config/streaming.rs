@@ -74,15 +74,13 @@ pub struct StreamingConfig {
     pub unrecognized: Unrecognized<Self>,
 }
 
-/// Include the HTTP/2 receive windows only in the streaming compute client's TOML table.
+/// Include the stream window only in the streaming compute client's TOML table.
 /// Flattening the shared RPC settings keeps their names and defaults in one place.
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "RpcClientConfig")]
 struct StreamingComputeClientConfig {
     #[serde(flatten, getter = "Clone::clone")]
     rpc: RpcClientConfig,
-    #[serde(default = "default::developer::connection_window_size")]
-    connection_window_size: u32,
     #[serde(default = "default::developer::stream_window_size")]
     stream_window_size: u32,
 }
@@ -90,7 +88,6 @@ struct StreamingComputeClientConfig {
 impl From<StreamingComputeClientConfig> for RpcClientConfig {
     fn from(config: StreamingComputeClientConfig) -> Self {
         Self {
-            connection_window_size: config.connection_window_size,
             stream_window_size: config.stream_window_size,
             ..config.rpc
         }
@@ -434,16 +431,11 @@ impl StreamingDeveloperConfig {
 impl StreamingConfig {
     /// Validate streaming configuration constraints.
     pub fn validate(&self) -> anyhow::Result<()> {
-        let client = &self.developer.compute_client_config;
-        for (name, size) in [
-            ("connection_window_size", client.connection_window_size),
-            ("stream_window_size", client.stream_window_size),
-        ] {
-            ensure!(
-                (1..=MAX_CONNECTION_WINDOW_SIZE).contains(&size),
-                "streaming.developer.compute_client_config.{name} ({size}) must be between 1 and {MAX_CONNECTION_WINDOW_SIZE} bytes",
-            );
-        }
+        let size = self.developer.compute_client_config.stream_window_size;
+        ensure!(
+            (1..=MAX_CONNECTION_WINDOW_SIZE).contains(&size),
+            "streaming.developer.compute_client_config.stream_window_size ({size}) must be between 1 and {MAX_CONNECTION_WINDOW_SIZE} bytes",
+        );
         ensure!(
             self.developer.exchange_initial_permits > self.developer.exchange_batched_permits,
             "exchange_initial_permits ({}) must be greater than exchange_batched_permits ({})",

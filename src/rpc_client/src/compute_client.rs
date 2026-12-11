@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use risingwave_common::config::RpcClientConfig;
+use risingwave_common::config::{MAX_CONNECTION_WINDOW_SIZE, RpcClientConfig};
 use risingwave_common::id::{ActorId, FragmentId};
 use risingwave_common::monitor::{EndpointExt, TcpConfig};
 use risingwave_common::util::addr::HostAddr;
@@ -62,7 +62,7 @@ pub struct ComputeClient {
 impl ComputeClient {
     pub async fn new(addr: HostAddr, opts: &RpcClientConfig) -> Result<Self> {
         let channel = Endpoint::from_shared(format!("http://{}", addr))?
-            .initial_connection_window_size(opts.connection_window_size)
+            .initial_connection_window_size(MAX_CONNECTION_WINDOW_SIZE)
             .initial_stream_window_size(opts.stream_window_size)
             .connect_timeout(Duration::from_secs(opts.connect_timeout_secs))
             .monitored_connect(

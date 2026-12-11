@@ -179,7 +179,6 @@ mod tests {
     #[test]
     fn test_merge_streaming_config() {
         let mut base = StreamingConfig::default();
-        base.developer.compute_client_config.connection_window_size = 64 * 1024 * 1024;
         base.developer.compute_client_config.stream_window_size = 1024 * 1024;
         assert_eq!(base.unsafe_disable_strict_consistency, false);
         assert_ne!(base.developer.chunk_size, 114514);
