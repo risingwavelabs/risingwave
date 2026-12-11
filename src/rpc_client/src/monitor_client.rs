@@ -24,9 +24,9 @@ use risingwave_pb::monitor_service::monitor_service_client::MonitorServiceClient
 use risingwave_pb::monitor_service::{
     AnalyzeHeapRequest, AnalyzeHeapResponse, GetLogFilterRequest, GetProfileStatsRequest,
     GetProfileStatsResponse, GetStreamingStatsRequest, GetStreamingStatsResponse,
-    HeapProfilingRequest, HeapProfilingResponse, ListHeapProfilingRequest,
-    ListHeapProfilingResponse, LogFilterState, ProfilingRequest, ProfilingResponse,
-    SetLogFilterRequest, StackTraceRequest, StackTraceResponse,
+    GetThreadStatsRequest, GetThreadStatsResponse, HeapProfilingRequest, HeapProfilingResponse,
+    ListHeapProfilingRequest, ListHeapProfilingResponse, LogFilterState, ProfilingRequest,
+    ProfilingResponse, SetLogFilterRequest, StackTraceRequest, StackTraceResponse,
 };
 use tonic::transport::Endpoint;
 
@@ -86,6 +86,17 @@ impl MonitorClient {
             .monitor_client
             .clone()
             .stack_trace(req)
+            .await
+            .map_err(RpcError::from_monitor_status)?
+            .into_inner())
+    }
+
+    /// Capture the native thread stacks of a Linux compute process.
+    pub async fn get_thread_stats(&self) -> Result<GetThreadStatsResponse> {
+        Ok(self
+            .monitor_client
+            .clone()
+            .get_thread_stats(GetThreadStatsRequest {})
             .await
             .map_err(RpcError::from_monitor_status)?
             .into_inner())

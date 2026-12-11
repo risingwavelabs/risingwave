@@ -18,3 +18,5 @@ pub mod health_service;
 pub mod monitor_service;
 pub mod stream_exchange_service;
 pub mod stream_service;
+#[cfg(target_os = "linux")]
+mod thread_stats;

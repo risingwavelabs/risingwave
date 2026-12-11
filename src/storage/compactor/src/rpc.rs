@@ -23,10 +23,11 @@ use risingwave_pb::monitor_service::monitor_service_server::MonitorService;
 use risingwave_pb::monitor_service::{
     AnalyzeHeapRequest, AnalyzeHeapResponse, GetLogFilterRequest, GetProfileStatsRequest,
     GetProfileStatsResponse, GetStreamingStatsRequest, GetStreamingStatsResponse,
-    GetTableCacheRefillStatsRequest, GetTableCacheRefillStatsResponse, HeapProfilingRequest,
-    HeapProfilingResponse, ListHeapProfilingRequest, ListHeapProfilingResponse, LogFilterState,
-    ProfilingRequest, ProfilingResponse, SetLogFilterRequest, StackTraceRequest,
-    StackTraceResponse, TieredCacheTracingRequest, TieredCacheTracingResponse,
+    GetTableCacheRefillStatsRequest, GetTableCacheRefillStatsResponse, GetThreadStatsRequest,
+    GetThreadStatsResponse, HeapProfilingRequest, HeapProfilingResponse, ListHeapProfilingRequest,
+    ListHeapProfilingResponse, LogFilterState, ProfilingRequest, ProfilingResponse,
+    SetLogFilterRequest, StackTraceRequest, StackTraceResponse, TieredCacheTracingRequest,
+    TieredCacheTracingResponse,
 };
 use risingwave_storage::hummock::compactor::CompactionAwaitTreeRegRef;
 use risingwave_storage::hummock::compactor::await_tree_key::Compaction;
@@ -104,6 +105,13 @@ impl MonitorService for MonitorServiceImpl {
         request: Request<GetLogFilterRequest>,
     ) -> Result<Response<LogFilterState>, Status> {
         log_filter::get_log_filter_rpc(request)
+    }
+
+    async fn get_thread_stats(
+        &self,
+        _request: Request<GetThreadStatsRequest>,
+    ) -> Result<Response<GetThreadStatsResponse>, Status> {
+        Err(Status::unimplemented("not implemented in compactor node"))
     }
 
     async fn stack_trace(

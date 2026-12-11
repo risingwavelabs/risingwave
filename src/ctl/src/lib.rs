@@ -99,6 +99,14 @@ enum Commands {
 enum ComputeCommands {
     /// Show all the configuration parameters on compute node
     ShowConfig { host: String },
+    /// Dump native thread stacks. GDB pauses the entire Linux compute process during capture.
+    ///
+    /// In single-node mode this pauses all services in the shared process. The worker needs
+    /// ptrace permission for GDB to attach. Each capture has a 10-second deadline.
+    ThreadStats {
+        #[arg(long)]
+        worker_id: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -428,6 +436,9 @@ pub async fn start_fallible(opts: CliOpts, context: &CtlContext) -> Result<()> {
 async fn start_impl(opts: CliOpts, context: &CtlContext) -> Result<()> {
     match opts.command {
         Commands::Log(command) => cmd_impl::log::run(context, command).await?,
+        Commands::Compute(ComputeCommands::ThreadStats { worker_id }) => {
+            cmd_impl::compute::thread_stats(context, worker_id).await?
+        }
         Commands::Compute(ComputeCommands::ShowConfig { host }) => {
             cmd_impl::compute::show_config(&host).await?
         }

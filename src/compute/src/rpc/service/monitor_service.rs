@@ -33,10 +33,10 @@ use risingwave_pb::monitor_service::{
     AnalyzeHeapRequest, AnalyzeHeapResponse, ChannelStats, FragmentStats, GetLogFilterRequest,
     GetProfileStatsRequest, GetProfileStatsResponse, GetStreamingStatsRequest,
     GetStreamingStatsResponse, GetTableCacheRefillStatsRequest, GetTableCacheRefillStatsResponse,
-    HeapProfilingRequest, HeapProfilingResponse, ListHeapProfilingRequest,
-    ListHeapProfilingResponse, LogFilterState, ProfilingRequest, ProfilingResponse, RelationStats,
-    SetLogFilterRequest, StackTraceRequest, StackTraceResponse, TieredCacheTracingRequest,
-    TieredCacheTracingResponse,
+    GetThreadStatsRequest, GetThreadStatsResponse, HeapProfilingRequest, HeapProfilingResponse,
+    ListHeapProfilingRequest, ListHeapProfilingResponse, LogFilterState, ProfilingRequest,
+    ProfilingResponse, RelationStats, SetLogFilterRequest, StackTraceRequest, StackTraceResponse,
+    TieredCacheTracingRequest, TieredCacheTracingResponse,
 };
 use risingwave_storage::hummock::compactor::await_tree_key::Compaction;
 use risingwave_storage::hummock::event_handler::refiller::{
@@ -97,6 +97,21 @@ impl MonitorService for MonitorServiceImpl {
         request: Request<GetLogFilterRequest>,
     ) -> Result<Response<LogFilterState>, Status> {
         log_filter::get_log_filter_rpc(request)
+    }
+
+    async fn get_thread_stats(
+        &self,
+        _request: Request<GetThreadStatsRequest>,
+    ) -> Result<Response<GetThreadStatsResponse>, Status> {
+        #[cfg(target_os = "linux")]
+        {
+            let thread_dump = super::thread_stats::capture().await?;
+            Ok(Response::new(GetThreadStatsResponse { thread_dump }))
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(Status::unimplemented(
+            "native thread capture requires Linux",
+        ))
     }
 
     async fn stack_trace(

@@ -47,6 +47,13 @@ message StackTraceResponse {
   map<string, string> batch_traces = 9;
 }
 
+// Native thread stacks for the process serving this compute monitor endpoint.
+message GetThreadStatsRequest {}
+
+message GetThreadStatsResponse {
+  string thread_dump = 1;
+}
+
 // CPU profiling
 message ProfilingRequest {
   // How long the profiling should last.
@@ -167,6 +174,7 @@ service MonitorService {
   rpc SetLogFilter(SetLogFilterRequest) returns (LogFilterState);
   rpc GetLogFilter(GetLogFilterRequest) returns (LogFilterState);
   rpc StackTrace(StackTraceRequest) returns (StackTraceResponse);
+  rpc GetThreadStats(GetThreadStatsRequest) returns (GetThreadStatsResponse);
   rpc Profiling(ProfilingRequest) returns (ProfilingResponse);
   rpc HeapProfiling(HeapProfilingRequest) returns (HeapProfilingResponse);
   rpc ListHeapProfiling(ListHeapProfilingRequest) returns (ListHeapProfilingResponse);
