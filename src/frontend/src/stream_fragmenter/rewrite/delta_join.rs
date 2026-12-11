@@ -15,18 +15,37 @@
 use std::rc::Rc;
 
 use itertools::Itertools;
+use risingwave_common::types::DataType;
 use risingwave_pb::plan_common::PbField;
 use risingwave_pb::stream_plan::lookup_node::ArrangementTableId;
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{
     DispatchStrategy, DispatcherType, ExchangeNode, LookupNode, LookupUnionNode,
-    PbDispatchOutputMapping, StreamNode,
+    PbDispatchOutputMapping, StreamNode, StreamScanType,
 };
 
 use super::super::{BuildFragmentGraphState, StreamFragment, StreamFragmentEdge};
 use crate::error::ErrorCode::NotSupported;
 use crate::error::Result;
 use crate::stream_fragmenter::build_and_add_fragment;
+
+/// If `arrangement` is the arrangement backfill of a delta join input, makes it output every
+/// upstream change with a trailing column saying whether the backfill has emitted the row, so that
+/// the lookups of this arrangement can replicate the whole upstream table. Returns whether it did.
+fn add_emitted_column(arrangement: &mut StreamNode) -> bool {
+    let Some(NodeBody::StreamScan(scan)) = &mut arrangement.node_body else {
+        return false;
+    };
+    if scan.stream_scan_type() != StreamScanType::ArrangementBackfill {
+        return false;
+    }
+    scan.emitted_column = true;
+    arrangement.fields.push(PbField {
+        data_type: Some(DataType::Boolean.to_protobuf()),
+        name: "_rw_backfill_emitted".into(),
+    });
+    true
+}
 
 fn build_no_shuffle_exchange_for_delta_join(
     state: &mut BuildFragmentGraphState,
@@ -115,6 +134,7 @@ fn build_delta_join_inner(
     arrange_1_frag: Rc<StreamFragment>,
     node: &StreamNode,
     is_local_table_id: bool,
+    emitted_column: [bool; 2],
 ) -> Result<StreamNode> {
     let delta_join_node = match &node.node_body {
         Some(NodeBody::DeltaIndexJoin(node)) => node,
@@ -145,11 +165,12 @@ fn build_delta_join_inner(
     );
     let exchange_a1l1 = build_no_shuffle_exchange_for_delta_join(state, arrange_1);
 
-    let i0_length = arrange_0.fields.len();
-    let i1_length = arrange_1.fields.len();
+    // The lookups strip the emitted columns, so the join columns exclude them.
+    let i0_length = arrange_0.fields.len() - emitted_column[0] as usize;
+    let i1_length = arrange_1.fields.len() - emitted_column[1] as usize;
 
-    let i0_output_indices = (0..i0_length as u32).collect_vec();
-    let i1_output_indices = (0..i1_length as u32).collect_vec();
+    let i0_output_indices = (0..arrange_0.fields.len() as u32).collect_vec();
+    let i1_output_indices = (0..arrange_1.fields.len() as u32).collect_vec();
 
     let lookup_0_column_reordering = {
         let tmp: Vec<i32> = (i1_length..i1_length + i0_length)
@@ -179,6 +200,12 @@ fn build_delta_join_inner(
             column_mapping: lookup_0_column_reordering,
             arrangement_table_info: delta_join_node.left_info.clone(),
             null_safe: delta_join_node.null_safe.clone(),
+            // Only a backfilled left arrangement hides rows.
+            visibility_table: emitted_column[0]
+                .then(|| delta_join_node.left_visibility_table.clone())
+                .flatten(),
+            stream_emitted_column: emitted_column[1],
+            arrangement_emitted_column: emitted_column[0],
         },
     );
     let lookup_1_column_reordering = {
@@ -209,6 +236,9 @@ fn build_delta_join_inner(
             column_mapping: lookup_1_column_reordering,
             arrangement_table_info: delta_join_node.right_info.clone(),
             null_safe: delta_join_node.null_safe.clone(),
+            visibility_table: None,
+            stream_emitted_column: emitted_column[0],
+            arrangement_emitted_column: emitted_column[1],
         },
     );
 
@@ -354,8 +384,10 @@ pub(crate) fn build_delta_join_without_arrange(
         }
     }
 
-    let arrange_0 = pass_through_exchange(arrange_0);
+    let mut arrange_0 = pass_through_exchange(arrange_0);
     let arrange_1 = pass_through_exchange(arrange_1);
+    // Only the left input is backfilled, and only its arrangement has a visibility table.
+    let emitted_column = [add_emitted_column(&mut arrange_0), false];
 
     let arrange_0_frag = build_and_add_fragment(state, arrange_0)?;
     let arrange_1_frag = build_and_add_fragment(state, arrange_1)?;
@@ -367,6 +399,7 @@ pub(crate) fn build_delta_join_without_arrange(
         arrange_1_frag,
         &node,
         false,
+        emitted_column,
     )?;
 
     if state.has_snapshot_backfill {
