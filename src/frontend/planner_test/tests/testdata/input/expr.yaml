@@ -35,6 +35,12 @@
     SELECT null = null;
   expected_outputs:
   - logical_plan
+- name: typed null eq null in filter is not folded to true
+  sql: |
+    create table t (a int);
+    select a from t where cast(null as int) = cast(null as int);
+  expected_outputs:
+  - batch_plan
 - name: null lt null
   sql: |
     SELECT null < null;

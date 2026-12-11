@@ -148,7 +148,10 @@ impl ColumnSelfEqualRewriter {
 
         if e1 == e2 {
             if columns.is_empty() {
-                return ExprImpl::literal_bool(true);
+                // Without a column there is nothing to wrap with `IsNotNull`, and `e = e` is not
+                // always true: it is NULL when `e` is NULL (e.g. `CAST(NULL AS INT) =
+                // CAST(NULL AS INT)`) and may be false for volatile expressions. Leave it as is.
+                return expr;
             }
             let Ok(ret) = FunctionCall::new(ExprType::IsNotNull, vec![columns[0].clone()]) else {
                 return expr;
