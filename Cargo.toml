@@ -474,12 +474,10 @@ jsonbb = { git = "https://github.com/risingwavelabs/jsonbb.git", rev = "f618cd8c
 # keep timezone data up to date while upstream is unmaintained
 chrono-tz = { git = "https://github.com/risingwavelabs/chrono-tz.git", tag = "v0.10.4-2026f" }
 
-# patch to make zstd version compatible:
-# desired v4.9.0+2.10.0 requires: zstd-sys >= 2.0.15
-# conflict: parquet@54 requires: zstd-sys <= 2.0.13
-# why this patch work with zstd-sys < 2.0.15?
-# in the last release v4.8.0+2.3.0, the zstd-sys requirement is 2.0.6 < 2.0.13, and the release does not contain zstd related changes
-rdkafka-sys = { git = "https://github.com/risingwavelabs/rust-rdkafka", package = "rdkafka-sys", branch = "downgrade-zstd" }
+# Keep the relaxed zstd-sys requirement for older Parquet dependencies.
+# The fork bundles librdkafka 2.10.1 with fixes for the termination busy-loop, OIDC token refresh,
+# and a deadlock during offset validation retries.
+rdkafka-sys = { git = "https://github.com/risingwavelabs/rust-rdkafka", package = "rdkafka-sys", rev = "9e0767519667d459d96054eb89abb9c2a96823f5" }
 
 # Keep prost aligned with tonic-build 0.14.x used by madsim-tonic-build.
 prost = { git = "https://github.com/risingwavelabs/prost.git", package = "prost", rev = "040a192409e45069158300baec4f402ad1fe101a" }
