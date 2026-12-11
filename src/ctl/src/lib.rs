@@ -375,19 +375,15 @@ pub enum ProfileCommands {
         #[clap(long = "worker-type", value_name = "TYPE")]
         worker_types: Vec<ProfileWorkerType>,
     },
-    /// Dump native thread stacks. GDB pauses the entire Linux compute process during capture.
+    /// Dump native thread stacks and lock evidence for offline analysis.
     ///
+    /// The snapshot ends with JSON Lines keyed by Linux TID and GDB frame number.
+    /// Unavailable pointers and owners are null. GDB pauses the entire Linux compute process.
     /// In single-node mode this pauses all services in the shared process. The worker needs
     /// ptrace permission for GDB to attach. Each capture has a 10-second deadline.
     ThreadStats {
         #[arg(long)]
         worker_id: u32,
-        /// Include native lock addresses, ownership evidence and suspected lock inversions.
-        ///
-        /// Reports available pthread and librdkafka pointers from this snapshot. An inferred
-        /// reader is labeled with its source path. Unavailable values are shown as unknown.
-        #[arg(long)]
-        lock_details: bool,
     },
 }
 
@@ -813,10 +809,9 @@ async fn start_impl(opts: CliOpts, context: &CtlContext) -> Result<()> {
         Commands::Profile(ProfileCommands::Heap { dir, worker_types }) => {
             cmd_impl::profile::heap_profile(context, dir, worker_types).await?
         }
-        Commands::Profile(ProfileCommands::ThreadStats {
-            worker_id,
-            lock_details,
-        }) => cmd_impl::profile::thread_stats(context, worker_id, lock_details).await?,
+        Commands::Profile(ProfileCommands::ThreadStats { worker_id }) => {
+            cmd_impl::profile::thread_stats(context, worker_id).await?
+        }
         Commands::Throttle(ThrottleCommands::Source(args)) => {
             apply_throttle(context, risingwave_pb::meta::PbThrottleTarget::Source, args).await?
         }

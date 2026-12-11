@@ -14,6 +14,7 @@
 
 """Embedded in the batch GDB command file for GetThreadStats."""
 
+import json
 import os
 
 import gdb
@@ -69,7 +70,7 @@ def local_pointer(frame, name):
 
 
 def address(value):
-    return "unknown" if value is None else hex(int(value))
+    return None if value is None else hex(int(value))
 
 
 def lock_frame(name):
@@ -102,126 +103,77 @@ def recorded_owner(lock, mode):
     return None
 
 
-def kafka_reader_lock(partition, mutex):
-    # In broker teardown, forget_leader takes rk_lock for reading immediately
-    # before acquiring rktp_lock. Verify the exact partition mutex first.
+def member_address(pointer, member):
     try:
-        if int(partition["rktp_lock"].address) == int(mutex):
-            return int(partition["rktp_rkt"]["rkt_rk"]["rk_lock"].address)
+        if pointer is not None and int(pointer):
+            return address(pointer[member].address)
     except (gdb.error, RuntimeError, ValueError):
         pass
     return None
 
 
-def inspect_thread(thread, tids, lines, edges):
-    thread.switch()
-    tid = thread.ptid[1]
-    frame = gdb.newest_frame()
-    waits_in_kernel = False
-    condition_wait = False
-    acquisition = None
-    partition = None
-    broker_fail = False
-    for _ in range(64):
-        if frame is None or frame.type() == gdb.SIGTRAMP_FRAME:
-            break
-        name = (frame.name() or "").split("@", 1)[0]
-        libc_name = name.removeprefix("__GI_").lstrip("_")
-        if libc_name.startswith(("futex_wait", "futex_abstimed_wait", "lll_lock_wait")):
-            waits_in_kernel = True
-        if libc_name.startswith("pthread_cond_") and "wait" in libc_name:
-            condition_wait = True
-        kind = lock_frame(libc_name)
-        if kind and (
-            acquisition is None
-            or (acquisition[0] == kind[0] and acquisition[2] is None)
-        ):
-            mode, arg = kind
-            acquisition = mode, name, local_pointer(frame, arg), waits_in_kernel
-
-        if name in KAFKA_POINTERS:
-            pointers = {arg: local_pointer(frame, arg) for arg in KAFKA_POINTERS[name]}
-            if (
-                name == "rd_kafka_toppar_handle_OffsetForLeaderEpoch"
-                and pointers["rktp"] is None
-            ):
-                # librdkafka initializes rktp from this callback's opaque argument.
-                pointers["rktp"] = local_pointer(frame, "opaque")
-            values = " ".join(
-                key + "=" + address(value) for key, value in pointers.items()
-            )
-            lines.append(f"TID {tid} frame={name} {values}")
-            if name == "rd_kafka_toppar_forget_leader":
-                partition = pointers["rktp"]
-        if name == "rd_kafka_broker_fail":
-            broker_fail = True
-        frame = frame.older()
-
-    if acquisition is None or condition_wait:
-        return
-    mode, name, lock, blocked = acquisition
-    owner = recorded_owner(lock, mode) if lock is not None else None
-    owner_known = owner in tids
-    owner_text = f"{owner} (glibc)" if owner_known else "unknown"
-    action = "waiting" if blocked else "acquiring"
-    lines.append(
-        f"TID {tid} {action} mode={mode} lock={address(lock)} frame={name} owner_tid={owner_text}"
-    )
-    if not blocked or lock is None:
-        return
-
-    # Resource nodes keep multiple waiters and possible rwlock readers distinct.
-    # Only writers wait on inferred readers, so keep read and write requests separate.
-    resource = f"{mode} {address(lock)}"
-    edges.setdefault(f"TID {tid}", set()).add(resource)
-    if owner_known:
-        edges.setdefault(resource, set()).add(f"TID {owner}")
-    if mode == "mutex" and partition is not None and broker_fail:
-        held = kafka_reader_lock(partition, lock)
-        if held is not None:
-            lines.append(
-                f"TID {tid} inferred read hold lock={held:#x} frame=rd_kafka_toppar_forget_leader (broker teardown source path)"
-            )
-            edges.setdefault(f"write {held:#x}", set()).add(f"TID {tid}")
+def kafka_fields(frame, name):
+    pointers = {arg: local_pointer(frame, arg) for arg in KAFKA_POINTERS[name]}
+    if (
+        name == "rd_kafka_toppar_handle_OffsetForLeaderEpoch"
+        and pointers["rktp"] is None
+    ):
+        # librdkafka passes the partition as the opaque argument to this callback.
+        pointers["rktp"] = local_pointer(frame, "opaque")
+    fields = {key: address(value) for key, value in pointers.items()}
+    if "rk" in pointers:
+        fields["rk_lock"] = member_address(pointers["rk"], "rk_lock")
+    if "rktp" in pointers:
+        partition = pointers["rktp"]
+        handle = None
+        if partition is not None:
+            try:
+                target_type = partition.type.strip_typedefs().target().strip_typedefs()
+                if target_type.code == gdb.TYPE_CODE_VOID:
+                    partition_type = gdb.lookup_type("rd_kafka_toppar_t", frame.block())
+                    partition = partition.cast(partition_type.pointer())
+                handle = partition["rktp_rkt"]["rkt_rk"]
+            except (gdb.error, RuntimeError, ValueError):
+                pass
+        fields["rktp_lock"] = member_address(partition, "rktp_lock")
+        fields["rktp_rk_lock"] = member_address(handle, "rk_lock")
+    return fields
 
 
-def cycle_witnesses(edges):
-    # Iterative DFS reports a concrete closed path for each back edge.
-    done = set()
-    for root in sorted(edges):
-        if root in done:
-            continue
-        path = [root]
-        active = {root: 0}
-        stack = [iter(sorted(edges[root]))]
-        while stack:
-            child = next(stack[-1], None)
-            if child is None:
-                stack.pop()
-                done.add(path[-1])
-                del active[path.pop()]
-            elif child in active:
-                yield " -> ".join(path[active[child] :] + [child])
-            elif child not in done:
-                active[child] = len(path)
-                path.append(child)
-                stack.append(iter(sorted(edges.get(child, ()))))
+def frame_evidence(frame, name):
+    kind = lock_frame(name.removeprefix("__GI_").lstrip("_"))
+    if kind:
+        mode, arg = kind
+        lock = local_pointer(frame, arg)
+        owner = recorded_owner(lock, mode) if lock is not None else None
+        owner_field = "glibc_owner_tid" if mode == "mutex" else "glibc_writer_tid"
+        return {
+            "mode": mode,
+            "lock": address(lock),
+            owner_field: owner if owner and owner > 0 else None,
+        }
+    if name in KAFKA_POINTERS:
+        return kafka_fields(frame, name)
+    return None
 
 
-def collect_lock_details():
-    threads = sorted(
-        gdb.selected_inferior().threads(), key=lambda thread: thread.ptid[1]
-    )
-    tids = {thread.ptid[1] for thread in threads}
-    lines = ["Native lock details"]
-    edges = {}
-    for thread in threads:
+def collect_lock_evidence():
+    lines = []
+    for thread in sorted(gdb.selected_inferior().threads(), key=lambda t: t.ptid[1]):
+        tid = thread.ptid[1]
         try:
-            inspect_thread(thread, tids, lines, edges)
+            thread.switch()
+            frame = gdb.newest_frame()
+            for number in range(64):  # Match the depth of "thread apply all bt 64".
+                if frame is None:
+                    break
+                name = (frame.name() or "").split("@", 1)[0]
+                fields = frame_evidence(frame, name)
+                if fields is not None:
+                    record = {"tid": tid, "frame": number, "function": name, **fields}
+                    lines.append(json.dumps(record) + "\n")
+                frame = frame.older()
         except (gdb.error, RuntimeError, ValueError):
-            lines.append(f"TID {thread.ptid[1]} lock evidence unavailable")
-    cycles = list(cycle_witnesses(edges))
-    lines.extend("Suspected cycle: " + cycle for cycle in cycles)
-    if not cycles:
-        lines.append("No cycle identified from the available lock evidence.")
-    return "\n".join(lines) + "\n"
+            error = {"tid": tid, "error": "frame inspection unavailable"}
+            lines.append(json.dumps(error) + "\n")
+    return "".join(lines)

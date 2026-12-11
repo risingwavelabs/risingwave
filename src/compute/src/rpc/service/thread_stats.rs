@@ -15,24 +15,22 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::process::Command;
 
-use risingwave_pb::monitor_service::GetThreadStatsResponse;
 use thiserror_ext::AsReport;
 use tokio::sync::Semaphore;
 use tonic::Status;
 
-// Written after detach so GDB diagnostics and thread names cannot be mistaken for the report.
-const LOCK_SECTION: &str = "\n--- RisingWave native lock evidence ---\n";
+const EVIDENCE_SECTION: &str = "\nNative lock evidence (JSON Lines):\n";
 const MAX_DUMP_BYTES: u64 = 16 * 1024 * 1024;
 static CAPTURE_PERMIT: Semaphore = Semaphore::const_new(1);
 
-pub(super) async fn capture(lock_details: bool) -> Result<GetThreadStatsResponse, Status> {
+pub(super) async fn capture() -> Result<String, Status> {
     let permit = CAPTURE_PERMIT
         .try_acquire()
         .map_err(|_| Status::resource_exhausted("a native thread capture is already running"))?;
     // The blocking task owns the permit and waits for the debugger even if the RPC is cancelled.
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        capture_with_gdb(lock_details)
+        capture_with_gdb()
     })
     .await
     .map_err(|err| {
@@ -43,39 +41,32 @@ pub(super) async fn capture(lock_details: bool) -> Result<GetThreadStatsResponse
     })?
 }
 
-fn capture_with_gdb(lock_details: bool) -> Result<GetThreadStatsResponse, Status> {
+fn capture_with_gdb() -> Result<String, Status> {
     // GDB stops on the first error in a command file. With separate -ex arguments a
     // successful detach could mask a backtrace error and return a partial dump.
     let mut commands = tempfile::tempfile()?;
     let pid = std::process::id();
-    if lock_details {
-        writeln!(commands, "file -readnever /proc/{pid}/exe")?;
-        writeln!(commands, "python\n{}\nend", include_str!("lock_details.py"))?;
-        writeln!(commands, "python load_native_symbols('/proc/{pid}/exe')")?;
-    }
+    writeln!(commands, "file -readnever /proc/{pid}/exe")?;
+    writeln!(commands, "python\n{}\nend", include_str!("lock_details.py"))?;
+    writeln!(commands, "python load_native_symbols('/proc/{pid}/exe')")?;
     writeln!(commands, "attach {pid}")?;
-    commands.write_all(b"thread apply all bt 64\n")?;
-    if lock_details {
-        commands.write_all(b"python lock_report = collect_lock_details()\n")?;
-    }
-    commands.write_all(b"detach\n")?;
-    if lock_details {
-        writeln!(commands, "python gdb.write({LOCK_SECTION:?} + lock_report)")?;
-    }
+    commands.write_all(
+        b"thread apply all bt 64\npython evidence = collect_lock_evidence()\ndetach\n",
+    )?;
+    // Emit the evidence after detach so debugger output does not interrupt the JSON Lines.
+    writeln!(
+        commands,
+        "python gdb.write({EVIDENCE_SECTION:?} + evidence)"
+    )?;
     commands.rewind()?;
 
     // The target cannot drain a pipe or drive a Tokio timer while GDB has stopped its threads.
     let mut output = tempfile::tempfile()?;
-    let mut debugger = Command::new("/usr/bin/timeout");
-    debugger
+    let status = Command::new("/usr/bin/timeout")
         .args(["--foreground", "--signal=KILL", "10s", "/usr/bin/prlimit"])
         .arg(format!("--fsize={MAX_DUMP_BYTES}:{MAX_DUMP_BYTES}"))
         .args(["--core=0:0", "--", "/usr/bin/gdb"])
-        .args(["--nx", "--batch", "--quiet"]);
-    if !lock_details {
-        debugger.arg("--readnever");
-    }
-    let status = debugger
+        .args(["--nx", "--batch", "--quiet"])
         .args(["-iex", "set may-call-functions off"])
         .args(["-iex", "set auto-load off"])
         .args(["-iex", "set debuginfod enabled off"])
@@ -132,19 +123,11 @@ fn capture_with_gdb(lock_details: bool) -> Result<GetThreadStatsResponse, Status
             "UTF-8 thread dump exceeds the 16 MiB limit",
         ));
     }
-    if !dump.lines().any(|line| line.starts_with("#0 ")) {
+    let (stacks, _) = dump
+        .rsplit_once(EVIDENCE_SECTION)
+        .ok_or_else(|| Status::internal("GDB returned no lock evidence section"))?;
+    if !stacks.lines().any(|line| line.starts_with("#0 ")) {
         return Err(Status::internal("GDB returned no native thread stacks"));
     }
-    let (thread_dump, lock_details) = if lock_details {
-        let (bt, details) = dump
-            .rsplit_once(LOCK_SECTION)
-            .ok_or_else(|| Status::internal("GDB returned no lock report"))?;
-        (bt.to_owned(), Some(details.to_owned()))
-    } else {
-        (dump, None)
-    };
-    Ok(GetThreadStatsResponse {
-        thread_dump,
-        lock_details,
-    })
+    Ok(dump)
 }
