@@ -375,6 +375,18 @@ pub enum ProfileCommands {
         #[clap(long = "worker-type", value_name = "TYPE")]
         worker_types: Vec<ProfileWorkerType>,
     },
+    /// Dump a raw GDB snapshot of every native thread in the Linux compute process.
+    ///
+    /// Samples each Linux thread's current syscall before GDB attaches. Each sample includes
+    /// its TID, Unix timestamp in nanoseconds, and raw /proc syscall fields when available.
+    /// GDB then pauses the compute process to capture up to 64 frames per thread with available
+    /// scalar arguments, integer registers, memory mappings, target architecture, and ELF build IDs.
+    /// In single-node mode this pauses all services in the shared process. The worker needs
+    /// ptrace permission for GDB to attach. Each capture has a 10-second deadline.
+    ThreadStats {
+        #[arg(long)]
+        worker_id: u32,
+    },
 }
 
 /// Start `risectl` with the given options.
@@ -798,6 +810,9 @@ async fn start_impl(opts: CliOpts, context: &CtlContext) -> Result<()> {
         }) => cmd_impl::profile::cpu_profile(context, sleep, worker_types).await?,
         Commands::Profile(ProfileCommands::Heap { dir, worker_types }) => {
             cmd_impl::profile::heap_profile(context, dir, worker_types).await?
+        }
+        Commands::Profile(ProfileCommands::ThreadStats { worker_id }) => {
+            cmd_impl::profile::thread_stats(context, worker_id).await?
         }
         Commands::Throttle(ThrottleCommands::Source(args)) => {
             apply_throttle(context, risingwave_pb::meta::PbThrottleTarget::Source, args).await?

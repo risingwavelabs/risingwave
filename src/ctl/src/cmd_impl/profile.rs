@@ -15,6 +15,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use anyhow::{Context, ensure};
 use chrono::prelude::Local;
 use futures::future::try_join_all;
 use risingwave_pb::common::WorkerType;
@@ -150,6 +151,28 @@ pub async fn heap_profile(
         PathBuf::from(dir).display()
     );
 
+    Ok(())
+}
+
+pub async fn thread_stats(context: &CtlContext, worker_id: u32) -> anyhow::Result<()> {
+    let worker = context
+        .meta_client()
+        .await?
+        .list_worker_nodes(None)
+        .await?
+        .into_iter()
+        .find(|node| node.id.as_raw_id() == worker_id)
+        .with_context(|| format!("unknown worker ID {worker_id}"))?;
+    ensure!(
+        worker.r#type() == WorkerType::ComputeNode,
+        "worker {worker_id} has type {:?}. Native thread capture requires a compute node",
+        worker.r#type()
+    );
+    let client = MonitorClientPool::adhoc().get(&worker).await?;
+    let response = client.get_thread_stats().await.with_context(|| {
+        format!("failed to capture thread stacks on compute worker {worker_id}")
+    })?;
+    print!("{}", response.thread_dump);
     Ok(())
 }
 

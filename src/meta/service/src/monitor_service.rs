@@ -19,8 +19,8 @@ use risingwave_meta::manager::MetadataManager;
 use risingwave_meta::rpc::await_tree::dump_cluster_await_tree;
 use risingwave_pb::monitor_service::monitor_service_server::MonitorService;
 use risingwave_pb::monitor_service::{
-    self, GetLogFilterRequest, LogFilterState, SetLogFilterRequest, StackTraceRequest,
-    StackTraceResponse,
+    self, GetLogFilterRequest, GetThreadStatsRequest, GetThreadStatsResponse, LogFilterState,
+    SetLogFilterRequest, StackTraceRequest, StackTraceResponse,
 };
 use tonic::{Request, Response, Status};
 
@@ -61,6 +61,13 @@ impl MonitorService for MonitorServiceImpl {
         request: Request<GetLogFilterRequest>,
     ) -> Result<Response<LogFilterState>, Status> {
         log_filter::get_log_filter_rpc(request)
+    }
+
+    async fn get_thread_stats(
+        &self,
+        _request: Request<GetThreadStatsRequest>,
+    ) -> Result<Response<GetThreadStatsResponse>, Status> {
+        Err(Status::unimplemented("not implemented in meta node"))
     }
 
     async fn stack_trace(
