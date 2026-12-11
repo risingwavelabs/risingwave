@@ -104,6 +104,12 @@ pub struct StreamingDeveloperConfig {
     #[serde(default = "default::developer::stream_chunk_size")]
     pub chunk_size: usize,
 
+    /// Initial HTTP/2 receive window in bytes per stream on streaming exchange clients and the
+    /// compute node's gRPC server. Valid values are 1 through 2147483647.
+    #[serde_prefix_all(skip)]
+    #[serde(default = "default::developer::stream_window_size")]
+    pub stream_window_size: u32,
+
     /// The initial permits that a channel holds, i.e., the maximum row count can be buffered in
     /// the channel.
     #[serde(default = "default::developer::stream_exchange_initial_permits")]
@@ -410,6 +416,11 @@ impl StreamingDeveloperConfig {
 impl StreamingConfig {
     /// Validate streaming configuration constraints.
     pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            (1..=MAX_CONNECTION_WINDOW_SIZE).contains(&self.developer.stream_window_size),
+            "stream_window_size ({}) must be between 1 and {MAX_CONNECTION_WINDOW_SIZE} bytes",
+            self.developer.stream_window_size,
+        );
         ensure!(
             self.developer.exchange_initial_permits > self.developer.exchange_batched_permits,
             "exchange_initial_permits ({}) must be greater than exchange_batched_permits ({})",

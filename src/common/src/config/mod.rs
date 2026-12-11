@@ -70,9 +70,6 @@ use crate::for_all_params;
 /// Use the maximum value for HTTP/2 connection window size to avoid deadlock among multiplexed
 /// streams on the same connection.
 pub const MAX_CONNECTION_WINDOW_SIZE: u32 = (1 << 31) - 1;
-/// Use a large value for HTTP/2 stream window size to improve the performance of remote exchange,
-/// as we don't rely on this for back-pressure.
-pub const STREAM_WINDOW_SIZE: u32 = 32 * 1024 * 1024; // 32 MB
 
 /// [`RwConfig`] corresponds to the whole config file `risingwave.toml`. Each field corresponds to a
 /// section.
@@ -136,6 +133,11 @@ pub struct RpcClientConfig {
     /// Set to 0 to keep the previous unlimited behavior.
     #[serde(default = "default::developer::rpc_client_pool_setup_concurrency")]
     pub pool_setup_concurrency: usize,
+    /// Effective HTTP/2 stream window for compute clients. The streaming pool takes its
+    /// value from `streaming.developer.stream_window_size`.
+    #[serde(skip, default = "default::developer::stream_window_size")]
+    #[config_doc(omitted)]
+    pub stream_window_size: u32,
 }
 
 pub use risingwave_common_metrics::MetricLevel;
@@ -226,6 +228,10 @@ pub mod default {
 
         pub fn stream_chunk_size() -> usize {
             256
+        }
+
+        pub fn stream_window_size() -> u32 {
+            32 * 1024 * 1024 // 32 MiB
         }
 
         pub fn stream_exchange_initial_permits() -> usize {
@@ -557,6 +563,28 @@ pub mod tests {
         let expected = rw_config_to_markdown();
         let actual = expect_test::expect_file!["../../../config/docs.md"];
         actual.assert_eq(&expected);
+    }
+
+    #[test]
+    fn test_stream_window_size() {
+        assert_eq!(
+            RpcClientConfig::default().stream_window_size,
+            32 * 1024 * 1024
+        );
+        for (size, valid) in [
+            (0, false),
+            (1, true),
+            (1 << 20, true),
+            (i32::MAX as u32, true),
+            (1 << 31, false),
+        ] {
+            let config: RwConfig = toml::from_str(&format!(
+                "[streaming.developer]\nstream_window_size = {size}"
+            ))
+            .unwrap();
+            assert_eq!(config.streaming.developer.stream_window_size, size);
+            assert_eq!(config.validate().is_ok(), valid);
+        }
     }
 
     #[test]

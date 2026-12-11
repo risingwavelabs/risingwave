@@ -23,7 +23,7 @@ use risingwave_batch::rpc::service::task_service::BatchServiceImpl;
 use risingwave_batch::spill::spill_op::SpillOp;
 use risingwave_batch::task::{BatchEnvironment, BatchManager};
 use risingwave_common::config::{
-    AsyncStackTraceOption, MAX_CONNECTION_WINDOW_SIZE, MetricLevel, STREAM_WINDOW_SIZE,
+    AsyncStackTraceOption, MAX_CONNECTION_WINDOW_SIZE, MetricLevel, RpcClientConfig,
     StorageMemoryConfig, load_config,
 };
 use risingwave_common::license::LicenseManager;
@@ -396,7 +396,10 @@ pub async fn compute_node_serve(
     // Initialize the streaming environment.
     let stream_client_pool = Arc::new(ComputeClientPool::new(
         config.streaming_exchange_connection_pool_size(),
-        config.streaming.developer.compute_client_config.clone(),
+        RpcClientConfig {
+            stream_window_size: config.streaming.developer.stream_window_size,
+            ..config.streaming.developer.compute_client_config.clone()
+        },
     ));
     let stream_env = StreamEnvironment::new(
         advertise_addr.clone(),
@@ -470,7 +473,7 @@ pub async fn compute_node_serve(
 
     let server = tonic::transport::Server::builder()
         .initial_connection_window_size(MAX_CONNECTION_WINDOW_SIZE)
-        .initial_stream_window_size(STREAM_WINDOW_SIZE)
+        .initial_stream_window_size(config.streaming.developer.stream_window_size)
         .http2_max_pending_accept_reset_streams(Some(config.server.grpc_max_reset_stream as usize))
         .layer(TracingExtractLayer::new())
         // XXX: unlimit the max message size to allow arbitrary large SQL input.
