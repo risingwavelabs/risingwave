@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use pgwire::error::SqlSyntaxError;
 use risingwave_batch::error::BatchError;
 use risingwave_common::array::ArrayError;
-use risingwave_common::error::code::PostgresErrorCode;
 use risingwave_common::error::{BoxedError, NoFunction, NotImplemented};
 use risingwave_common::license::FeatureNotAvailable;
 use risingwave_common::secret::SecretError;
@@ -39,10 +39,7 @@ use crate::expr::CastError;
 // - Some variants store a type-erased `BoxedError` to resolve the reverse dependency.
 //   It's not necessary anymore as the error type is now defined at the top-level.
 #[derive(Error, thiserror_ext::ReportDebug, thiserror_ext::Box, thiserror_ext::Macro)]
-#[thiserror_ext(
-    newtype(name = RwError, backtrace, extra_provide = Self::provide_postgres_error_code),
-    macro(path = "crate::error")
-)]
+#[thiserror_ext(newtype(name = RwError, backtrace), macro(path = "crate::error"))]
 pub enum ErrorCode {
     #[error("internal error: {0}")]
     InternalError(String),
@@ -166,8 +163,12 @@ pub enum ErrorCode {
     InsertViolation(String),
     #[error("Invalid input syntax: {0}")]
     InvalidInputSyntax(#[message] String),
-    #[error("Invalid input syntax: {0}")]
-    SqlSyntaxError(ParserError),
+    #[error(transparent)]
+    SqlSyntaxError(
+        #[from]
+        #[backtrace]
+        SqlSyntaxError,
+    ),
     #[error("Cannot compare in memory: {0}")]
     MemComparableError(#[from] memcomparable::Error),
     #[error("Error while de/se values: {0}")]
@@ -295,15 +296,7 @@ impl From<BoxedError> for RwError {
 
 impl From<ParserError> for ErrorCode {
     fn from(e: ParserError) -> Self {
-        ErrorCode::SqlSyntaxError(e)
-    }
-}
-
-impl RwError {
-    fn provide_postgres_error_code(&self, request: &mut std::error::Request<'_>) {
-        if let ErrorCode::SqlSyntaxError(_) = self.inner() {
-            request.provide_value(PostgresErrorCode::SyntaxError);
-        }
+        ErrorCode::SqlSyntaxError(SqlSyntaxError(e))
     }
 }
 

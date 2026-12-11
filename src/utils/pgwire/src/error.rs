@@ -105,13 +105,7 @@ impl std::error::Error for ProtocolViolationError {
 }
 
 #[derive(Debug)]
-pub struct SqlSyntaxError(ParserError);
-
-impl From<ParserError> for SqlSyntaxError {
-    fn from(error: ParserError) -> Self {
-        Self(error)
-    }
-}
+pub struct SqlSyntaxError(pub ParserError);
 
 impl fmt::Display for SqlSyntaxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

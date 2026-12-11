@@ -861,7 +861,7 @@ where
     ) -> PsqlResult<()> {
         // Parse sql.
         let stmts = Parser::parse_sql(&sql)
-            .map_err(|err| PsqlError::SimpleQueryError(SqlSyntaxError::from(err).into()))?;
+            .map_err(|err| PsqlError::SimpleQueryError(SqlSyntaxError(err).into()))?;
         // The following inner_process_query_msg_one_stmt can be slow. Release potential large String early.
         drop(sql);
         if stmts.is_empty() {
@@ -1039,7 +1039,7 @@ where
 
         let stmt = {
             let stmts = Parser::parse_sql(&sql)
-                .map_err(|err| PsqlError::ExtendedPrepareError(SqlSyntaxError::from(err).into()))?;
+                .map_err(|err| PsqlError::ExtendedPrepareError(SqlSyntaxError(err).into()))?;
             if stmts.len() > 1 {
                 return Err(PsqlError::ExtendedPrepareError(
                     "Only one statement is allowed in extended query mode".into(),
