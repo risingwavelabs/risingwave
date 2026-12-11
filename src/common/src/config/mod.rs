@@ -134,11 +134,11 @@ pub struct RpcClientConfig {
     /// Set to 0 to keep the previous unlimited behavior.
     #[serde(default = "default::developer::rpc_client_pool_setup_concurrency")]
     pub pool_setup_concurrency: usize,
-    /// Target HTTP/2 receive window in bytes shared by all response streams on one streaming
-    /// exchange connection. Valid values are 1 through 2147483647.
+    /// Target receive window, in bytes, shared by all streams on one HTTP/2 connection.
+    /// Valid values are 1 through 2147483647.
     #[serde(skip, default = "default::developer::connection_window_size")]
     pub connection_window_size: u32,
-    /// Initial HTTP/2 receive window in bytes per streaming exchange response stream.
+    /// Initial receive window, in bytes, for each HTTP/2 stream.
     /// Valid values are 1 through 2147483647.
     #[serde(skip, default = "default::developer::stream_window_size")]
     pub stream_window_size: u32,
