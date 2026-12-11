@@ -389,6 +389,7 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
                 tryInitializeHeartbeatTable(heartbeatTable, sessionUser);
             } else {
                 validateHeartbeatTableExists(heartbeatTable, sessionUser);
+                validateHeartbeatTableIsPermanent(heartbeatTable, sessionUser);
                 validateHeartbeatColumns(heartbeatTable, sessionUser);
                 validateHeartbeatPrimaryKey(heartbeatTable, sessionUser);
                 validateHeartbeatTableHasRow(heartbeatTable, sessionUser);
@@ -471,6 +472,28 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
                                 OracleHeartbeatTable.ManualSetup.TABLE_AND_SEED_ROW)));
     }
 
+    private void validateHeartbeatTableIsPermanent(
+            OracleHeartbeatTable heartbeatTable, String sessionUser) throws SQLException {
+        try (var stmt =
+                jdbcConnection.prepareStatement(
+                        "SELECT COUNT(*) FROM ALL_TABLES "
+                                + "WHERE OWNER = ? AND TABLE_NAME = ? AND TEMPORARY = 'Y'")) {
+            stmt.setString(1, heartbeatTable.owner());
+            stmt.setString(2, heartbeatTable.table());
+            try (var result = stmt.executeQuery()) {
+                result.next();
+                if (result.getInt(1) != 0) {
+                    throw ValidatorUtils.invalidArgument(
+                            String.format(
+                                    "Oracle heartbeat table '%s' must be a permanent table, but "
+                                            + "it is a global temporary table%s",
+                                    heartbeatTable.qualifiedName(),
+                                    incompatibleHeartbeatTableHint(heartbeatTable, sessionUser)));
+                }
+            }
+        }
+    }
+
     private void tryInitializeHeartbeatTable(
             OracleHeartbeatTable heartbeatTable, String sessionUser) throws SQLException {
         if (!heartbeatTableExists(heartbeatTable)) {
@@ -497,6 +520,7 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
         }
 
         // Never seed a table until its existing structure has been validated.
+        validateHeartbeatTableIsPermanent(heartbeatTable, sessionUser);
         validateHeartbeatColumns(heartbeatTable, sessionUser);
         validateHeartbeatPrimaryKey(heartbeatTable, sessionUser);
         if (!heartbeatRowExists(heartbeatTable)) {
@@ -602,6 +626,27 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
                                             + "named '%s' and '%s'%s",
                                     heartbeatTable.qualifiedName(),
                                     OracleHeartbeatTable.ID_COLUMN,
+                                    OracleHeartbeatTable.HEARTBEAT_COLUMN,
+                                    incompatibleHeartbeatTableHint(heartbeatTable, sessionUser)));
+                }
+            }
+        }
+        try (var stmt =
+                jdbcConnection.prepareStatement(
+                        "SELECT COUNT(*) FROM ALL_TAB_COLS "
+                                + "WHERE OWNER = ? AND TABLE_NAME = ? AND COLUMN_NAME = ? "
+                                + "AND VIRTUAL_COLUMN = 'YES'")) {
+            stmt.setString(1, heartbeatTable.owner());
+            stmt.setString(2, heartbeatTable.table());
+            stmt.setString(3, OracleHeartbeatTable.HEARTBEAT_COLUMN);
+            try (var result = stmt.executeQuery()) {
+                result.next();
+                if (result.getInt(1) != 0) {
+                    throw ValidatorUtils.invalidArgument(
+                            String.format(
+                                    "Oracle heartbeat table '%s' column '%s' must be a regular "
+                                            + "column, but it is a virtual column%s",
+                                    heartbeatTable.qualifiedName(),
                                     OracleHeartbeatTable.HEARTBEAT_COLUMN,
                                     incompatibleHeartbeatTableHint(heartbeatTable, sessionUser)));
                 }
