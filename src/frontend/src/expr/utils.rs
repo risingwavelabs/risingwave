@@ -148,7 +148,9 @@ impl ColumnSelfEqualRewriter {
 
         if e1 == e2 {
             if columns.is_empty() {
-                return ExprImpl::literal_bool(true);
+                // Leave constant/column-free expressions (e.g., `NULL::int = NULL::int`
+                // or volatile `random() = random()`) intact for normal constant folding.
+                return expr;
             }
             let Ok(ret) = FunctionCall::new(ExprType::IsNotNull, vec![columns[0].clone()]) else {
                 return expr;
@@ -513,7 +515,7 @@ mod tests {
     use risingwave_common::types::{DataType, ScalarImpl};
     use risingwave_pb::expr::expr_node::Type;
 
-    use super::{fold_boolean_constant, push_down_not};
+    use super::{column_self_eq_eliminate, fold_boolean_constant, push_down_not};
     use crate::expr::{ExprImpl, FunctionCall, InputRef};
 
     #[test]
@@ -705,5 +707,27 @@ mod tests {
         let (rhs_type, rhs_input) = rhs.as_function_call().unwrap().clone().decompose_as_unary();
         assert_eq!(rhs_type, Type::Not);
         assert!(rhs_input.as_input_ref().is_some());
+    }
+
+    #[test]
+    fn column_self_eq_eliminate_typed_null_not_folded_to_true() {
+        // CAST(NULL AS INT) = CAST(NULL AS INT) must not fold to literal true.
+        let null_int = ExprImpl::literal_null(DataType::Int32);
+        let eq_null: ExprImpl = FunctionCall::new(Type::Equal, vec![null_int.clone(), null_int])
+            .unwrap()
+            .into();
+        let res = column_self_eq_eliminate(eq_null.clone());
+        assert_eq!(res, eq_null);
+
+        // Single-column self-equality `col0 = col0` still simplifies to `col0 IS NOT NULL`.
+        let col0: ExprImpl = InputRef::new(0, DataType::Int32).into();
+        let eq_col: ExprImpl = FunctionCall::new(Type::Equal, vec![col0.clone(), col0.clone()])
+            .unwrap()
+            .into();
+        let res_col = column_self_eq_eliminate(eq_col);
+        let expected: ExprImpl = FunctionCall::new(Type::IsNotNull, vec![col0])
+            .unwrap()
+            .into();
+        assert_eq!(res_col, expected);
     }
 }
