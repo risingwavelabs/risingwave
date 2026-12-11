@@ -4,8 +4,9 @@ set rw_implicit_flush = true;
 statement ok
 set streaming_use_snapshot_backfill = false;
 
-# An update of a row joins with itself in a self join. Both inputs change the same join result in
-# one epoch, so the delta join must emit the changes in a consistent order.
+# An update of a row joins with itself in a self join. All inputs change the same join result in
+# one epoch, so the delta join must emit the changes in a consistent order. `v_self3` is a multi-way
+# delta join.
 
 statement ok
 create table t (k int, v int, id int primary key);
@@ -22,6 +23,11 @@ set rw_streaming_enable_delta_join = true;
 statement ok
 create materialized view v_self as
 select x.id as x_id, x.v as x_v, y.id as y_id, y.v as y_v from t x join t y on x.k = y.k;
+
+statement ok
+create materialized view v_self3 as
+select x.id as x_id, x.v as x_v, y.id as y_id, z.v as z_v
+from t x join t y on x.k = y.k join t z on y.k = z.k;
 
 statement ok
 set rw_streaming_enable_delta_join = false;
@@ -41,8 +47,24 @@ select * from v_self;
 3 31 1 11
 3 31 3 31
 
+query IIII rowsort
+select * from v_self3;
+----
+1 11 1 11
+1 11 1 31
+1 11 3 11
+1 11 3 31
+2 21 2 21
+3 31 1 11
+3 31 1 31
+3 31 3 11
+3 31 3 31
+
 statement ok
 drop materialized view v_self;
+
+statement ok
+drop materialized view v_self3;
 
 statement ok
 drop table t;
