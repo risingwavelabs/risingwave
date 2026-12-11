@@ -80,6 +80,7 @@ risedev ci-start ci-1cn-1fe-with-recovery
 risedev slt './e2e_test/source_legacy/cdc_inline/**/*.slt'
 risedev slt './e2e_test/source_legacy/cdc/cdc.validate.mysql.slt'
 risedev slt './e2e_test/source_legacy/cdc/cdc.validate.postgres.slt'
+risedev slt './e2e_test/source_legacy/cdc/cdc.validate.oracle.slt'
 risedev slt './e2e_test/source_legacy/cdc/cdc.share_stream.slt'
 risedev slt './e2e_test/source_legacy/cdc/cdc.load.slt'
 sleep 10

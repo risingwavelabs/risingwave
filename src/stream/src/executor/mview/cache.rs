@@ -467,7 +467,8 @@ fn versions_are_newer_or_equal(
 }
 
 /// Handling of Debezium's placeholder for column values that an UPDATE left unchanged and the
-/// upstream did not log, such as PostgreSQL TOAST values.
+/// upstream did not log, such as PostgreSQL TOAST values and Oracle LOB, XML and extended string
+/// values.
 mod placeholder {
     use risingwave_common::row::Row as _;
     use risingwave_common::types::{DEBEZIUM_UNAVAILABLE_VALUE, DEBEZIUM_UNAVAILABLE_VECTOR_ELEM};
