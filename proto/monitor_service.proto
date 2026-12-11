@@ -51,7 +51,7 @@ message StackTraceResponse {
 message GetThreadStatsRequest {}
 
 message GetThreadStatsResponse {
-  // Raw GDB backtraces, integer registers per thread, and process memory mappings.
+  // Pre-attach Linux syscall samples followed by the GDB snapshot, architecture, and ELF build IDs.
   string thread_dump = 1;
 }
 

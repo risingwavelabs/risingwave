@@ -91,7 +91,7 @@ impl MonitorClient {
             .into_inner())
     }
 
-    /// Capture native thread stacks, registers, and memory mappings from a Linux compute process.
+    /// Sample Linux syscalls and capture native thread stacks, registers, mappings, and ELF identities.
     pub async fn get_thread_stats(&self) -> Result<GetThreadStatsResponse> {
         Ok(self
             .monitor_client

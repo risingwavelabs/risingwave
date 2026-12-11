@@ -53,10 +53,8 @@ fn capture_with_gdb() -> Result<String, Status> {
     {
         writeln!(commands, "file -readnever /proc/{pid}/exe")?;
     }
-    writeln!(commands, "attach {pid}")?;
-    commands.write_all(
-        b"thread apply all bt 64\nthread apply all info registers\ninfo proc mappings\ndetach\n",
-    )?;
+    writeln!(commands, "set $worker_pid = {pid}")?;
+    commands.write_all(include_bytes!("thread_stats.gdb"))?;
     commands.rewind()?;
 
     // The target cannot drain a pipe or drive a Tokio timer while GDB has stopped its threads.
