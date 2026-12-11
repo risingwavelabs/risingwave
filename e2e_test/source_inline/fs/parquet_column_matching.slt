@@ -1,0 +1,112 @@
+# Guard test for how declared columns are matched against the top-level columns of a
+# Parquet file, and for what happens to a declared column that does not match.
+#
+# A declared column is read only when the file has a column with that name and a matching
+# type. Otherwise it is filled with NULL and the rest of the row is still ingested. An
+# `include` column is the exception: it is filled from the split, not from the file. With
+# `parquet.case_insensitive`, an exact name still wins; without an exact name, a single
+# case-insensitive candidate is used, and more than one is ambiguous and reads as NULL.
+#
+# The committed fixture `data/column_matching/data.parquet` was generated with pyarrow 26.0.1:
+#   id:         int32  = [1, 2]
+#   kept:       string = ['a', 'b']
+#   mismatched: string = ['x', 'y']
+#   dup:        int32  = [10, 20]
+#   DUP:        int32  = [30, 40]
+#   MixedCase:  int32  = [5, 6]
+#   undeclared: int32  = [7, 8]
+
+statement ok
+create table parquet_column_matching (
+    id int,
+    kept varchar,
+    mismatched int,
+    missing varchar,
+    dup int,
+    "DUP" int,
+    mixedcase int
+)
+include file as file_name
+include offset as file_offset
+with (
+    connector = 'posix_fs',
+    posix_fs.root = 'e2e_test/source_inline/fs/data/column_matching'
+) format plain encode parquet;
+
+query I retry 60 backoff 1s
+select count(*) from parquet_column_matching;
+----
+2
+
+# `mismatched` has the wrong type and `missing` is not in the file. `mixedcase` differs from
+# `MixedCase` only by case, which is a missing column when matching is case-sensitive.
+query ITITIII
+select id, kept, mismatched, missing, dup, "DUP", mixedcase from parquet_column_matching order by id;
+----
+1 a NULL NULL 10 30 NULL
+2 b NULL NULL 20 40 NULL
+
+# The `include` columns are not in the file either, but they are filled from the split: the
+# file name and the row's position in the file.
+query ITT
+select id, file_name, file_offset from parquet_column_matching order by id;
+----
+1 data.parquet 0
+2 data.parquet 1
+
+statement ok
+drop table parquet_column_matching;
+
+statement ok
+create table parquet_column_matching_case_insensitive (
+    id int,
+    kept varchar,
+    dup int,
+    mixedcase int
+) with (
+    connector = 'posix_fs',
+    posix_fs.root = 'e2e_test/source_inline/fs/data/column_matching',
+    parquet.case_insensitive = 'true'
+) format plain encode parquet;
+
+query I retry 60 backoff 1s
+select count(*) from parquet_column_matching_case_insensitive;
+----
+2
+
+# `dup` matches the file's `dup` exactly although `DUP` also exists. `mixedcase` has no exact
+# match and a single case-insensitive candidate, `MixedCase`.
+query ITII
+select id, kept, dup, mixedcase from parquet_column_matching_case_insensitive order by id;
+----
+1 a 10 5
+2 b 20 6
+
+statement ok
+drop table parquet_column_matching_case_insensitive;
+
+statement ok
+create table parquet_column_matching_ambiguous (
+    id int,
+    "Dup" int
+) with (
+    connector = 'posix_fs',
+    posix_fs.root = 'e2e_test/source_inline/fs/data/column_matching',
+    parquet.case_insensitive = 'true'
+) format plain encode parquet;
+
+query I retry 60 backoff 1s
+select count(*) from parquet_column_matching_ambiguous;
+----
+2
+
+# `"Dup"` has no exact match and two case-insensitive candidates, `dup` and `DUP`, so it is
+# ambiguous and reads as NULL.
+query II
+select id, "Dup" from parquet_column_matching_ambiguous order by id;
+----
+1 NULL
+2 NULL
+
+statement ok
+drop table parquet_column_matching_ambiguous;
