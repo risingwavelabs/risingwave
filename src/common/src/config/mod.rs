@@ -133,10 +133,9 @@ pub struct RpcClientConfig {
     /// Set to 0 to keep the previous unlimited behavior.
     #[serde(default = "default::developer::rpc_client_pool_setup_concurrency")]
     pub pool_setup_concurrency: usize,
-    /// Effective HTTP/2 stream window for compute clients. The streaming pool takes its
-    /// value from `streaming.developer.stream_window_size`.
+    /// Initial HTTP/2 receive window in bytes per stream on streaming exchange clients and the
+    /// compute node's gRPC server. Valid values are 1 through 2147483647.
     #[serde(skip, default = "default::developer::stream_window_size")]
-    #[config_doc(omitted)]
     pub stream_window_size: u32,
 }
 
@@ -579,10 +578,18 @@ pub mod tests {
             (1 << 31, false),
         ] {
             let config: RwConfig = toml::from_str(&format!(
-                "[streaming.developer]\nstream_window_size = {size}"
+                r#"
+                [streaming.developer.compute_client_config]
+                stream_window_size = {size}
+                connect_timeout_secs = 17
+                pool_setup_concurrency = 3
+                "#
             ))
             .unwrap();
-            assert_eq!(config.streaming.developer.stream_window_size, size);
+            let client = &config.streaming.developer.compute_client_config;
+            assert_eq!(client.stream_window_size, size);
+            assert_eq!(client.connect_timeout_secs, 17);
+            assert_eq!(client.pool_setup_concurrency, 3);
             assert_eq!(config.validate().is_ok(), valid);
         }
     }

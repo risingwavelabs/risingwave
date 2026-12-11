@@ -74,6 +74,26 @@ pub struct StreamingConfig {
     pub unrecognized: Unrecognized<Self>,
 }
 
+/// Include the stream window only in the streaming compute client's TOML table.
+/// Flattening the shared RPC settings keeps their names and defaults in one place.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RpcClientConfig")]
+struct StreamingComputeClientConfig {
+    #[serde(flatten, getter = "Clone::clone")]
+    rpc: RpcClientConfig,
+    #[serde(default = "default::developer::stream_window_size")]
+    stream_window_size: u32,
+}
+
+impl From<StreamingComputeClientConfig> for RpcClientConfig {
+    fn from(config: StreamingComputeClientConfig) -> Self {
+        Self {
+            stream_window_size: config.stream_window_size,
+            ..config.rpc
+        }
+    }
+}
+
 /// The subsections `[streaming.developer]`.
 ///
 /// It is put at [`StreamingConfig::developer`].
@@ -103,12 +123,6 @@ pub struct StreamingDeveloperConfig {
     /// The maximum size of the chunk produced by executor at a time.
     #[serde(default = "default::developer::stream_chunk_size")]
     pub chunk_size: usize,
-
-    /// Initial HTTP/2 receive window in bytes per stream on streaming exchange clients and the
-    /// compute node's gRPC server. Valid values are 1 through 2147483647.
-    #[serde_prefix_all(skip)]
-    #[serde(default = "default::developer::stream_window_size")]
-    pub stream_window_size: u32,
 
     /// The initial permits that a channel holds, i.e., the maximum row count can be buffered in
     /// the channel.
@@ -262,7 +276,8 @@ pub struct StreamingDeveloperConfig {
     #[serde(default = "default::developer::enable_explain_analyze_stats")]
     pub enable_explain_analyze_stats: bool,
 
-    #[serde(default)]
+    #[serde(default, with = "StreamingComputeClientConfig")]
+    #[config_doc(nested)]
     pub compute_client_config: RpcClientConfig,
 
     /// The interval in seconds to rebuild snapshot iterators during snapshot backfill.
@@ -416,10 +431,10 @@ impl StreamingDeveloperConfig {
 impl StreamingConfig {
     /// Validate streaming configuration constraints.
     pub fn validate(&self) -> anyhow::Result<()> {
+        let size = self.developer.compute_client_config.stream_window_size;
         ensure!(
-            (1..=MAX_CONNECTION_WINDOW_SIZE).contains(&self.developer.stream_window_size),
-            "stream_window_size ({}) must be between 1 and {MAX_CONNECTION_WINDOW_SIZE} bytes",
-            self.developer.stream_window_size,
+            (1..=MAX_CONNECTION_WINDOW_SIZE).contains(&size),
+            "streaming.developer.compute_client_config.stream_window_size ({size}) must be between 1 and {MAX_CONNECTION_WINDOW_SIZE} bytes",
         );
         ensure!(
             self.developer.exchange_initial_permits > self.developer.exchange_batched_permits,

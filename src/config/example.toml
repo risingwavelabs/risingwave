@@ -223,7 +223,6 @@ connector_message_buffer_size = 16
 unsafe_extreme_cache_size = 10
 topn_cache_min_capacity = 10
 chunk_size = 256
-stream_window_size = 33554432
 exchange_initial_permits = 2048
 exchange_batched_permits = 256
 exchange_concurrent_barriers = 1
@@ -284,6 +283,7 @@ max_concurrent_kv_log_store_historical_read = 0
 [streaming.developer.compute_client_config]
 connect_timeout_secs = 5
 pool_setup_concurrency = 0
+stream_window_size = 33554432
 
 [storage]
 share_buffers_sync_parallelism = 1
