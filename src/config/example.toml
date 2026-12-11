@@ -283,6 +283,7 @@ max_concurrent_kv_log_store_historical_read = 0
 [streaming.developer.compute_client_config]
 connect_timeout_secs = 5
 pool_setup_concurrency = 0
+connection_window_size = 2147483647
 stream_window_size = 33554432
 
 [storage]

@@ -67,8 +67,7 @@ pub use utils::*;
 
 use crate::for_all_params;
 
-/// Use the maximum value for HTTP/2 connection window size to avoid deadlock among multiplexed
-/// streams on the same connection.
+/// HTTP/2 flow-control limit and default receive window for compute connections.
 pub const MAX_CONNECTION_WINDOW_SIZE: u32 = (1 << 31) - 1;
 /// Initial HTTP/2 stream window on the compute server and default for compute clients.
 pub const STREAM_WINDOW_SIZE: u32 = 32 * 1024 * 1024; // 32 MiB
@@ -135,6 +134,10 @@ pub struct RpcClientConfig {
     /// Set to 0 to keep the previous unlimited behavior.
     #[serde(default = "default::developer::rpc_client_pool_setup_concurrency")]
     pub pool_setup_concurrency: usize,
+    /// Target HTTP/2 receive window in bytes shared by all response streams on one streaming
+    /// exchange connection. Valid values are 1 through 2147483647.
+    #[serde(skip, default = "default::developer::connection_window_size")]
+    pub connection_window_size: u32,
     /// Initial HTTP/2 receive window in bytes per streaming exchange response stream.
     /// Valid values are 1 through 2147483647.
     #[serde(skip, default = "default::developer::stream_window_size")]
@@ -229,6 +232,10 @@ pub mod default {
 
         pub fn stream_chunk_size() -> usize {
             256
+        }
+
+        pub fn connection_window_size() -> u32 {
+            crate::config::MAX_CONNECTION_WINDOW_SIZE
         }
 
         pub fn stream_window_size() -> u32 {
@@ -600,6 +607,46 @@ pub mod tests {
             );
             assert_eq!(client.connect_timeout_secs, 17);
             assert_eq!(client.pool_setup_concurrency, 3);
+            assert_eq!(config.validate().is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn test_connection_window_size() {
+        let default_config: RwConfig = toml::from_str(
+            "[streaming.developer.compute_client_config]\nstream_window_size = 1048576",
+        )
+        .unwrap();
+        assert_eq!(
+            default_config
+                .streaming
+                .developer
+                .compute_client_config
+                .connection_window_size,
+            MAX_CONNECTION_WINDOW_SIZE
+        );
+        for (size, valid) in [
+            (0, false),
+            (1, true),
+            (1 << 26, true),
+            (MAX_CONNECTION_WINDOW_SIZE, true),
+            (MAX_CONNECTION_WINDOW_SIZE + 1, false),
+        ] {
+            let config: RwConfig = toml::from_str(&format!(
+                "[streaming.developer.compute_client_config]\nconnection_window_size = {size}"
+            ))
+            .unwrap();
+            let client = &config.streaming.developer.compute_client_config;
+            assert_eq!(client.connection_window_size, size);
+            assert_eq!(client.stream_window_size, STREAM_WINDOW_SIZE);
+            assert_eq!(
+                config
+                    .batch
+                    .developer
+                    .compute_client_config
+                    .connection_window_size,
+                MAX_CONNECTION_WINDOW_SIZE
+            );
             assert_eq!(config.validate().is_ok(), valid);
         }
     }
