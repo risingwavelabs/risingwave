@@ -20,8 +20,8 @@ import gdb
 
 
 def load_native_symbols(executable):
-    # The Rust DWP can be several GiB. The image indexes the executable's
-    # embedded C DWARF before installing the DWP. Never index it during an RPC.
+    # The Rust DWP can be several GiB. Use a prebuilt native index when
+    # available so the RPC does not have to index the DWP.
     cache = "/risingwave/lib/native-gdb-index"
     build_id = gdb.objfiles()[0].build_id
     if build_id and os.path.isfile(
