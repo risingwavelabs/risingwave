@@ -100,7 +100,7 @@ fn producer_block(target: usize, mixed: bool) -> Bytes {
             break;
         }
     }
-    let native = Bytes::copy_from_slice(builder.build());
+    let native = builder.build().into_bytes();
     let block = Block::decode(native.clone(), native.len()).unwrap();
     Bytes::copy_from_slice(block.raw())
 }
