@@ -30,3 +30,11 @@ drop table sqlstate_slt_wrong_type;
 # Invalid catalog name (database) -> 3D000.
 statement error (3D000)
 set database to sqlstate_missing_db;
+
+# Syntax error -> 42601.
+statement error (42601)
+selec 1;
+
+# Syntax error in a SQL UDF body -> 42601.
+statement error (42601)
+create function sqlstate_slt_bad_body() returns int language sql as 'selec 1';

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use pgwire::error::SqlSyntaxError;
 use risingwave_batch::error::BatchError;
 use risingwave_common::array::ArrayError;
 use risingwave_common::error::{BoxedError, NoFunction, NotImplemented};
@@ -24,8 +25,8 @@ use risingwave_connector::sink::SinkError;
 use risingwave_expr::ExprError;
 use risingwave_pb::PbFieldNotFound;
 use risingwave_rpc_client::error::{RpcError, ToTonicStatus, TonicStatusWrapper};
+use risingwave_sqlparser::parser::ParserError;
 use thiserror::Error;
-use thiserror_ext::AsReport;
 use tokio::task::JoinError;
 
 use crate::expr::CastError;
@@ -162,6 +163,12 @@ pub enum ErrorCode {
     InsertViolation(String),
     #[error("Invalid input syntax: {0}")]
     InvalidInputSyntax(#[message] String),
+    #[error(transparent)]
+    SqlSyntaxError(
+        #[from]
+        #[backtrace]
+        SqlSyntaxError,
+    ),
     #[error("Cannot compare in memory: {0}")]
     MemComparableError(#[from] memcomparable::Error),
     #[error("Error while de/se values: {0}")]
@@ -287,9 +294,9 @@ impl From<BoxedError> for RwError {
     }
 }
 
-impl From<risingwave_sqlparser::parser::ParserError> for ErrorCode {
-    fn from(e: risingwave_sqlparser::parser::ParserError) -> Self {
-        ErrorCode::InvalidInputSyntax(e.to_report_string())
+impl From<ParserError> for ErrorCode {
+    fn from(e: ParserError) -> Self {
+        ErrorCode::SqlSyntaxError(SqlSyntaxError(e))
     }
 }
 
