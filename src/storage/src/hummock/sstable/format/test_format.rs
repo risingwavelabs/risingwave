@@ -508,6 +508,8 @@ async fn test_registered_format_uses_production_paths() {
     let planning_store = mock_sstable_store_with_formats(objects.clone(), formats(false)).await;
     let mut planning_options = default_opts_for_test();
     planning_options.parallel_compact_size_mb = 1;
+    planning_options.compactor_max_preload_meta_file_count = 2;
+    planning_options.share_buffer_compaction_worker_threads_number = 3;
     let mut planning = CompactorContext::new_local_compact_context(
         Arc::new(planning_options),
         planning_store,
@@ -517,9 +519,16 @@ async fn test_registered_format_uses_production_paths() {
     let peak = info.metadata_estimate.unwrap().read_memory_bytes;
     let before = reads.get_sample_count();
     planning.memory_limiter = Arc::new(MemoryLimiter::new(peak - 1));
-    generate_splits(&[&info], 2 << 20, &planning, 2)
+    // Two SSTs offer four distinct endpoints, but only three workers are available.
+    let splits = generate_splits(&[&info, &legacy], 3 << 20, &planning, 3)
         .await
         .unwrap();
+    assert!(!splits.is_empty() && splits.len() <= 3, "{splits:?}");
+    assert!(splits.first().unwrap().left.is_empty());
+    assert!(splits.last().unwrap().right.is_empty());
+    for pair in splits.windows(2) {
+        assert_eq!(pair[0].right, pair[1].left);
+    }
     assert_eq!(reads.get_sample_count(), before);
     planning.memory_limiter = Arc::new(MemoryLimiter::new(peak));
     generate_splits(&[&info], 2 << 20, &planning, 2)

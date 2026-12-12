@@ -235,7 +235,8 @@ fn generate_splits_fast(
 
     let mut splits = vec![];
     splits.push(KeyRange::default());
-    let parallel_key_count = indexes.len() / parallelism;
+    // Rounding up keeps the split count within the admitted worker limit.
+    let parallel_key_count = indexes.len().div_ceil(parallelism);
     let mut last_split_key_count = 0;
     for key in indexes {
         if last_split_key_count >= parallel_key_count {
