@@ -783,7 +783,7 @@ impl StateStoreImpl {
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     #[expect(clippy::borrowed_box)]
     pub async fn new(
-        s: &str,
+        s: StateStoreUrlRef<'_>,
         role: Role,
         opts: Arc<StorageOpts>,
         hummock_meta_client: Arc<MonitoredHummockMetaClient>,
@@ -946,7 +946,7 @@ impl StateStoreImpl {
             )
         };
 
-        let store = match s {
+        let store = match s.expose() {
             hummock if hummock.starts_with("hummock+") => {
                 let object_store = build_remote_object_store(
                     hummock.strip_prefix("hummock+").unwrap(),
@@ -1009,10 +1009,7 @@ impl StateStoreImpl {
                 StateStoreImpl::sled(SledStateStore::new(path), storage_metrics.clone())
             }
 
-            other => unimplemented!(
-                "{} state store is not supported",
-                StateStoreUrlRef::from(other)
-            ),
+            _ => unimplemented!("{} state store is not supported", s),
         };
 
         Ok(store)
