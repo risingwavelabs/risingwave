@@ -15,14 +15,12 @@
 use std::ops::Bound::*;
 use std::sync::Arc;
 
-use await_tree::{InstrumentAwait, SpanExt};
 use risingwave_hummock_sdk::key::FullKey;
 use risingwave_hummock_sdk::sstable_info::SstableInfo;
 use sync_point::sync_point;
-use thiserror_ext::AsReport;
 
 use super::super::{HummockResult, HummockValue};
-use crate::hummock::block_stream::{PrefetchBlockStream, PrefetchLookup};
+use crate::hummock::block_stream::PrefetchBlockStream;
 use crate::hummock::iterator::{Forward, HummockIterator, ValueMeta};
 use crate::hummock::sstable::SstableIteratorReadOptions;
 use crate::hummock::{BlockIterator, SstableStoreRef, TableHolder};
@@ -213,59 +211,16 @@ impl SstableIterator {
             self.block_iter = None;
             return Ok(());
         }
-        let mut prefetched_block = None;
-        let should_prefetch = match self
-            .preload_stream
-            .as_mut()
-            .map(|stream| stream.take_block(idx))
-        {
-            Some(PrefetchLookup::Hit(block)) => {
-                prefetched_block = Some(block);
-                false
-            }
-            // Preserve the queue for subsequent forward reads after a backward seek.
-            Some(PrefetchLookup::BeforeStart) => false,
-            Some(PrefetchLookup::Exhausted) | None => {
-                // Release the old tracker before checking the prefetch memory budget again.
-                self.preload_stream = None;
-                true
-            }
-        };
-
-        // Try at most once per seek. Even an empty prefetch result must reach the block-get
-        // fallback instead of repeatedly recreating a stream without making progress.
-        if should_prefetch && idx + 1 < self.preload_end_block_idx {
-            match self
-                .sstable_store
-                .prefetch_blocks(
-                    &self.sst,
-                    idx,
-                    self.preload_end_block_idx,
-                    self.options.cache_policy,
-                    &mut self.stats,
-                )
-                .instrument_await("prefetch_blocks".verbose())
-                .await
-            {
-                Ok(mut stream) => {
-                    if let PrefetchLookup::Hit(block) = stream.take_block(idx) {
-                        prefetched_block = Some(block);
-                        self.preload_stream = Some(stream);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e.as_report(), "failed to prefetch data, fall back to block get");
-                }
-            }
-        }
-        let block = match prefetched_block {
-            Some(block) => block,
-            None => {
-                self.sstable_store
-                    .get(&self.sst, idx, self.options.cache_policy, &mut self.stats)
-                    .await?
-            }
-        };
+        let end = self.preload_end_block_idx.max(idx + 1);
+        let block = self
+            .sstable_store
+            .read_scan_block(
+                self.sst.block_window().slice(idx..end),
+                &mut self.preload_stream,
+                self.options.cache_policy,
+                &mut self.stats,
+            )
+            .await?;
         self.block_iter = Some(BlockIterator::new(block));
         let block_iter = self.block_iter.as_mut().unwrap();
         if let Some(key) = seek_key {
@@ -555,6 +510,7 @@ mod tests {
             read_table_id: None,
             scan_end_user_key: Some(Bound::Included(uk.clone())),
             prefetch: true,
+            ..Default::default()
         });
         let mut stats = StoreLocalStatistic::default();
         let mut sstable_iter = SstableIterator::create(
@@ -744,6 +700,7 @@ mod tests {
                 read_table_id: None,
                 scan_end_user_key: Some(Bound::Excluded(table_3_start.clone())),
                 prefetch,
+                ..Default::default()
             });
             let mut sstable_iter = SstableIterator::create(
                 sstable.clone(),
@@ -793,6 +750,7 @@ mod tests {
             read_table_id: Some(TableId::new(2)),
             scan_end_user_key: None,
             prefetch: false,
+            ..Default::default()
         });
         let mut sstable_iter = SstableIterator::create(
             sstable.clone(),
@@ -843,6 +801,7 @@ mod tests {
             read_table_id: None,
             scan_end_user_key: Some(Bound::Excluded(table_2_start)),
             prefetch: false,
+            ..Default::default()
         });
         let mut sstable_iter =
             SstableIterator::create(sstable, sstable_store, options, &table_2_sstable_info);

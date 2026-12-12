@@ -406,21 +406,19 @@ async fn test_failpoints_compactor_iterator_recreate() {
 
     let mut stats = StoreLocalStatistic::default();
 
-    let table = sstable_store.sstable(&info, &mut stats).await.unwrap();
-    let block_metas_range = 0..table.meta.block_metas.len();
+    let metadata = sstable_store.meta_index(&info, &mut stats).await.unwrap();
     let task_progress = Arc::new(TaskProgress::default());
     let mut sstable_iter = SstableStreamIterator::new(
-        table,
-        block_metas_range,
+        metadata,
+        risingwave_hummock_sdk::key_range::KeyRange::inf(),
         info,
-        &stats,
         task_progress.clone(),
         sstable_store,
         100,
     );
     assert_eq!(task_progress.snapshot(0).num_pending_read_io, 1);
     let mut cnt = 0;
-    sstable_iter.seek(None).await.unwrap();
+    sstable_iter.seek(None, &mut stats).await.unwrap();
     while sstable_iter.is_valid() {
         let key = sstable_iter.key();
         let value = sstable_iter.value();
@@ -429,7 +427,7 @@ async fn test_failpoints_compactor_iterator_recreate() {
         let expected_slice = expected.as_slice();
         assert_eq!(value.into_user_value().unwrap(), expected_slice);
         cnt += 1;
-        sstable_iter.next().await.unwrap();
+        sstable_iter.next(&mut stats).await.unwrap();
     }
     assert_eq!(cnt, TEST_KEYS_COUNT);
     assert!(meet_err.load(Ordering::Acquire));
@@ -483,7 +481,7 @@ async fn test_failpoints_fast_compactor_iterator_recreate() {
     let table = sstable_store.sstable(&info, &mut stats).await.unwrap();
     let task_progress = Arc::new(TaskProgress::default());
     let mut sstable_iter = BlockStreamIterator::new(
-        table,
+        crate::hummock::SstableReadPartition::resident(table),
         task_progress.clone(),
         sstable_store.clone(),
         info.clone(),
@@ -519,4 +517,164 @@ async fn test_failpoints_fast_compactor_iterator_recreate() {
     assert!(meet_err.load(Ordering::Acquire));
     drop(sstable_iter);
     assert_eq!(task_progress.snapshot(0).num_pending_read_io, 0);
+}
+
+#[cfg(not(madsim))]
+async fn assert_reservation_survives_cancelled_metadata_waiter<
+    T: Send + std::fmt::Debug + 'static,
+>(
+    limiter: &crate::hummock::MemoryLimiter,
+    read: impl Future<Output = T> + Send + 'static,
+) {
+    use std::sync::Mutex;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    use tokio::sync::oneshot;
+    use tokio::time::{sleep, timeout};
+
+    const WAIT: Duration = Duration::from_secs(5);
+    let bytes = limiter.get_memory_usage();
+    let (started, started_rx) = oneshot::channel();
+    let started = Mutex::new(Some(started));
+    let (resume, resume_rx) = channel();
+    let resume_rx = Mutex::new(resume_rx);
+    let pause = "mem_read_err";
+    fail::cfg_callback(pause, move || {
+        if let Some(started) = started.lock().unwrap().take() {
+            let _ = started.send(());
+            let _ = resume_rx.lock().unwrap().recv_timeout(WAIT);
+        }
+    })
+    .unwrap();
+    // Unblock the cache worker even if an assertion panics.
+    let cleanup = scopeguard::guard(resume, |resume| {
+        let _ = resume.send(());
+        fail::remove(pause);
+    });
+    let mut waiter = tokio::spawn(read);
+    tokio::select! {
+        outcome = &mut waiter => panic!("metadata waiter completed before the read was paused: {outcome:?}"),
+        started = timeout(WAIT, started_rx) => started.unwrap().unwrap(),
+    }
+    waiter.abort();
+    assert!(matches!(waiter.await, Err(error) if error.is_cancelled()));
+    assert_eq!(limiter.get_memory_usage(), bytes);
+    drop(cleanup);
+
+    timeout(WAIT, async {
+        while limiter.get_memory_usage() != 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(not(madsim))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_failpoints_metadata_reservation_survives_cancelled_waiter() {
+    use crate::hummock::MemoryLimiter;
+
+    let store = mock_sstable_store().await;
+    let info = gen_iterator_test_sstable_info(
+        1,
+        default_builder_opt_for_test(),
+        |row| row,
+        store.clone(),
+        TEST_KEYS_COUNT,
+    )
+    .await;
+    store.clear_meta_cache().await.unwrap();
+    let limiter = MemoryLimiter::new(128);
+    let reservation = limiter.try_require_memory_within_quota(128).unwrap();
+    let reader = store.clone();
+    let read_info = info.clone();
+    assert_reservation_survives_cancelled_metadata_waiter(&limiter, async move {
+        let mut stats =
+            scopeguard::guard(StoreLocalStatistic::default(), StoreLocalStatistic::discard);
+        reader
+            .meta_index_with_reservation(&read_info, &mut stats, reservation)
+            .await
+    })
+    .await;
+
+    let mut stats = StoreLocalStatistic::default();
+    store.meta_index(&info, &mut stats).await.unwrap();
+    stats.discard();
+}
+
+#[cfg(not(madsim))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_failpoints_compaction_partition_keeps_reservation_after_cancel() {
+    use std::collections::VecDeque;
+
+    use bytes::Bytes;
+    use risingwave_hummock_sdk::compact_task::CompactTask;
+    use risingwave_hummock_sdk::key_range::KeyRange;
+    use risingwave_hummock_sdk::level::InputLevel;
+    use risingwave_pb::hummock::{LevelType, PbSstableFilterType};
+
+    use crate::compaction_catalog_manager::CompactionCatalogAgent;
+    use crate::hummock::compactor::compactor_runner::CompactorRunner;
+    use crate::hummock::compactor::{CompactorContext, DummyCompactionFilter};
+    use crate::hummock::iterator::test_utils::mock_sstable_store_with_formats;
+    use crate::hummock::sstable::format::test_format::{formats, upload};
+    use crate::hummock::test_utils::{default_opts_for_test, test_key_of};
+    use crate::hummock::{MemoryLimiter, SharedComapctorObjectIdManager};
+    use crate::monitor::CompactorMetrics;
+
+    let objects = mock_sstable_store().await.store().clone();
+    let store = mock_sstable_store_with_formats(objects, formats(true)).await;
+    let info = upload(&store, 1, 0..4).await;
+    let catalog = CompactionCatalogAgent::for_test(vec![0_u32]);
+
+    // Start the split at the external partition. Only the root is already cached.
+    let mut stats = StoreLocalStatistic::default();
+    let root = store.meta_index(&info, &mut stats).await.unwrap();
+    stats.discard();
+    assert!(root.cached_partition(&store, 1).is_none());
+    let bytes = info.metadata_estimate.unwrap().read_memory_bytes;
+    let limiter = Arc::new(MemoryLimiter::new(bytes));
+    let reservation = Arc::new(limiter.try_require_memory_within_quota(bytes).unwrap());
+    let mut context = CompactorContext::new_local_compact_context(
+        Arc::new(default_opts_for_test()),
+        store.clone(),
+        Arc::new(CompactorMetrics::unused()),
+        None,
+    );
+    context.memory_limiter = limiter.clone();
+    let task = CompactTask {
+        input_ssts: vec![InputLevel {
+            level_type: LevelType::Nonoverlapping,
+            table_infos: vec![info],
+            ..Default::default()
+        }],
+        splits: vec![KeyRange::new(test_key_of(2).encode().into(), Bytes::new())],
+        target_file_size: 1 << 20,
+        existing_table_ids: vec![0_u32.into()],
+        sstable_filter_type: PbSstableFilterType::SstableFilterNone,
+        ..Default::default()
+    };
+    let runner = CompactorRunner::new(
+        0,
+        context,
+        task,
+        SharedComapctorObjectIdManager::for_test(VecDeque::from([2])),
+    )
+    .with_metadata_reservation(reservation);
+    assert_reservation_survives_cancelled_metadata_waiter(&limiter, async move {
+        runner
+            .run(
+                DummyCompactionFilter {},
+                catalog,
+                Arc::new(TaskProgress::default()),
+            )
+            .await
+    })
+    .await;
+    let mut stats = StoreLocalStatistic::default();
+    let partition = root.load_partition(&store, 1, &mut stats).await.unwrap();
+    assert_eq!(partition.block_window().blocks.len(), 2);
+    stats.discard();
 }

@@ -49,7 +49,7 @@ use risingwave_storage::hummock::sstable_store::SstableStoreRef;
 use risingwave_storage::hummock::value::HummockValue;
 use risingwave_storage::hummock::{
     CachePolicy, SstableBuilder, SstableBuilderOptions, SstableIterator, SstableStore,
-    SstableStoreConfig, SstableWriterOptions, Xor16FilterBuilder,
+    SstableStoreConfig, SstableWriterOptions,
 };
 use risingwave_storage::monitor::{
     CompactorMetrics, StoreLocalStatistic, global_hummock_state_store_metrics,
@@ -140,7 +140,7 @@ async fn build_table(
     );
     let table_id_to_vnode = HashMap::from_iter(vec![(0, VirtualNode::COUNT_FOR_TEST)]);
     let table_id_to_watermark_serde = HashMap::from_iter(vec![(0, None)]);
-    let mut builder = SstableBuilder::<_, Xor16FilterBuilder>::for_test(
+    let mut builder = SstableBuilder::for_test(
         sstable_object_id,
         writer,
         opt,
@@ -193,7 +193,7 @@ async fn build_table_2(
     let table_id_to_vnode = HashMap::from_iter(vec![(table_id, VirtualNode::COUNT_FOR_TEST)]);
     let table_id_to_watermark_serde = HashMap::from_iter(vec![(0, None)]);
 
-    let mut builder = SstableBuilder::<_, Xor16FilterBuilder>::for_test(
+    let mut builder = SstableBuilder::for_test(
         sstable_object_id,
         writer,
         opt,
@@ -357,6 +357,7 @@ fn bench_merge_iterator_compactor(c: &mut Criterion) {
         read_table_id: None,
         scan_end_user_key: None,
         prefetch: false,
+        ..Default::default()
     });
     c.bench_function("bench_union_merge_iterator", |b| {
         b.to_async(FuturesExecutor).iter(|| {

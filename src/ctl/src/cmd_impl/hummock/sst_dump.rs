@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use chrono::DateTime;
 use chrono::offset::Utc;
 use clap::Args;
@@ -31,14 +31,12 @@ use risingwave_hummock_sdk::key::FullKey;
 use risingwave_hummock_sdk::level::Level;
 use risingwave_hummock_sdk::sstable_info::{SstableInfo, SstableInfoInner};
 use risingwave_hummock_sdk::{HummockObjectId, HummockSstableObjectId};
-use risingwave_object_store::object::{ObjectMetadata, ObjectStoreImpl};
+use risingwave_object_store::object::ObjectMetadata;
 use risingwave_pb::hummock::{PbSstableFilterLayout, PbSstableFilterType};
 use risingwave_pb::id::TableId;
 use risingwave_rpc_client::MetaClient;
 use risingwave_storage::hummock::value::HummockValue;
-use risingwave_storage::hummock::{
-    Block, BlockHolder, BlockIterator, CompressionAlgorithm, Sstable, SstableStore,
-};
+use risingwave_storage::hummock::{Block, BlockHolder, BlockIterator, BlockMeta, SstableStore};
 use risingwave_storage::monitor::StoreLocalStatistic;
 use risingwave_storage::row_serde::value_serde::ValueRowSerdeNew;
 
@@ -51,6 +49,9 @@ type TableData = HashMap<TableId, TableCatalog>;
 pub struct SstDumpArgs {
     #[clap(short, long = "object-id")]
     object_id: Option<u64>,
+    /// Metadata offset from `SstableInfo` when dumping an object without an embedded offset.
+    #[clap(long, requires = "object_id", conflicts_with = "print_level")]
+    meta_offset: Option<u64>,
     #[clap(short, long = "block-id")]
     block_id: Option<u64>,
     #[clap(short = 'p', long = "print-entry")]
@@ -129,7 +130,17 @@ pub async fn sst_dump(context: &CtlContext, args: SstDumpArgs) -> anyhow::Result
             let obj_path = sstable_store.get_sst_data_path(*obj_id);
             let obj = obj_store.metadata(&obj_path).await?;
             print_object(&obj);
-            let meta_offset = get_meta_offset_from_object(&obj, obj_store.as_ref()).await?;
+            let meta_offset = match args.meta_offset {
+                Some(offset) => offset,
+                None => sstable_store
+                    .embedded_meta_offset(&obj)
+                    .await?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "SST object {obj_id} requires --print-level or --meta-offset"
+                        )
+                    })?,
+            };
             sst_dump_via_sstable_store(
                 &sstable_store,
                 (*obj_id).into(),
@@ -156,8 +167,12 @@ pub async fn sst_dump(context: &CtlContext, args: SstDumpArgs) -> anyhow::Result
                         continue;
                     }
                 };
-                let meta_offset =
-                    get_meta_offset_from_object(&obj, sstable_store.store().as_ref()).await?;
+                let Some(meta_offset) = sstable_store.embedded_meta_offset(&obj).await? else {
+                    println!(
+                        "Use --print-level to dump SST object {obj_id} from the current version, or pass --object-id and --meta-offset."
+                    );
+                    continue;
+                };
                 sst_dump_via_sstable_store(
                     &sstable_store,
                     obj_id,
@@ -197,21 +212,6 @@ fn print_object(obj: &ObjectMetadata) {
     println!("Object Last Modified: {}", obj.last_modified);
 }
 
-async fn get_meta_offset_from_object(
-    obj: &ObjectMetadata,
-    obj_store: &ObjectStoreImpl,
-) -> anyhow::Result<u64> {
-    let start = obj.total_size
-        - (
-            // version, magic
-            2 * std::mem::size_of::<u32>() +
-        // footer, checksum
-        2 * std::mem::size_of::<u64>()
-        );
-    let end = start + std::mem::size_of::<u64>();
-    Ok(obj_store.read(&obj.key, start..end).await?.get_u64_le())
-}
-
 pub async fn sst_dump_via_sstable_store(
     sstable_store: &SstableStore,
     object_id: HummockSstableObjectId,
@@ -238,40 +238,57 @@ pub async fn sst_dump_via_sstable_store(
         filter_layout: PbSstableFilterLayout::Unspecified,
         sst_size: 0,
         vnode_statistics: None,
+        metadata_estimate: None,
     }
     .into();
-    let sstable_cache = sstable_store
-        .sstable(&sstable_info, &mut StoreLocalStatistic::default())
-        .await?;
-    let sstable = sstable_cache.as_ref();
-    let sstable_meta = &sstable.meta;
-    let smallest_key = FullKey::decode(&sstable_meta.smallest_key);
-    let largest_key = FullKey::decode(&sstable_meta.largest_key);
-
+    let mut stats = StoreLocalStatistic::default();
+    stats.ignore();
+    let metadata = sstable_store.meta_index(&sstable_info, &mut stats).await?;
     println!("SST object id: {}", object_id);
     println!("-------------------------------------");
-    println!("File Size: {}", sstable_meta.estimated_size);
 
-    println!("Key Range:");
-    println!(
-        "\tleft:\t{:?}\n\tright:\t{:?}\n\t",
-        smallest_key, largest_key,
-    );
-
-    println!("Estimated Table Size: {}", sstable_meta.estimated_size);
-    println!("Bloom Filter Size: {}", sstable_meta.bloom_filter.len());
-    println!("Key Count: {}", sstable_meta.key_count);
-    println!("Version: {}", sstable_meta.version);
-
-    println!("Block Count: {}", sstable.block_count());
-    for i in 0..sstable.block_count() {
-        if let Some(block_id) = &args.block_id {
-            if *block_id == i as u64 {
-                print_block(i, table_data, sstable_store, sstable, args).await?;
-                return Ok(());
+    let summary = metadata.format().summary();
+    println!("File Size: {}", file_size);
+    if let Some((left, right)) = summary.key_range {
+        println!("Key Range:");
+        println!(
+            "\tleft:\t{:?}\n\tright:\t{:?}\n\t",
+            FullKey::decode(left),
+            FullKey::decode(right)
+        );
+    }
+    if let Some(size) = summary.estimated_size {
+        println!("Estimated Table Size: {}", size);
+    }
+    if let Some(size) = summary.filter_bytes {
+        println!("Bloom Filter Size: {}", size);
+    }
+    if let Some(count) = summary.key_count {
+        println!("Key Count: {}", count);
+    }
+    println!("Version: {}", summary.version);
+    if let Some(count) = summary.shard_count {
+        println!("Metadata Shard Count: {}", count);
+    }
+    println!("Block Count: {}", summary.block_count);
+    for ordinal in metadata
+        .format()
+        .partitions_for_key_range(&Default::default())
+    {
+        let range = metadata.format().partition_block_range(ordinal).unwrap();
+        if args
+            .block_id
+            .is_some_and(|id| !(range.start as u64..range.end as u64).contains(&id))
+        {
+            continue;
+        }
+        let partition = metadata
+            .load_partition(sstable_store, ordinal, &mut stats)
+            .await?;
+        for (id, block) in range.zip_eq_fast(partition.block_window().blocks) {
+            if args.block_id.is_none_or(|selected| selected == id as u64) {
+                print_block(id, block, table_data, sstable_store, object_id, args).await?;
             }
-        } else {
-            print_block(i, table_data, sstable_store, sstable, args).await?;
         }
     }
     Ok(())
@@ -293,27 +310,25 @@ async fn load_table_schemas(meta_client: &MetaClient) -> anyhow::Result<TableDat
 /// Prints a block of a given SST including all contained KV-pairs.
 async fn print_block(
     block_idx: usize,
+    block_meta: &BlockMeta,
     table_data: &TableData,
     sstable_store: &SstableStore,
-    sst: &Sstable,
+    object_id: HummockSstableObjectId,
     args: &SstDumpArgs,
 ) -> anyhow::Result<()> {
     println!("\tBlock {}", block_idx);
     println!("\t-----------");
 
-    let block_meta = &sst.meta.block_metas[block_idx];
     let smallest_key = FullKey::decode(&block_meta.smallest_key);
-    let data_path = sstable_store.get_sst_data_path(sst.id);
+    let data_path = sstable_store.get_sst_data_path(object_id);
 
     // Retrieve encoded block data in bytes
     let store = sstable_store.store();
-    let range = block_meta.offset as usize..block_meta.offset as usize + block_meta.len as usize;
-    let block_data = store.read(&data_path, range).await?;
+    let block_data = store.read(&data_path, block_meta.object_range()).await?;
 
     // Retrieve checksum and compression algorithm used from the encoded block data
-    let len = block_data.len();
-    let checksum = (&block_data[len - 8..]).get_u64_le();
-    let compression = CompressionAlgorithm::decode(&mut &block_data[len - 9..len - 8])?;
+    let checksum = Block::encoded_checksum(&block_data)?;
+    let compression = Block::get_algorithm(&block_data)?;
 
     println!(
         "\tOffset: {}, Size: {}, Checksum: {}, Compression Algorithm: {:?}, Smallest Key: {:?}",

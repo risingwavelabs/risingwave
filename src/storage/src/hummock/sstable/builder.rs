@@ -24,15 +24,21 @@ use risingwave_common::hash::VirtualNode;
 use risingwave_common::util::row_serde::OrderedRowSerde;
 use risingwave_hummock_sdk::key::{FullKey, MAX_KEY_LEN, TABLE_PREFIX_LEN, UserKey, user_key};
 use risingwave_hummock_sdk::key_range::KeyRange;
-use risingwave_hummock_sdk::sstable_info::{SstableInfo, SstableInfoInner, VnodeStatistics};
+use risingwave_hummock_sdk::sstable_info::{
+    SstableInfo, SstableInfoInner, SstableMetadataEstimate, VnodeStatistics,
+};
 use risingwave_hummock_sdk::table_stats::{TableStats, TableStatsMap};
 use risingwave_hummock_sdk::{HummockEpoch, HummockSstableObjectId, LocalSstableInfo};
-use risingwave_pb::hummock::{PbSstableFilterLayout, PbSstableFilterType};
 
+use super::format::DefaultSstableFormat;
+pub use super::format::v2::V2FormatBuilder;
+pub use super::format::write::{
+    SstableFormatBuilder, SstableMetadataInput, SstableWrittenMetadata,
+};
 use super::utils::CompressionAlgorithm;
 use super::{
     BlockBuilder, BlockBuilderOptions, BlockMeta, DEFAULT_BLOCK_SIZE, DEFAULT_ENTRY_SIZE,
-    DEFAULT_RESTART_INTERVAL, SstableMeta, SstableWriter, VERSION,
+    DEFAULT_RESTART_INTERVAL, SstableWriter,
 };
 use crate::compaction_catalog_manager::{
     CompactionCatalogAgent, CompactionCatalogAgentRef, FilterKeyExtractorImpl,
@@ -43,8 +49,8 @@ use crate::hummock::sstable::{
 };
 use crate::hummock::value::HummockValue;
 use crate::hummock::{
-    Block, BlockHolder, BlockIterator, HummockResult, MemoryLimiter, Xor16FilterBuilder,
-    try_shorten_block_smallest_key,
+    Block, BlockHolder, BlockIterator, HummockError, HummockResult, MemoryLimiter,
+    Xor16FilterBuilder, try_shorten_block_smallest_key,
 };
 use crate::monitor::CompactorMetrics;
 use crate::opts::StorageOpts;
@@ -133,7 +139,7 @@ pub struct SstableBuilderOutput<WO> {
     pub stats: SstableBuilderOutputStats,
 }
 
-pub struct SstableBuilder<W: SstableWriter, F: FilterBuilder> {
+pub struct SstableBuilder<W: SstableWriter, F: SstableFormatBuilder> {
     /// Options.
     options: SstableBuilderOptions,
     /// Data writer.
@@ -161,7 +167,7 @@ pub struct SstableBuilder<W: SstableWriter, F: FilterBuilder> {
     /// by `finalize_last_table_stats`
     last_table_stats: TableStats,
 
-    filter_builder: F,
+    format: F,
 
     epoch_set: BTreeSet<u64>,
     memory_limiter: Option<Arc<MemoryLimiter>>,
@@ -170,11 +176,61 @@ pub struct SstableBuilder<W: SstableWriter, F: FilterBuilder> {
     vnode_range_collector: Option<VnodeUserKeyRangeCollector>,
 }
 
-impl<W: SstableWriter> SstableBuilder<W, Xor16FilterBuilder> {
+impl<W: SstableWriter> SstableBuilder<W, DefaultSstableFormat<Xor16FilterBuilder>> {
     pub fn for_test(
         sstable_id: u64,
         writer: W,
         options: SstableBuilderOptions,
+        table_id_to_vnode: HashMap<impl Into<TableId>, usize>,
+        table_id_to_watermark_serde: HashMap<
+            impl Into<TableId>,
+            Option<(OrderedRowSerde, OrderedRowSerde, usize)>,
+        >,
+    ) -> Self {
+        let format = DefaultSstableFormat::for_writer(
+            Xor16FilterBuilder::create(options.filter_builder_options()),
+            &options,
+            writer.format_selection(),
+        );
+        Self::with_format_for_test(
+            sstable_id,
+            writer,
+            options,
+            format,
+            table_id_to_vnode,
+            table_id_to_watermark_serde,
+        )
+    }
+}
+
+impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, DefaultSstableFormat<F>> {
+    pub fn new(
+        sst_object_id: impl Into<HummockSstableObjectId>,
+        writer: W,
+        filter_builder: F,
+        options: SstableBuilderOptions,
+        compaction_catalog_agent_ref: CompactionCatalogAgentRef,
+        memory_limiter: Option<Arc<MemoryLimiter>>,
+    ) -> Self {
+        let format =
+            DefaultSstableFormat::for_writer(filter_builder, &options, writer.format_selection());
+        Self::with_format(
+            sst_object_id,
+            writer,
+            format,
+            options,
+            compaction_catalog_agent_ref,
+            memory_limiter,
+        )
+    }
+}
+
+impl<W: SstableWriter, F: SstableFormatBuilder> SstableBuilder<W, F> {
+    pub fn with_format_for_test(
+        sstable_id: u64,
+        writer: W,
+        options: SstableBuilderOptions,
+        format: F,
         table_id_to_vnode: HashMap<impl Into<TableId>, usize>,
         table_id_to_watermark_serde: HashMap<
             impl Into<TableId>,
@@ -194,22 +250,20 @@ impl<W: SstableWriter> SstableBuilder<W, Xor16FilterBuilder> {
             HashMap::default(),
         ));
 
-        Self::new(
+        Self::with_format(
             sstable_id,
             writer,
-            Xor16FilterBuilder::create(options.filter_builder_options()),
+            format,
             options,
             compaction_catalog_agent_ref,
             None,
         )
     }
-}
 
-impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
-    pub fn new(
+    pub fn with_format(
         sst_object_id: impl Into<HummockSstableObjectId>,
         writer: W,
-        filter_builder: F,
+        format: F,
         options: SstableBuilderOptions,
         compaction_catalog_agent_ref: CompactionCatalogAgentRef,
         memory_limiter: Option<Arc<MemoryLimiter>>,
@@ -226,7 +280,7 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
                 restart_interval: options.restart_interval,
                 compression_algorithm: options.compression_algorithm,
             }),
-            filter_builder,
+            format,
             block_metas: Vec::with_capacity(options.capacity / options.block_capacity + 1),
             table_ids: BTreeSet::new(),
             last_table_id: None,
@@ -256,6 +310,14 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
         self.block_builder.approximate_len()
     }
 
+    pub(crate) fn raw_block_format(&self) -> Option<crate::hummock::RawBlockFormat> {
+        if self.format.supports_raw_block_filter() {
+            self.format.raw_block_format()
+        } else {
+            None
+        }
+    }
+
     /// Append a block, compressing uncompressed input with the output codec.
     /// Returns its written length, or `None` if merged into a small pending block.
     pub async fn add_raw_block(
@@ -266,6 +328,11 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
         largest_key: Vec<u8>,
         mut meta: BlockMeta,
     ) -> HummockResult<Option<usize>> {
+        if !self.format.supports_raw_block_filter() {
+            return Err(HummockError::encode_error(
+                "SST format does not support raw block filters",
+            ));
+        }
         let table_id = smallest_key.user_key.table_id;
         if self.last_table_id.is_none() || self.last_table_id.unwrap() != table_id {
             if !self.block_builder.is_empty() {
@@ -328,7 +395,7 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
         meta.offset = self.writer.data_len() as u32;
         let block_len = buf.len();
         self.block_metas.push(meta);
-        self.filter_builder.add_raw_data(filter_data);
+        self.format.add_raw_block_filter(filter_data)?;
         let block_meta = self.block_metas.last_mut().unwrap();
         self.writer
             .write_block_bytes(buf, block_meta)
@@ -458,8 +525,7 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
             .extract(user_key(&self.raw_key));
         // Add SST filter check.
         if !filter_key.is_empty() {
-            self.filter_builder
-                .add_key(filter_key, table_id.as_raw_id());
+            self.format.add_filter_key(filter_key, table_id.as_raw_id());
         }
         // Use pre-encoded key to avoid redundant encoding
         self.block_builder.add(
@@ -489,15 +555,7 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
         Ok(())
     }
 
-    /// Finish building sst.
-    ///
-    /// # Format
-    ///
-    /// data:
-    ///
-    /// ```plain
-    /// | Block 0 | ... | Block N-1 | N (4B) |
-    /// ```
+    /// Finish the last data block and submit the SST with its format metadata.
     pub async fn finish(mut self) -> HummockResult<SstableBuilderOutput<W::Output>> {
         let smallest_key = if self.block_metas.is_empty() {
             vec![]
@@ -518,27 +576,6 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
         self.build_block()
             .instrument_await("sstable_finish_build_block".verbose())
             .await?;
-        let right_exclusive = false;
-        let meta_offset = self.writer.data_len() as u64;
-
-        let filter_data = self.filter_builder.finish(self.memory_limiter.clone());
-        let (filter_type, filter_layout) = if filter_data.is_none() {
-            (
-                PbSstableFilterType::SstableFilterNone,
-                PbSstableFilterLayout::Unspecified,
-            )
-        } else if self.filter_builder.support_blocked_raw_data() {
-            (
-                self.filter_builder.filter_type(),
-                PbSstableFilterLayout::Blocked,
-            )
-        } else {
-            (
-                self.filter_builder.filter_type(),
-                PbSstableFilterLayout::Plain,
-            )
-        };
-
         let total_key_count = self
             .block_metas
             .iter()
@@ -555,45 +592,36 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
             .map(|block_meta| block_meta.uncompressed_size as u64)
             .sum::<u64>();
 
-        #[expect(deprecated)]
-        let mut meta = SstableMeta {
-            block_metas: self.block_metas,
-            bloom_filter: filter_data.unwrap_or_default(),
-            estimated_size: 0,
-            key_count: utils::checked_into_u32(total_key_count).unwrap_or_else(|_| {
-                panic!(
-                    "WARN overflow can't convert total_key_count {} into u32 tables {:?}",
-                    total_key_count, self.table_ids,
-                )
-            }),
-            smallest_key,
-            largest_key,
-            version: VERSION,
-            meta_offset,
-            monotonic_tombstone_events: vec![],
-        };
+        if !self.block_metas.is_empty() {
+            // fill total_compressed_size
+            let mut last_table_id = self.block_metas[0].table_id();
+            let mut last_table_stats = self.table_stats.get_mut(&last_table_id).unwrap();
+            for block_meta in &self.block_metas {
+                let block_table_id = block_meta.table_id();
+                if last_table_id != block_table_id {
+                    last_table_id = block_table_id;
+                    last_table_stats = self.table_stats.get_mut(&last_table_id).unwrap();
+                }
 
-        let meta_encode_size = meta.encoded_size();
-        let encoded_size_u32 = utils::checked_into_u32(meta_encode_size).unwrap_or_else(|_| {
-            panic!(
-                "WARN overflow can't convert meta_encoded_size {} into u32 tables {:?}",
-                meta_encode_size, self.table_ids,
-            )
-        });
-        let meta_offset_u32 = utils::checked_into_u32(meta_offset).unwrap_or_else(|_| {
-            panic!(
-                "WARN overflow can't convert meta_offset {} into u32 tables {:?}",
-                meta_offset, self.table_ids,
-            )
-        });
-        meta.estimated_size = encoded_size_u32
-            .checked_add(meta_offset_u32)
-            .unwrap_or_else(|| {
-                panic!(
-                    "WARN overflow encoded_size_u32 {} meta_offset_u32 {} table_id {:?} table_ids {:?}",
-                    encoded_size_u32, meta_offset_u32, self.last_table_id, self.table_ids
-                )
-            });
+                last_table_stats.total_compressed_size += block_meta.len as u64;
+            }
+        }
+
+        let key_range = KeyRange {
+            left: Bytes::copy_from_slice(&smallest_key),
+            right: Bytes::copy_from_slice(&largest_key),
+            right_exclusive: false,
+        };
+        let meta = self.format.finish_metadata(
+            SstableMetadataInput {
+                block_metas: self.block_metas,
+                key_count: total_key_count,
+                smallest_key,
+                largest_key,
+                data_len: self.writer.data_len() as u64,
+            },
+            self.memory_limiter.clone(),
+        )?;
 
         let (avg_key_size, avg_value_size) = if self.table_stats.is_empty() {
             (0, 0)
@@ -642,57 +670,44 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
             object_id: self.sst_object_id,
             // use the same sst_id as object_id for initial sst
             sst_id: self.sst_object_id.as_raw_id().into(),
-            key_range: KeyRange {
-                left: Bytes::from(meta.smallest_key.clone()),
-                right: Bytes::from(meta.largest_key.clone()),
-                right_exclusive,
-            },
-            file_size: meta.estimated_size as u64,
+            key_range,
+            file_size: meta.file_size,
             table_ids: self.table_ids.into_iter().collect(),
             meta_offset: meta.meta_offset,
             stale_key_count,
             total_key_count,
-            uncompressed_file_size: uncompressed_file_size + meta.encoded_size() as u64,
+            uncompressed_file_size: uncompressed_file_size + meta.metadata_size as u64,
             min_epoch,
             max_epoch,
             range_tombstone_count: 0,
-            sst_size: meta.estimated_size as u64,
-            filter_type,
-            filter_layout,
+            sst_size: meta.file_size,
+            filter_type: meta.filter_type,
+            filter_layout: meta.filter_layout,
             vnode_statistics: vnode_user_key_ranges,
+            metadata_estimate: meta.metadata_read_memory_bytes.map(|read_memory_bytes| {
+                SstableMetadataEstimate {
+                    encoded_bytes: meta.metadata_size as u64,
+                    read_memory_bytes,
+                }
+            }),
         }
         .into();
 
         tracing::trace!(
             "meta_size {} filter_size {} add_key_counts {} stale_key_count {} min_epoch {} max_epoch {} epoch_count {}",
-            meta.encoded_size(),
-            meta.bloom_filter.len(),
+            meta.metadata_size,
+            meta.filter_size,
             total_key_count,
             stale_key_count,
             min_epoch,
             max_epoch,
             self.epoch_set.len()
         );
-        let filter_size = meta.bloom_filter.len();
+        let filter_size = meta.filter_size;
         let sstable_file_size = sst_info.file_size as usize;
 
-        if !meta.block_metas.is_empty() {
-            // fill total_compressed_size
-            let mut last_table_id = meta.block_metas[0].table_id();
-            let mut last_table_stats = self.table_stats.get_mut(&last_table_id).unwrap();
-            for block_meta in &meta.block_metas {
-                let block_table_id = block_meta.table_id();
-                if last_table_id != block_table_id {
-                    last_table_id = block_table_id;
-                    last_table_stats = self.table_stats.get_mut(&last_table_id).unwrap();
-                }
-
-                last_table_stats.total_compressed_size += block_meta.len as u64;
-            }
-        }
-
         // Boxed so that the writer's finish future does not inflate the builder future.
-        let writer_output = Box::pin(self.writer.finish(meta))
+        let writer_output = Box::pin(self.writer.finish(meta.tail))
             .instrument_await("sstable_writer_finish".verbose())
             .await?;
         // The timestamp is only used during full GC.
@@ -724,7 +739,7 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
     pub fn approximate_len(&self) -> usize {
         self.writer.data_len()
             + self.block_builder.approximate_len()
-            + self.filter_builder.approximate_len()
+            + self.format.approximate_metadata_len()
     }
 
     pub async fn build_block(&mut self) -> HummockResult<()> {
@@ -763,8 +778,8 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
             )
         });
 
-        self.filter_builder
-            .switch_block(self.memory_limiter.clone());
+        self.format
+            .block_finished(block_meta, self.memory_limiter.clone());
 
         if data_len as usize > self.options.capacity * 2 {
             tracing::warn!(
@@ -977,6 +992,7 @@ pub(super) mod tests {
     use risingwave_common::hash::VirtualNode;
     use risingwave_common::util::epoch::test_epoch;
     use risingwave_hummock_sdk::key::UserKey;
+    use risingwave_pb::hummock::{PbSstableFilterLayout, PbSstableFilterType};
 
     use super::*;
     use crate::assert_bytes_eq;
@@ -1258,7 +1274,7 @@ pub(super) mod tests {
                 compression_algorithm,
                 ..Default::default()
             };
-            SstableBuilder::<_, BlockedXor16FilterBuilder>::new(
+            SstableBuilder::new(
                 1,
                 mock_sst_writer(&options),
                 BlockedXor16FilterBuilder::create(options.filter_builder_options()),
@@ -1276,10 +1292,46 @@ pub(super) mod tests {
                 .unwrap();
         }
         let (data, meta) = source.finish().await.unwrap().writer_output;
+        let meta = meta.into_full_meta().unwrap();
         let source = Sstable::new(1.into(), meta, false);
         assert_eq!(source.meta.block_metas.len(), 1);
         let source_meta = &source.meta.block_metas[0];
         let raw = data.slice(..source_meta.len as usize);
+
+        let options = SstableBuilderOptions {
+            block_capacity: 2048,
+            ..Default::default()
+        };
+        let mut plain = SstableBuilder::new(
+            1,
+            mock_sst_writer(&options),
+            Xor16FilterBuilder::create(options.filter_builder_options()),
+            options,
+            CompactionCatalogAgent::for_test(vec![0]),
+            None,
+        );
+        plain
+            .add(test_key_of(1).to_ref(), HummockValue::put(&value))
+            .await
+            .unwrap();
+        let len_before_copy = plain.approximate_len();
+        assert!(
+            plain
+                .add_raw_block(
+                    raw.clone(),
+                    source.filter_reader.get_block_raw_filter(0),
+                    test_key_of(2),
+                    test_key_of(3).encode(),
+                    source_meta.clone(),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(plain.approximate_len(), len_before_copy);
+        let (_, tail) = plain.finish().await.unwrap().writer_output;
+        let meta = tail.into_full_meta().unwrap();
+        assert_eq!(meta.key_count, 1);
+        assert_eq!(meta.largest_key, test_key_of(1).encode());
 
         for compression in [CompressionAlgorithm::Lz4, CompressionAlgorithm::Zstd] {
             for prefix_size in [16, 600] {
@@ -1300,6 +1352,7 @@ pub(super) mod tests {
                     .await
                     .unwrap();
                 let (data, meta) = builder.finish().await.unwrap().writer_output;
+                let meta = meta.into_full_meta().unwrap();
                 if prefix_size == 16 {
                     // The pending block is below 2048 / 4, so it absorbs the raw input.
                     assert_eq!(written, None);
@@ -1375,9 +1428,10 @@ pub(super) mod tests {
             info.key_range.right
         );
         let (data, meta) = output.writer_output;
+        let meta = meta.into_full_meta().unwrap();
         assert_eq!(info.file_size, meta.estimated_size as u64);
         let offset = info.meta_offset as usize;
-        let meta2 = SstableMeta::decode(&data[offset..]).unwrap();
+        let meta2 = crate::hummock::SstableMeta::decode(&data[offset..]).unwrap();
         assert_eq!(meta2, meta);
     }
 

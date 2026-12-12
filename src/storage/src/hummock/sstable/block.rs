@@ -201,8 +201,29 @@ impl Block {
     pub const HITMAP_ELEMS: usize = 4;
 
     pub fn get_algorithm(buf: &Bytes) -> HummockResult<CompressionAlgorithm> {
-        let compression = CompressionAlgorithm::decode(&mut &buf[buf.len() - 9..buf.len() - 8])?;
-        Ok(compression)
+        let (_, mut compression, _) = Self::encoded_parts(buf)?;
+        CompressionAlgorithm::decode(&mut compression)
+    }
+
+    pub fn encoded_checksum(buf: &[u8]) -> HummockResult<u64> {
+        let (_, _, checksum) = Self::encoded_parts(buf)?;
+        Ok(checksum)
+    }
+
+    fn encoded_parts(buf: &[u8]) -> HummockResult<(&[u8], &[u8], u64)> {
+        let footer_start = buf
+            .len()
+            .checked_sub(1 + size_of::<u64>())
+            .ok_or_else(|| HummockError::decode_error("SST block is shorter than its footer"))?;
+        let (payload, footer) = buf.split_at(footer_start);
+        let (compression, mut checksum) = footer.split_at(1);
+        Ok((payload, compression, checksum.get_u64_le()))
+    }
+
+    fn append_encoding_footer(mut buf: impl BufMut + AsRef<[u8]>, algorithm: CompressionAlgorithm) {
+        algorithm.encode(&mut buf);
+        let checksum = xxhash64_checksum(buf.as_ref());
+        buf.put_u64_le(checksum);
     }
 
     pub fn decode(buf: Bytes, uncompressed_capacity: usize) -> HummockResult<Self> {
@@ -214,21 +235,16 @@ impl Block {
         uncompressed_capacity: usize,
         copy: bool,
     ) -> HummockResult<Self> {
-        // Verify checksum.
-
-        let xxhash64_checksum = (&buf[buf.len() - 8..]).get_u64_le();
-        xxhash64_verify(&buf[..buf.len() - 8], xxhash64_checksum)?;
-
-        // Decompress.
-        let compression = CompressionAlgorithm::decode(&mut &buf[buf.len() - 9..buf.len() - 8])?;
-        let compressed_data = &buf[..buf.len() - 9];
+        let (compressed_data, mut algorithm, checksum) = Self::encoded_parts(&buf)?;
+        xxhash64_verify(&buf[..compressed_data.len() + 1], checksum)?;
+        let compression = CompressionAlgorithm::decode(&mut algorithm)?;
 
         let buf = match compression {
             CompressionAlgorithm::None => {
                 if copy {
-                    Bytes::copy_from_slice(&buf[0..(buf.len() - 9)])
+                    Bytes::copy_from_slice(compressed_data)
                 } else {
-                    buf.slice(0..(buf.len() - 9))
+                    buf.slice(..compressed_data.len())
                 }
             }
             CompressionAlgorithm::Lz4 => {
@@ -770,9 +786,7 @@ impl BlockBuilder {
             &mut self.buf
         };
 
-        self.compression_algorithm.encode(result_buf);
-        let checksum = xxhash64_checksum(result_buf);
-        result_buf.put_u64_le(checksum);
+        Block::append_encoding_footer(&mut *result_buf, self.compression_algorithm);
         assert!(
             result_buf.len() < (u32::MAX) as usize,
             "buf_len {} entry_count {} table {:?}",
@@ -792,12 +806,9 @@ impl BlockBuilder {
         buf: Bytes,
         target_compression: CompressionAlgorithm,
     ) -> HummockResult<Bytes> {
-        // Verify checksum.
-        let checksum = (&buf[buf.len() - 8..]).get_u64_le();
-        xxhash64_verify(&buf[..buf.len() - 8], checksum)?;
-        // Decompress.
-        let compression = CompressionAlgorithm::decode(&mut &buf[buf.len() - 9..buf.len() - 8])?;
-        let compressed_data = &buf[..buf.len() - 9];
+        let (compressed_data, mut algorithm, checksum) = Block::encoded_parts(&buf)?;
+        xxhash64_verify(&buf[..compressed_data.len() + 1], checksum)?;
+        let compression = CompressionAlgorithm::decode(&mut algorithm)?;
         assert_eq!(compression, CompressionAlgorithm::None);
         let mut compress_writer = Self::compress(
             compressed_data,
@@ -805,9 +816,7 @@ impl BlockBuilder {
             BytesMut::with_capacity(buf.len()),
         );
 
-        target_compression.encode(&mut compress_writer);
-        let checksum = xxhash64_checksum(&compress_writer);
-        compress_writer.put_u64_le(checksum);
+        Block::append_encoding_footer(&mut compress_writer, target_compression);
         Ok(compress_writer.freeze())
     }
 

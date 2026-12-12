@@ -50,7 +50,7 @@ use crate::hummock::value::HummockValue;
 use crate::hummock::{
     BlockedXor16FilterBuilder, CachePolicy, DEFAULT_FILTER_HASH_PREALLOC_KEY_COUNT_CAP,
     FilterBuilder, FilterBuilderOptions, LruCache, Sstable, SstableBuilder, SstableBuilderOptions,
-    SstableStoreRef, SstableWriter, TableHolder, Xor16FilterBuilder,
+    SstableStoreRef, SstableWriteTail, SstableWriter, TableHolder, Xor16FilterBuilder,
 };
 use crate::monitor::StoreLocalStatistic;
 use crate::opts::StorageOpts;
@@ -183,7 +183,8 @@ pub async fn gen_test_sstable_data(
             .unwrap();
     }
     let output = b.finish().await.unwrap();
-    output.writer_output
+    let (data, tail) = output.writer_output;
+    (data, tail.into_full_meta().unwrap())
 }
 
 /// Write the data and meta to `sstable_store`.
@@ -238,7 +239,9 @@ pub async fn put_sst(
         ..Default::default()
     }
     .into();
-    let writer_output = writer.finish(meta).await?;
+    let writer_output = writer
+        .finish(SstableWriteTail::from_full_meta(meta))
+        .await?;
     writer_output.await.unwrap()?;
     Ok(sst)
 }
@@ -275,7 +278,7 @@ pub async fn gen_test_sstable_impl<B: AsRef<[u8]> + Clone + Default + Eq, F: Fil
         HashMap::default(),
     ));
 
-    let mut b = SstableBuilder::<_, F>::new(
+    let mut b = SstableBuilder::new(
         object_id,
         writer,
         F::create(opts.filter_builder_options()),

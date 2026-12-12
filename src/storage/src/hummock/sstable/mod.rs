@@ -17,7 +17,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 mod block;
 
-use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
 use std::ops::{BitXor, Bound, Range};
 
@@ -37,85 +36,34 @@ use risingwave_common::catalog::TableId;
 pub use writer::*;
 mod forward_sstable_iterator;
 pub mod multi_builder;
-use bytes::{Buf, BufMut};
 pub use forward_sstable_iterator::*;
-use tracing::warn;
 mod backward_sstable_iterator;
 pub use backward_sstable_iterator::*;
-use risingwave_hummock_sdk::key::{FullKey, KeyPayloadType, UserKey, UserKeyRangeRef};
-use risingwave_hummock_sdk::{HummockEpoch, HummockSstableObjectId};
+use risingwave_hummock_sdk::HummockSstableObjectId;
+use risingwave_hummock_sdk::key::{KeyPayloadType, UserKey, UserKeyRangeRef};
 
 mod filter;
+pub mod format;
+mod partitioned_sstable_iterator;
+pub(crate) use format::read::create_sstable_iterator;
+pub use partitioned_sstable_iterator::{FormatAwareSstableIterator, PartitionedSstableIterator};
 mod utils;
 
 pub use filter::{
     DEFAULT_FILTER_HASH_PREALLOC_KEY_COUNT_CAP, FilterBuilder, FilterBuilderOptions,
     NoneFilterBuilder,
 };
+pub(crate) use format::DefaultSstableFormat;
+pub use format::block_meta::BlockMeta;
+pub use format::read::{BlockWindow, SstableReadFormat, SstableReadPartition, SstableRootSummary};
+pub use format::v2::{MonotonicDeleteEvent, SstableMeta};
+pub use format::write::RawBlockFormat;
 pub use utils::{CompressionAlgorithm, xxhash64_checksum, xxhash64_verify};
-use utils::{get_length_prefixed_slice, put_length_prefixed_slice};
 use xxhash_rust::xxh64;
 
 use super::{HummockError, HummockResult};
 use crate::hummock::CachePolicy;
 use crate::store::ReadOptions;
-
-const MAGIC: u32 = 0x5785ab73;
-const OLD_VERSION: u32 = 1;
-const VERSION: u32 = 2;
-
-/// Assume that watermark1 is 5, watermark2 is 7, watermark3 is 11, delete ranges
-/// `{ [0, wmk1) in epoch1, [wmk1, wmk2) in epoch2, [wmk2, wmk3) in epoch3 }`
-/// can be transformed into events below:
-/// `{ <0, +epoch1> <wmk1, -epoch1> <wmk1, +epoch2> <wmk2, -epoch2> <wmk2, +epoch3> <wmk3,
-/// -epoch3> }`
-/// Then we can get monotonic events (they are in order by user key) as below:
-/// `{ <0, epoch1>, <wmk1, epoch2>, <wmk2, epoch3>, <wmk3, +inf> }`
-/// which means that delete range of [0, wmk1) is epoch1, delete range of [wmk1, wmk2) if epoch2,
-/// etc. In this example, at the event key wmk1 (5), delete range changes from epoch1 to epoch2,
-/// thus the `new epoch` is epoch2. epoch2 will be used from the event key wmk1 (5) and till the
-/// next event key wmk2 (7) (not inclusive).
-/// If there is no range deletes between current event key and next event key, `new_epoch` will be
-/// `HummockEpoch::MAX`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct MonotonicDeleteEvent {
-    pub event_key:
-        risingwave_hummock_sdk::key::range_delete_backward_compatibility_serde_struct::PointRange,
-    pub new_epoch: HummockEpoch,
-}
-
-impl MonotonicDeleteEvent {
-    pub fn encode(&self, mut buf: impl BufMut) {
-        self.event_key
-            .left_user_key
-            .encode_length_prefixed(&mut buf);
-        buf.put_u8(if self.event_key.is_exclude_left_key {
-            1
-        } else {
-            0
-        });
-        buf.put_u64_le(self.new_epoch);
-    }
-
-    pub fn decode(buf: &mut &[u8]) -> Self {
-        use risingwave_hummock_sdk::key::range_delete_backward_compatibility_serde_struct::*;
-        let user_key = UserKey::decode_length_prefixed(buf);
-        let exclude_left_key_flag = buf.get_u8();
-        let is_exclude_left_key = match exclude_left_key_flag {
-            0 => false,
-            1 => true,
-            _ => panic!("exclusive flag should be either 0 or 1"),
-        };
-        let new_epoch = buf.get_u64_le();
-        Self {
-            event_key: PointRange {
-                left_user_key: user_key,
-                is_exclude_left_key,
-            },
-            new_epoch,
-        }
-    }
-}
 
 #[derive(Serialize, Deserialize)]
 struct SerdeSstable {
@@ -193,7 +141,22 @@ impl Sstable {
         bytes: &[u8],
         skip_bloom_filter_in_serde: bool,
     ) -> HummockResult<Self> {
-        let (meta, filter_reader) = SstableMeta::decode_with_filter(bytes, XorFilterReader::new)?;
+        Self::from_meta_bytes_version(
+            id,
+            bytes,
+            skip_bloom_filter_in_serde,
+            format::decode_meta_footer_version(bytes)?,
+        )
+    }
+
+    fn from_meta_bytes_version(
+        id: HummockSstableObjectId,
+        bytes: &[u8],
+        skip_bloom_filter_in_serde: bool,
+        version: u32,
+    ) -> HummockResult<Self> {
+        let (meta, filter_reader) =
+            SstableMeta::decode_with_filter_version(bytes, version, XorFilterReader::new)?;
         Ok(Self {
             id,
             meta,
@@ -209,10 +172,10 @@ impl Sstable {
 
     pub fn calculate_block_info(&self, block_index: usize) -> (Range<usize>, usize) {
         let block_meta = &self.meta.block_metas[block_index];
-        let range =
-            block_meta.offset as usize..block_meta.offset as usize + block_meta.len as usize;
-        let uncompressed_capacity = block_meta.uncompressed_size as usize;
-        (range, uncompressed_capacity)
+        (
+            block_meta.object_range(),
+            block_meta.uncompressed_size as usize,
+        )
     }
 
     #[inline(always)]
@@ -256,304 +219,6 @@ impl Sstable {
     }
 }
 
-#[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct BlockMeta {
-    #[serde(with = "serde_bytes")]
-    pub smallest_key: Vec<u8>,
-    pub offset: u32,
-    pub len: u32,
-    pub uncompressed_size: u32,
-    pub total_key_count: u32,
-    pub stale_key_count: u32,
-}
-
-impl BlockMeta {
-    /// Format:
-    ///
-    /// ```plain
-    /// | offset (4B) | len (4B) | uncompressed size (4B) | smallest key len (4B) | smallest key |
-    /// ```
-    pub fn encode(&self, mut buf: impl BufMut) {
-        buf.put_u32_le(self.offset);
-        buf.put_u32_le(self.len);
-        buf.put_u32_le(self.uncompressed_size);
-        buf.put_u32_le(self.total_key_count);
-        buf.put_u32_le(self.stale_key_count);
-        put_length_prefixed_slice(buf, &self.smallest_key);
-    }
-
-    pub fn decode(buf: &mut &[u8]) -> Self {
-        let offset = buf.get_u32_le();
-        let len = buf.get_u32_le();
-        let uncompressed_size = buf.get_u32_le();
-
-        let total_key_count = buf.get_u32_le();
-        let stale_key_count = buf.get_u32_le();
-        let smallest_key = get_length_prefixed_slice(buf);
-        Self {
-            smallest_key,
-            offset,
-            len,
-            uncompressed_size,
-            total_key_count,
-            stale_key_count,
-        }
-    }
-
-    pub fn decode_from_v1(buf: &mut &[u8]) -> Self {
-        let offset = buf.get_u32_le();
-        let len = buf.get_u32_le();
-        let uncompressed_size = buf.get_u32_le();
-        let total_key_count = 0;
-        let stale_key_count = 0;
-        let smallest_key = get_length_prefixed_slice(buf);
-        Self {
-            smallest_key,
-            offset,
-            len,
-            uncompressed_size,
-            total_key_count,
-            stale_key_count,
-        }
-    }
-
-    #[inline]
-    pub fn encoded_size(&self) -> usize {
-        24 /* offset + len + key len + uncompressed size + total key count + stale key count */ + self.smallest_key.len()
-    }
-
-    pub fn table_id(&self) -> TableId {
-        FullKey::decode(&self.smallest_key).user_key.table_id
-    }
-
-    fn estimated_heap_size(&self) -> usize {
-        self.smallest_key.capacity()
-    }
-}
-
-#[derive(Default, Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct SstableMeta {
-    pub block_metas: Vec<BlockMeta>,
-    #[serde(with = "serde_bytes")]
-    pub bloom_filter: Vec<u8>,
-    pub estimated_size: u32,
-    pub key_count: u32,
-    #[serde(with = "serde_bytes")]
-    pub smallest_key: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    pub largest_key: Vec<u8>,
-    pub meta_offset: u64,
-    /// Assume that watermark1 is 5, watermark2 is 7, watermark3 is 11, delete ranges
-    /// `{ [0, wmk1) in epoch1, [wmk1, wmk2) in epoch2, [wmk2, wmk3) in epoch3 }`
-    /// can be transformed into events below:
-    /// `{ <0, +epoch1> <wmk1, -epoch1> <wmk1, +epoch2> <wmk2, -epoch2> <wmk2, +epoch3> <wmk3,
-    /// -epoch3> }`
-    /// Then we can get monotonic events (they are in order by user key) as below:
-    /// `{ <0, epoch1>, <wmk1, epoch2>, <wmk2, epoch3>, <wmk3, +inf> }`
-    /// which means that delete range of [0, wmk1) is epoch1, delete range of [wmk1, wmk2) if
-    /// epoch2, etc. In this example, at the event key wmk1 (5), delete range changes from
-    /// epoch1 to epoch2, thus the `new epoch` is epoch2. epoch2 will be used from the event
-    /// key wmk1 (5) and till the next event key wmk2 (7) (not inclusive).
-    /// If there is no range deletes between current event key and next event key, `new_epoch` will
-    /// be `HummockEpoch::MAX`.
-    #[deprecated]
-    pub monotonic_tombstone_events: Vec<MonotonicDeleteEvent>,
-    /// Format version, for further compatibility.
-    pub version: u32,
-}
-
-impl SstableMeta {
-    /// Format:
-    ///
-    /// ```plain
-    /// | N (4B) |
-    /// | block meta 0 | ... | block meta N-1 |
-    /// | SST filter len (4B) | SST filter |
-    /// | estimated size (4B) | key count (4B) |
-    /// | smallest key len (4B) | smallest key |
-    /// | largest key len (4B) | largest key |
-    /// | K (4B) |
-    /// | tombstone-event 0 | ... | tombstone-event K-1 |
-    /// | file offset of this meta block (8B) |
-    /// | checksum (8B) | version (4B) | magic (4B) |
-    /// ```
-    pub fn encode_to_bytes(&self) -> Vec<u8> {
-        let encoded_size = self.encoded_size();
-        let mut buf = Vec::with_capacity(encoded_size);
-        self.encode_to(&mut buf);
-        buf
-    }
-
-    pub fn encode_to(&self, mut buf: impl BufMut + AsRef<[u8]>) {
-        let start = buf.as_ref().len();
-
-        buf.put_u32_le(
-            utils::checked_into_u32(self.block_metas.len()).unwrap_or_else(|_| {
-                let tmp_full_key = FullKey::decode(&self.smallest_key);
-                panic!(
-                    "WARN overflow can't convert block_metas_len {} into u32 table {}",
-                    self.block_metas.len(),
-                    tmp_full_key.user_key.table_id,
-                )
-            }),
-        );
-        for block_meta in &self.block_metas {
-            block_meta.encode(&mut buf);
-        }
-        put_length_prefixed_slice(&mut buf, &self.bloom_filter);
-        buf.put_u32_le(self.estimated_size);
-        buf.put_u32_le(self.key_count);
-        put_length_prefixed_slice(&mut buf, &self.smallest_key);
-        put_length_prefixed_slice(&mut buf, &self.largest_key);
-        #[expect(deprecated)]
-        buf.put_u32_le(
-            utils::checked_into_u32(self.monotonic_tombstone_events.len()).unwrap_or_else(|_| {
-                let tmp_full_key = FullKey::decode(&self.smallest_key);
-                panic!(
-                    "WARN overflow can't convert monotonic_tombstone_events_len {} into u32 table {}",
-                    self.monotonic_tombstone_events.len(),
-                    tmp_full_key.user_key.table_id,
-                )
-            }),
-        );
-        #[expect(deprecated)]
-        for monotonic_tombstone_event in &self.monotonic_tombstone_events {
-            monotonic_tombstone_event.encode(&mut buf);
-        }
-        buf.put_u64_le(self.meta_offset);
-
-        let end = buf.as_ref().len();
-
-        let checksum = xxhash64_checksum(&buf.as_ref()[start..end]);
-        buf.put_u64_le(checksum);
-        buf.put_u32_le(VERSION);
-        buf.put_u32_le(MAGIC);
-    }
-
-    pub fn decode(buf: &[u8]) -> HummockResult<Self> {
-        let (mut meta, bloom_filter) = Self::decode_with_filter(buf, |data, _| data.to_vec())?;
-        meta.bloom_filter = bloom_filter;
-        Ok(meta)
-    }
-
-    fn decode_with_filter<F>(
-        buf: &[u8],
-        restore_filter: impl FnOnce(&[u8], &[BlockMeta]) -> F,
-    ) -> HummockResult<(Self, F)> {
-        let mut cursor = buf.len();
-
-        cursor -= 4;
-        let magic = (&buf[cursor..]).get_u32_le();
-        if magic != MAGIC {
-            return Err(HummockError::magic_mismatch(MAGIC, magic));
-        }
-
-        cursor -= 4;
-        let version = (&buf[cursor..cursor + 4]).get_u32_le();
-        if version != VERSION && version != OLD_VERSION {
-            return Err(HummockError::invalid_format_version(version));
-        }
-
-        cursor -= 8;
-        let checksum = (&buf[cursor..cursor + 8]).get_u64_le();
-        let buf = &mut &buf[..cursor];
-        xxhash64_verify(buf, checksum)?;
-
-        let block_meta_count = buf.get_u32_le() as usize;
-        let mut block_metas = Vec::with_capacity(block_meta_count);
-        if version == OLD_VERSION {
-            for _ in 0..block_meta_count {
-                block_metas.push(BlockMeta::decode_from_v1(buf));
-            }
-        } else {
-            for _ in 0..block_meta_count {
-                block_metas.push(BlockMeta::decode(buf));
-            }
-        }
-
-        let filter_len = buf.get_u32_le() as usize;
-        let filter_data = &buf[..filter_len];
-        buf.advance(filter_len);
-        let estimated_size = buf.get_u32_le();
-        let key_count = buf.get_u32_le();
-        let smallest_key = get_length_prefixed_slice(buf);
-        let largest_key = get_length_prefixed_slice(buf);
-        let tomb_event_count = buf.get_u32_le() as usize;
-        let mut monotonic_tombstone_events = Vec::with_capacity(tomb_event_count);
-        for _ in 0..tomb_event_count {
-            let monotonic_tombstone_event = MonotonicDeleteEvent::decode(buf);
-            monotonic_tombstone_events.push(monotonic_tombstone_event);
-        }
-        let meta_offset = buf.get_u64_le();
-
-        if !monotonic_tombstone_events.is_empty() {
-            warn!(
-                count = monotonic_tombstone_events.len(),
-                tables = ?monotonic_tombstone_events
-                    .iter()
-                    .map(|event| event.event_key.left_user_key.table_id)
-                    .collect::<HashSet<_>>(),
-                "read non-empty range tombstones");
-        }
-
-        let filter = restore_filter(filter_data, &block_metas);
-        #[expect(deprecated)]
-        let meta = Self {
-            block_metas,
-            bloom_filter: Vec::new(),
-            estimated_size,
-            key_count,
-            smallest_key,
-            largest_key,
-            meta_offset,
-            monotonic_tombstone_events,
-            version,
-        };
-        Ok((meta, filter))
-    }
-
-    #[inline]
-    pub fn encoded_size(&self) -> usize {
-        4 // block meta count
-            + self
-            .block_metas
-            .iter()
-            .map(|block_meta| block_meta.encoded_size())
-            .sum::<usize>()
-            + 4 // monotonic tombstone events len
-            + 4 // SST filter len
-            + self.bloom_filter.len()
-            + 4 // estimated size
-            + 4 // key count
-            + 4 // key len
-            + self.smallest_key.len()
-            + 4 // key len
-            + self.largest_key.len()
-            + 8 // footer
-            + 8 // checksum
-            + 4 // version
-            + 4 // magic
-    }
-
-    #[expect(
-        deprecated,
-        reason = "monotonic_tombstone_events is deprecated but still contributes to decoded meta heap size"
-    )]
-    fn estimated_heap_size(&self) -> usize {
-        self.block_metas.capacity() * std::mem::size_of::<BlockMeta>()
-            + self
-                .block_metas
-                .iter()
-                .map(BlockMeta::estimated_heap_size)
-                .sum::<usize>()
-            + self.bloom_filter.capacity()
-            + self.smallest_key.capacity()
-            + self.largest_key.capacity()
-            + self.monotonic_tombstone_events.capacity()
-                * std::mem::size_of::<MonotonicDeleteEvent>()
-    }
-}
-
 #[derive(Default)]
 pub struct SstableIteratorReadOptions {
     pub cache_policy: CachePolicy,
@@ -561,8 +226,12 @@ pub struct SstableIteratorReadOptions {
     /// SST iterators can avoid blocks for other tables colocated in the same physical SST.
     /// Otherwise, they use the SST's full table ID range.
     pub read_table_id: Option<TableId>,
-    /// The only hard upper bound of this scan. It limits the iterator's block window.
+    /// The scan's lower user-key bound, used to limit the metadata partitions.
+    pub scan_start_user_key: Option<Bound<UserKey<KeyPayloadType>>>,
+    /// The scan's upper user-key bound. It limits the iterator's block window.
     pub scan_end_user_key: Option<Bound<UserKey<KeyPayloadType>>>,
+    /// Hash of a scan prefix hint, checked when a metadata partition opens.
+    pub prefix_filter_hash: Option<u64>,
     /// Whether to prefetch blocks within the already-bounded scan window.
     pub prefetch: bool,
 }
@@ -574,7 +243,9 @@ impl SstableIteratorReadOptions {
         Self {
             cache_policy: read_options.cache_policy,
             read_table_id: None,
+            scan_start_user_key: None,
             scan_end_user_key: None,
+            prefix_filter_hash: None,
             prefetch: false,
         }
     }
@@ -600,72 +271,6 @@ mod tests {
         let iterator_options = SstableIteratorReadOptions::from_read_options(&read_options);
         assert!(!iterator_options.prefetch);
         assert!(iterator_options.scan_end_user_key.is_none());
-    }
-
-    #[test]
-    fn test_sstable_meta_enc_dec() {
-        #[expect(deprecated)]
-        let meta = SstableMeta {
-            block_metas: vec![
-                BlockMeta {
-                    smallest_key: b"0-smallest-key".to_vec(),
-                    len: 100,
-                    ..Default::default()
-                },
-                BlockMeta {
-                    smallest_key: b"5-some-key".to_vec(),
-                    offset: 100,
-                    len: 100,
-                    ..Default::default()
-                },
-            ],
-            bloom_filter: b"0123456789".to_vec(),
-            estimated_size: 123,
-            key_count: 123,
-            smallest_key: b"0-smallest-key".to_vec(),
-            largest_key: b"9-largest-key".to_vec(),
-            meta_offset: 123,
-            monotonic_tombstone_events: vec![],
-            version: VERSION,
-        };
-        let sz = meta.encoded_size();
-        let buf = meta.encode_to_bytes();
-        assert_eq!(sz, buf.len());
-        let decoded_meta = SstableMeta::decode(&buf[..]).unwrap();
-        assert_eq!(decoded_meta, meta);
-
-        // Bincode encodes structs like tuples. Plain Vec<u8> fields here reproduce the
-        // meta disk-cache format before serde_bytes, including nested block metadata.
-        let legacy_block_metas: Vec<_> = meta
-            .block_metas
-            .iter()
-            .map(|block| {
-                (
-                    &block.smallest_key,
-                    block.offset,
-                    block.len,
-                    block.uncompressed_size,
-                    block.total_key_count,
-                    block.stale_key_count,
-                )
-            })
-            .collect();
-        #[expect(deprecated)]
-        let legacy_meta = (
-            legacy_block_metas,
-            &meta.bloom_filter,
-            meta.estimated_size,
-            meta.key_count,
-            &meta.smallest_key,
-            &meta.largest_key,
-            meta.meta_offset,
-            &meta.monotonic_tombstone_events,
-            meta.version,
-        );
-        let legacy_bytes = bincode::serialize(&legacy_meta).unwrap();
-        assert_eq!(bincode::serialize(&meta).unwrap(), legacy_bytes);
-        let decoded_meta: SstableMeta = bincode::deserialize_from(&mut &legacy_bytes[..]).unwrap();
-        assert_eq!(decoded_meta, meta);
     }
 
     #[tokio::test]
@@ -696,6 +301,8 @@ mod tests {
             assert_eq!(value.estimated_size(), bytes.len());
 
             let decoded = SstableMetaCacheValue::decode(&mut legacy_bytes.as_slice()).unwrap();
+            let decoded = decoded.full().unwrap();
+            let value = value.full().unwrap();
             assert_eq!(decoded.id, value.id);
             assert_eq!(decoded.meta, value.meta);
             assert!(value.has_filter());

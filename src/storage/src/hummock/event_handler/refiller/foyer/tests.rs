@@ -38,20 +38,30 @@ use super::super::{
     TableCacheRefillContextMap,
 };
 use super::{
-    CacheRefillContext, DataCacheRefillTaskGenerator, SstDeltaInfo, block_vnode_range,
-    vnode_range_overlaps_bitmap,
+    CacheRefillContext, DataCacheRefillTaskGenerator, RefillMetadata, SstDeltaInfo,
+    SstableReadMeta, block_vnode_range, vnode_range_overlaps_bitmap,
 };
 use crate::hummock::iterator::test_utils::{iterator_test_table_key_of, mock_sstable_store};
 use crate::hummock::recent_filter::simple::SimpleRecentFilter;
+use crate::hummock::sstable::format::{SstableFormats, test_format};
 use crate::hummock::sstable_store::{SstableStore, SstableStoreConfig};
 use crate::hummock::table_cache_metadata::TableCacheMetadata;
 use crate::hummock::test_utils::{default_builder_opt_for_test, gen_test_sstable_with_table_ids};
 use crate::hummock::value::HummockValue;
 use crate::hummock::{RecentFilter, RecentFilterTrait, SstableStoreRef, TableHolder};
-use crate::monitor::global_hummock_state_store_metrics;
+use crate::monitor::{StoreLocalStatistic, global_hummock_state_store_metrics};
 
 async fn mock_sstable_store_with_disk_cache(
     recent_filter: Option<Arc<RecentFilter<(HummockSstableObjectId, usize)>>>,
+) -> (SstableStoreRef, tempfile::TempDir) {
+    let memory_store = mock_sstable_store().await;
+    with_disk_block_cache(memory_store, recent_filter, SstableFormats::default()).await
+}
+
+async fn with_disk_block_cache(
+    memory_store: SstableStoreRef,
+    recent_filter: Option<Arc<RecentFilter<(HummockSstableObjectId, usize)>>>,
+    formats: SstableFormats,
 ) -> (SstableStoreRef, tempfile::TempDir) {
     let cache_dir = tempfile::tempdir().unwrap();
     let device = FsDeviceBuilder::new(cache_dir.path())
@@ -72,21 +82,25 @@ async fn mock_sstable_store_with_disk_cache(
         .await
         .unwrap();
     assert!(block_cache.is_hybrid());
-    let memory_store = mock_sstable_store().await;
-    let sstable_store = Arc::new(SstableStore::new(SstableStoreConfig {
-        store: memory_store.store(),
-        path: "test".to_owned(),
-        prefetch_buffer_capacity: 64 << 20,
-        max_prefetch_block_number: 16,
-        recent_filter: recent_filter.unwrap_or_else(|| memory_store.recent_filter().clone()),
-        state_store_metrics: Arc::new(global_hummock_state_store_metrics(MetricLevel::Disabled)),
-        use_new_object_prefix_strategy: true,
-        skip_bloom_filter_in_serde: false,
-        meta_cache: memory_store.meta_cache().clone(),
-        block_cache,
-        vector_meta_cache: CacheBuilder::new(64 << 20).build(),
-        vector_block_cache: CacheBuilder::new(64 << 20).build(),
-    }));
+    let sstable_store = Arc::new(SstableStore::new_with_formats(
+        SstableStoreConfig {
+            store: memory_store.store(),
+            path: "test".to_owned(),
+            prefetch_buffer_capacity: 64 << 20,
+            max_prefetch_block_number: 16,
+            recent_filter: recent_filter.unwrap_or_else(|| memory_store.recent_filter().clone()),
+            state_store_metrics: Arc::new(global_hummock_state_store_metrics(
+                MetricLevel::Disabled,
+            )),
+            use_new_object_prefix_strategy: true,
+            skip_bloom_filter_in_serde: false,
+            meta_cache: memory_store.meta_cache().clone(),
+            block_cache,
+            vector_meta_cache: CacheBuilder::new(64 << 20).build(),
+            vector_block_cache: CacheBuilder::new(64 << 20).build(),
+        },
+        formats,
+    ));
     (sstable_store, cache_dir)
 }
 
@@ -205,11 +219,77 @@ impl DataRefillGeneratorTestFixture {
         let generator = DataCacheRefillTaskGenerator {
             context,
             delta,
-            ssts: std::slice::from_ref(&self.sst),
+            ssts: &[SstableReadMeta::from(self.sst.clone())],
         };
-        let tasks = generator.generate_unfiltered_tasks();
+        let tasks = generator.generate_unfiltered_tasks().await;
         generator.filter_by_inheritance_if_needed(tasks).await
     }
+}
+
+#[tokio::test]
+async fn test_registered_metadata_window_refill_admission_and_final_bound() {
+    use crate::hummock::iterator::test_utils::mock_sstable_store_with_object_store;
+
+    let (objects, metrics) = test_format::monitored_objects();
+    let reads = metrics
+        .operation_latency
+        .with_label_values(&[objects.media_type(), "read"]);
+    let (store, _cache_dir) = with_disk_block_cache(
+        mock_sstable_store_with_object_store(objects).await,
+        Some(Arc::new(
+            SimpleRecentFilter::new(3, Duration::from_secs(60)).into(),
+        )),
+        test_format::formats(true),
+    )
+    .await;
+    let singleton = test_format::upload(&store, 201, 0..1).await;
+    let partitioned = test_format::upload(&store, 202, 1..5).await;
+    let mut stats = StoreLocalStatistic::default();
+    let resident_root = store.meta_index(&singleton, &mut stats).await.unwrap();
+    let lazy_root = store.meta_index(&partitioned, &mut stats).await.unwrap();
+    assert!(lazy_root.cached_partition(&store, 1).is_none());
+    stats.discard();
+
+    let parent = HummockSstableObjectId::from(200);
+    let mut config = test_refill_config();
+    config.data_refill_levels.insert(0);
+    config.skip_recent_filter = false;
+    let context = CacheRefillContext {
+        config: Arc::new(config),
+        meta_refill_concurrency: None,
+        concurrency: Arc::new(tokio::sync::Semaphore::new(1)),
+        sstable_store: store.clone(),
+        table_cache_refill_context_map: Arc::new(HashMap::from([(
+            TableId::from(0),
+            TableCacheRefillContext {
+                policy: CacheRefillPolicy::Serving,
+                streaming_vnode_bitmap: None,
+                serving_vnode_bitmap: Some(Bitmap::ones(VirtualNode::COUNT_FOR_TEST)),
+            },
+        )])),
+    };
+    let delta = SstDeltaInfo {
+        insert_sst_infos: vec![singleton.clone(), partitioned],
+        delete_sst_object_ids: vec![parent],
+        insert_sst_level: 0,
+    };
+    let generator = DataCacheRefillTaskGenerator {
+        context: &context,
+        delta: &delta,
+        ssts: &[resident_root, lazy_root],
+    };
+    let before = reads.get_sample_count();
+    assert!(generator.generate_unfiltered_tasks().await.is_empty());
+    assert_eq!(reads.get_sample_count(), before);
+
+    store.recent_filter().insert((parent, usize::MAX));
+    let tasks = generator.generate_unfiltered_tasks().await;
+    assert_eq!(tasks.len(), 5);
+    assert_eq!(reads.get_sample_count() - before, 1);
+    assert_eq!(
+        tasks[0].largest_key(),
+        Some(singleton.key_range.right.as_ref())
+    );
 }
 
 #[test]
@@ -754,9 +834,9 @@ async fn test_normal_refill_applies_recent_and_inheritance_filters() {
     let generator = DataCacheRefillTaskGenerator {
         context: &non_l0_context,
         delta: &non_l0_delta,
-        ssts: std::slice::from_ref(&fixture.sst),
+        ssts: &[SstableReadMeta::from(fixture.sst.clone())],
     };
-    let unfiltered_tasks = generator.generate_unfiltered_tasks();
+    let unfiltered_tasks = generator.generate_unfiltered_tasks().await;
     assert_eq!(
         unfiltered_tasks
             .iter()
@@ -776,7 +856,7 @@ async fn test_normal_refill_applies_recent_and_inheritance_filters() {
     recent_filter.insert((parent_sst_info.object_id, 0));
     let tasks = fixture.generate(&non_l0_context, &non_l0_delta).await;
     assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].sst.id, fixture.sst.id);
+    assert_eq!(tasks[0].meta.object_id(), fixture.sst.id);
     assert_eq!(tasks[0].blks, 0..1);
 }
 
@@ -1003,17 +1083,15 @@ async fn test_refill_units_do_not_cross_table_projection_boundaries() {
         (2, &normal_deltas, "normal refill uses the same geometry"),
     ] {
         let context = make_context(unit);
-        let tasks = deltas
-            .iter()
-            .map(|delta| {
-                DataCacheRefillTaskGenerator {
-                    context: &context,
-                    delta,
-                    ssts: std::slice::from_ref(&sst),
-                }
-                .generate_unfiltered_tasks()
-            })
-            .collect::<Vec<_>>();
+        let mut tasks = Vec::new();
+        for delta in deltas {
+            let generator = DataCacheRefillTaskGenerator {
+                context: &context,
+                delta,
+                ssts: &[SstableReadMeta::from(sst.clone())],
+            };
+            tasks.push(generator.generate_unfiltered_tasks().await);
+        }
         let ranges = tasks
             .iter()
             .map(|tasks| {
@@ -1028,8 +1106,8 @@ async fn test_refill_units_do_not_cross_table_projection_boundaries() {
         for task in tasks.into_iter().flatten() {
             assert!(task.blks.len() <= unit);
             assert_eq!(
-                task.sst.meta.block_metas[task.blks.start].table_id(),
-                task.sst.meta.block_metas[task.blks.end - 1].table_id(),
+                task.meta.blocks()[task.blks.start].table_id(),
+                task.meta.blocks()[task.blks.end - 1].table_id(),
                 "a refill unit must not cross a table boundary"
             );
         }
@@ -1079,7 +1157,7 @@ async fn test_scoped_refill_handles_multi_table_vnode_boundary() {
         delete_sst_object_ids: vec![2330.into()],
         insert_sst_level: 0,
     };
-    let generate = |streaming_vnodes| {
+    let generate = async |streaming_vnodes| {
         let mut config = test_refill_config();
         config.data_refill_levels.insert(0);
         let context = CacheRefillContext {
@@ -1099,20 +1177,23 @@ async fn test_scoped_refill_handles_multi_table_vnode_boundary() {
         DataCacheRefillTaskGenerator {
             context: &context,
             delta: &delta,
-            ssts: std::slice::from_ref(&sst),
+            ssts: &[SstableReadMeta::from(sst.clone())],
         }
         // This L0 geometry case has recent and inheritance filtering disabled.
         .generate_unfiltered_tasks()
+        .await
     };
 
-    let matching_tasks = generate(Bitmap::from_indices(VirtualNode::COUNT_FOR_TEST, [vnode_a]));
+    let matching_tasks =
+        generate(Bitmap::from_indices(VirtualNode::COUNT_FOR_TEST, [vnode_a])).await;
     assert_eq!(matching_tasks.len(), 1);
     assert_eq!(matching_tasks[0].blks, 0..1);
 
     let non_matching_tasks = generate(Bitmap::from_indices(
         VirtualNode::COUNT_FOR_TEST,
         [VirtualNode::ZERO.to_index()],
-    ));
+    ))
+    .await;
     assert!(non_matching_tasks.is_empty());
 }
 
@@ -1141,8 +1222,12 @@ async fn test_block_vnode_range_handles_vnode_only_block_boundaries() {
     .await;
     assert_eq!(sst.block_count(), 2);
     let expected = (vnode.to_index(), vnode.to_index() + 1);
-    assert_eq!(block_vnode_range(&sst, 0), expected);
-    assert_eq!(block_vnode_range(&sst, 1), expected);
+    let meta = RefillMetadata {
+        partition: crate::hummock::SstableReadPartition::resident(sst),
+        sst_right: None,
+    };
+    assert_eq!(block_vnode_range(&meta, 0), expected);
+    assert_eq!(block_vnode_range(&meta, 1), expected);
 }
 
 #[tokio::test]
@@ -1181,8 +1266,12 @@ async fn test_block_vnode_range_fails_open_for_shortened_meta_keys() {
             < VirtualNode::SIZE
     );
     let full_range = (0, VirtualNode::MAX_REPRESENTABLE.to_index() + 1);
-    assert_eq!(block_vnode_range(&sst, 0), full_range);
-    assert_eq!(block_vnode_range(&sst, 1), full_range);
+    let meta = RefillMetadata {
+        partition: crate::hummock::SstableReadPartition::resident(sst),
+        sst_right: None,
+    };
+    assert_eq!(block_vnode_range(&meta, 0), full_range);
+    assert_eq!(block_vnode_range(&meta, 1), full_range);
 }
 
 #[test]

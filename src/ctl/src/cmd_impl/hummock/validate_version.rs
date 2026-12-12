@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cmp::Ordering;
+use std::ops::Bound;
+use std::sync::Arc;
 
 use chrono::DateTime;
 use chrono::offset::Utc;
@@ -22,14 +23,14 @@ use risingwave_hummock_sdk::compaction_group::hummock_version_ext;
 use risingwave_hummock_sdk::key::{FullKey, UserKey};
 use risingwave_hummock_sdk::sstable_info::SstableInfo;
 use risingwave_hummock_sdk::version::{HummockVersion, HummockVersionDelta};
-use risingwave_hummock_sdk::{HummockVersionId, version_archive_dir};
+use risingwave_hummock_sdk::{EpochWithGap, HummockVersionId, version_archive_dir};
 use risingwave_object_store::object::ObjectStoreRef;
 use risingwave_pb::hummock::HummockVersionArchive;
 use risingwave_pb::hummock::group_delta::DeltaType;
 use risingwave_pb::id::HummockSstableId;
 use risingwave_rpc_client::HummockMetaClient;
-use risingwave_storage::hummock::value::HummockValue;
-use risingwave_storage::hummock::{Block, BlockHolder, BlockIterator, SstableStoreRef};
+use risingwave_storage::hummock::iterator::{ConcatIterator, HummockIterator};
+use risingwave_storage::hummock::{SstableIteratorReadOptions, SstableStoreRef};
 use risingwave_storage::monitor::StoreLocalStatistic;
 
 use crate::CtlContext;
@@ -121,40 +122,28 @@ async fn print_user_key_in_sst(
     sst: &SstableInfo,
     user_key: &UserKey<&[u8]>,
 ) -> anyhow::Result<()> {
-    // The implementation is mostly the same as `sst_dump`, with additional filter by `user_key`.
-    let mut dummy = StoreLocalStatistic::default();
-    let sst_metadata = sstable_store.sstable(sst, &mut dummy).await?;
-    dummy.ignore();
-    let data_path = sstable_store.get_sst_data_path(sst_metadata.id);
-    let mut is_first = true;
-    for block_meta in &sst_metadata.meta.block_metas {
-        let range =
-            block_meta.offset as usize..block_meta.offset as usize + block_meta.len as usize;
-        let block_data = sstable_store.store().read(&data_path, range).await?;
-        let block = Box::new(Block::decode(block_data, block_meta.uncompressed_size as _).unwrap());
-        let holder = BlockHolder::from_owned_block(block);
-        let mut block_iter = BlockIterator::new(holder);
-        block_iter.seek_to_first();
-        while block_iter.is_valid() {
-            let full_key = block_iter.key();
-            if full_key.user_key.cmp(user_key) != Ordering::Equal {
-                block_iter.next();
-                continue;
-            }
-            let full_val = block_iter.value();
-            let hummock_val = HummockValue::from_slice(full_val)?;
+    let options = SstableIteratorReadOptions {
+        read_table_id: Some(user_key.table_id),
+        scan_end_user_key: Some(Bound::Included(user_key.to_vec().into_bytes())),
+        ..Default::default()
+    };
+    let mut iter = ConcatIterator::new(vec![sst.clone()], sstable_store, Arc::new(options));
+    let result = async {
+        iter.seek(FullKey {
+            user_key: *user_key,
+            epoch_with_gap: EpochWithGap::new_max_epoch(),
+        })
+        .await?;
+        if iter.is_valid() && iter.key().user_key == *user_key {
+            println!("\t\tSST id: {}, object id: {}", sst.sst_id, sst.object_id);
+        }
+        while iter.is_valid() && iter.key().user_key == *user_key {
+            let full_key = iter.key();
+            let full_val = iter.value();
             let epoch = Epoch::from(full_key.epoch_with_gap.pure_epoch());
             let date_time = DateTime::<Utc>::from(epoch.as_system_time());
-            if is_first {
-                is_first = false;
-                println!("\t\tSST id: {}, object id: {}", sst.sst_id, sst.object_id);
-            }
             println!("\t\t   key: {:?}, len={}", full_key, full_key.encoded_len());
-            println!(
-                "\t\t value: {:?}, len={}",
-                hummock_val,
-                hummock_val.encoded_len()
-            );
+            println!("\t\t value: {:?}, len={}", full_val, full_val.encoded_len());
             println!(
                 "\t\t epoch: {} offset = {}  ({})",
                 epoch,
@@ -162,10 +151,15 @@ async fn print_user_key_in_sst(
                 date_time
             );
             println!();
-            block_iter.next();
+            iter.next().await?;
         }
+        Ok(())
     }
-    Ok(())
+    .await;
+    let mut stats = StoreLocalStatistic::default();
+    iter.collect_local_statistic(&mut stats);
+    stats.discard();
+    result
 }
 
 pub async fn print_version_delta_in_archive(

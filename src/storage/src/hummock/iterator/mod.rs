@@ -21,7 +21,8 @@ use more_asserts::{assert_gt, assert_lt};
 use risingwave_hummock_sdk::sstable_info::SstableInfo;
 
 use super::{
-    HummockResult, HummockValue, SstableIteratorReadOptions, SstableIteratorType, SstableStoreRef,
+    FormatAwareSstableIterator, HummockResult, HummockValue, SstableIteratorReadOptions,
+    SstableIteratorType, SstableStoreRef,
 };
 
 mod forward_concat;
@@ -549,8 +550,11 @@ pub trait IteratorFactory {
     type Direction: HummockIteratorDirection;
     type SstableIteratorType: SstableIteratorType<Direction = Self::Direction>;
     fn add_batch_iter(&mut self, batch: SharedBufferBatch);
-    fn add_staging_sst_iter(&mut self, sst: Self::SstableIteratorType);
-    fn add_overlapping_sst_iter(&mut self, iter: Self::SstableIteratorType);
+    fn add_staging_sst_iter(&mut self, sst: FormatAwareSstableIterator<Self::SstableIteratorType>);
+    fn add_overlapping_sst_iter(
+        &mut self,
+        iter: FormatAwareSstableIterator<Self::SstableIteratorType>,
+    );
     fn add_concat_sst_iter(
         &mut self,
         sstable_table_infos: Vec<SstableInfo>,

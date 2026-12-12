@@ -25,12 +25,14 @@ use risingwave_object_store::object::ObjectStreamingUploader;
 use tokio::task::JoinHandle;
 use zstd::zstd_safe::WriteBuf;
 
+use super::format::SstableWriterFormat;
+pub use super::format::write::SstableWriteTail;
 use super::multi_builder::UploadJoinHandle;
 use super::{Block, BlockMeta};
 use crate::hummock::utils::MemoryTracker;
 use crate::hummock::{
     CachePolicy, HummockResult, RecentFilterTrait, SstableBlockIndex, SstableBuilderOptions,
-    SstableMeta, SstableStore, SstableStoreRef,
+    SstableStore, SstableStoreRef,
 };
 
 /// A consumer of SST data.
@@ -50,8 +52,16 @@ pub trait SstableWriter: Send {
         meta: &BlockMeta,
     ) -> impl Future<Output = HummockResult<()>> + Send;
 
-    /// Finish writing the SST.
-    fn finish(self, meta: SstableMeta) -> impl Future<Output = HummockResult<Self::Output>> + Send;
+    /// Append the format's metadata tail and finish writing the SST.
+    /// Upload writers reuse the metadata to populate the cache after the object is committed.
+    fn finish(
+        self,
+        tail: SstableWriteTail,
+    ) -> impl Future<Output = HummockResult<Self::Output>> + Send;
+
+    fn format_selection(&self) -> Option<SstableWriterFormat> {
+        None
+    }
 
     /// Get the length of data that has already been written.
     fn data_len(&self) -> usize;
@@ -77,7 +87,7 @@ impl From<&SstableBuilderOptions> for InMemWriter {
 }
 
 impl SstableWriter for InMemWriter {
-    type Output = (Bytes, SstableMeta);
+    type Output = (Bytes, SstableWriteTail);
 
     fn write_block(
         &mut self,
@@ -97,9 +107,9 @@ impl SstableWriter for InMemWriter {
         ready(Ok(()))
     }
 
-    async fn finish(mut self, meta: SstableMeta) -> HummockResult<Self::Output> {
-        meta.encode_to(&mut self.buf);
-        Ok((Bytes::from(self.buf), meta))
+    async fn finish(mut self, tail: SstableWriteTail) -> HummockResult<Self::Output> {
+        tail.append_to(&mut self.buf);
+        Ok((Bytes::from(self.buf), tail))
     }
 
     fn data_len(&self) -> usize {
@@ -228,10 +238,10 @@ impl SstableWriter for BatchUploadWriter {
         ready(result)
     }
 
-    async fn finish(mut self, meta: SstableMeta) -> HummockResult<Self::Output> {
+    async fn finish(mut self, tail: SstableWriteTail) -> HummockResult<Self::Output> {
         fail_point!("data_upload_err");
         let join_handle = tokio::spawn(async move {
-            meta.encode_to(&mut self.buf);
+            tail.append_to(&mut self.buf);
             let data = Bytes::from(self.buf);
             let _tracker = self.tracker.map(|mut t| {
                 if !t.try_increase_memory(data.capacity() as u64) {
@@ -246,7 +256,7 @@ impl SstableWriter for BatchUploadWriter {
                 .clone()
                 .put_sst_data(self.object_id, data)
                 .await?;
-            self.sstable_store.insert_meta_cache(self.object_id, meta);
+            tail.publish_cache(&self.sstable_store, self.object_id);
 
             // Only update recent filter with sst obj id is okay here, for l0 is only filter by sst obj id with recent filter.
             self.sstable_store
@@ -271,6 +281,10 @@ impl SstableWriter for BatchUploadWriter {
             Ok(())
         });
         Ok(join_handle)
+    }
+
+    fn format_selection(&self) -> Option<SstableWriterFormat> {
+        self.sstable_store.formats().writer
     }
 
     fn data_len(&self) -> usize {
@@ -346,8 +360,8 @@ impl SstableWriter for StreamingUploadWriter {
         self.upload_block(block, meta)
     }
 
-    async fn finish(mut self, meta: SstableMeta) -> HummockResult<UploadJoinHandle> {
-        let metadata = Bytes::from(meta.encode_to_bytes());
+    async fn finish(mut self, tail: SstableWriteTail) -> HummockResult<UploadJoinHandle> {
+        let metadata = tail.encode();
 
         self.object_uploader.write_bytes(metadata).await?;
         let join_handle = tokio::spawn(async move {
@@ -360,12 +374,10 @@ impl SstableWriter for StreamingUploadWriter {
                     t
                 });
 
-            assert!(!meta.block_metas.is_empty());
-
             // Upload data to object store.
+            tail.validate_streaming();
             self.object_uploader.finish().await?;
-            // Add meta cache.
-            self.sstable_store.insert_meta_cache(self.object_id, meta);
+            tail.publish_cache(&self.sstable_store, self.object_id);
 
             // Add block cache.
             if let CachePolicy::Fill(hint) = self.policy
@@ -385,6 +397,10 @@ impl SstableWriter for StreamingUploadWriter {
             Ok(())
         });
         Ok(join_handle)
+    }
+
+    fn format_selection(&self) -> Option<SstableWriterFormat> {
+        self.sstable_store.formats().writer
     }
 
     fn data_len(&self) -> usize {
@@ -430,14 +446,12 @@ mod tests {
     use rand::{Rng, SeedableRng};
     use risingwave_common::util::iter_util::ZipEqFast;
 
-    use crate::hummock::sstable::VERSION;
-    use crate::hummock::{BlockMeta, InMemWriter, SstableMeta, SstableWriter};
+    use crate::hummock::{BlockMeta, InMemWriter, SstableMeta, SstableWriteTail, SstableWriter};
 
     fn get_sst() -> (Bytes, Vec<Bytes>, SstableMeta) {
         let mut rng = rand::rngs::StdRng::seed_from_u64(0);
         let mut buffer: Vec<u8> = vec![0; 5000];
         rng.fill(&mut buffer[..]);
-        buffer.extend((5_u32).to_le_bytes());
         let data = Bytes::from(buffer);
 
         let mut blocks = Vec::with_capacity(5);
@@ -451,24 +465,22 @@ mod tests {
             });
             blocks.push(data.slice((i * 1000) as usize..((i + 1) * 1000) as usize));
         }
-        #[expect(deprecated)]
-        let meta = SstableMeta {
+        let meta = SstableMeta::new(
             block_metas,
-            bloom_filter: vec![],
-            estimated_size: 0,
-            key_count: 0,
-            smallest_key: Vec::new(),
-            largest_key: Vec::new(),
-            meta_offset: data.len() as u64,
-            monotonic_tombstone_events: vec![],
-            version: VERSION,
-        };
+            Vec::new(),
+            0,
+            Vec::new(),
+            Vec::new(),
+            data.len() as u64,
+        );
 
         (data, blocks, meta)
     }
 
     #[tokio::test]
     async fn test_in_mem_writer() {
+        use bytes::BufMut;
+
         let (data, blocks, meta) = get_sst();
         let mut writer = Box::new(InMemWriter::new(0));
         for (block, meta) in blocks.iter().zip_eq_fast(meta.block_metas.iter()) {
@@ -476,7 +488,38 @@ mod tests {
         }
 
         let meta_offset = meta.meta_offset as usize;
-        let (output_data, _) = writer.finish(meta).await.unwrap();
+        let (output_data, tail) = writer
+            .finish(SstableWriteTail::from_full_meta(meta))
+            .await
+            .unwrap();
+        let meta = tail.into_full_meta().unwrap();
         assert_eq!(output_data.slice(0..meta_offset), data);
+        assert_eq!(
+            &output_data[meta_offset..meta_offset + 4],
+            &5_u32.to_le_bytes()
+        );
+        assert_eq!(output_data.len(), meta.estimated_size as usize);
+
+        // Independent V2 layout oracle for the fixed blocks in get_sst.
+        let mut expected = data.to_vec();
+        expected.put_u32_le(5);
+        for index in 0..5 {
+            expected.put_u32_le(index * 1000);
+            expected.put_u32_le(1000);
+            for _ in 0..4 {
+                expected.put_u32_le(0);
+            }
+        }
+        expected.put_u32_le(0); // filter length
+        expected.put_u32_le(5172); // file size
+        for _ in 0..4 {
+            expected.put_u32_le(0); // key count, smallest/largest key lengths, range deletes
+        }
+        expected.put_u64_le(5000);
+        let checksum = crate::hummock::xxhash64_checksum(&expected[5000..]);
+        expected.put_u64_le(checksum);
+        expected.put_u32_le(2);
+        expected.put_u32_le(0x5785ab73);
+        assert_eq!(&output_data[..], &expected[..]);
     }
 }

@@ -31,6 +31,7 @@ use risingwave_object_store::object::{
 use crate::hummock::none::NoneRecentFilter;
 use crate::hummock::shared_buffer::shared_buffer_batch::SharedBufferValue;
 use crate::hummock::sstable::SstableIteratorReadOptions;
+use crate::hummock::sstable::format::SstableFormats;
 use crate::hummock::sstable_store::SstableStore;
 pub use crate::hummock::test_utils::default_builder_opt_for_test;
 use crate::hummock::test_utils::{
@@ -87,6 +88,23 @@ pub async fn mock_sstable_store_with_object_store_and_recent_filter(
     store: ObjectStoreRef,
     recent_filter: Arc<RecentFilter<(HummockSstableObjectId, usize)>>,
 ) -> SstableStoreRef {
+    mock_sstable_store_configured(store, recent_filter, SstableFormats::default()).await
+}
+
+#[cfg(test)]
+pub(crate) async fn mock_sstable_store_with_formats(
+    store: ObjectStoreRef,
+    formats: SstableFormats,
+) -> SstableStoreRef {
+    mock_sstable_store_configured(store, Arc::new(NoneRecentFilter::default().into()), formats)
+        .await
+}
+
+async fn mock_sstable_store_configured(
+    store: ObjectStoreRef,
+    recent_filter: Arc<RecentFilter<(HummockSstableObjectId, usize)>>,
+    formats: SstableFormats,
+) -> SstableStoreRef {
     let path = "test".to_owned();
     let meta_cache = HybridCacheBuilder::new()
         .memory(64 << 20)
@@ -102,23 +120,28 @@ pub async fn mock_sstable_store_with_object_store_and_recent_filter(
         .build()
         .await
         .unwrap();
-    Arc::new(SstableStore::new(SstableStoreConfig {
-        store,
-        path,
+    Arc::new(SstableStore::new_with_formats(
+        SstableStoreConfig {
+            store,
+            path,
 
-        prefetch_buffer_capacity: 64 << 20,
-        max_prefetch_block_number: 16,
+            prefetch_buffer_capacity: 64 << 20,
+            max_prefetch_block_number: 16,
 
-        recent_filter,
-        state_store_metrics: Arc::new(global_hummock_state_store_metrics(MetricLevel::Disabled)),
-        use_new_object_prefix_strategy: true,
-        skip_bloom_filter_in_serde: false,
+            recent_filter,
+            state_store_metrics: Arc::new(global_hummock_state_store_metrics(
+                MetricLevel::Disabled,
+            )),
+            use_new_object_prefix_strategy: true,
+            skip_bloom_filter_in_serde: false,
 
-        meta_cache,
-        block_cache,
-        vector_meta_cache: CacheBuilder::new(64 << 20).build(),
-        vector_block_cache: CacheBuilder::new(64 << 20).build(),
-    }))
+            meta_cache,
+            block_cache,
+            vector_meta_cache: CacheBuilder::new(64 << 20).build(),
+            vector_block_cache: CacheBuilder::new(64 << 20).build(),
+        },
+        formats,
+    ))
 }
 
 // Generate test table key with vnode 0

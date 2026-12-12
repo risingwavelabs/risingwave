@@ -56,9 +56,59 @@ pub struct SstableInfoInner {
     pub filter_layout: PbSstableFilterLayout,
     pub sst_size: u64,
     pub vnode_statistics: Option<VnodeStatistics>,
+    pub metadata_estimate: Option<SstableMetadataEstimate>,
+}
+
+/// Physical metadata costs carried in the catalog independently of the SST codec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SstableMetadataEstimate {
+    pub encoded_bytes: u64,
+    pub read_memory_bytes: u64,
+}
+
+impl From<risingwave_pb::hummock::PbSstableMetadataEstimate> for SstableMetadataEstimate {
+    fn from(estimate: risingwave_pb::hummock::PbSstableMetadataEstimate) -> Self {
+        Self {
+            encoded_bytes: estimate.encoded_bytes,
+            read_memory_bytes: estimate.read_memory_bytes,
+        }
+    }
+}
+
+impl From<SstableMetadataEstimate> for risingwave_pb::hummock::PbSstableMetadataEstimate {
+    fn from(estimate: SstableMetadataEstimate) -> Self {
+        Self {
+            encoded_bytes: estimate.encoded_bytes,
+            read_memory_bytes: estimate.read_memory_bytes,
+        }
+    }
 }
 
 impl SstableInfoInner {
+    pub fn metadata_cost(&self) -> SstableMetadataEstimate {
+        self.metadata_estimate.unwrap_or_else(|| {
+            let encoded_bytes = self.file_size.saturating_sub(self.meta_offset);
+            SstableMetadataEstimate {
+                encoded_bytes,
+                // Preserve legacy admission for an ordinary full-tail read.
+                read_memory_bytes: encoded_bytes,
+            }
+        })
+    }
+
+    pub(crate) fn raw_copy_metadata_memory(&self) -> u64 {
+        if let Some(estimate) = self.metadata_estimate {
+            return estimate.read_memory_bytes;
+        }
+        let tail_bytes = self.file_size.saturating_sub(self.meta_offset);
+        if tail_bytes == 0 {
+            return 0;
+        }
+        // Preflight pins all input directories, with temporary decode buffers
+        // and expanded block/filter records. Add headroom over the wire size.
+        tail_bytes.saturating_mul(4).saturating_add(512)
+    }
+
     pub fn estimated_encode_len(&self) -> usize {
         let mut basic = size_of::<u64>() // object_id
             + size_of::<u64>() // sstable_id
@@ -81,6 +131,10 @@ impl SstableInfoInner {
             for (min_key, max_key) in vnode_statistics.vnode_user_key_ranges.values() {
                 basic += size_of::<u32>() + min_key.encoded_len() + max_key.encoded_len();
             }
+        }
+
+        if self.metadata_estimate.is_some() {
+            basic += 2 * size_of::<u64>();
         }
 
         basic
@@ -273,6 +327,7 @@ impl From<PbSstableInfo> for SstableInfoInner {
             } else {
                 pb_sstable_info.sst_size
             },
+            metadata_estimate: pb_sstable_info.metadata_estimate.map(Into::into),
             vnode_statistics: pb_sstable_info
                 .vnode_statistics
                 .as_ref()
@@ -323,6 +378,7 @@ impl From<&PbSstableInfo> for SstableInfoInner {
             } else {
                 pb_sstable_info.sst_size
             },
+            metadata_estimate: pb_sstable_info.metadata_estimate.map(Into::into),
             vnode_statistics: pb_sstable_info
                 .vnode_statistics
                 .as_ref()
@@ -370,6 +426,7 @@ impl From<SstableInfoInner> for PbSstableInfo {
             filter_layout: (sstable_info.filter_layout != PbSstableFilterLayout::Unspecified)
                 .then_some(sstable_info.filter_layout.into()),
             sst_size: sstable_info.sst_size,
+            metadata_estimate: sstable_info.metadata_estimate.map(Into::into),
             vnode_statistics: sstable_info
                 .vnode_statistics
                 .as_ref()
@@ -414,6 +471,7 @@ impl From<&SstableInfoInner> for PbSstableInfo {
             filter_layout: (sstable_info.filter_layout != PbSstableFilterLayout::Unspecified)
                 .then_some(sstable_info.filter_layout.into()),
             sst_size: sstable_info.sst_size,
+            metadata_estimate: sstable_info.metadata_estimate.map(Into::into),
             vnode_statistics: sstable_info
                 .vnode_statistics
                 .as_ref()

@@ -505,6 +505,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_flush_uses_registered_sstable_writer() {
+        use std::collections::{BTreeMap, VecDeque};
+        use std::sync::Arc;
+
+        use risingwave_hummock_sdk::key_range::KeyRange;
+        use risingwave_pb::hummock::{PbSstableFilterLayout, PbSstableFilterType};
+
+        use super::{CompactorContext, SharedBufferCompactRunner};
+        use crate::compaction_catalog_manager::CompactionCatalogAgent;
+        use crate::hummock::SharedComapctorObjectIdManager;
+        use crate::hummock::iterator::Forward;
+        use crate::hummock::iterator::test_utils::mock_sstable_store_with_formats;
+        use crate::hummock::sstable::format::test_format::{
+            TEST_VERSION, formats, monitored_objects,
+        };
+        use crate::hummock::test_utils::{default_opts_for_test, test_key_of};
+        use crate::monitor::{CompactorMetrics, StoreLocalStatistic};
+
+        let (objects, _) = monitored_objects();
+        let store = mock_sstable_store_with_formats(objects.clone(), formats(true)).await;
+        let context = CompactorContext::new_local_compact_context(
+            Arc::new(default_opts_for_test()),
+            store,
+            Arc::new(CompactorMetrics::unused()),
+            None,
+        );
+        let imm = ImmutableMemtable::build_shared_buffer_batch_for_test(
+            test_epoch(1),
+            0,
+            (0..4)
+                .map(|row| {
+                    (
+                        TableKey(Bytes::from(test_key_of(row).user_key.table_key.0)),
+                        SharedBufferValue::Insert(Bytes::from_static(b"value")),
+                    )
+                })
+                .collect(),
+            1024,
+            TableId::new(0),
+        );
+        let runner = SharedBufferCompactRunner::new(
+            0,
+            KeyRange::inf(),
+            context,
+            1 << 20,
+            4,
+            BTreeMap::new(),
+            PbSstableFilterLayout::Plain,
+            PbSstableFilterType::SstableFilterXor16,
+            SharedComapctorObjectIdManager::for_test(VecDeque::from([29])),
+        );
+        let (_, outputs, _) = runner
+            .run(
+                imm.into_directed_iter::<Forward, true>(),
+                CompactionCatalogAgent::for_test(vec![0_u32]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outputs.len(), 1);
+        let reader = mock_sstable_store_with_formats(objects, formats(false)).await;
+        let mut stats = StoreLocalStatistic::default();
+        let root = reader
+            .meta_index(&outputs[0].sst_info, &mut stats)
+            .await
+            .unwrap();
+        assert_eq!(root.format().summary().version, TEST_VERSION);
+        assert_eq!(outputs[0].sst_info.total_key_count, 4);
+        stats.discard();
+    }
+
+    #[tokio::test]
     async fn test_generate_splits_in_order() {
         let imm1 = ImmutableMemtable::build_shared_buffer_batch_for_test(
             test_epoch(3),

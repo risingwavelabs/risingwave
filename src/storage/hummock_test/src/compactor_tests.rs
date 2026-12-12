@@ -61,7 +61,9 @@ pub(crate) mod tests {
     use risingwave_storage::hummock::compactor::compactor_runner::{
         CompactorRunner, compact_with_agent,
     };
-    use risingwave_storage::hummock::compactor::fast_compactor_runner::CompactorRunner as FastCompactorRunner;
+    use risingwave_storage::hummock::compactor::fast_compactor_runner::{
+        CompactorRunner as FastCompactorRunner, RawCopyInputs,
+    };
     use risingwave_storage::hummock::compactor::{
         CompactionExecutor, CompactorContext, DummyCompactionFilter, TaskProgress,
     };
@@ -1119,14 +1121,25 @@ pub(crate) mod tests {
         }
     }
 
-    fn new_fast_compactor_runner(
+    async fn new_fast_compactor_runner(
         context: CompactorContext,
         task: CompactTask,
         catalog: CompactionCatalogAgentRef,
     ) -> FastCompactorRunner<BlockedXor16FilterBuilder, DummyCompactionFilter> {
+        let inputs = RawCopyInputs::prepare(
+            &task,
+            &context.sstable_store,
+            Some(risingwave_storage::hummock::RawBlockFormat::HummockBlockedXor16),
+            &context.memory_limiter,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         FastCompactorRunner::new(
             context,
             task,
+            inputs,
             catalog,
             SharedComapctorObjectIdManager::for_test(VecDeque::from_iter(22..30)),
             Arc::new(TaskProgress::default()),
@@ -1153,7 +1166,8 @@ pub(crate) mod tests {
             compact_ctx.clone(),
             task.clone(),
             compaction_catalog_agent_ref.clone(),
-        );
+        )
+        .await;
         let (_, ret1, _) = slow_compact_runner
             .run(
                 compaction_filter.clone(),
@@ -1175,7 +1189,7 @@ pub(crate) mod tests {
         sstable_store: SstableStoreRef,
         compaction_catalog_agent_ref: CompactionCatalogAgentRef,
     ) -> SstableInfo {
-        let mut builder = SstableBuilder::<_, BlockedXor16FilterBuilder>::new(
+        let mut builder = SstableBuilder::new(
             object_id,
             sstable_store
                 .clone()
@@ -1354,6 +1368,7 @@ pub(crate) mod tests {
                             options.capacity as u64,
                         );
                         let (output, _) = new_fast_compactor_runner(context, task, catalog)
+                            .await
                             .run()
                             .await
                             .unwrap();
@@ -1464,6 +1479,7 @@ pub(crate) mod tests {
                     let context =
                         get_compactor_context_impl(Arc::new(StorageOpts::default()), store.clone());
                     let (output, stats) = new_fast_compactor_runner(context, task, catalog)
+                        .await
                         .run()
                         .await
                         .unwrap();
@@ -1582,6 +1598,7 @@ pub(crate) mod tests {
                     None,
                 );
                 let (output, _) = new_fast_compactor_runner(context, task, catalog)
+                    .await
                     .run()
                     .await
                     .unwrap();
@@ -1774,7 +1791,7 @@ pub(crate) mod tests {
         let mut sst_infos = vec![];
         let mut max_sst_file_size = 0;
         for object_id in 1..3 {
-            let mut builder = SstableBuilder::<_, BlockedXor16FilterBuilder>::new(
+            let mut builder = SstableBuilder::new(
                 object_id,
                 sstable_store
                     .clone()
@@ -1865,7 +1882,7 @@ pub(crate) mod tests {
         let mut sst_infos = vec![];
         let mut max_sst_file_size = 0;
         for object_id in 1..3 {
-            let mut builder = SstableBuilder::<_, BlockedXor16FilterBuilder>::new(
+            let mut builder = SstableBuilder::new(
                 object_id,
                 sstable_store
                     .clone()
@@ -2665,7 +2682,8 @@ pub(crate) mod tests {
             compact_ctx.clone(),
             task,
             compaction_catalog_agent_ref.clone(),
-        );
+        )
+        .await;
 
         let (_, normal_ssts, _) = slow_compact_runner
             .run(

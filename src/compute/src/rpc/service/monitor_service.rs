@@ -25,7 +25,6 @@ use risingwave_common::bitmap::Bitmap;
 use risingwave_common::config::{MetricLevel, ServerConfig};
 use risingwave_common::util::tracing::log_filter;
 use risingwave_common_heap_profiling::ProfileServiceImpl;
-use risingwave_hummock_sdk::HummockSstableObjectId;
 use risingwave_jni_core::jvm_runtime::dump_jvm_stack_traces;
 use risingwave_pb::monitor_service::monitor_service_server::MonitorService;
 use risingwave_pb::monitor_service::stack_trace_request::ActorTracesFormat;
@@ -43,14 +42,13 @@ use risingwave_storage::hummock::event_handler::refiller::{
     TableCacheRefillContext, TableCacheRefillMonitorSnapshot,
 };
 use risingwave_storage::hummock::store::HummockStorage;
-use risingwave_storage::hummock::{Block, SstableBlockIndex, SstableMetaCacheValue};
+use risingwave_storage::hummock::{Block, SstableBlockIndex, SstableMetaCache};
 use risingwave_stream::executor::monitor::global_streaming_metrics;
 use risingwave_stream::task::LocalStreamManager;
 use risingwave_stream::task::await_tree_key::{Actor, BarrierAwait};
 use thiserror_ext::AsReport;
 use tonic::{Request, Response, Status};
 
-type MetaCache = HybridCache<HummockSstableObjectId, SstableMetaCacheValue>;
 type BlockCache = HybridCache<SstableBlockIndex, Box<Block>>;
 
 #[derive(Clone)]
@@ -58,7 +56,7 @@ pub struct MonitorServiceImpl {
     stream_mgr: LocalStreamManager,
     batch_mgr: Arc<BatchManager>,
     profile_service: ProfileServiceImpl,
-    meta_cache: Option<MetaCache>,
+    meta_cache: Option<SstableMetaCache>,
     block_cache: Option<BlockCache>,
     hummock_storage: Option<HummockStorage>,
 }
@@ -68,7 +66,7 @@ impl MonitorServiceImpl {
         stream_mgr: LocalStreamManager,
         batch_mgr: Arc<BatchManager>,
         server_config: ServerConfig,
-        meta_cache: Option<MetaCache>,
+        meta_cache: Option<SstableMetaCache>,
         block_cache: Option<BlockCache>,
         hummock_storage: Option<HummockStorage>,
     ) -> Self {

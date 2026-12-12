@@ -22,6 +22,7 @@ use risingwave_hummock_sdk::key::{FullKey, UserKeyRangeRef};
 use risingwave_pb::hummock::PbSstableFilterType;
 use xorf::{Filter, Xor8, Xor16};
 
+use super::format::write::RawBlockFormat;
 use super::{
     DEFAULT_FILTER_HASH_PREALLOC_KEY_COUNT_CAP, FilterBuilder, FilterBuilderOptions, Sstable,
 };
@@ -331,6 +332,8 @@ impl BlockedXor8FilterBuilder {
 }
 
 impl FilterBuilder for BlockedXor16FilterBuilder {
+    const RAW_BLOCK_FORMAT: Option<RawBlockFormat> = Some(RawBlockFormat::HummockBlockedXor16);
+
     fn add_key(&mut self, key: &[u8], table_id: u32) {
         self.current.add_key(key, table_id)
     }
@@ -383,6 +386,8 @@ impl FilterBuilder for BlockedXor16FilterBuilder {
 }
 
 impl FilterBuilder for BlockedXor8FilterBuilder {
+    const RAW_BLOCK_FORMAT: Option<RawBlockFormat> = Some(RawBlockFormat::HummockBlockedXor8);
+
     fn add_key(&mut self, key: &[u8], table_id: u32) {
         self.current.add_key(key, table_id)
     }
@@ -706,6 +711,14 @@ impl XorFilterReader {
                 XorFilter::BlockXor8(reader) => reader.may_exist(block_metas, user_key_range, h),
                 XorFilter::BlockXor16(reader) => reader.may_exist(block_metas, user_key_range, h),
             }
+        }
+    }
+
+    pub(crate) fn raw_block_format(&self) -> Option<RawBlockFormat> {
+        match &self.filter {
+            XorFilter::BlockXor8(_) => BlockedXor8FilterBuilder::RAW_BLOCK_FORMAT,
+            XorFilter::BlockXor16(_) => BlockedXor16FilterBuilder::RAW_BLOCK_FORMAT,
+            _ => None,
         }
     }
 

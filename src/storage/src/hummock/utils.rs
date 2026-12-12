@@ -198,19 +198,26 @@ impl MemoryLimiterInner {
     }
 
     fn try_require_memory(&self, quota: u64) -> bool {
-        let mut current_quota = self.total_size.load(AtomicOrdering::Acquire);
-        while self.permit_quota(current_quota, quota) {
+        self.try_reserve(quota, false)
+    }
+
+    fn try_reserve(&self, quota: u64, within_quota: bool) -> bool {
+        let mut current = self.total_size.load(AtomicOrdering::Acquire);
+        while let Some(next) = current.checked_add(quota) {
+            if (if within_quota { next } else { current }) > self.quota {
+                return false;
+            }
             match self.total_size.compare_exchange(
-                current_quota,
-                current_quota + quota,
+                current,
+                next,
                 AtomicOrdering::SeqCst,
                 AtomicOrdering::SeqCst,
             ) {
                 Ok(_) => {
                     return true;
                 }
-                Err(old_quota) => {
-                    current_quota = old_quota;
+                Err(observed) => {
+                    current = observed;
                 }
             }
         }
@@ -234,10 +241,6 @@ impl MemoryLimiterInner {
         let (tx, rx) = channel();
         waiters.push_back((tx, quota));
         MemoryRequest::Pending(rx)
-    }
-
-    fn permit_quota(&self, current_quota: u64, _request_quota: u64) -> bool {
-        current_quota <= self.quota
     }
 }
 
@@ -297,6 +300,14 @@ impl MemoryLimiter {
         } else {
             None
         }
+    }
+
+    /// Optional work must fit in the remaining quota. Ordinary task admission
+    /// still permits an oversized task to make progress.
+    pub(crate) fn try_require_memory_within_quota(&self, quota: u64) -> Option<MemoryTracker> {
+        self.inner
+            .try_reserve(quota, true)
+            .then(|| MemoryTracker::new(self.inner.clone(), quota))
     }
 
     pub fn get_memory_usage(&self) -> u64 {

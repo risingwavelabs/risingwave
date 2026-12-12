@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, atomic};
@@ -23,13 +23,15 @@ use await_tree::{InstrumentAwait, SpanExt};
 use bytes::Bytes;
 use itertools::Itertools;
 use risingwave_common::catalog::TableId;
+use risingwave_common::util::iter_util::ZipEqFast;
+use risingwave_hummock_sdk::compact::estimate_additional_raw_copy_metadata;
 use risingwave_hummock_sdk::compact_task::CompactTask;
 use risingwave_hummock_sdk::key::FullKey;
 use risingwave_hummock_sdk::key_range::KeyRange;
 use risingwave_hummock_sdk::sstable_info::SstableInfo;
 use risingwave_hummock_sdk::table_stats::TableStats;
-use risingwave_hummock_sdk::{EpochWithGap, LocalSstableInfo, can_concat, compact_task_to_string};
-use risingwave_pb::hummock::PbSstableFilterLayout;
+use risingwave_hummock_sdk::{LocalSstableInfo, can_concat};
+use risingwave_pb::hummock::{PbSstableFilterLayout, PbSstableFilterType};
 
 use crate::compaction_catalog_manager::CompactionCatalogAgentRef;
 use crate::hummock::compactor::block_stream::SstableBlockStream;
@@ -47,16 +49,165 @@ use crate::hummock::iterator::{
 };
 use crate::hummock::multi_builder::{CapacitySplitTableBuilder, TableBuilderFactory};
 use crate::hummock::sstable_store::SstableStoreRef;
+use crate::hummock::utils::MemoryTracker;
 use crate::hummock::value::HummockValue;
 use crate::hummock::{
-    Block, BlockHolder, BlockIterator, BlockMeta, BlockedXor16FilterBuilder, CachePolicy,
-    FilterBuilder, GetObjectId, HummockResult, SstableBuilderOptions,
-    StreamingSstableWriterFactory, TableHolder,
+    Block, BlockHolder, BlockIterator, BlockMeta, BlockedXor8FilterBuilder,
+    BlockedXor16FilterBuilder, CachePolicy, FilterBuilder, GetObjectId, HummockError,
+    HummockResult, MemoryLimiter, RawBlockFormat, SstableBuilderOptions, SstableReadPartition,
+    StreamingSstableWriterFactory,
 };
 use crate::monitor::{CompactorMetrics, StoreLocalStatistic};
 
+mod raw_copy;
+use raw_copy::RawCopyPlanner;
+
+struct RawCopyMemory {
+    _admission: Option<Arc<MemoryTracker>>,
+    _additional: Option<MemoryTracker>,
+}
+
+/// Holds the metadata checked by the raw-copy preflight. The runner consumes
+/// these handles in input order, so cache eviction cannot force a second open.
+pub struct RawCopyInputs {
+    encoding: RawBlockFormat,
+    levels: [VecDeque<(SstableInfo, SstableReadPartition)>; 2],
+    remote_io_time: Arc<AtomicU64>,
+    total_read_bytes: u64,
+    memory: Arc<RawCopyMemory>,
+}
+
+impl RawCopyInputs {
+    pub async fn prepare(
+        task: &CompactTask,
+        store: &SstableStoreRef,
+        output: Option<RawBlockFormat>,
+        limiter: &MemoryLimiter,
+        admission: Option<Arc<MemoryTracker>>,
+    ) -> HummockResult<Option<Self>> {
+        let Some(encoding) = output else {
+            return Ok(None);
+        };
+        let admitted_splits = if admission.is_some() {
+            task.splits.len()
+        } else {
+            0
+        };
+        let extra_bytes = estimate_additional_raw_copy_metadata(task, admitted_splits);
+        let additional = if extra_bytes == 0 {
+            None
+        } else {
+            let Some(reservation) = limiter.try_require_memory_within_quota(extra_bytes) else {
+                tracing::debug!(
+                    task_id = task.task_id,
+                    extra_bytes,
+                    "Insufficient raw-copy metadata memory"
+                );
+                return Ok(None);
+            };
+            Some(reservation)
+        };
+        let memory = Arc::new(RawCopyMemory {
+            _admission: admission,
+            _additional: additional,
+        });
+        let mut stats =
+            scopeguard::guard(StoreLocalStatistic::default(), StoreLocalStatistic::discard);
+        Self::open(task, store, encoding, &mut stats, memory).await
+    }
+
+    async fn open(
+        task: &CompactTask,
+        store: &SstableStoreRef,
+        encoding: RawBlockFormat,
+        stats: &mut StoreLocalStatistic,
+        memory: Arc<RawCopyMemory>,
+    ) -> HummockResult<Option<Self>> {
+        let [left, right] = task.input_ssts.as_slice() else {
+            return Err(HummockError::compaction_executor(
+                "fast compaction requires two input levels",
+            ));
+        };
+        let mut levels = [VecDeque::new(), VecDeque::new()];
+        let mut total_read_bytes = 0;
+        for (level, inputs) in [left, right].into_iter().zip_eq_fast(&mut levels) {
+            for info in level.read_sstable_infos() {
+                if info.filter_layout != PbSstableFilterLayout::Blocked {
+                    return Ok(None);
+                }
+                let metadata = store
+                    .meta_index_with_reservation(info, stats, memory.clone())
+                    .instrument_await("stream_iter_sstable".verbose())
+                    .await?;
+                if metadata.format().raw_block_format() != Some(encoding) {
+                    return Ok(None);
+                }
+                // This executor copies from one resident block directory per input.
+                let Some(partition) = metadata.inline_partition() else {
+                    return Ok(None);
+                };
+                let window = partition.block_window();
+                if window.first_block != 0
+                    || window.blocks.is_empty()
+                    || window.end_block() != metadata.block_count()
+                    || partition.upper_key(window.blocks.len()).is_none()
+                {
+                    return Ok(None);
+                }
+                total_read_bytes += info.sst_size;
+                inputs.push_back((info.clone(), partition));
+            }
+        }
+        Ok(Some(Self {
+            encoding,
+            levels,
+            remote_io_time: stats.remote_io_time.clone(),
+            total_read_bytes,
+            memory,
+        }))
+    }
+}
+
+fn raw_copy_builder_options(
+    context: &CompactorContext,
+    task: &CompactTask,
+) -> SstableBuilderOptions {
+    let mut options: SstableBuilderOptions = context.storage_opts.as_ref().into();
+    options.compression_algorithm = task.compression_algorithm.into();
+    options.capacity = task.target_file_size as usize;
+    let estimated_output_key_count = estimate_output_key_count_for_task(task, options.capacity);
+    options.estimated_output_key_count = Some(estimated_output_key_count);
+    options.filter_hash_prealloc_key_count_cap =
+        blocked_xor_filter_key_count_threshold(task.blocked_xor_filter_kv_count_threshold);
+    // Disable vnode key-range hints for fast compaction path by default.
+    options.max_vnode_key_range_bytes = None;
+    options
+}
+
+pub(crate) fn raw_copy_output(
+    context: &CompactorContext,
+    task: &CompactTask,
+) -> Option<RawBlockFormat> {
+    let filter = task.sstable_filter_type;
+    if let Some(create) = context.sstable_store.formats().writer {
+        let options = raw_copy_builder_options(context, task);
+        let builder = create(&options, filter, PbSstableFilterLayout::Blocked);
+        return if builder.supports_raw_block_filter() {
+            builder.raw_block_format()
+        } else {
+            None
+        };
+    }
+    match filter {
+        PbSstableFilterType::SstableFilterXor8 => BlockedXor8FilterBuilder::RAW_BLOCK_FORMAT,
+        PbSstableFilterType::SstableFilterXor16 => BlockedXor16FilterBuilder::RAW_BLOCK_FORMAT,
+        _ => None,
+    }
+}
+
 /// Streams physical SST blocks for raw copy or decoded compaction.
 pub(crate) struct BlockStreamIterator {
+    sstable: SstableReadPartition,
     block_stream: SstableBlockStream,
     /// When present, this is the decoded block immediately before the stream cursor.
     /// Otherwise the next block is still eligible for raw copy, or the SST is exhausted.
@@ -67,7 +218,7 @@ pub(crate) struct BlockStreamIterator {
 
 impl BlockStreamIterator {
     pub(crate) fn new(
-        sstable: TableHolder,
+        sstable: SstableReadPartition,
         task_progress: Arc<TaskProgress>,
         sstable_store: SstableStoreRef,
         sstable_info: SstableInfo,
@@ -76,11 +227,11 @@ impl BlockStreamIterator {
     ) -> Self {
         // Fast compaction streams the physical SST. The executor decides whether each block
         // can be copied or needs decoding, including table-id pruning.
-        let block_count = sstable.meta.block_metas.len();
+        let block_count = RawCopyPlanner::new(&sstable).block_count();
         task_progress.inc_num_pending_read_io();
         Self {
+            sstable,
             block_stream: SstableBlockStream::new(
-                sstable,
                 0..block_count,
                 sstable_info,
                 sstable_store,
@@ -98,7 +249,10 @@ impl BlockStreamIterator {
             let add = (now.elapsed().as_secs_f64() * 1000.0).ceil();
             stats_ptr.fetch_add(add as u64, atomic::Ordering::Relaxed);
         });
-        let block = self.block_stream.next_block().await?;
+        let block = self
+            .block_stream
+            .next_block(RawCopyPlanner::new(&self.sstable).block_metas(), 0)
+            .await?;
         if block.is_none() {
             self.iter = None;
         }
@@ -109,10 +263,10 @@ impl BlockStreamIterator {
     /// Decoded compaction uses the uncompressed size returned by `download_next_block` instead.
     fn current_block_raw_metadata(&self) -> (Vec<u8>, BlockMeta) {
         let block_index = self.block_stream.next_block_index() - 1;
-        let sstable = &self.block_stream.sstable;
+        let planner = RawCopyPlanner::new(&self.sstable);
         (
-            sstable.filter_reader.get_block_raw_filter(block_index),
-            sstable.meta.block_metas[block_index].clone(),
+            planner.raw_block_filter(block_index),
+            planner.raw_block_meta(block_index),
         )
     }
 
@@ -141,42 +295,20 @@ impl BlockStreamIterator {
     }
 
     fn next_block_smallest(&self) -> &[u8] {
-        self.block_stream.sstable.meta.block_metas[self.block_stream.next_block_index()]
-            .smallest_key
-            .as_ref()
+        RawCopyPlanner::new(&self.sstable).block_smallest_key(self.block_stream.next_block_index())
     }
 
     /// Upper bound used to decide whether the unread block precedes the other input.
     /// The next block's lower bound is exclusive; the SST's largest key is inclusive.
     /// Callers must compare user keys strictly to avoid copying across versions of one key.
     fn next_block_upper_bound(&self) -> &[u8] {
-        let sstable = &self.block_stream.sstable;
-        let next_block_index = self.block_stream.next_block_index();
-        if next_block_index + 1 < sstable.meta.block_metas.len() {
-            sstable.meta.block_metas[next_block_index + 1]
-                .smallest_key
-                .as_ref()
-        } else {
-            sstable.meta.largest_key.as_ref()
-        }
+        RawCopyPlanner::new(&self.sstable).block_largest_key(self.block_stream.next_block_index())
     }
 
     /// Builder boundary for the just-downloaded block, not necessarily its last stored key.
     fn current_block_largest(&self) -> Vec<u8> {
-        let sstable = &self.block_stream.sstable;
-        let next_block_index = self.block_stream.next_block_index();
-        if self.block_stream.has_next_block() {
-            let mut largest_key = FullKey::decode(
-                sstable.meta.block_metas[next_block_index]
-                    .smallest_key
-                    .as_ref(),
-            );
-            // do not include this key because it is the smallest key of next block.
-            largest_key.epoch_with_gap = EpochWithGap::new_max_epoch();
-            largest_key.encode()
-        } else {
-            sstable.meta.largest_key.clone()
-        }
+        RawCopyPlanner::new(&self.sstable)
+            .raw_block_exclusive_largest_key(self.block_stream.next_block_index())
     }
 
     /// Current decoded key, or a possibly shortened lower bound of the unread block.
@@ -207,48 +339,44 @@ impl Drop for BlockStreamIterator {
 /// Iterates over the KV-pairs of a given list of SSTs. The key-ranges of these SSTs are assumed to
 /// be consecutive and non-overlapping.
 struct ConcatSstableIterator {
-    /// The iterator of the current table.
     sstable_iter: Option<BlockStreamIterator>,
-
-    /// Current table index.
-    cur_idx: usize,
-
-    /// All non-overlapping tables.
-    sstables: Vec<SstableInfo>,
-
+    sstables: VecDeque<(SstableInfo, SstableReadPartition)>,
     sstable_store: SstableStoreRef,
-
-    stats: StoreLocalStatistic,
+    remote_io_time: Arc<AtomicU64>,
     task_progress: Arc<TaskProgress>,
-
     max_io_retry_times: usize,
 }
 
 impl ConcatSstableIterator {
     /// The SSTs must have non-overlapping key ranges in ascending order.
     fn new(
-        sst_infos: Vec<SstableInfo>,
+        sstables: VecDeque<(SstableInfo, SstableReadPartition)>,
         sstable_store: SstableStoreRef,
+        remote_io_time: Arc<AtomicU64>,
         task_progress: Arc<TaskProgress>,
         max_io_retry_times: usize,
     ) -> Self {
         Self {
             sstable_iter: None,
-            cur_idx: 0,
-            sstables: sst_infos,
+            sstables,
             sstable_store,
+            remote_io_time,
             task_progress,
-            stats: StoreLocalStatistic::default(),
             max_io_retry_times,
         }
     }
 
-    async fn rewind(&mut self) -> HummockResult<()> {
-        self.seek_idx(0).await
-    }
-
-    async fn next_sstable(&mut self) -> HummockResult<()> {
-        self.seek_idx(self.cur_idx + 1).await
+    fn next_sstable(&mut self) {
+        self.sstable_iter = self.sstables.pop_front().map(|(info, table)| {
+            BlockStreamIterator::new(
+                table,
+                self.task_progress.clone(),
+                self.sstable_store.clone(),
+                info,
+                self.max_io_retry_times,
+                self.remote_io_time.clone(),
+            )
+        });
     }
 
     fn current_sstable(&mut self) -> &mut BlockStreamIterator {
@@ -256,31 +384,7 @@ impl ConcatSstableIterator {
     }
 
     fn is_valid(&self) -> bool {
-        self.cur_idx < self.sstables.len()
-    }
-
-    /// Replaces the current iterator with one at the start of the specified SST.
-    async fn seek_idx(&mut self, idx: usize) -> HummockResult<()> {
-        self.sstable_iter.take();
-        self.cur_idx = idx;
-        if self.cur_idx < self.sstables.len() {
-            let sstable_info = &self.sstables[self.cur_idx];
-            let sstable = self
-                .sstable_store
-                .sstable(sstable_info, &mut self.stats)
-                .instrument_await("stream_iter_sstable".verbose())
-                .await?;
-            let sstable_iter = BlockStreamIterator::new(
-                sstable,
-                self.task_progress.clone(),
-                self.sstable_store.clone(),
-                sstable_info.clone(),
-                self.max_io_retry_times,
-                self.stats.remote_io_time.clone(),
-            );
-            self.sstable_iter = Some(sstable_iter);
-        }
-        Ok(())
+        self.sstable_iter.is_some()
     }
 }
 
@@ -291,29 +395,24 @@ pub struct CompactorRunner<
     left: Box<ConcatSstableIterator>,
     right: Box<ConcatSstableIterator>,
     task_id: u64,
+    total_read_bytes: u64,
     executor: CompactTaskExecutor<RemoteBuilderFactory<StreamingSstableWriterFactory, B>, C>,
     metrics: Arc<CompactorMetrics>,
+    // Field order keeps the reservation alive until both input iterators have dropped.
+    _metadata_memory: Arc<RawCopyMemory>,
 }
 
 impl<B: FilterBuilder, C: CompactionFilter> CompactorRunner<B, C> {
     pub fn new(
         context: CompactorContext,
         task: CompactTask,
+        inputs: RawCopyInputs,
         compaction_catalog_agent_ref: CompactionCatalogAgentRef,
         object_id_getter: Arc<dyn GetObjectId>,
         task_progress: Arc<TaskProgress>,
         compaction_filter: C,
     ) -> Self {
-        let mut options: SstableBuilderOptions = context.storage_opts.as_ref().into();
-        options.compression_algorithm = task.compression_algorithm.into();
-        options.capacity = task.target_file_size as usize;
-        let estimated_output_key_count =
-            estimate_output_key_count_for_task(&task, options.capacity);
-        options.estimated_output_key_count = Some(estimated_output_key_count);
-        options.filter_hash_prealloc_key_count_cap =
-            blocked_xor_filter_key_count_threshold(task.blocked_xor_filter_kv_count_threshold);
-        // Disable vnode key-range hints for fast compaction path by default.
-        options.max_vnode_key_range_bytes = None;
+        let options = raw_copy_builder_options(&context, &task);
         let get_id_time = Arc::new(AtomicU64::new(0));
 
         let key_range = KeyRange::inf();
@@ -340,6 +439,7 @@ impl<B: FilterBuilder, C: CompactionFilter> CompactorRunner<B, C> {
             remote_rpc_cost: get_id_time,
             compaction_catalog_agent_ref: compaction_catalog_agent_ref.clone(),
             sstable_writer_factory: factory,
+            expected_raw_format: Some(inputs.encoding),
             _phantom: PhantomData,
         };
         let sst_builder = CapacitySplitTableBuilder::new(
@@ -352,39 +452,18 @@ impl<B: FilterBuilder, C: CompactionFilter> CompactorRunner<B, C> {
                 .compactor_concurrent_uploading_sst_count,
             compaction_catalog_agent_ref.clone(),
         );
-        assert_eq!(
-            task.input_ssts.len(),
-            2,
-            "TaskId {} target_level {:?} task {:?}",
-            task.task_id,
-            task.target_level,
-            compact_task_to_string(&task)
-        );
-        let left_ssts = task.input_ssts[0]
-            .read_sstable_infos()
-            .cloned()
-            .collect_vec();
-        let right_ssts = task.input_ssts[1]
-            .read_sstable_infos()
-            .cloned()
-            .collect_vec();
-        assert!(
-            left_ssts
-                .iter()
-                .chain(right_ssts.iter())
-                .all(|sst| sst.filter_layout == PbSstableFilterLayout::Blocked),
-            "fast compaction requires blocked-filter SSTs: {}",
-            compact_task_to_string(&task)
-        );
+        let [left_inputs, right_inputs] = inputs.levels;
         let left = Box::new(ConcatSstableIterator::new(
-            left_ssts,
+            left_inputs,
             context.sstable_store.clone(),
+            inputs.remote_io_time.clone(),
             task_progress.clone(),
             context.storage_opts.compactor_iter_max_io_retry_times,
         ));
         let right = Box::new(ConcatSstableIterator::new(
-            right_ssts,
+            right_inputs,
             context.sstable_store,
+            inputs.remote_io_time,
             task_progress.clone(),
             context.storage_opts.compactor_iter_max_io_retry_times,
         ));
@@ -416,22 +495,17 @@ impl<B: FilterBuilder, C: CompactionFilter> CompactorRunner<B, C> {
             left,
             right,
             task_id: task.task_id,
+            total_read_bytes: inputs.total_read_bytes,
             metrics: context.compactor_metrics,
+            _metadata_memory: inputs.memory,
         }
     }
 
     pub async fn run(mut self) -> HummockResult<(Vec<LocalSstableInfo>, CompactionStatistics)> {
-        self.left.rewind().await?;
-        self.right.rewind().await?;
+        self.left.next_sstable();
+        self.right.next_sstable();
         self.merge_inputs().await?;
         self.drain_remaining().await?;
-        let mut total_read_bytes = 0;
-        for sst in &self.left.sstables {
-            total_read_bytes += sst.sst_size;
-        }
-        for sst in &self.right.sstables {
-            total_read_bytes += sst.sst_size;
-        }
         self.metrics
             .compact_fast_runner_bytes
             .inc_by(self.executor.skip_raw_block_size);
@@ -439,7 +513,7 @@ impl<B: FilterBuilder, C: CompactionFilter> CompactorRunner<B, C> {
             "OPTIMIZATION: skip {} blocks for task-{}, optimize {}% data compression",
             self.executor.skip_raw_block_count,
             self.task_id,
-            self.executor.skip_raw_block_size * 100 / total_read_bytes,
+            self.executor.skip_raw_block_size * 100 / self.total_read_bytes,
         );
 
         let statistic = self.executor.take_statistics();
@@ -507,7 +581,7 @@ impl<B: FilterBuilder, C: CompactionFilter> CompactorRunner<B, C> {
                         .await?;
                 }
                 if !first.current_sstable().is_valid() {
-                    first.next_sstable().await?;
+                    first.next_sstable();
                     continue;
                 }
             }
@@ -517,7 +591,7 @@ impl<B: FilterBuilder, C: CompactionFilter> CompactorRunner<B, C> {
                 .compact_block(first.current_sstable(), Some(target_key))
                 .await?;
             if !first.current_sstable().is_valid() {
-                first.next_sstable().await?;
+                first.next_sstable();
             }
         }
         Ok(())
@@ -550,7 +624,7 @@ impl<B: FilterBuilder, C: CompactionFilter> CompactorRunner<B, C> {
                     self.executor.append_raw_block(sstable_iter).await?;
                 }
             }
-            rest_data.next_sstable().await?;
+            rest_data.next_sstable();
         }
         Ok(())
     }
@@ -677,7 +751,7 @@ impl<F: TableBuilderFactory, C: CompactionFilter> CompactTaskExecutor<F, C> {
         sstable_iter.ensure_block_iter().await?;
         let consume_whole_block = target_key.is_none();
         let target_key = target_key.unwrap_or_else(|| {
-            FullKey::decode(&sstable_iter.block_stream.sstable.meta.largest_key)
+            FullKey::decode(RawCopyPlanner::new(&sstable_iter.sstable).sstable_largest_key())
         });
         let iter = sstable_iter.iter.as_mut().unwrap();
         self.reset_watermark();
@@ -837,20 +911,23 @@ mod tests {
     use std::sync::Arc;
 
     use risingwave_common::catalog::TableId;
+    use risingwave_common::config::ObjectStoreConfig;
     use risingwave_common::hash::VirtualNode;
     use risingwave_common::util::epoch::test_epoch;
     use risingwave_hummock_sdk::compact_task::CompactTask;
     use risingwave_hummock_sdk::key::FullKey;
     use risingwave_hummock_sdk::level::InputLevel;
+    use risingwave_object_store::object::object_metrics::ObjectStoreMetrics;
+    use risingwave_object_store::object::{InMemObjectStore, ObjectStore, ObjectStoreImpl};
     use risingwave_pb::hummock::compact_task::TaskType;
     use risingwave_pb::hummock::{LevelType, PbSstableFilterLayout, PbSstableFilterType};
 
-    use super::CompactorRunner;
+    use super::{CompactorRunner, RawBlockFormat, RawCopyInputs, raw_copy_output};
     use crate::compaction_catalog_manager::CompactionCatalogAgent;
-    use crate::hummock::compactor::compaction_utils::optimize_by_copy_block;
+    use crate::hummock::compactor::compaction_utils::can_try_fast_compaction;
     use crate::hummock::compactor::task_progress::TaskProgress;
     use crate::hummock::compactor::{CompactorContext, MultiCompactionFilter};
-    use crate::hummock::iterator::test_utils::mock_sstable_store;
+    use crate::hummock::iterator::test_utils::mock_sstable_store_with_object_store;
     use crate::hummock::test_utils::{
         default_builder_opt_for_test, default_opts_for_test, gen_test_sstable_impl, test_value_of,
     };
@@ -868,7 +945,24 @@ mod tests {
 
     #[tokio::test]
     async fn test_fast_compact_skips_empty_table_id_sst() {
-        let sstable_store = mock_sstable_store().await;
+        let metrics = ObjectStoreMetrics {
+            operation_latency: prometheus::HistogramVec::new(
+                prometheus::HistogramOpts::new("test_fast_sst_io", "Object I/O operations"),
+                &["media_type", "type"],
+            )
+            .unwrap(),
+            ..ObjectStoreMetrics::unused()
+        };
+        let objects = Arc::new(ObjectStoreImpl::InMem(
+            InMemObjectStore::for_test().monitored(
+                Arc::new(metrics.clone()),
+                Arc::new(ObjectStoreConfig::default()),
+            ),
+        ));
+        let reads = metrics
+            .operation_latency
+            .with_label_values(&[objects.media_type(), "read"]);
+        let sstable_store = mock_sstable_store_with_object_store(objects).await;
         let table_id_to_vnode = HashMap::from([
             (1, VirtualNode::COUNT_FOR_TEST),
             (2, VirtualNode::COUNT_FOR_TEST),
@@ -946,16 +1040,46 @@ mod tests {
         };
 
         assert_eq!(task.input_ssts[0].read_sstable_infos().count(), 1);
-        assert!(optimize_by_copy_block(&task, &context));
+        assert!(can_try_fast_compaction(&task, &context));
 
+        // Both inputs are V2, but the output builder must accept their actual filter bytes.
+        assert!(
+            RawCopyInputs::prepare(
+                &task,
+                &context.sstable_store,
+                Some(RawBlockFormat::HummockBlockedXor8),
+                &context.memory_limiter,
+                None,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        context.sstable_store.clear_meta_cache().await.unwrap();
+        let before_prepare = reads.get_sample_count();
+        let inputs = RawCopyInputs::prepare(
+            &task,
+            &context.sstable_store,
+            raw_copy_output(&context, &task),
+            &context.memory_limiter,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let after_prepare = reads.get_sample_count();
+        assert_eq!(after_prepare - before_prepare, 2);
+        context.sstable_store.clear_meta_cache().await.unwrap();
         let runner = CompactorRunner::<BlockedXor16FilterBuilder, _>::new(
             context,
             task,
+            inputs,
             CompactionCatalogAgent::for_test(vec![1, 2]),
             SharedComapctorObjectIdManager::for_test(VecDeque::from([100])),
             Arc::new(TaskProgress::default()),
             MultiCompactionFilter::default(),
         );
         runner.run().await.unwrap();
+        assert_eq!(reads.get_sample_count(), after_prepare);
     }
 }
