@@ -95,19 +95,15 @@ fn write_redacted_state_store_url(f: &mut fmt::Formatter<'_>, url: &str) -> fmt:
         return f.write_str(url);
     };
 
-    let authority_start = scheme_end + 3;
-    let authority_end = url[authority_start..]
-        .find(['/', '?', '#'])
-        .map_or(url.len(), |offset| authority_start + offset);
-
-    let authority = &url[authority_start..authority_end];
-    let Some(user_info_end) = authority.rfind('@') else {
+    let user_info_start = scheme_end + 3;
+    let rest = &url[user_info_start..];
+    let Some(user_info_end) = rest.rfind('@') else {
         return f.write_str(url);
     };
 
-    let user_info = &authority[..user_info_end];
+    let user_info = &rest[..user_info_end];
 
-    f.write_str(&url[..authority_start])?;
+    f.write_str(&url[..user_info_start])?;
 
     if user_info.contains(':') {
         f.write_str("****:****")?;
@@ -115,8 +111,7 @@ fn write_redacted_state_store_url(f: &mut fmt::Formatter<'_>, url: &str) -> fmt:
         f.write_str("****")?;
     }
 
-    f.write_str(&authority[user_info_end..])?;
-    f.write_str(&url[authority_end..])
+    f.write_str(&rest[user_info_end..])
 }
 
 #[cfg(test)]
@@ -163,5 +158,21 @@ mod tests {
             url.to_string(),
             "hummock+minio://****:****@localhost/bucket"
         );
+    }
+
+    #[test]
+    fn test_redact_credentials_with_delimiters() {
+        for url in [
+            "hummock+minio://admin:se/cret@localhost:9000/bucket",
+            "hummock+minio://admin:p@ss@localhost:9000/bucket",
+            "hummock+minio://ad@min:secret@localhost:9000/bucket",
+        ] {
+            let url: StateStoreUrl = url.parse().unwrap();
+
+            assert_eq!(
+                url.to_string(),
+                "hummock+minio://****:****@localhost:9000/bucket"
+            );
+        }
     }
 }
