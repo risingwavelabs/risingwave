@@ -29,6 +29,7 @@ use risingwave_common::config::Role;
 use risingwave_common::config::storage::FileCacheRuntimeConfig;
 use risingwave_common::license::Feature;
 use risingwave_common::monitor::GLOBAL_METRICS_REGISTRY;
+use risingwave_common::system_param::StateStoreUrlRef;
 use risingwave_common_service::RpcNotificationClient;
 use risingwave_hummock_sdk::{HummockEpoch, HummockSstableObjectId, SyncResult};
 use risingwave_object_store::object::build_remote_object_store;
@@ -1008,7 +1009,10 @@ impl StateStoreImpl {
                 StateStoreImpl::sled(SledStateStore::new(path), storage_metrics.clone())
             }
 
-            other => unimplemented!("{} state store is not supported", other),
+            other => unimplemented!(
+                "{} state store is not supported",
+                StateStoreUrlRef::from(other)
+            ),
         };
 
         Ok(store)

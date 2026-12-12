@@ -218,8 +218,8 @@ pub async fn compute_node_serve(
     // Store the state_store_url in a static OnceLock for later use in JNI crate
     // Check the return value and if the variable is set, assert that the value is the same.
     if let Err(existing_url) = STATE_STORE_URL.set(state_store_url.to_owned()) {
-        assert_eq!(
-            existing_url, state_store_url,
+        assert!(
+            existing_url == state_store_url,
             "STATE_STORE_URL already set with different value"
         );
     }
