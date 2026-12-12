@@ -111,7 +111,7 @@ RUN cargo fetch && \
   mkdir -p /risingwave/bin && \
   mv /risingwave/target/release/risingwave /risingwave/bin/ && \
   mv /risingwave/target/release/risingwave.dwp /risingwave/bin/ && \
-  cp ./target/release/build/tikv-jemalloc-sys-*/out/build/bin/jeprof /risingwave/bin/ && \
+  cp ./target/release/build/tikv-jemalloc-sys/*/out/build/bin/jeprof /risingwave/bin/ && \
   chmod +x /risingwave/bin/jeprof && \
   mkdir -p /risingwave/lib && cargo clean
 
