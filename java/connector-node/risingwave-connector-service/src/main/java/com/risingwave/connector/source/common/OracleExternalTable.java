@@ -130,6 +130,14 @@ final class OracleExternalTable {
                 }
                 LOG.info("Oracle {} of {}: cancel requested, interrupting the query", query, table);
                 try {
+                    // statement.cancel() only sends the interrupt; the reader thread stays in the
+                    // query until Oracle answers it.
+                    // - Answered: the reader leaves the query and its finally block runs
+                    //   unregister(), which clears statement and ends this wait with notifyAll().
+                    // - Not answered by the deadline: abort the connection, so that the reader
+                    //   fails with an exception and reaches the same finally block.
+                    // Without the deadline, the reader would stay blocked until the socket read
+                    // timeout whenever Oracle does not answer the interrupt.
                     statement.cancel();
                     var deadline =
                             System.nanoTime() + TimeUnit.SECONDS.toNanos(CANCEL_TIMEOUT_SECONDS);
