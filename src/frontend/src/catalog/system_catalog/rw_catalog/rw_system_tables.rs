@@ -15,7 +15,7 @@
 use risingwave_common::types::Fields;
 use risingwave_frontend_macro::system_catalog;
 
-use crate::catalog::system_catalog::{SysCatalogReaderImpl, get_acl_items};
+use crate::catalog::system_catalog::{CatalogAcl, SysCatalogReaderImpl};
 use crate::error::Result;
 
 /// `rw_system_tables` stores all system tables in the database.
@@ -35,8 +35,7 @@ fn read_system_table_info(reader: &SysCatalogReaderImpl) -> Result<Vec<SystemTab
     let catalog_reader = reader.catalog_reader.read_guard();
     let schemas = catalog_reader.iter_schemas(&reader.auth_context.database)?;
     let user_reader = reader.user_info_reader.read_guard();
-    let users = user_reader.get_all_users();
-    let username_map = user_reader.get_user_name_map();
+    let acl = CatalogAcl::new(&user_reader);
 
     Ok(schemas
         .flat_map(|schema| {
@@ -46,7 +45,7 @@ fn read_system_table_info(reader: &SysCatalogReaderImpl) -> Result<Vec<SystemTab
                 schema_id: schema.id().as_i32_id(),
                 owner: table.owner as i32,
                 definition: None,
-                acl: get_acl_items(table.id, false, &users, username_map),
+                acl: acl.for_object(table.id, false),
             })
         })
         .collect())

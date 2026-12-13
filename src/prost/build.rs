@@ -1143,6 +1143,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .type_attribute("common.ColumnOrder", "#[derive(Eq, Hash)]")
         .type_attribute("common.OrderType", "#[derive(Eq, Hash)]")
         .type_attribute("common.Buffer", "#[derive(Eq)]")
+        .type_attribute("user.GrantPrivilege.object", "#[derive(Eq, Hash)]")
         // Eq is required to derive `FromJsonQueryResult` for models in risingwave_meta_model.
         .type_attribute("hummock.TableStats", "#[derive(Eq)]")
         .type_attribute("hummock.SstableInfo", "#[derive(Eq)]")

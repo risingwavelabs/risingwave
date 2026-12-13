@@ -15,7 +15,7 @@
 use risingwave_common::types::{Fields, Timestamptz};
 use risingwave_frontend_macro::system_catalog;
 
-use crate::catalog::system_catalog::{SysCatalogReaderImpl, get_acl_items};
+use crate::catalog::system_catalog::{CatalogAcl, SysCatalogReaderImpl};
 use crate::error::Result;
 
 #[derive(Fields)]
@@ -39,8 +39,7 @@ fn read_rw_view_info(reader: &SysCatalogReaderImpl) -> Result<Vec<RwView>> {
     let current_user = user_reader
         .get_user_by_name(&reader.auth_context.user_name)
         .expect("user not found");
-    let users = user_reader.get_all_users();
-    let username_map = user_reader.get_user_name_map();
+    let acl = CatalogAcl::new(&user_reader);
 
     Ok(schemas
         .flat_map(|schema| {
@@ -50,7 +49,7 @@ fn read_rw_view_info(reader: &SysCatalogReaderImpl) -> Result<Vec<RwView>> {
                 schema_id: schema.id().as_i32_id(),
                 owner: view.owner as i32,
                 definition: view.create_sql(schema.name()),
-                acl: get_acl_items(view.id, false, &users, username_map),
+                acl: acl.for_object(view.id, false),
                 created_at: view.created_at_epoch.map(|e| e.as_timestamptz()),
                 created_at_cluster_version: view.created_at_cluster_version.clone(),
             })
