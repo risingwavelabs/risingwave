@@ -22,6 +22,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import com.risingwave.connector.source.common.DbzConnectorConfig;
 import com.risingwave.connector.source.common.JniOracleExternalTable;
 import com.risingwave.proto.ConnectorServiceProto;
 import com.risingwave.proto.Data;
@@ -122,6 +123,7 @@ public class OracleExternalTableTest extends OracleSourceTestBase {
         var properties =
                 ConnectorServiceProto.OracleConnectionProperties.newBuilder()
                         .putAllProperties(oracle.sourceProperties("DISCOVER_SOURCE"))
+                        .putProperties(DbzConnectorConfig.HOST, "127.0.0.1")
                         .build()
                         .toByteArray();
         JniOracleExternalTable.discover(properties);
