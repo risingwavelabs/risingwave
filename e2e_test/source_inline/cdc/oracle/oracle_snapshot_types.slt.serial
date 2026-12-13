@@ -85,6 +85,8 @@ execute_oracle_sqls([
     "ALTER TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_XMLTYPE ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS",
     "CREATE TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_WIDE_NUMBER (ID NUMBER(9) PRIMARY KEY, WIDE_VALUE NUMBER(38,0))",
     "ALTER TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_WIDE_NUMBER ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS",
+    "CREATE TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_LONG_NUMBER (ID NUMBER(9) PRIMARY KEY, LONG_VALUE NUMBER(38,10))",
+    "ALTER TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_LONG_NUMBER ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS",
 ])
 PY
 
@@ -164,9 +166,15 @@ WHERE name IN ('oracle_snapshot_long', 'oracle_snapshot_long_raw', 'oracle_snaps
 
 # A NUMBER column that can hold more than 28 integer digits is rejected, because a value that
 # large does not fit RisingWave's decimal and would fail the snapshot when it is read.
-statement error (?s).*NUMBER\(38,0\) can hold more than 28 integer digits.*
+statement error (?s).*NUMBER\(38,0\) can hold more than 28 digits or decimal places.*
 CREATE TABLE oracle_snapshot_wide_number (*)
 FROM oracle_types_source TABLE 'APP.RW_SNAPSHOT_WIDE_NUMBER';
+
+# A NUMBER column that can hold more than 28 digits in total is rejected even when its integer
+# part fits, because RisingWave's decimal would silently round such a value.
+statement error (?s).*NUMBER\(38,10\) can hold more than 28 digits or decimal places.*
+CREATE TABLE oracle_snapshot_long_number (*)
+FROM oracle_types_source TABLE 'APP.RW_SNAPSHOT_LONG_NUMBER';
 
 # Declared columns must use the type discovery derives, so values are neither truncated nor
 # converted differently by the snapshot and the stream.
