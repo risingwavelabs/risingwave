@@ -11344,8 +11344,8 @@ dependencies = [
 
 [[package]]
 name = "rdkafka-sys"
-version = "4.9.0+2.10.0"
-source = "git+https://github.com/risingwavelabs/rust-rdkafka?branch=downgrade-zstd#4b4ebb15290e067b53f76fb278cd1e358061e0f8"
+version = "4.9.0+2.10.1"
+source = "git+https://github.com/risingwavelabs/rust-rdkafka?rev=9e0767519667d459d96054eb89abb9c2a96823f5#9e0767519667d459d96054eb89abb9c2a96823f5"
 dependencies = [
  "cmake",
  "libc",
