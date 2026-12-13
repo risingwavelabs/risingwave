@@ -38,6 +38,7 @@ use risingwave_common::system_param::local_manager::SystemParamsReaderRef;
 use risingwave_common::types::DataType;
 use risingwave_pb::meta::list_streaming_job_states_response::StreamingJobState;
 use risingwave_pb::meta::table_parallelism::{PbFixedParallelism, PbParallelism};
+use risingwave_pb::user::GrantPrivilege;
 use risingwave_pb::user::grant_privilege::Object as GrantObject;
 
 use crate::catalog::catalog_service::CatalogReader;
@@ -46,6 +47,7 @@ use crate::meta_client::FrontendMetaClient;
 use crate::session::AuthContext;
 use crate::user::UserId;
 use crate::user::user_catalog::UserCatalog;
+use crate::user::user_manager::UserInfoManager;
 use crate::user::user_privilege::available_prost_privilege;
 use crate::user::user_service::UserInfoReader;
 
@@ -253,54 +255,84 @@ fn format_adaptive_parallelism_strategy(strategy: &str) -> Option<String> {
         })
 }
 
-/// get acl items of `object` in string, ignore public.
-fn get_acl_items(
-    object: impl Into<GrantObject>,
-    for_dml_table: bool,
-    users: &Vec<UserCatalog>,
-    username_map: &HashMap<UserId, String>,
-) -> Vec<String> {
-    let object = object.into();
-    let mut res = vec![];
-    let super_privilege = available_prost_privilege(object, for_dml_table);
-    for user in users {
-        let privileges = if user.is_super {
-            vec![&super_privilege]
-        } else {
-            user.grant_privileges
-                .iter()
-                .filter(|&privilege| privilege.object.as_ref().unwrap() == &object)
-                .collect_vec()
+/// Index explicit grants once per scan, so each row visits only its grantees and superusers.
+struct CatalogAcl<'a> {
+    users: Vec<&'a UserCatalog>,
+    superusers: Vec<usize>,
+    grants_by_object: HashMap<GrantObject, Vec<(usize, &'a GrantPrivilege)>>,
+    username_map: &'a HashMap<UserId, String>,
+}
+
+impl<'a> CatalogAcl<'a> {
+    fn new(user_reader: &'a UserInfoManager) -> Self {
+        let mut acl = Self {
+            users: Vec::new(),
+            superusers: Vec::new(),
+            grants_by_object: HashMap::new(),
+            username_map: user_reader.get_user_name_map(),
         };
-        if privileges.is_empty() {
-            continue;
-        };
-        let mut grantor_map = HashMap::new();
-        privileges.iter().for_each(|&privilege| {
-            privilege.action_with_opts.iter().for_each(|ao| {
-                grantor_map
-                    .entry(ao.granted_by)
-                    .or_insert_with(Vec::new)
-                    .push((ao.get_action().unwrap(), ao.with_grant_option));
-            })
-        });
-        for (granted_by, actions) in grantor_map {
-            let mut aclitem = String::new();
-            aclitem.push_str(&user.name);
-            aclitem.push('=');
-            for (action, option) in actions {
-                aclitem.push_str(&AclMode::from(action).to_string());
-                if option {
-                    aclitem.push('*');
+        for (idx, user) in user_reader.iter_users().enumerate() {
+            acl.users.push(user);
+            if user.is_super {
+                acl.superusers.push(idx);
+            } else {
+                for privilege in &user.grant_privileges {
+                    acl.grants_by_object
+                        .entry(*privilege.object.as_ref().unwrap())
+                        .or_default()
+                        .push((idx, privilege));
                 }
             }
-            aclitem.push('/');
-            // should be able to query grantor's name
-            aclitem.push_str(username_map.get(&granted_by).unwrap());
-            res.push(aclitem);
         }
+        acl
     }
-    res
+
+    /// Get ACL items of `object` as strings, excluding PUBLIC.
+    fn for_object(&self, object: impl Into<GrantObject>, for_dml_table: bool) -> Vec<String> {
+        if self.users.is_empty() {
+            return Vec::new();
+        }
+
+        let object = object.into();
+        let super_privilege = available_prost_privilege(object, for_dml_table);
+        let implicit_grants = self.superusers.iter().map(|&idx| (idx, &super_privilege));
+        let explicit_grants = self
+            .grants_by_object
+            .get(&object)
+            .into_iter()
+            .flatten()
+            .copied();
+        // Merge by user index to preserve user order and combine grants for the same user.
+        let grants =
+            explicit_grants.merge_by(implicit_grants, |(left, _), (right, _)| left < right);
+        let mut items = Vec::new();
+        for (idx, privileges) in &grants.chunk_by(|(idx, _)| *idx) {
+            let mut grantor_map = HashMap::new();
+            for (_, privilege) in privileges {
+                for action in &privilege.action_with_opts {
+                    grantor_map
+                        .entry(action.granted_by)
+                        .or_insert_with(Vec::new)
+                        .push((action.get_action().unwrap(), action.with_grant_option));
+                }
+            }
+
+            for (granted_by, actions) in grantor_map {
+                let mut item = self.users[idx].name.clone();
+                item.push('=');
+                for (action, with_grant_option) in actions {
+                    item.push_str(&AclMode::from(action).to_string());
+                    if with_grant_option {
+                        item.push('*');
+                    }
+                }
+                item.push('/');
+                item.push_str(self.username_map.get(&granted_by).unwrap());
+                items.push(item);
+            }
+        }
+        items
+    }
 }
 
 pub struct SystemCatalog {
@@ -391,6 +423,33 @@ mod tests {
         for sql in sqls {
             frontend.query_formatted_result(sql).await;
         }
+    }
+
+    #[tokio::test]
+    async fn test_catalog_acl_grants_only_apply_to_their_object() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        for sql in [
+            "CREATE USER catalog_acl_grantee",
+            "CREATE TABLE catalog_acl_granted (id INT PRIMARY KEY)",
+            "CREATE TABLE catalog_acl_ungranted (id INT PRIMARY KEY)",
+            "GRANT SELECT ON TABLE catalog_acl_granted TO catalog_acl_grantee WITH GRANT OPTION",
+        ] {
+            frontend.run_sql(sql).await.unwrap();
+        }
+
+        let names = frontend
+            .query_formatted_result(
+                "SELECT name FROM rw_catalog.rw_tables, unnest(acl) AS item(entry)
+                 WHERE name IN ('catalog_acl_granted', 'catalog_acl_ungranted')
+                   AND entry LIKE 'catalog_acl_grantee=r*/%'",
+            )
+            .await;
+        assert_eq!(
+            names,
+            frontend
+                .query_formatted_result("SELECT 'catalog_acl_granted'")
+                .await,
+        );
     }
 
     #[test]
