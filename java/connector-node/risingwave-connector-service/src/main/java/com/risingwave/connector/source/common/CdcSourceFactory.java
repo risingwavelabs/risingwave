@@ -33,6 +33,8 @@ public final class CdcSourceFactory {
                 return new MongodbCdcSource(request);
             case SQL_SERVER:
                 return new SqlServerCdcSource(request);
+            case ORACLE:
+                return new OracleCdcSource(request);
             default:
                 throw ValidatorUtils.invalidArgument("Unknown source type: " + sourceType);
         }

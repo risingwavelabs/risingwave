@@ -17,6 +17,7 @@ pub mod external;
 pub mod jni_source;
 pub mod mongodb;
 pub mod mysql;
+pub mod oracle;
 pub mod postgres;
 pub mod source;
 pub mod split;
@@ -74,6 +75,7 @@ pub const MYSQL_CDC_CONNECTOR: &str = Mysql::CDC_CONNECTOR_NAME;
 pub const POSTGRES_CDC_CONNECTOR: &str = Postgres::CDC_CONNECTOR_NAME;
 pub const MONGODB_CDC_CONNECTOR: &str = Mongodb::CDC_CONNECTOR_NAME;
 pub const SQL_SERVER_CDC_CONNECTOR: &str = SqlServer::CDC_CONNECTOR_NAME;
+pub const ORACLE_CDC_CONNECTOR: &str = Oracle::CDC_CONNECTOR_NAME;
 
 /// Build a unique CDC table identifier from a source ID and external table name
 pub fn build_cdc_table_id(source_id: SourceId, external_table_name: &str) -> String {
@@ -330,6 +332,7 @@ impl<'a> From<&'a str> for CdcSourceType {
             POSTGRES_CDC_CONNECTOR => CdcSourceType::Postgres,
             MONGODB_CDC_CONNECTOR => CdcSourceType::Mongodb,
             SQL_SERVER_CDC_CONNECTOR => CdcSourceType::SqlServer,
+            ORACLE_CDC_CONNECTOR => CdcSourceType::Oracle,
             _ => CdcSourceType::Unspecified,
         }
     }
@@ -342,6 +345,7 @@ impl CdcSourceType {
             CdcSourceType::Postgres => "Postgres",
             CdcSourceType::Mongodb => "MongoDB",
             CdcSourceType::SqlServer => "SQL Server",
+            CdcSourceType::Oracle => "Oracle",
             CdcSourceType::Unspecified => "Unspecified",
         }
     }

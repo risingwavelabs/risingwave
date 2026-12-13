@@ -69,12 +69,14 @@
         <slf4j.version>2.0.17</slf4j.version>
         <debezium.version>3.2.4.Final</debezium.version>
         <bouncycastle.version>1.84</bouncycastle.version>
+        <oracle.jdbc.version>21.15.0.0</oracle.jdbc.version>
         <jackson.version>2.19.2</jackson.version>
         <hadoop.version>3.4.1</hadoop.version>
         <testcontainers.version>1.21.3</testcontainers.version>
         <aws.version>2.32.19</aws.version>
         <jetty.version>12.0.33</jetty.version>
         <parquet.version>1.15.1</parquet.version>
+        <arrow.version>18.3.0</arrow.version>
     </properties>
 
     <dependencyManagement>
@@ -83,6 +85,13 @@
                 <groupId>io.grpc</groupId>
                 <artifactId>grpc-bom</artifactId>
                 <version>${grpc.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.arrow</groupId>
+                <artifactId>arrow-bom</artifactId>
+                <version>${arrow.version}</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
@@ -168,6 +177,21 @@
                 <groupId>io.debezium</groupId>
                 <artifactId>debezium-connector-sqlserver</artifactId>
                 <version>${debezium.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.debezium</groupId>
+                <artifactId>debezium-connector-oracle</artifactId>
+                <version>${debezium.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.oracle.database.jdbc</groupId>
+                <artifactId>ojdbc11</artifactId>
+                <version>${oracle.jdbc.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.oracle.database.jdbc</groupId>
+                <artifactId>ucp11</artifactId>
+                <version>${oracle.jdbc.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.postgresql</groupId>

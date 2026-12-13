@@ -10,6 +10,12 @@ create source sqlserver_transactional with (
   transactional = 'true'
 ) format plain encode json;
 
+statement error transactional CDC for connector oracle-cdc
+create source oracle_transactional with (
+  connector = 'oracle-cdc',
+  transactional = 'true'
+) format plain encode json;
+
 statement error invalid value of 'transactional' option
 create source mysql_transactional_invalid with (
   connector = 'mysql-cdc',
