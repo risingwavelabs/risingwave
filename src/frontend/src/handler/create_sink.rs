@@ -1026,6 +1026,7 @@ pub(crate) fn derive_default_column_project_for_sink(
         let sink_col_pos = dml_idx;
         dml_idx += 1;
 
+        // The catalog of an old table may still hold `now()` in its default expressions.
         let default_col_expr =
             || -> ExprImpl { rewrite_now_to_proctime(default_column_exprs[idx].clone()) };
 

@@ -1,4 +1,5 @@
 #![allow(clippy::enum_variant_names)]
+#![allow(elided_lifetimes_in_paths)]
 
 pub use sea_orm_migration::MigrationStatus;
 pub use sea_orm_migration::prelude::*;

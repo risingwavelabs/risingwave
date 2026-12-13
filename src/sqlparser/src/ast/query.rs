@@ -431,7 +431,6 @@ impl fmt::Display for SelectItem {
                     cols.iter()
                         .map(|v| v.to_string())
                         .collect::<Vec<String>>()
-                        .as_slice()
                         .join(", ")
                 ),
                 None => write!(f, "{}.*", prefix),
@@ -443,7 +442,6 @@ impl fmt::Display for SelectItem {
                     cols.iter()
                         .map(|v| v.to_string())
                         .collect::<Vec<String>>()
-                        .as_slice()
                         .join(", ")
                 ),
                 None => write!(f, "*"),

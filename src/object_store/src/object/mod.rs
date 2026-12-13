@@ -1133,45 +1133,6 @@ where
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use futures::stream;
-    use tokio::io::AsyncReadExt;
-
-    use super::{Bytes, ObjectDataStreamReader, ObjectError};
-
-    #[tokio::test]
-    async fn test_object_data_stream_reader_reads_across_chunks() {
-        let stream = stream::iter([
-            Ok(Bytes::from_static(b"ab")),
-            Ok(Bytes::from_static(b"cdef")),
-            Ok(Bytes::from_static(b"g")),
-        ]);
-        let mut reader = ObjectDataStreamReader::new(stream);
-
-        let mut first = [0; 3];
-        reader.read_exact(&mut first).await.unwrap();
-        assert_eq!(&first, b"abc");
-
-        let mut rest = vec![];
-        reader.read_to_end(&mut rest).await.unwrap();
-        assert_eq!(&rest, b"defg");
-    }
-
-    #[tokio::test]
-    async fn test_object_data_stream_reader_returns_stream_error() {
-        let stream = stream::iter([
-            Ok(Bytes::from_static(b"ab")),
-            Err(ObjectError::internal("injected stream error")),
-        ]);
-        let mut reader = ObjectDataStreamReader::new(stream);
-
-        let mut output = vec![];
-        let err = reader.read_to_end(&mut output).await.unwrap_err();
-        assert!(err.to_string().contains("injected stream error"));
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 enum OperationType {
     Upload,
@@ -1329,4 +1290,43 @@ where
     };
 
     tokio_retry::RetryIf::spawn(backoff, f, retry_condition).await
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::stream;
+    use tokio::io::AsyncReadExt;
+
+    use super::{Bytes, ObjectDataStreamReader, ObjectError};
+
+    #[tokio::test]
+    async fn test_object_data_stream_reader_reads_across_chunks() {
+        let stream = stream::iter([
+            Ok(Bytes::from_static(b"ab")),
+            Ok(Bytes::from_static(b"cdef")),
+            Ok(Bytes::from_static(b"g")),
+        ]);
+        let mut reader = ObjectDataStreamReader::new(stream);
+
+        let mut first = [0; 3];
+        reader.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"abc");
+
+        let mut rest = vec![];
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"defg");
+    }
+
+    #[tokio::test]
+    async fn test_object_data_stream_reader_returns_stream_error() {
+        let stream = stream::iter([
+            Ok(Bytes::from_static(b"ab")),
+            Err(ObjectError::internal("injected stream error")),
+        ]);
+        let mut reader = ObjectDataStreamReader::new(stream);
+
+        let mut output = vec![];
+        let err = reader.read_to_end(&mut output).await.unwrap_err();
+        assert!(err.to_string().contains("injected stream error"));
+    }
 }

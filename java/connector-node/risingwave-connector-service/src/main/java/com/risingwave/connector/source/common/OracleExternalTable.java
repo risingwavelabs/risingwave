@@ -522,7 +522,22 @@ final class OracleExternalTable {
         return Data.DataType.newBuilder().setTypeName(typeName).build();
     }
 
-    private static TypeName oracleNumberType(Integer precision, Integer scale) {
+    private static TypeName oracleNumberType(Integer precision, Integer scale) throws SQLException {
+        // This only covers a NUMBER with a declared precision. A NUMBER declared without one,
+        // such as NUMBER, NUMBER(*,s) or INTEGER, reports a null precision and is accepted,
+        // although it can also hold up to 38 significant digits. Rejecting it would block most
+        // Oracle tables, so it stays DECIMAL, and a value beyond RisingWave's decimal range
+        // still fails the snapshot when it is read. No other RisingWave type fits such a column:
+        // rw_int256 has the range but holds integers only, and the column may hold fractions.
+        if (precision != null && scale != null && precision - scale > 28) {
+            throw new SQLException(
+                    String.format(
+                            "Unsupported Oracle data type: NUMBER(%d,%d) can hold more than 28 "
+                                    + "integer digits, which exceeds the range of RisingWave's "
+                                    + "decimal type.\nHint: Declare the columns explicitly and "
+                                    + "leave this column out.",
+                            precision, scale));
+        }
         if (precision == null || precision <= 0 || scale == null || scale > 0) {
             return TypeName.DECIMAL;
         }

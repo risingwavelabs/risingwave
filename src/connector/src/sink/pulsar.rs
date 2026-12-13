@@ -436,7 +436,7 @@ impl AsyncTruncateSinkWriter for PulsarSinkWriter {
         chunk: StreamChunk,
         add_future: DeliveryFutureManagerAddFuture<'a, Self::DeliveryFuture>,
     ) -> Result<()> {
-        // Structured to avoid `clippy::large_stack_frames` and `large_futures`
+        // Structured to avoid `clippy::large_unopt_stack_frames` and `large_futures`
         let iter = {
             dispatch_sink_formatter_str_key_impl!(
                 &self.formatter,

@@ -82,7 +82,7 @@ fn is_local_fs_connector(connector: &str) -> bool {
 }
 
 pin_project! {
-    /// Wrapper struct that converts a stream of DataChunk to a stream of RowSet based on formatting
+    /// Wrapper struct that converts a stream of `DataChunk` to a stream of `RowSet` based on formatting
     /// parameters.
     ///
     /// This is essentially `StreamExt::map(self, move |res| res.map(|chunk| to_pg_rows(chunk,

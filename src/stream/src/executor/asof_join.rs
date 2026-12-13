@@ -919,26 +919,26 @@ impl<S: StateStore, const T: AsOfJoinTypePrimitive, E: AsOfRowEncoding> AsOfJoin
                         AsOfInequalityType::Lt => (
                             prev_inequality_key
                                 .map(Either::Left)
-                                .map_or_else(|| Bound::Unbounded, Bound::Included),
+                                .map_or(Bound::Unbounded, Bound::Included),
                             Bound::Excluded(Either::Right(&inequal_key)),
                         ),
                         AsOfInequalityType::Le => (
                             prev_inequality_key
                                 .map(Either::Left)
-                                .map_or_else(|| Bound::Unbounded, Bound::Excluded),
+                                .map_or(Bound::Unbounded, Bound::Excluded),
                             Bound::Included(Either::Right(&inequal_key)),
                         ),
                         AsOfInequalityType::Gt => (
                             Bound::Excluded(Either::Right(&inequal_key)),
                             next_inequality_key
                                 .map(Either::Left)
-                                .map_or_else(|| Bound::Unbounded, Bound::Included),
+                                .map_or(Bound::Unbounded, Bound::Included),
                         ),
                         AsOfInequalityType::Ge => (
                             Bound::Included(Either::Right(&inequal_key)),
                             next_inequality_key
                                 .map(Either::Left)
-                                .map_or_else(|| Bound::Unbounded, Bound::Excluded),
+                                .map_or(Bound::Unbounded, Bound::Excluded),
                         ),
                     };
 
