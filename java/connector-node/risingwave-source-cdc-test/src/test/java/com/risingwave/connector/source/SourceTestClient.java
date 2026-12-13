@@ -69,14 +69,18 @@ public class SourceTestClient {
         return connection;
     }
 
-    public static ResultSet performQuery(Connection connection, String sql) throws SQLException {
+    public static ResultSet performQuery(Connection connection, String sql) {
         ResultSet resultSet = null;
-        Statement statement = connection.createStatement();
-        if (statement.execute(sql)) {
-            resultSet = statement.getResultSet();
-            resultSet.next();
-        } else {
-            LOG.info("updated: " + statement.getUpdateCount());
+        try {
+            Statement statement = connection.createStatement();
+            if (statement.execute(sql)) {
+                resultSet = statement.getResultSet();
+                resultSet.next();
+            } else {
+                LOG.info("updated: " + statement.getUpdateCount());
+            }
+        } catch (SQLException e) {
+            LOG.warn("SQL Exception: {}", e.getMessage());
         }
         return resultSet;
     }
