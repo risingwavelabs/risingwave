@@ -7,37 +7,131 @@
 
 control substitution on
 
+statement ok
+drop materialized view if exists postgres_toast_mv;
+
+statement ok
+drop table if exists test_postgres_toast;
+
+statement ok
+drop source if exists postgres_toast_source;
+
 # Step 1: Create table with TOAST-able columns in PostgreSQL
-system ok
-psql -c "DROP TABLE IF EXISTS test CASCADE; CREATE EXTENSION IF NOT EXISTS pgcrypto; CREATE EXTENSION IF NOT EXISTS vector; CREATE TABLE test (id int PRIMARY KEY, v1 int, v2 jsonb, v3 varchar, v4 text, v5 bytea, v6 jsonb[], v7 varchar[], v8 text[], v9 bytea[], v10 vector(2000), v100 int);"
+system ok retry 10 backoff 1s
+psql -c "
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'rw_slot_toast_test' AND database = current_database();
+    DROP PUBLICATION IF EXISTS rw_publication_toast_test;
+    DROP TABLE IF EXISTS test_postgres_toast CASCADE;
+    CREATE EXTENSION IF NOT EXISTS pgcrypto;
+    CREATE EXTENSION IF NOT EXISTS vector;
+    CREATE TABLE test_postgres_toast (
+        id int PRIMARY KEY,
+        v1 int,
+        v2 jsonb,
+        v3 varchar,
+        v4 text,
+        v5 bytea,
+        v6 jsonb[],
+        v7 varchar[],
+        v8 text[],
+        v9 bytea[],
+        v10 vector(2000),
+        v100 int
+    );
+"
 
 # Step 2: Create RisingWave source from PostgreSQL CDC
 statement ok
-create source s with (
+create source postgres_toast_source with (
   username = '${PGUSER:$USER}',
-  connector='postgres-cdc',
-  hostname='${PGHOST:localhost}',
-  port='${PGPORT:8432}',
-  password = '${PGPASSWORD:123456}',
-  database.name = '${PGDATABASE:mydb}',
+  connector = 'postgres-cdc',
+  hostname = '${PGHOST:localhost}',
+  port = '${PGPORT:5432}',
+  password = '${PGPASSWORD:}',
+  database.name = '${PGDATABASE:postgres}',
   schema.name = 'public',
+  publication.name = 'rw_publication_toast_test',
   slot.name = 'rw_slot_toast_test'
 );
 
 # Step 3: Create table from source
 statement ok
-create table test(*) from s table 'public.test';
+create table test_postgres_toast(*) from postgres_toast_source table 'public.test_postgres_toast';
 
 # Step 4: Create materialized view to trigger MaterializeExecutor
 statement ok
-create materialized view test_mv as select * from test;
-
-# Wait for initial setup
-sleep 5s
+create materialized view postgres_toast_mv as select * from test_postgres_toast;
 
 # Step 5: Insert large TOAST data (id=2) - all columns trigger TOAST
 system ok
-psql -c "INSERT INTO test (id, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v100) SELECT 2, 22, jsonb_build_object('large_data', (SELECT jsonb_agg(jsonb_build_object('id', i, 'random_string', encode(gen_random_bytes(20), 'hex'), 'timestamp', now() + (i || ' seconds')::interval)) FROM generate_series(1, 500) i), 'nested_object', jsonb_build_object('level1', jsonb_build_object('level2', jsonb_build_object('data', encode(gen_random_bytes(100), 'hex'))))), (SELECT string_agg(encode(gen_random_bytes(10), 'hex'), '') FROM generate_series(1, 1000)), (SELECT string_agg(encode(gen_random_bytes(15), 'hex'), '') FROM generate_series(1, 1000)), (SELECT string_agg(encode(gen_random_bytes(200), 'hex'), '')::bytea FROM generate_series(1, 5000)), (SELECT array_agg(jsonb_build_object('array_id', gs.i, 'nested_data', jsonb_build_object('level1', jsonb_build_object('level2', jsonb_build_object('random_values', (SELECT jsonb_agg(encode(gen_random_bytes(10), 'hex')) FROM generate_series(1, 50))))), 'metadata', jsonb_build_object('timestamp', now() + (gs.i || ' seconds')::interval, 'random_string', encode(gen_random_bytes(20), 'hex')))) FROM generate_series(1, 300) gs(i)), ARRAY['small_string', (SELECT string_agg(encode(gen_random_bytes(10), 'hex'), '') FROM generate_series(1, 2000))], (SELECT array_agg((SELECT string_agg(encode(gen_random_bytes(8), 'hex'), '') FROM generate_series(1, 150))) FROM generate_series(1, 400)), (SELECT array_agg((SELECT string_agg(encode(gen_random_bytes(50), 'hex'), '')::bytea FROM generate_series(1, 100))) FROM generate_series(1, 200)), array_fill(0.5::real, ARRAY[2000])::vector(2000), 100;"
+psql -c "
+    INSERT INTO test_postgres_toast (
+        id, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v100
+    )
+    SELECT
+        2,
+        22,
+        jsonb_build_object(
+            'large_data', (
+                SELECT jsonb_agg(jsonb_build_object(
+                    'id', i,
+                    'random_string', encode(gen_random_bytes(20), 'hex'),
+                    'timestamp', now() + (i || ' seconds')::interval
+                ))
+                FROM generate_series(1, 500) i
+            ),
+            'nested_object', jsonb_build_object(
+                'level1', jsonb_build_object(
+                    'level2', jsonb_build_object('data', encode(gen_random_bytes(100), 'hex'))
+                )
+            )
+        ),
+        (SELECT string_agg(encode(gen_random_bytes(10), 'hex'), '') FROM generate_series(1, 1000)),
+        (SELECT string_agg(encode(gen_random_bytes(15), 'hex'), '') FROM generate_series(1, 1000)),
+        (SELECT string_agg(encode(gen_random_bytes(200), 'hex'), '')::bytea FROM generate_series(1, 5000)),
+        (
+            SELECT array_agg(jsonb_build_object(
+                'array_id', gs.i,
+                'nested_data', jsonb_build_object(
+                    'level1', jsonb_build_object(
+                        'level2', jsonb_build_object(
+                            'random_values', (
+                                SELECT jsonb_agg(encode(gen_random_bytes(10), 'hex'))
+                                FROM generate_series(1, 50)
+                            )
+                        )
+                    )
+                ),
+                'metadata', jsonb_build_object(
+                    'timestamp', now() + (gs.i || ' seconds')::interval,
+                    'random_string', encode(gen_random_bytes(20), 'hex')
+                )
+            ))
+            FROM generate_series(1, 300) gs(i)
+        ),
+        ARRAY[
+            'small_string',
+            (SELECT string_agg(encode(gen_random_bytes(10), 'hex'), '') FROM generate_series(1, 2000))
+        ],
+        (
+            SELECT array_agg((
+                SELECT string_agg(encode(gen_random_bytes(8), 'hex'), '')
+                FROM generate_series(1, 150)
+            ))
+            FROM generate_series(1, 400)
+        ),
+        (
+            SELECT array_agg((
+                SELECT string_agg(encode(gen_random_bytes(50), 'hex'), '')::bytea
+                FROM generate_series(1, 100)
+            ))
+            FROM generate_series(1, 200)
+        ),
+        array_fill(0.5::real, ARRAY[2000])::vector(2000),
+        100;
+"
 
 # Wait for data synchronization
 
@@ -56,30 +150,32 @@ select
     case when octet_length(v9::text) > 3000000 then 'toast-triggered' else 'small' end as v9_size_check,
     case when octet_length(v10::text) > 7000 then 'toast-triggered' else 'small' end as v10_size_check,
     v100
-from test
+from test_postgres_toast
 where id = 2;
 ----
 2 22 toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered 100
 
 # Step 7: Insert small data (id=3) - no TOAST triggered
 system ok
-psql -c "INSERT INTO test (id, v1, v2, v3, v4, v5, v6, v7, v8, v9, v100)
-VALUES (
-  3,
-  33,
-  jsonb_build_object('small','jsonb'),
-  'small_varchar',
-  'small_text',
-  'small_bytea'::bytea,
-  ARRAY[
-    jsonb_build_object('small','jsonb1'),
-    jsonb_build_object('small','jsonb2')
-  ],
-  ARRAY['small_varchar1','small_varchar2'],
-  ARRAY['small_text1','small_text2'],
-  ARRAY['small_bytea1'::bytea,'small_bytea2'::bytea],
-  300
-);"
+psql -c "
+    INSERT INTO test_postgres_toast (id, v1, v2, v3, v4, v5, v6, v7, v8, v9, v100)
+    VALUES (
+        3,
+        33,
+        jsonb_build_object('small', 'jsonb'),
+        'small_varchar',
+        'small_text',
+        'small_bytea'::bytea,
+        ARRAY[
+            jsonb_build_object('small', 'jsonb1'),
+            jsonb_build_object('small', 'jsonb2')
+        ],
+        ARRAY['small_varchar1', 'small_varchar2'],
+        ARRAY['small_text1', 'small_text2'],
+        ARRAY['small_bytea1'::bytea, 'small_bytea2'::bytea],
+        300
+    );
+"
 
 # Wait for small data synchronization
 
@@ -98,17 +194,17 @@ select
     case when octet_length(v9::text) > 3000000 then 'toast-triggered' else 'small' end as v9_size_check,
     case when v10 is null then 'null' else 'present' end as v10_check,
     v100
-from test
+from test_postgres_toast
 where id = 3;
 ----
 3 33 small small small small small small small small null 300
 
 # Step 9: Update non-TOAST column v100 for both rows
 system ok
-psql -c "UPDATE test SET v100 = 999 WHERE id = 2;"
+psql -c "UPDATE test_postgres_toast SET v100 = 999 WHERE id = 2;"
 
 system ok
-psql -c "UPDATE test SET v100 = 999 WHERE id = 3;"
+psql -c "UPDATE test_postgres_toast SET v100 = 999 WHERE id = 3;"
 
 # Wait for update propagation
 
@@ -134,30 +230,39 @@ select
     case when octet_length(v10::text) > 7000 then 'toast-triggered' else 'small' end as v10_size_check,
     case when left(v10::text, 5) = '[0.5,' then 'preserved' else 'sentinel-leaked' end as v10_content_check,
     v100
-from test
+from test_postgres_toast
 where id = 2;
 ----
 2 22 toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered preserved 999
 
 # Step 11: Test DELETE with TOAST columns (id=2)
 system ok
-psql -c "DELETE FROM test WHERE id = 2;"
+psql -c "DELETE FROM test_postgres_toast WHERE id = 2;"
 
 # Wait for DELETE to propagate
 
 # Step 12: Verify DELETE was processed correctly
 # The row with id=2 should be removed from RisingWave
 query TTTTT retry 4 backoff 1s
-select count(*) from test where id = 2;
+select count(*) from test_postgres_toast where id = 2;
 ----
 0
 
 # Clean up
 statement ok
-drop materialized view test_mv;
+drop materialized view postgres_toast_mv;
 
 statement ok
-drop table test;
+drop table test_postgres_toast;
 
 statement ok
-drop source s;
+drop source postgres_toast_source;
+
+system ok retry 10 backoff 1s
+psql -c "
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'rw_slot_toast_test' AND database = current_database();
+    DROP PUBLICATION IF EXISTS rw_publication_toast_test;
+    DROP TABLE IF EXISTS test_postgres_toast;
+"
