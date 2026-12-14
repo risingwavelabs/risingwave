@@ -106,9 +106,9 @@ impl ExecutorBuilder for MatchRecognizeExecutorBuilder {
             .pattern_node
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("MATCH_RECOGNIZE node missing pattern"))?;
-        let pattern = pattern_from_protobuf(pattern_node)
+        let nfa = pattern_from_protobuf(pattern_node)
+            .and_then(|pattern| Nfa::try_compile(&pattern))
             .map_err(|e| anyhow::anyhow!("invalid MATCH_RECOGNIZE pattern: {e}"))?;
-        let nfa = Nfa::compile(&pattern);
 
         // Fail fast on anything malformed rather than silently defaulting to PAST LAST ROW, which
         // would mask a corrupt plan or a version skew.

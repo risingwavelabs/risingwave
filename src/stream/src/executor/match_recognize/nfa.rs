@@ -294,8 +294,13 @@ pub struct Nfa {
 }
 
 impl Nfa {
-    /// Compile a [`Pattern`] into an NFA.
+    /// Compile a known-valid pattern for tests and benchmarks.
     pub fn compile(pattern: &Pattern) -> Self {
+        Self::try_compile(pattern).expect("valid MATCH_RECOGNIZE pattern")
+    }
+
+    /// Compile a [`Pattern`] into an NFA, checking the variable limit even for stored plans.
+    pub fn try_compile(pattern: &Pattern) -> Result<Self, String> {
         // Ids are assigned by sorted name, not by first appearance, so two patterns over the same
         // variables agree on them — which is what lets a test's reference matcher serve several
         // automata, and costs nothing in production (the map is built once per query).
@@ -303,14 +308,14 @@ impl Nfa {
         collect_vars(pattern, &mut vars);
         vars.sort();
         vars.dedup();
-        // LOCKSTEP: `VarId` is `u16`. The binder's `MAX_PATTERN_NFA_STATES` (100k, two states per
-        // variable occurrence) bounds distinct variables to 50k, so this cannot fire from a plan
-        // the frontend produces; it pins the dependency where the cast lives.
-        assert!(
-            vars.len() <= usize::from(VarId::MAX) + 1,
-            "MATCH_RECOGNIZE pattern has {} distinct variables, more than a VarId can index",
-            vars.len()
-        );
+        // A `{0}` group contributes names but no consuming states, so the state cap is not enough.
+        let max_vars = usize::from(VarId::MAX) + 1;
+        if vars.len() > max_vars {
+            return Err(format!(
+                "pattern has {} distinct variables, above the supported maximum of {max_vars}",
+                vars.len()
+            ));
+        }
         let mut builder = NfaBuilder {
             states: Vec::new(),
             vars,
@@ -319,7 +324,7 @@ impl Nfa {
         let reach_accept = Self::compute_reach_accept(&builder.states, frag.accept);
         let max_match_rows = Self::compute_max_match_rows(&builder.states, frag.start);
         let min_match_rows = Self::compute_min_match_rows(&builder.states, frag.start, frag.accept);
-        Nfa {
+        Ok(Nfa {
             states: builder.states,
             start: frag.start,
             accept: frag.accept,
@@ -327,7 +332,7 @@ impl Nfa {
             reach_accept,
             min_match_rows,
             max_match_rows,
-        }
+        })
     }
 
     /// See the `max_match_rows` field.
@@ -1644,6 +1649,25 @@ mod tests {
         seq.chars()
             .map(|c| BTreeSet::from([c.to_string()]))
             .collect()
+    }
+
+    #[test]
+    fn zero_repetitions_cannot_overflow_var_ids() {
+        let names = (0..=u16::MAX)
+            .map(|i| Pattern::Var(format!("v{i}")))
+            .collect();
+        let zero = Pattern::Quantified(
+            Box::new(Pattern::Concat(names)),
+            Quantifier::Range {
+                min: 0,
+                max: Some(0),
+            },
+            false,
+        );
+        let pattern = |last| Pattern::Concat(vec![zero.clone(), vars(last)]);
+        assert!(Nfa::try_compile(&pattern("v0")).is_ok());
+        let err = Nfa::try_compile(&pattern("a")).unwrap_err();
+        assert!(err.contains("65537 distinct variables"), "{err}");
     }
 
     #[test]
