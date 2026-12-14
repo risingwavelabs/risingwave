@@ -149,7 +149,7 @@ that carry this label".
 | `link`                   |   8   | UDF link identifier (process URL / embedded runtime tag). |
 | `language`               |   8   | UDF language (`python`, `javascript`, `rust`, `wasm`, etc.). |
 | `connection_type`        |   8   | gRPC connection class on `connection_*` metrics. |
-| `database_id`            |   7   | Database identifier. Barrier-latency metrics are emitted per database because checkpointing is per-database. |
+| `database_id`            |  12   | Owning database for barriers, source and sink alerts, and database recovery. Global recovery uses an empty value. |
 | `error_type`             |   5   | Error classification. Present on the three `user_*_error_cnt` metrics and a handful of others. |
 | `side`                   |   5   | `left` / `right` on join-related metrics. |
 | `shard_id`               |   5   | Kinesis shard identifier. |
@@ -354,7 +354,7 @@ sum(rate(source_partition_input_bytes[$__rate_interval])) by (source_id, source_
 
 | Metric                                  | Labels                                                  | What it measures |
 |-----------------------------------------|---------------------------------------------------------|------------------|
-| `stream_source_output_rows_counts`      | `actor_id`, `source_id`, `source_name`, `fragment_id`   | Rows emitted by the source executor into the streaming graph. Equals `source_partition_input_count` summed over partitions when there is no row-level filtering at the source. |
+| `stream_source_output_rows_counts`      | `actor_id`, `source_id`, `source_name`, `fragment_id`, `database_id`   | Rows emitted by the source executor into the streaming graph. Equals `source_partition_input_count` summed over partitions when there is no row-level filtering at the source. |
 | `stream_source_split_change_event_count`| `actor_id`, `source_id`, `source_name`, `fragment_id`   | Split reassignment / rebalance events received by the source executor. A steady non-zero rate usually indicates a Kafka consumer-group rebalance storm. |
 | `stream_source_backfill_rows_counts`    | `actor_id`, `source_id`, `source_name`, `fragment_id`   | Rows read specifically during source-backfill (e.g. when a source-backed materialised view is still catching up on its initial snapshot). |
 
@@ -547,8 +547,8 @@ keyed on `table_id`:
 
 | Metric                | Type          | Labels          | Meaning |
 |-----------------------|---------------|-----------------|---------|
-| `recovery_latency`    | histogram  | `recovery_type` | Time taken to complete a recovery. Histogram buckets tell you whether recoveries finish in seconds or minutes. |
-| `recovery_failure_cnt`| counter | `recovery_type` | Count of recovery attempts that failed. A non-zero rate fires the "Recovery Triggered" alert (§3.1). |
+| `recovery_latency`    | histogram  | `recovery_type`, `database_id` | Time taken to complete a recovery. Histogram buckets tell you whether recoveries finish in seconds or minutes. |
+| `recovery_failure_cnt`| counter | `recovery_type`, `database_id` | Count of recovery attempts that failed. A non-zero rate fires the "Recovery Triggered" alert (§3.1). |
 
 A single recovery is typically fast (<30 s); sustained recovery activity or
 any failure is always worth a page — cross-reference with component logs on
@@ -620,8 +620,8 @@ immediately queryable without log aggregation.
 | Metric                    | Labels                                                | Meaning |
 |---------------------------|-------------------------------------------------------|---------|
 | `user_compute_error_cnt`  | `error_type`, `executor_name`, `fragment_id`          | Errors raised during streaming compute (expression evaluation, type coercion, unsupported cast, divide-by-zero, etc.). `executor_name` is the class name of the offending executor. |
-| `user_source_error_cnt`   | `error_type`, `source_id`, `source_name`, `fragment_id` | Errors raised while reading or parsing from a source (protocol parse failure, schema mismatch, connectivity loss, etc.). |
-| `user_sink_error_cnt`     | `error_type`, `sink_id`, `sink_name`, `fragment_id`   | Errors raised while writing to a sink (commit failure, auth, schema mismatch, downstream unavailable). |
+| `user_source_error_cnt`   | `error_type`, `source_id`, `source_name`, `fragment_id`, `database_id` | Errors raised while reading or parsing from a source (protocol parse failure, schema mismatch, connectivity loss, etc.). |
+| `user_sink_error_cnt`     | `error_type`, `sink_id`, `sink_name`, `fragment_id`, `database_id`   | Errors raised while writing to a sink (commit failure, auth, schema mismatch, downstream unavailable). |
 
 **Typical alert rules:**
 ```promql
@@ -647,7 +647,7 @@ increment sparingly in healthy clusters.
 
 | Metric                | Type                      | Labels                     | Meaning |
 |-----------------------|---------------------------|----------------------------|---------|
-| `source_status_is_up` | gauge   | `source_id`, `source_name` | `1` after the meta source manager's most recent `SplitEnumerator::list_splits()` succeeded, `0` if it failed. Reflects source-enumerator connectivity / auth, not individual compute-side reader health. See §8.1 for the full callsite reference. |
+| `source_status_is_up` | gauge   | `source_id`, `source_name`, `database_id` | `1` after the meta source manager's most recent `SplitEnumerator::list_splits()` succeeded, `0` if it failed. Reflects source-enumerator connectivity / auth, not individual compute-side reader health. See §8.1 for the full callsite reference. |
 
 ```promql
 source_status_is_up == 0    # alert: this source is down
@@ -676,7 +676,7 @@ internals (Kafka, Kinesis, file sources, CDC).
 
 | Metric                         | Type                      | Labels                                          | Meaning |
 |--------------------------------|---------------------------|-------------------------------------------------|---------|
-| `source_status_is_up`          | gauge   | `source_id`, `source_name`                      | Set by the meta-side source manager on every `tick()`: `1` after a successful `SplitEnumerator::list_splits()` against the upstream, `0` if that call fails (`src/meta/src/stream/source_manager/worker.rs:338-353`). So it measures source-enumerator connectivity / auth rather than individual compute-side reader failures. See §7.2. |
+| `source_status_is_up`          | gauge   | `source_id`, `source_name`, `database_id`                      | Set by the meta-side source manager on every `tick()`: `1` after a successful `SplitEnumerator::list_splits()` against the upstream, `0` if that call fails (`src/meta/src/stream/source_manager/worker.rs:338-353`). So it measures source-enumerator connectivity / auth rather than individual compute-side reader failures. See §7.2. |
 | `source_connector_ack_failure_count` | counter         | `source_name`, `connector_type`, `error_type`   | Count of `ack` failures during checkpoint for source connectors (e.g. when a source connector fails to commit its offset back to the upstream system on a checkpoint boundary). Non-zero sustained rate means checkpoints succeed in RisingWave but the upstream doesn't know about them — replays will re-read data. |
 
 ### 8.2 Kafka — per-partition offset and lag
@@ -1338,8 +1338,8 @@ check the `iceberg-compaction-core` crate source.
 | `storage_full_gc_trigger_count`            | gauge                  | —                                  | Number of attempts to trigger full GC. |
 | `backup_job_count`                         | counter                | —                                  | Backup jobs run. |
 | `backup_job_latency`                       | histogram              | `state`                            | Backup latency by state. |
-| `recovery_latency`                         | histogram              | `recovery_type`                    | §5.5. |
-| `recovery_failure_cnt`                     | counter             | `recovery_type`                    | §5.5. |
+| `recovery_latency`                         | histogram              | `recovery_type`, `database_id`                    | §5.5. |
+| `recovery_failure_cnt`                     | counter             | `recovery_type`, `database_id`                    | §5.5. |
 | `auto_schema_change_success_cnt`           | counter | `table_id`, `table_name`           | Automatic schema-change successes. |
 | `auto_schema_change_failure_cnt`           | counter | `table_id`, `table_name`           | Automatic schema-change failures. |
 | `auto_schema_change_latency`               | histogram  | `table_id`, `table_name`           | Auto schema-change duration. |

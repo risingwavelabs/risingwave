@@ -276,6 +276,7 @@ impl<S: StateStore, Src: OpendalSource> FsFetchExecutor<S, Src> {
         source_name: &str,
     ) -> SourceContext {
         SourceContext::new(
+            self.actor_ctx.database_id,
             self.actor_ctx.id,
             source_id,
             self.actor_ctx.fragment_id,
@@ -410,6 +411,7 @@ impl<S: StateStore, Src: OpendalSource> FsFetchExecutor<S, Src> {
                             core.source_id.to_string(),
                             core.source_name.clone(),
                             self.actor_ctx.fragment_id.to_string(),
+                            self.actor_ctx.database_id.to_string(),
                         ]);
                     }
 

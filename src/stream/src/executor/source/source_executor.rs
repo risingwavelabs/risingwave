@@ -403,6 +403,7 @@ impl<S: StateStore> SourceExecutor<S> {
             core.source_id.to_string(),
             core.source_name.clone(),
             self.actor_ctx.fragment_id.to_string(),
+            self.actor_ctx.database_id.to_string(),
         ]);
 
         self.rebuild_stream_reader(source_desc, stream)
@@ -822,15 +823,16 @@ impl<S: StateStore> SourceExecutor<S> {
         let mut last_barrier_time = Instant::now();
         let mut self_paused = false;
 
-        let source_output_row_count = self
-            .metrics
-            .source_output_row_count
-            .with_guarded_label_values(&self.get_metric_labels());
-
+        let mut source_labels = Vec::from(self.get_metric_labels());
         let source_split_change_count = self
             .metrics
             .source_split_change_count
-            .with_guarded_label_values(&self.get_metric_labels());
+            .with_guarded_label_values(&source_labels);
+        source_labels.push(self.actor_ctx.database_id.to_string());
+        let source_output_row_count = self
+            .metrics
+            .source_output_row_count
+            .with_guarded_label_values(&source_labels);
 
         while let Some(msg) = stream.next().await {
             let Ok(msg) = msg else {

@@ -41,9 +41,9 @@ impl<const N: usize> ErrorMetric<N> {
 /// Please avoid adding new error metrics here. Instead, introduce new `error_type` for new errors.
 #[derive(Clone)]
 pub struct ErrorMetrics {
-    pub user_sink_error: ErrorMetric<4>,
+    pub user_sink_error: ErrorMetric<5>,
     pub user_compute_error: ErrorMetric<3>,
-    pub user_source_error: ErrorMetric<4>,
+    pub user_source_error: ErrorMetric<5>,
 }
 
 impl ErrorMetrics {
@@ -52,7 +52,13 @@ impl ErrorMetrics {
             user_sink_error: ErrorMetric::new(
                 "user_sink_error_cnt",
                 "Sink errors in the system, queryable by tags",
-                &["error_type", "sink_id", "sink_name", "fragment_id"],
+                &[
+                    "error_type",
+                    "sink_id",
+                    "sink_name",
+                    "fragment_id",
+                    "database_id",
+                ],
                 registry,
             ),
             user_compute_error: ErrorMetric::new(
@@ -64,7 +70,13 @@ impl ErrorMetrics {
             user_source_error: ErrorMetric::new(
                 "user_source_error_cnt",
                 "Source errors in the system, queryable by tags",
-                &["error_type", "source_id", "source_name", "fragment_id"],
+                &[
+                    "error_type",
+                    "source_id",
+                    "source_name",
+                    "fragment_id",
+                    "database_id",
+                ],
                 registry,
             ),
         }

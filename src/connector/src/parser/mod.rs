@@ -490,6 +490,7 @@ async fn parse_message_stream<P: ByteStreamSourceParser>(
                             context.source_id.to_string(),
                             context.source_name.clone(),
                             context.fragment_id.to_string(),
+                            context.database_id.to_string(),
                         ]);
                     }
 

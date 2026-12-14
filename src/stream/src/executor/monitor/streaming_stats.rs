@@ -290,7 +290,13 @@ impl StreamingMetrics {
         let source_output_row_count = register_guarded_int_counter_vec_with_registry!(
             "stream_source_output_rows_counts",
             "Total number of rows that have been output from source",
-            &["actor_id", "source_id", "source_name", "fragment_id"],
+            &[
+                "actor_id",
+                "source_id",
+                "source_name",
+                "fragment_id",
+                "database_id"
+            ],
             registry
         )
         .unwrap()
@@ -2263,7 +2269,7 @@ mod tests {
     ) {
         let source_output_row_count = metrics
             .source_output_row_count
-            .with_guarded_label_values(&["11", "22", "source", "33"]);
+            .with_guarded_label_values(&["11", "22", "source", "33", "44"]);
         source_output_row_count.inc();
         let sink_metrics =
             metrics.new_sink_exec_metrics(SinkId::new(44), ActorId::new(11), FragmentId::new(33));
@@ -2312,6 +2318,7 @@ mod tests {
                     ("source_id", "22"),
                     ("source_name", "source"),
                     ("fragment_id", "33"),
+                    ("database_id", "44"),
                 ],
             );
             assert_metric_labels(

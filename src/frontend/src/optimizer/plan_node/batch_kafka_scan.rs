@@ -124,6 +124,7 @@ impl ToBatchPb for BatchKafkaScan {
         let (with_properties, secret_refs) = source_catalog.with_properties.clone().into_parts();
         NodeBody::Source(SourceNode {
             source_id: source_catalog.id,
+            database_id: source_catalog.database_id,
             info: Some(source_catalog.info.clone()),
             columns: self
                 .core

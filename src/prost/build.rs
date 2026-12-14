@@ -68,6 +68,7 @@ for_all_wrapped_id_fields! (
             table_id: TableId,
         }
         SourceNode {
+            database_id: DatabaseId,
             source_id: SourceId,
         }
         SysRowSeqScanNode {
@@ -995,6 +996,7 @@ for_all_wrapped_id_fields! (
             partial_graph_id: PartialGraphId,
         }
         InjectBarrierRequest.BuildActorInfo {
+            database_id: DatabaseId,
             fragment_upstreams: FragmentId,
             actor_id: ActorId,
             initial_subscriber_ids: SubscriberId,

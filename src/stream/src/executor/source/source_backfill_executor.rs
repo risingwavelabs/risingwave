@@ -347,6 +347,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
             .map(|column_desc| column_desc.column_id)
             .collect_vec();
         let source_ctx = SourceContext::new(
+            self.actor_ctx.database_id,
             self.actor_ctx.id,
             self.source_id,
             self.actor_ctx.fragment_id,
@@ -552,6 +553,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
                                 self.source_id.to_string(),
                                 self.source_name.clone(),
                                 self.actor_ctx.fragment_id.to_string(),
+                                self.actor_ctx.database_id.to_string(),
                             ]);
 
                             let (reader, _backfill_info) = self

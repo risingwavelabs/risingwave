@@ -1388,6 +1388,7 @@ impl ControlStreamManager {
             assert!(node_actors.contains_key(worker_id), "worker_id {worker_id} in nodes_to_sync_table {nodes_to_sync_table:?} but not in node_actors {node_actors:?}");
         });
 
+        let (database_id, _) = from_partial_graph_id(partial_graph_id);
         let mut node_need_collect = NodeToCollect::new();
         let table_ids_to_sync = table_ids_to_sync.collect_vec();
 
@@ -1447,6 +1448,7 @@ impl ControlStreamManager {
                                                         .into_iter()
                                                         .map(|(actor, upstreams, dispatchers)| {
                                                             BuildActorInfo {
+                                                                database_id,
                                                                 actor_id: actor.actor_id,
                                                                 fragment_upstreams: upstreams
                                                                     .into_iter()

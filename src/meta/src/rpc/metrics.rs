@@ -705,7 +705,7 @@ impl MetaMetrics {
         let recovery_failure_cnt = register_int_counter_vec_with_registry!(
             "recovery_failure_cnt",
             "Number of failed recovery attempts",
-            &["recovery_type"],
+            &["recovery_type", "database_id"],
             registry
         )
         .unwrap();
@@ -714,8 +714,12 @@ impl MetaMetrics {
             "Latency of the recovery process",
             exponential_buckets(0.1, 1.5, 20).unwrap() // max 221s
         );
-        let recovery_latency =
-            register_histogram_vec_with_registry!(opts, &["recovery_type"], registry).unwrap();
+        let recovery_latency = register_histogram_vec_with_registry!(
+            opts,
+            &["recovery_type", "database_id"],
+            registry
+        )
+        .unwrap();
 
         let auto_schema_change_failure_cnt = register_int_counter_vec_with_registry!(
             "auto_schema_change_failure_cnt",
@@ -745,7 +749,7 @@ impl MetaMetrics {
         let source_is_up = register_guarded_int_gauge_vec_with_registry!(
             "source_status_is_up",
             "source is up or not",
-            &["source_id", "source_name"],
+            &["source_id", "source_name", "database_id"],
             registry
         )
         .unwrap();

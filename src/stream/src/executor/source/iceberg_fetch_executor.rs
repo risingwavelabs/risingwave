@@ -260,6 +260,7 @@ impl<S: StateStore> IcebergFetchExecutor<S> {
         source_name: &str,
     ) -> SourceContext {
         SourceContext::new(
+            self.actor_ctx.database_id,
             self.actor_ctx.id,
             source_id,
             self.actor_ctx.fragment_id,

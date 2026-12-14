@@ -102,6 +102,7 @@ where
         rate_limit_rps: Option<u32>,
     ) -> SourceContext {
         SourceContext::new(
+            actor_ctx.database_id,
             actor_ctx.id,
             core.source_id,
             actor_ctx.fragment_id,

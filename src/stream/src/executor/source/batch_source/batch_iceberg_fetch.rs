@@ -301,8 +301,9 @@ impl<S: StateStore> BatchIcebergFetchExecutor<S> {
                     GLOBAL_ERROR_METRICS.user_source_error.report([
                         e.variant_name().to_owned(),
                         core.source_id.to_string(),
+                        core.source_name.clone(),
                         self.actor_ctx.fragment_id.to_string(),
-                        self.associated_table_id.to_string(),
+                        self.actor_ctx.database_id.to_string(),
                     ]);
 
                     scan_metrics.record_fetch_error();

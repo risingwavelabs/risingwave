@@ -45,6 +45,7 @@ message InjectBarrierRequest {
     plan_common.ExprContext expr_context = 6;
     string config_override = 9;
     repeated uint32 initial_subscriber_ids = 7;
+    uint32 database_id = 10;
   }
 
   repeated FragmentBuildActorInfo actors_to_build = 9;

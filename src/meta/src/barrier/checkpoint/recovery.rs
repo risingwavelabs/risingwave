@@ -97,15 +97,17 @@ struct DatabaseRecoveryMetrics {
 
 impl DatabaseRecoveryMetrics {
     fn new(database_id: DatabaseId) -> Self {
-        let database_id_str = format!("database {}", database_id);
+        let recovery_type = format!("database {database_id}");
+        let database_id = database_id.to_string();
+        let labels = [recovery_type.as_str(), database_id.as_str()];
         Self {
             recovery_failure_cnt: GLOBAL_META_METRICS
                 .recovery_failure_cnt
-                .with_label_values(&[database_id_str.as_str()]),
+                .with_label_values(&labels),
             recovery_timer: Some(
                 GLOBAL_META_METRICS
                     .recovery_latency
-                    .with_label_values(&[database_id_str.as_str()])
+                    .with_label_values(&labels)
                     .start_timer(),
             ),
         }

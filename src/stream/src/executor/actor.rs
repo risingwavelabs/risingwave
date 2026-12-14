@@ -31,7 +31,7 @@ use risingwave_common::types::Timestamptz;
 use risingwave_common::util::epoch::EpochPair;
 use risingwave_expr::ExprError;
 use risingwave_expr::expr_context::{FRAGMENT_ID, VNODE_COUNT, expr_context_scope};
-use risingwave_pb::id::SubscriberId;
+use risingwave_pb::id::{DatabaseId, SubscriberId};
 use risingwave_pb::plan_common::ExprContext;
 use risingwave_pb::stream_service::inject_barrier_request::BuildActorInfo;
 use risingwave_pb::stream_service::inject_barrier_request::build_actor_info::UpstreamActors;
@@ -49,6 +49,7 @@ use crate::task::{ActorId, FragmentId, LocalBarrierManager, StreamEnvironment};
 
 /// Shared by all operators of an actor.
 pub struct ActorContext {
+    pub database_id: DatabaseId,
     pub id: ActorId,
     pub fragment_id: FragmentId,
     pub vnode_count: usize,
@@ -92,6 +93,7 @@ impl ActorContext {
         config: StreamingConfig,
     ) -> ActorContextRef {
         Arc::new(Self {
+            database_id: DatabaseId::default(),
             id: id.into(),
             fragment_id: 0.into(),
             vnode_count: VirtualNode::COUNT_FOR_TEST,
@@ -134,6 +136,7 @@ impl ActorContext {
         };
 
         Arc::new(Self {
+            database_id: stream_actor.database_id,
             id: stream_actor.actor_id,
             fragment_id,
             mview_definition: stream_actor.mview_definition.clone(),
