@@ -52,6 +52,7 @@ use risingwave_pb::stream_plan::{
     SubscriptionUpstreamInfo, ThrottleMutation, UpdateMutation,
 };
 use risingwave_pb::stream_service::BarrierCompleteResponse;
+use tokio::sync::oneshot;
 use tracing::warn;
 
 use super::info::InflightDatabaseInfo;
@@ -454,7 +455,7 @@ impl SnapshotBackfillInfo {
         self.set_snapshot(pins.pin(table_ids.copied().collect(), epoch));
     }
 
-    fn set_snapshot(&mut self, snapshot: Arc<TimeTravelPin>) {
+    pub fn set_snapshot(&mut self, snapshot: Arc<TimeTravelPin>) {
         for table_id in snapshot.table_ids() {
             assert_eq!(
                 self.upstream_mv_table_id_to_backfill_epoch
@@ -572,6 +573,9 @@ pub enum Command {
     CreateSubscription {
         subscription_id: SubscriptionId,
         upstream_mv_table_id: TableId,
+        /// Receives the snapshot that the change log of the table starts after, if the subscription is for
+        /// a job that reads both.
+        snapshot_tx: Option<oneshot::Sender<Arc<TimeTravelPin>>>,
     },
 
     /// `DropSubscription` command generates a `DropSubscriptionsMutation` to notify
