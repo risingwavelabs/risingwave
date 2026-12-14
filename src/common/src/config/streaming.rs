@@ -65,6 +65,42 @@ pub struct StreamingConfig {
     pub unrecognized: Unrecognized<Self>,
 }
 
+/// Include the stream window only in the streaming compute client's TOML table.
+/// Flattening the shared RPC settings keeps their names and defaults in one place.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RpcClientConfig")]
+struct StreamingComputeClientConfig {
+    #[serde(flatten, getter = "Clone::clone")]
+    rpc: RpcClientConfig,
+    #[serde(
+        default = "default::developer::stream_window_size",
+        deserialize_with = "deserialize_stream_window_size"
+    )]
+    stream_window_size: u32,
+}
+
+fn deserialize_stream_window_size<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let size = u32::deserialize(deserializer)?;
+    if !(1..=MAX_CONNECTION_WINDOW_SIZE).contains(&size) {
+        return Err(serde::de::Error::custom(format!(
+            "streaming.developer.compute_client_config.stream_window_size ({size}) must be between 1 and {MAX_CONNECTION_WINDOW_SIZE} bytes"
+        )));
+    }
+    Ok(size)
+}
+
+impl From<StreamingComputeClientConfig> for RpcClientConfig {
+    fn from(config: StreamingComputeClientConfig) -> Self {
+        Self {
+            stream_window_size: config.stream_window_size,
+            ..config.rpc
+        }
+    }
+}
+
 /// The subsections `[streaming.developer]`.
 ///
 /// It is put at [`StreamingConfig::developer`].
@@ -234,7 +270,8 @@ pub struct StreamingDeveloperConfig {
     #[serde(default = "default::developer::enable_explain_analyze_stats")]
     pub enable_explain_analyze_stats: bool,
 
-    #[serde(default)]
+    #[serde(default, with = "StreamingComputeClientConfig")]
+    #[config_doc(nested)]
     pub compute_client_config: RpcClientConfig,
 
     /// The interval in seconds to rebuild snapshot iterators during snapshot backfill.
