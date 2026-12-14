@@ -318,7 +318,9 @@ impl CatalogController {
             .column(streaming_job::Column::JobId)
             .filter(
                 Condition::any()
-                    .add(streaming_job::Column::JobStatus.eq(JobStatus::Creating))
+                    // A job is only `Creating` after its snapshot epoch has been recorded. Before, it has
+                    // no epoch, which vetoes the truncation.
+                    .add(streaming_job::Column::JobStatus.ne(JobStatus::Created))
                     .add(streaming_job::Column::RefreshIntervalSec.is_not_null()),
             )
             .into_tuple::<JobId>()

@@ -544,10 +544,12 @@ impl RetentionFixture {
 
     async fn truncate_changelog(&self) {
         self.manager
-            .truncate_table_change_log(TableChangeLogTruncateInfo {
-                subscription_retention_seconds: [(self.table_id, 60)].into(),
-                committed_epoch_truncate_jobs: vec![],
-                progress_table_subscribers: vec![],
+            .truncate_table_change_log(async {
+                Some(TableChangeLogTruncateInfo {
+                    subscription_retention_seconds: [(self.table_id, 60)].into(),
+                    committed_epoch_truncate_jobs: vec![],
+                    progress_table_subscribers: vec![],
+                })
             })
             .await
             .unwrap();

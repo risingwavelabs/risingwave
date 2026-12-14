@@ -3010,7 +3010,8 @@ mod tests {
             .await?
             .unwrap()
             .into_active_model();
-        job.job_status = Set(JobStatus::Creating);
+        // The job has not recorded its snapshot epoch.
+        job.job_status = Set(JobStatus::Initial);
         job.update(&txn).await?;
         fragment::ActiveModel {
             fragment_id: Set(FragmentId::new(100)),
