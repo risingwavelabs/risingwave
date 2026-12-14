@@ -112,14 +112,8 @@ pub fn start_truncate_table_change_log_loop(
                     return;
                 }
             }
-            let Some(truncate_info) = get_truncate_info().await else {
-                tracing::warn!(
-                    "table change log truncation paused because retention metadata is unavailable"
-                );
-                continue;
-            };
             if let Err(err) = hummock_manager
-                .truncate_table_change_log(truncate_info)
+                .truncate_table_change_log(get_truncate_info())
                 .await
             {
                 tracing::warn!(error = %err.as_report(), "Table change log truncation error");
