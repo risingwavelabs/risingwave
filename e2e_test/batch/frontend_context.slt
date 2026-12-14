@@ -359,4 +359,4 @@ statement ok
 SET query_mode = auto;
 
 statement ok
-SET batch_expr_strict_mode = false;
+SET batch_expr_strict_mode = DEFAULT;

@@ -264,23 +264,19 @@ pub trait ToBatch {
     }
 }
 
-/// Converts a batch physical plan to local plan for local execution.
-///
-/// Converts operators bottom-up and returns the execution location of each root fragment.
-/// Exchanges separate the frontend root fragment from compute-only subtrees.
+/// Converts a batch physical plan for local execution.
 pub trait ToLocalBatch {
-    /// Convert to a local physical plan. Either/Compute results must be exchange-free;
-    /// Frontend results must be Single, with exchange-free compute fragments below gathers.
+    /// Convert inputs bottom-up and combine their locations with this operator's
+    /// requirements to determine where the resulting root fragment can run.
+    ///
+    /// - `Either` and `Compute` subtrees must be exchange-free. `Either` can run on
+    ///   either frontend or compute, while `Compute` must run on compute.
+    /// - `Frontend` must be `Single` and stay in the frontend root stage. Gather
+    ///   compute inputs with an exchange even if their distribution is already `Single`.
+    ///
+    /// Return an error if a compute-only operator would need a frontend input
+    /// or an exchange below it. Local execution cannot schedule nested compute stages.
     fn to_local(&self) -> Result<super::LocalPlan>;
-
-    /// Convert the local plan and satisfy the required order.
-    fn to_local_with_order_required(&self, required_order: &Order) -> Result<super::LocalPlan> {
-        let super::LocalPlan { plan, location } = self.to_local()?;
-        // Order enforcement only adds BatchSort, which preserves distribution and runs
-        // in the same stage, so execution placement is unchanged.
-        let plan = required_order.enforce_if_not_satisfies(plan)?;
-        Ok(super::LocalPlan { plan, location })
-    }
 }
 
 /// `ToDistributedBatch` allows to convert a batch physical plan to distributed batch plan, by

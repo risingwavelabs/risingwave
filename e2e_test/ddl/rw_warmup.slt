@@ -8,6 +8,10 @@ CREATE TABLE warmup_test (v int);
 statement ok
 INSERT INTO warmup_test VALUES (1), (2);
 
+# Persist the rows before recovery tests can kill compute nodes during CREATE INDEX.
+statement ok
+FLUSH;
+
 statement ok
 CREATE INDEX warmup_idx ON warmup_test(v);
 
