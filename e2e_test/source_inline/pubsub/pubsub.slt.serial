@@ -1,7 +1,7 @@
 control substitution on
 
 system ok
-e2e_test/source_inline/pubsub/prepare-data.rs create
+cargo run --quiet --locked --manifest-path e2e_test/source_inline/pubsub/prepare-data/Cargo.toml -- create
 
 statement error missing field `pubsub.subscription`
 CREATE SOURCE s (v1 int, v2 varchar) WITH (
@@ -74,7 +74,7 @@ CREATE SINK observation_sink FROM s1 WITH (
 
 # Publish data after table creation, because DDL triggers checkpoint.
 system ok
-e2e_test/source_inline/pubsub/prepare-data.rs publish
+cargo run --quiet --locked --manifest-path e2e_test/source_inline/pubsub/prepare-data/Cargo.toml -- publish
 
 # No checkpoint has happened, so checkpoint visibility shows 0.
 query I

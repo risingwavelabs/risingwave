@@ -1,20 +1,3 @@
-#!/usr/bin/env -S cargo -Zscript
----cargo
-[dependencies]
-anyhow = "1"
-google-cloud-googleapis = { version = "0.16", features = ["pubsub"] }
-google-cloud-pubsub = "0.30"
-tokio = { version = "0.2", package = "madsim-tokio", features = [
-    "rt",
-    "rt-multi-thread",
-    "sync",
-    "macros",
-    "time",
-    "signal",
-    "fs",
-] }
----
-
 use google_cloud_googleapis::pubsub::v1::PubsubMessage;
 use google_cloud_pubsub::client::{Client, ClientConfig};
 use google_cloud_pubsub::subscription::SubscriptionConfig;
@@ -68,7 +51,9 @@ async fn main() -> anyhow::Result<()> {
             subscription.delete(None).await?;
         }
         let _ = observation_topic.delete(None).await;
-        observation_topic.create(Some(Default::default()), None).await?;
+        observation_topic
+            .create(Some(Default::default()), None)
+            .await?;
         client
             .create_subscription(
                 OBSERVATION_SUBSCRIPTION,
