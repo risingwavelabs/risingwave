@@ -1024,6 +1024,21 @@ message LookupNode {
   // key column that does not match nulls joins with nothing. If empty, nulls always match, as in
   // plans created by older versions.
   repeated bool null_safe = 8;
+
+  // The inputs that the lookup receives up to the barrier before it outputs any row of the epoch.
+  //
+  // `LookupUnion` blocks the output of a lookup until the lookups before it have finished the epoch.
+  // All lookups of a delta join read the changes of the same arrangements, so a blocked lookup that
+  // has not received all changes of the epoch also blocks the arrangements, and with them the lookups
+  // that `LookupUnion` is waiting for.
+  enum ReceiveFirst {
+    // Plans created by older versions. Treated as `BOTH`, which is safe for every lookup.
+    RECEIVE_FIRST_UNSPECIFIED = 0;
+    BOTH = 1;
+    // Only for a lookup whose output is never blocked by `LookupUnion`.
+    NONE = 2;
+  }
+  ReceiveFirst receive_first = 9;
 }
 
 // WatermarkFilter needs to filter the upstream data by the water mark.

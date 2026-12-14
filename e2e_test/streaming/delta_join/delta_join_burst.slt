@@ -1,0 +1,68 @@
+# One row of `bursts` makes the aggregation `l` emit 100000 rows when the barrier arrives, while `r`
+# has already finished the epoch. Their join result does not fit in the buffers between the lookups
+# and the union.
+
+statement ok
+set rw_implicit_flush = true;
+
+statement ok
+set streaming_use_snapshot_backfill = false;
+
+statement ok
+create table bursts (x int);
+
+statement ok
+create table ids (x int, id int primary key);
+
+statement ok
+insert into ids select 1, g from generate_series(1, 100000) g;
+
+statement ok
+create materialized view l as
+select 1 as k, ids.id as id, count(*) as c from bursts join ids on bursts.x = ids.x group by ids.id;
+
+statement ok
+create index i_l_k on l(k);
+
+statement ok
+create table r (k int, id int primary key);
+
+statement ok
+create index i_r_k on r(k);
+
+statement ok
+insert into r select 1, g from generate_series(1, 5) g;
+
+statement ok
+set rw_streaming_enable_delta_join = true;
+
+# All rows go through the buffer of a single union actor.
+statement ok
+set streaming_parallelism = 1;
+
+statement ok
+create materialized view v as
+select count(*) as n, sum(l.id) as l_ids, sum(r.id) as r_ids from l join r on l.k = r.k;
+
+statement ok
+insert into bursts values (1);
+
+query III
+select * from v;
+----
+500000 25000250000 1500000
+
+statement ok
+drop materialized view v;
+
+statement ok
+drop materialized view l;
+
+statement ok
+drop table bursts;
+
+statement ok
+drop table ids;
+
+statement ok
+drop table r;

@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use itertools::Itertools;
 use risingwave_pb::plan_common::PbField;
-use risingwave_pb::stream_plan::lookup_node::ArrangementTableId;
+use risingwave_pb::stream_plan::lookup_node::{ArrangementTableId, ReceiveFirst};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{
     DispatchStrategy, DispatcherType, ExchangeNode, LookupNode, LookupUnionNode,
@@ -179,6 +179,8 @@ fn build_delta_join_inner(
             column_mapping: lookup_0_column_reordering,
             arrangement_table_info: delta_join_node.left_info.clone(),
             null_safe: delta_join_node.null_safe.clone(),
+            // The union takes the output of this lookup first.
+            receive_first: ReceiveFirst::None as _,
         },
     );
     let lookup_1_column_reordering = {
@@ -209,6 +211,8 @@ fn build_delta_join_inner(
             column_mapping: lookup_1_column_reordering,
             arrangement_table_info: delta_join_node.right_info.clone(),
             null_safe: delta_join_node.null_safe.clone(),
+            // The union blocks the output of this lookup until `lookup_0` has finished the epoch.
+            receive_first: ReceiveFirst::Both as _,
         },
     );
 
