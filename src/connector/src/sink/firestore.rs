@@ -134,55 +134,27 @@ impl EnforceSecret for FirestoreConfig {
 }
 
 impl FirestoreConfig {
-    pub async fn build_client(&self) -> Result<FirestoreDb> {
-        self.build_client_with_emulator(std::env::var("FIRESTORE_EMULATOR_HOST").ok())
-            .await
-    }
-
-    async fn build_client_with_emulator(
-        &self,
-        emulator_host: Option<String>,
-    ) -> Result<FirestoreDb> {
-        let mut options = if let Some(ref database_id) = self.database_id {
+    fn client_options(&self) -> FirestoreDbOptions {
+        if let Some(ref database_id) = self.database_id {
             FirestoreDbOptions::new(self.project_id.clone()).with_database_id(database_id.clone())
         } else {
             FirestoreDbOptions::new(self.project_id.clone())
-        };
-
-        if let Some(ref host) = emulator_host {
-            options.firebase_api_url = Some(format!("http://{host}"));
         }
-        let (scopes, token_source) = self.token_source(emulator_host.is_some());
+    }
+
+    pub async fn build_client(&self) -> Result<FirestoreDb> {
+        use gcloud_sdk::{GCP_DEFAULT_SCOPES, TokenSourceType};
+        let options = self.client_options();
+        let scopes = GCP_DEFAULT_SCOPES.clone();
+        let token_source = match &self.credentials {
+            Some(credentials) => TokenSourceType::Json(credentials.clone()),
+            None => TokenSourceType::Default,
+        };
         FirestoreDb::with_options_token_source(options, scopes, token_source)
             .await
             .map_err(|e| {
                 SinkError::Firestore(anyhow!(e).context("failed to create Firestore client"))
             })
-    }
-
-    fn token_source(&self, emulator: bool) -> (Vec<String>, gcloud_sdk::TokenSourceType) {
-        use gcloud_sdk::{ExternalJwtFunctionSource, GCP_DEFAULT_SCOPES, Token, TokenSourceType};
-        if emulator {
-            // Neither the data client nor the metadata client should fetch ADC or
-            // forward configured cloud credentials to an emulator.
-            let source = ExternalJwtFunctionSource::new(|| async {
-                Ok(Token::new(
-                    "Bearer".to_owned(),
-                    "owner".to_owned().into(),
-                    (std::time::SystemTime::now() + Duration::from_secs(3600))
-                        .try_into()
-                        .expect("an hour from now is a valid timestamp"),
-                ))
-            });
-            (vec![], TokenSourceType::ExternalSource(Box::new(source)))
-        } else if let Some(ref cred) = self.credentials {
-            (
-                GCP_DEFAULT_SCOPES.clone(),
-                TokenSourceType::Json(cred.clone()),
-            )
-        } else {
-            (GCP_DEFAULT_SCOPES.clone(), TokenSourceType::Default)
-        }
     }
 
     async fn validate_decimal_mode(&self, schema: &Schema, client: &FirestoreDb) -> Result<()> {
@@ -195,7 +167,7 @@ impl FirestoreConfig {
             return Ok(());
         }
         let edition =
-            tokio::time::timeout(DATABASE_METADATA_TIMEOUT, self.database_edition(client))
+            tokio::time::timeout(DATABASE_METADATA_TIMEOUT, Self::database_edition(client))
                 .await
                 .map_err(|_| {
                     SinkError::Firestore(anyhow!("Firestore database metadata request timed out"))
@@ -214,30 +186,13 @@ impl FirestoreConfig {
         }
     }
 
-    async fn database_edition(&self, client: &FirestoreDb) -> Result<Option<i32>> {
-        let options = client.get_options();
-        let (scopes, token_source) = self.token_source(options.firebase_api_url.is_some());
-        let admin = gcloud_sdk::GoogleApi::from_function_with_token_source(
-            FirestoreAdminClient::new,
-            options
-                .firebase_api_url
-                .as_deref()
-                .unwrap_or("https://firestore.googleapis.com"),
-            Some(client.get_database_path().to_owned()),
-            scopes,
-            token_source,
-        )
-        .await
-        .map_err(|error| {
-            SinkError::Firestore(
-                anyhow!(error).context("failed to create Firestore metadata client"),
-            )
-        })?;
+    async fn database_edition(client: &FirestoreDb) -> Result<Option<i32>> {
+        let mut admin = client.client().get_with(FirestoreAdminClient::new);
         let mut request = tonic::Request::new(GetDatabaseRequest {
             name: client.get_database_path().to_owned(),
         });
         request.set_timeout(DATABASE_METADATA_TIMEOUT);
-        match admin.get().get_database(request).await {
+        match admin.get_database(request).await {
             Ok(response) => Ok(Some(response.into_inner().database_edition)),
             Err(error)
                 if matches!(

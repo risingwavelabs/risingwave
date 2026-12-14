@@ -205,6 +205,32 @@ impl Drop for MockServer {
     }
 }
 
+/// Each mock server listens on its own port, which the process-wide `FIRESTORE_EMULATOR_HOST`
+/// cannot name, and firestore-rs sends the emulator token only when that variable is set.
+async fn mock_client(config: &FirestoreConfig, api_url: String) -> Result<FirestoreDb> {
+    use gcloud_sdk::{ExternalJwtFunctionSource, Token, TokenSourceType};
+    let token_source = ExternalJwtFunctionSource::new(|| async {
+        Ok(Token::new(
+            "Bearer".to_owned(),
+            "owner".to_owned().into(),
+            (std::time::SystemTime::now() + Duration::from_secs(3600))
+                .try_into()
+                .expect("an hour from now is a valid timestamp"),
+        ))
+    });
+    let options = FirestoreDbOptions {
+        firebase_api_url: Some(api_url),
+        ..config.client_options()
+    };
+    FirestoreDb::with_options_token_source(
+        options,
+        vec![],
+        TokenSourceType::ExternalSource(Box::new(token_source)),
+    )
+    .await
+    .map_err(|e| SinkError::Firestore(anyhow!(e)))
+}
+
 impl MockServer {
     async fn writer(fail: bool) -> (Self, FirestoreSinkWriter) {
         let state = Arc::new(MockState {
@@ -234,8 +260,7 @@ impl MockServer {
                 .serve_with_incoming(incoming),
         );
         let config = test_config();
-        let client = config
-            .build_client_with_emulator(Some(address))
+        let client = mock_client(&config, format!("http://{address}"))
             .await
             .unwrap();
         let writer = FirestoreSinkWriter {
@@ -270,17 +295,13 @@ async fn decimal_metadata_checks_edition_and_preserves_mode_on_unknown() -> Resu
     )]);
     let mut config = writer.config.clone();
     config.database_id = Some("named-database".to_owned());
-    config.credentials = Some("must not be used for emulator".to_owned());
-    let host = writer
+    let api_url = writer
         .client
         .get_options()
         .firebase_api_url
-        .as_ref()
-        .unwrap()
-        .strip_prefix("http://")
-        .unwrap()
-        .to_owned();
-    let client = config.build_client_with_emulator(Some(host)).await?;
+        .clone()
+        .unwrap();
+    let client = mock_client(&config, api_url).await?;
 
     for edition in [
         DatabaseEdition::Enterprise as i32,
