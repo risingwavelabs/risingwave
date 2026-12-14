@@ -419,6 +419,7 @@ fn must_run_in_distributed_mode(stmt: &Statement) -> Result<bool> {
 
 fn must_run_in_local_mode(batch_plan: &BatchPlanRoot) -> bool {
     SysTableVisitor::has_sys_table(batch_plan)
+        || crate::optimizer::requires_frontend_context(&batch_plan.plan)
 }
 
 fn determine_query_mode(batch_plan: &BatchPlanRoot) -> QueryMode {

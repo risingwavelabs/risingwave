@@ -20,7 +20,8 @@ use risingwave_pb::plan_common::PbColumnDesc;
 use super::batch::prelude::*;
 use super::utils::{Distill, childless_record};
 use super::{
-    BatchPlanRef as PlanRef, ExprRewritable, PlanBase, ToBatchPb, ToDistributedBatch, generic,
+    BatchPlanRef as PlanRef, ExprRewritable, LocalModeLocation, LocalPlan, PlanBase, ToBatchPb,
+    ToDistributedBatch, generic,
 };
 use crate::error::Result;
 use crate::optimizer::plan_node::ToLocalBatch;
@@ -99,8 +100,11 @@ impl ToBatchPb for BatchSysSeqScan {
 }
 
 impl ToLocalBatch for BatchSysSeqScan {
-    fn to_local(&self) -> Result<PlanRef> {
-        Ok(Self::new_inner(self.core.clone()).into())
+    fn to_local(&self) -> Result<LocalPlan> {
+        Ok(LocalPlan {
+            plan: Self::new_inner(self.core.clone()).into(),
+            location: LocalModeLocation::Frontend,
+        })
     }
 }
 
