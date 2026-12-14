@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt;
 use itertools::Itertools;
 use parking_lot::Mutex;
 use prometheus::Registry;
@@ -305,10 +306,15 @@ async fn check_truncate_table_change_log_persisted_and_in_memory(is_iceberg_pk_i
             }]
         },
     };
+    let read_truncate_info = async || {
+        // Nothing can be committed while the readers are read.
+        assert!(hummock_manager.versioning.read().now_or_never().is_none());
+        Some(truncate_info())
+    };
     if is_iceberg_pk_index {
         // After recovery, missing checkpoint progress vetoes even a zero-retention subscription.
         hummock_manager
-            .truncate_table_change_log(truncate_info())
+            .truncate_table_change_log(read_truncate_info())
             .await
             .unwrap();
         assert_eq!(
@@ -336,7 +342,7 @@ async fn check_truncate_table_change_log_persisted_and_in_memory(is_iceberg_pk_i
         ]);
     }
     hummock_manager
-        .truncate_table_change_log(truncate_info())
+        .truncate_table_change_log(read_truncate_info())
         .await
         .unwrap();
 
@@ -420,7 +426,7 @@ async fn check_truncate_table_change_log_persisted_and_in_memory(is_iceberg_pk_i
         // Missing reports after cache reset remain conservative until a new checkpoint commits.
         hummock_manager.table_change_log_progress.write().clear();
         hummock_manager
-            .truncate_table_change_log(truncate_info())
+            .truncate_table_change_log(read_truncate_info())
             .await
             .unwrap();
         assert_eq!(
@@ -437,7 +443,7 @@ async fn check_truncate_table_change_log_persisted_and_in_memory(is_iceberg_pk_i
             },
         ]);
         hummock_manager
-            .truncate_table_change_log(truncate_info())
+            .truncate_table_change_log(read_truncate_info())
             .await
             .unwrap();
         assert_eq!(
