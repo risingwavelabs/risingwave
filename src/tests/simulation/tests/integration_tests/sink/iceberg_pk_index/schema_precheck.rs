@@ -56,7 +56,11 @@ mod failpoint_limited {
             .await
     }
 
-    async fn request_schema_change(expected: Outcome, attempts: usize) -> Result<()> {
+    async fn request_schema_change(
+        expected: Outcome,
+        attempts: usize,
+        second_change: bool,
+    ) -> Result<()> {
         let (client, _) = MetaClient::register_new(
             "http://meta-1:5690".parse::<MetaAddressStrategy>()?,
             WorkerType::RiseCtl,
@@ -69,16 +73,25 @@ mod failpoint_limited {
             ColumnCatalog::visible(ColumnDesc::named(name, ColumnId::placeholder(), ty))
                 .to_protobuf()
         };
+        let mut columns = vec![
+            column("id", DataType::Int32),
+            column("name", DataType::Varchar),
+            column("added", DataType::Int32),
+        ];
+        if second_change {
+            columns.push(column("added_again", DataType::Varchar));
+        }
         let change = SchemaChangeEnvelope {
             table_changes: vec![TableSchemaChange {
                 cdc_table_id: "1.public.precheck_table".to_owned(),
                 change_type: TableChangeType::Alter as _,
-                columns: vec![
-                    column("id", DataType::Int32),
-                    column("name", DataType::Varchar),
-                    column("added", DataType::Int32),
-                ],
-                upstream_ddl: "ALTER TABLE precheck_table ADD COLUMN added INT".to_owned(),
+                columns,
+                upstream_ddl: if second_change {
+                    "ALTER TABLE precheck_table ADD COLUMN added_again VARCHAR"
+                } else {
+                    "ALTER TABLE precheck_table ADD COLUMN added INT"
+                }
+                .to_owned(),
             }],
         };
         for _ in 0..attempts {
@@ -88,9 +101,29 @@ mod failpoint_limited {
             )
             .await??;
             assert_eq!(response.results.len(), 1);
+            assert!(
+                response.results[0].table_id.is_some(),
+                "CDC request must resolve the test table"
+            );
             assert_eq!(response.results[0].outcome(), expected);
         }
         client.try_unregister().await;
+        Ok(())
+    }
+
+    async fn bind_cdc_table(meta_sqlite_path: &std::path::Path) -> Result<()> {
+        let db =
+            Database::connect(format!("sqlite://{}?mode=rw", meta_sqlite_path.display())).await?;
+        let result = table::Entity::update_many()
+            .col_expr(
+                table::Column::CdcTableId,
+                Expr::value("1.public.precheck_table"),
+            )
+            .filter(table::Column::Name.eq("precheck_table"))
+            .exec(&db)
+            .await?;
+        assert_eq!(result.rows_affected, 1);
+        db.close().await?;
         Ok(())
     }
 
@@ -136,21 +169,7 @@ mod failpoint_limited {
         tokio::time::timeout(Duration::from_secs(60), mock.wait_for_event_count('I', 1)).await??;
 
         // Exercise the CDC Meta/Frontend RPC path without requiring an external CDC connector.
-        let db = Database::connect(format!(
-            "sqlite://{}?mode=rw",
-            cluster.meta_sqlite_path().display()
-        ))
-        .await?;
-        let result = table::Entity::update_many()
-            .col_expr(
-                table::Column::CdcTableId,
-                Expr::value("1.public.precheck_table"),
-            )
-            .filter(table::Column::Name.eq("precheck_table"))
-            .exec(&db)
-            .await?;
-        assert_eq!(result.rows_affected, 1);
-        db.close().await?;
+        bind_cdc_table(cluster.meta_sqlite_path()).await?;
 
         let apply_calls = Arc::new(AtomicUsize::new(0));
         let _probe_guard = ApplyProbeGuard;
@@ -169,7 +188,7 @@ mod failpoint_limited {
         mock.set_err_rate_catalog_load(1.0);
 
         cluster
-            .run_on_client(request_schema_change(Outcome::Failed, 3))
+            .run_on_client(request_schema_change(Outcome::Failed, 3, false))
             .await?;
 
         assert!(
@@ -196,7 +215,7 @@ mod failpoint_limited {
         mock.set_err_rate_catalog_load(0.0);
         tokio::time::timeout(Duration::from_secs(60), mock.wait_for_event_count('I', 2)).await??;
         cluster
-            .run_on_client(request_schema_change(Outcome::Applied, 1))
+            .run_on_client(request_schema_change(Outcome::Applied, 1, false))
             .await?;
         tokio::time::timeout(Duration::from_secs(60), async {
             while apply_calls.load(Ordering::SeqCst) == 0 {
@@ -204,14 +223,31 @@ mod failpoint_limited {
             }
         })
         .await?;
+        // This ordinary table stands in for a CDC table. Replacement replans its SQL definition,
+        // so restore the synthetic CDC binding before issuing more CDC requests.
+        bind_cdc_table(cluster.meta_sqlite_path()).await?;
         // A replayed CDC event must be filtered by the current table catalog before precheck.
         // Make the catalog unavailable again: the no-op must still succeed without a probe.
         mock.set_err_rate_catalog_load(1.0);
         cluster
-            .run_on_client(request_schema_change(Outcome::Noop, 1))
+            .run_on_client(request_schema_change(Outcome::Noop, 1, false))
             .await?;
         assert_eq!(apply_calls.load(Ordering::SeqCst), 1);
         mock.set_err_rate_catalog_load(0.0);
+        // A distinct second change must pass through precheck with the updated writer schema.
+        cluster
+            .run_on_client(request_schema_change(Outcome::Applied, 1, true))
+            .await?;
+        session
+            .run("INSERT INTO precheck_table VALUES (3, 'second change', 30, 'new value')")
+            .await?;
+        session.run("FLUSH").await?;
+        tokio::time::timeout(Duration::from_secs(60), mock.wait_for_event_count('I', 3)).await??;
+        assert_eq!(apply_calls.load(Ordering::SeqCst), 2);
+        let description = session.run("DESCRIBE precheck_sink").await?;
+        assert!(description.contains("added_again"), "{description}");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(recovery_count(&mut session).await?, recoveries);
         session.run("DROP SINK precheck_sink").await?;
         session.run("DROP TABLE precheck_table").await?;
         Ok(())

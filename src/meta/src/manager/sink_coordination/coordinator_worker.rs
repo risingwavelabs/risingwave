@@ -361,11 +361,23 @@ impl CoordinationHandleManager {
         log_store_rewind_start_epoch: Option<u64>,
         handle_ids: impl IntoIterator<Item = HandleId>,
     ) -> anyhow::Result<()> {
+        let mut param = None;
         for handle_id in handle_ids {
             let handle = self
                 .writer_handles
                 .get_mut(&handle_id)
-                .ok_or_else(|| anyhow!("failed to find handle {} to start", handle_id,))?;
+                .ok_or_else(|| anyhow!("failed to find handle {} to start", handle_id))?;
+            if let Some(param) = &param {
+                if handle.param() != param {
+                    bail!("aligned sink writers have different parameters");
+                }
+            } else {
+                if handle.param().sink_id != self.param.sink_id {
+                    bail!("aligned writers belong to a different sink");
+                }
+                param = Some(handle.param().clone());
+            }
+
             handle.start(log_store_rewind_start_epoch).map_err(|_| {
                 anyhow!(
                     "failed to start {:?} for handle {}",
@@ -373,6 +385,10 @@ impl CoordinationHandleManager {
                     handle_id
                 )
             })?;
+        }
+        // Adopt the new schema only after all aligned writers have started successfully.
+        if let Some(param) = param {
+            self.param = param;
         }
         Ok(())
     }
@@ -466,9 +482,6 @@ impl CoordinationHandleManager {
             }
             handle = self.new_writer_rx.recv() => {
                 let handle = handle.ok_or_else(|| anyhow!("end of writer request stream"))?;
-                if handle.param() != &self.param {
-                    warn!(prev_param = ?self.param, new_param = ?handle.param(), "sink param mismatch");
-                }
                 let handle_id = self.next_handle_id;
                 self.next_handle_id += 1;
                 self.writer_handles.insert(handle_id, handle);
@@ -1393,6 +1406,140 @@ mod precheck_tests {
             None,
         );
         (worker, handler, new_writer_tx, stop_tx)
+    }
+
+    #[tokio::test]
+    async fn precheck_schema_refresh_waits_for_applied_transition() {
+        use risingwave_common::catalog::{ColumnDesc, ColumnId};
+        use risingwave_common::types::DataType;
+
+        let (mut worker, mut handler, writer_tx, _stop) = fixture();
+        let original_param = worker.handle_manager.param.clone();
+        let mut new_param = original_param.clone();
+        new_param.columns.push(ColumnDesc::named(
+            "added",
+            ColumnId::new(77),
+            DataType::Int64,
+        ));
+        let mut responses = vec![];
+        let mut new_handles = HashSet::new();
+        for bitmap in [
+            Bitmap::from_bool_slice(&[true, false]),
+            Bitmap::from_bool_slice(&[false, true]),
+        ] {
+            let (response_tx, response_rx) = unbounded_channel();
+            responses.push(response_rx);
+            writer_tx
+                .send(SinkWriterCoordinationHandle::new(
+                    futures::stream::pending().boxed(),
+                    response_tx,
+                    new_param.clone(),
+                    bitmap,
+                ))
+                .unwrap();
+            let Ok((handle_id, CoordinationHandleManagerEvent::NewHandle)) =
+                worker.handle_manager.next_event().await
+            else {
+                panic!("expected writer registration");
+            };
+            new_handles.insert(handle_id);
+            // Registration alone must not replace the old generation's parameters.
+            assert_eq!(worker.handle_manager.param, original_param);
+        }
+        worker.handle_manager.writer_handles.remove(&0);
+        handler
+            .prepared_epochs
+            .push_back((2, None, Some(PbSinkSchemaChange::default())));
+        handler.failed_committed(2, SinkError::Coordinator(anyhow!("schema apply failed")));
+        assert!(
+            worker
+                .try_handle_init_requests(&new_handles, &mut handler)
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            worker.curr_state,
+            CoordinatorWorkerState::WaitingForFlushed(_)
+        ));
+        assert_eq!(worker.handle_manager.param, original_param);
+        for response in &mut responses {
+            assert!(response.try_recv().is_err());
+        }
+
+        // Model a successful retry, then let the event loop start the aligned new generation.
+        handler.prepared_epochs.clear();
+        handler.backoff_state = None;
+        let (_epoch_tx, epoch_rx) = unbounded_channel();
+        handler.job_committed_epoch_rx = epoch_rx;
+        let (control_tx, control_rx) = unbounded_channel();
+        worker.control_rx = control_rx;
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        control_tx
+            .send(CoordinatorRequest::CheckSchemaChange {
+                schema_change: PbSinkSchemaChange::default(),
+                reply_tx,
+            })
+            .unwrap();
+        assert!(matches!(
+            worker.next_event(&mut handler).await,
+            Ok(CoordinatorWorkerEvent::Request(_))
+        ));
+        assert_eq!(worker.handle_manager.param, new_param);
+        assert!(matches!(worker.curr_state, CoordinatorWorkerState::Running));
+        for response in &mut responses {
+            assert!(response.try_recv().unwrap().is_ok());
+        }
+        let mut coordinator = SinkCommitCoordinator::SinglePhase(Box::new(ProbeCoordinator {
+            calls: Arc::new(AtomicUsize::new(0)),
+            fail: Arc::new(AtomicBool::new(false)),
+        }));
+        let next_change = PbSinkSchemaChange {
+            original_schema: new_param
+                .schema()
+                .fields
+                .iter()
+                .map(Field::to_prost)
+                .collect(),
+            ..Default::default()
+        };
+        worker
+            .check_schema_change(
+                &mut coordinator,
+                &mut handler,
+                &BTreeMap::new(),
+                &next_change,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn precheck_schema_refresh_rejects_inconsistent_writer_parameters() {
+        let (mut worker, _handler, _writer_tx, _stop) = fixture();
+        let original_param = worker.handle_manager.param.clone();
+        let mut responses = vec![];
+        worker.handle_manager.writer_handles.clear();
+        for id in 0..2 {
+            let mut param = original_param.clone();
+            if id == 0 {
+                param.sink_name = "different".to_owned();
+            }
+            let (response_tx, response_rx) = unbounded_channel();
+            responses.push(response_rx);
+            worker.handle_manager.writer_handles.insert(
+                id,
+                SinkWriterCoordinationHandle::new(
+                    futures::stream::pending().boxed(),
+                    response_tx,
+                    param,
+                    Bitmap::ones(1),
+                ),
+            );
+        }
+        let error = worker.handle_manager.start(Some(1), [0, 1]).unwrap_err();
+        assert!(error.to_string().contains("different parameters"));
+        assert_eq!(worker.handle_manager.param, original_param);
+        assert!(responses[1].try_recv().is_err());
     }
 
     #[tokio::test]
