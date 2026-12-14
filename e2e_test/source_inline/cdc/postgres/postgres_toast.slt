@@ -8,6 +8,9 @@
 control substitution on
 
 statement ok
+drop view if exists expected_toast_arrays;
+
+statement ok
 drop materialized view if exists postgres_toast_mv;
 
 statement ok
@@ -38,6 +41,10 @@ psql -c "
         v8 text[],
         v9 bytea[],
         v10 vector(2000),
+        uuids uuid[],
+        ints int[],
+        bigints bigint[],
+        dates date[],
         v100 int
     );
 "
@@ -68,7 +75,8 @@ create materialized view postgres_toast_mv as select * from test_postgres_toast;
 system ok
 psql -c "
     INSERT INTO test_postgres_toast (
-        id, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v100
+        id, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10,
+        uuids, ints, bigints, dates, v100
     )
     SELECT
         2,
@@ -130,13 +138,27 @@ psql -c "
             FROM generate_series(1, 200)
         ),
         array_fill(0.5::real, ARRAY[2000])::vector(2000),
+        ARRAY(SELECT lpad(i::text, 32, '0')::uuid FROM generate_series(1, 1024) i ORDER BY i),
+        ARRAY(SELECT i FROM generate_series(1, 4096) i ORDER BY i),
+        ARRAY(SELECT 5000000000 + i FROM generate_series(1, 4096) i ORDER BY i),
+        ARRAY(SELECT DATE '2020-01-01' + i FROM generate_series(1, 4096) i ORDER BY i),
         100;
 "
 
 # Wait for data synchronization
 
 # Step 6: Verify initial TOAST data synchronization
-query TTTTTTTTTTTTT retry 6 backoff 1s
+statement ok
+create view expected_toast_arrays as
+select
+    array_agg('00000000-0000-0000-0000-' || lpad(i::varchar, 12, '0') order by i)
+        filter (where i <= 1024) as uuids,
+    array_agg(i order by i) as ints,
+    array_agg(5000000000 + i order by i) as bigints,
+    array_agg(date '2020-01-01' + i order by i) as dates
+from generate_series(1, 4096) as series(i);
+
+query IITTTTTTTTTTTTTI retry 6 backoff 1s
 select
     id,
     v1,
@@ -149,11 +171,15 @@ select
     case when octet_length(v8::text) > 900000 then 'toast-triggered' else 'small' end as v8_size_check,
     case when octet_length(v9::text) > 3000000 then 'toast-triggered' else 'small' end as v9_size_check,
     case when octet_length(v10::text) > 7000 then 'toast-triggered' else 'small' end as v10_size_check,
+    actual.uuids = expected.uuids,
+    actual.ints = expected.ints,
+    actual.bigints = expected.bigints,
+    actual.dates = expected.dates,
     v100
-from test_postgres_toast
+from test_postgres_toast actual cross join expected_toast_arrays expected
 where id = 2;
 ----
-2 22 toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered 100
+2 22 toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered t t t t 100
 
 # Step 7: Insert small data (id=3) - no TOAST triggered
 system ok
@@ -215,7 +241,7 @@ psql -c "UPDATE test_postgres_toast SET v100 = 999 WHERE id = 3;"
 # For the vector column, also check that the first element is still `0.5` (the
 # original value), not the sentinel `f32::MAX` that the JSON parser materialises
 # for the Debezium unchanged-TOAST placeholder.
-query TTTTTTTTTTTTTT retry 4 backoff 1s
+query IITTTTTTTTTTTTTTI retry 4 backoff 1s
 select
     id,
     v1,
@@ -229,11 +255,15 @@ select
     case when octet_length(v9::text) > 3000000 then 'toast-triggered' else 'small' end as v9_size_check,
     case when octet_length(v10::text) > 7000 then 'toast-triggered' else 'small' end as v10_size_check,
     case when left(v10::text, 5) = '[0.5,' then 'preserved' else 'sentinel-leaked' end as v10_content_check,
+    actual.uuids = expected.uuids,
+    actual.ints = expected.ints,
+    actual.bigints = expected.bigints,
+    actual.dates = expected.dates,
     v100
-from test_postgres_toast
+from test_postgres_toast actual cross join expected_toast_arrays expected
 where id = 2;
 ----
-2 22 toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered preserved 999
+2 22 toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered preserved t t t t 999
 
 # Step 11: Test DELETE with TOAST columns (id=2)
 system ok
@@ -249,6 +279,9 @@ select count(*) from test_postgres_toast where id = 2;
 0
 
 # Clean up
+statement ok
+drop view expected_toast_arrays;
+
 statement ok
 drop materialized view postgres_toast_mv;
 
