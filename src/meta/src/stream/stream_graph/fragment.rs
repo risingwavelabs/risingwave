@@ -1324,9 +1324,7 @@ impl StreamFragmentGraph {
         fragments: impl IntoIterator<Item = (&PbStreamNode, FragmentTypeMask)>,
     ) -> MetaResult<(Option<SnapshotBackfillInfo>, SnapshotBackfillInfo)> {
         let mut prev_stream_scan: Option<(Option<SnapshotBackfillInfo>, StreamScanNode)> = None;
-        let mut cross_db_info = SnapshotBackfillInfo {
-            upstream_mv_table_id_to_backfill_epoch: Default::default(),
-        };
+        let mut cross_db_info = SnapshotBackfillInfo::default();
         let mut result = Ok(());
         for (node, fragment_type_mask) in fragments {
             visit_stream_node_cont(node, |node| {
@@ -1377,14 +1375,10 @@ impl StreamFragmentGraph {
                         None => {
                             prev_stream_scan = Some((
                                 if is_snapshot_backfill {
-                                    Some(SnapshotBackfillInfo {
-                                        upstream_mv_table_id_to_backfill_epoch: HashMap::from_iter(
-                                            [(
-                                                stream_scan.table_id,
-                                                stream_scan.snapshot_backfill_epoch,
-                                            )],
-                                        ),
-                                    })
+                                    Some(SnapshotBackfillInfo::new(HashMap::from_iter([(
+                                        stream_scan.table_id,
+                                        stream_scan.snapshot_backfill_epoch,
+                                    )])))
                                 } else {
                                     None
                                 },

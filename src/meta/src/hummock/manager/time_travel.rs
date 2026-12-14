@@ -17,7 +17,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use anyhow::anyhow;
 use futures::TryStreamExt;
 use risingwave_common::catalog::TableId;
-use risingwave_common::system_param::reader::SystemParamsRead;
 use risingwave_common::util::epoch::Epoch;
 use risingwave_hummock_sdk::compaction_group::StateTableId;
 use risingwave_hummock_sdk::sstable_info::SstableInfo;
@@ -67,9 +66,12 @@ impl HummockManager {
         Ok(())
     }
 
+    /// Deletes the snapshots before `epoch_watermark`, except for the pinned ones and the ones that
+    /// were committed after `max_version_id`.
     pub(crate) async fn truncate_time_travel_metadata(
         &self,
         epoch_watermark: HummockEpoch,
+        max_version_id: HummockVersionId,
         pinned_snapshot_epochs: HashMap<TableId, HashSet<HummockEpoch>>,
     ) -> Result<()> {
         let _timer = self
@@ -86,15 +88,24 @@ impl HummockManager {
 
         let epoch_watermark_model =
             risingwave_meta_model::Epoch::try_from(epoch_watermark).unwrap();
-        let has_expired_epoch = hummock_epoch_to_version::Entity::find()
-            .filter(hummock_epoch_to_version::Column::Epoch.lt(epoch_watermark_model))
+        let earliest_epoch = hummock_epoch_to_version::Entity::find()
             .select_only()
-            .column(hummock_epoch_to_version::Column::VersionId)
-            .into_tuple::<HummockVersionId>()
+            .column(hummock_epoch_to_version::Column::Epoch)
+            .order_by_asc(hummock_epoch_to_version::Column::Epoch)
+            .into_tuple::<risingwave_meta_model::Epoch>()
             .one(&txn)
-            .await?
-            .is_some();
-        if !has_expired_epoch {
+            .await?;
+        let has_nothing_to_delete = match earliest_epoch {
+            Some(epoch) => epoch >= epoch_watermark_model,
+            // The last run may have left more than one version because of the limit below.
+            None => {
+                hummock_time_travel_version::Entity::find()
+                    .count(&txn)
+                    .await?
+                    <= 1
+            }
+        };
+        if has_nothing_to_delete {
             txn.commit().await?;
             return Ok(());
         }
@@ -164,9 +175,11 @@ impl HummockManager {
             .one(&txn)
             .await?;
         // metadata BELOW watermark_version_id will be truncated.
-        let mut watermark_version_id = version_watermark.map_or(min_pinned_version_id, |id| {
-            std::cmp::min(id, min_pinned_version_id)
-        });
+        let mut watermark_version_id = version_watermark
+            .into_iter()
+            .chain([min_pinned_version_id, max_version_id])
+            .min()
+            .expect("not empty");
         if let Some(max_version_count) = self.env.opts.time_travel_vacuum_max_version_count {
             let mut query = hummock_time_travel_version::Entity::find()
                 .select_only()
@@ -196,7 +209,8 @@ impl HummockManager {
             }
         }
         let mut delete_epoch_rows = hummock_epoch_to_version::Entity::delete_many()
-            .filter(hummock_epoch_to_version::Column::Epoch.lt(epoch_watermark_model));
+            .filter(hummock_epoch_to_version::Column::Epoch.lt(epoch_watermark_model))
+            .filter(hummock_epoch_to_version::Column::VersionId.lte(max_version_id));
         for (epoch, table_id) in &pinned_epoch_rows {
             delete_epoch_rows = delete_epoch_rows.filter(
                 Condition::any()
@@ -393,6 +407,63 @@ impl HummockManager {
         );
 
         txn.commit().await?;
+        Ok(())
+    }
+
+    /// Deletes the last saved version as well if no saved epoch is left, which happens without time travel
+    /// once no job reads a snapshot. `truncate_time_travel_metadata` always keeps it, because later
+    /// versions may be rebuilt from it.
+    pub(crate) async fn clear_unused_time_travel_metadata(&self) -> Result<()> {
+        async fn is_unused(conn: &impl ConnectionTrait) -> Result<bool> {
+            let epoch = hummock_epoch_to_version::Entity::find().one(conn).await?;
+            Ok(epoch.is_none()
+                && hummock_time_travel_version::Entity::find()
+                    .count(conn)
+                    .await?
+                    == 1)
+        }
+
+        let conn = &self.env.meta_store_ref().conn;
+        if !is_unused(conn).await? {
+            return Ok(());
+        }
+        // No epoch can be saved until everything has been deleted.
+        let mut versioning = self
+            .versioning
+            .write_with_process_name("clear_unused_time_travel_metadata")
+            .await;
+        let txn = conn.begin().await?;
+        if !is_unused(&txn).await? {
+            return Ok(());
+        }
+        let mut object_ids = HashSet::new();
+        for version in hummock_time_travel_version::Entity::find()
+            .all(&txn)
+            .await?
+        {
+            let version = version.version.to_protobuf();
+            let version = IncompleteHummockVersion::from_persisted_protobuf_owned(version);
+            object_ids.extend(version.get_object_ids());
+        }
+        for delta in hummock_time_travel_delta::Entity::find().all(&txn).await? {
+            let delta = delta.version_delta.to_protobuf();
+            let delta = IncompleteHummockVersionDelta::from_persisted_protobuf_owned(delta);
+            object_ids.extend(delta.newly_added_object_ids());
+        }
+        hummock_time_travel_version::Entity::delete_many()
+            .exec(&txn)
+            .await?;
+        hummock_time_travel_delta::Entity::delete_many()
+            .exec(&txn)
+            .await?;
+        hummock_sstable_info::Entity::delete_many()
+            .exec(&txn)
+            .await?;
+        txn.commit().await?;
+        self.gc_manager
+            .add_may_delete_object_ids(object_ids.into_iter());
+        versioning.mark_next_time_travel_version_snapshot();
+        versioning.last_time_travel_snapshot_sst_ids.clear();
         Ok(())
     }
 
@@ -656,15 +727,6 @@ impl HummockManager {
             .metrics
             .time_travel_write_metadata_latency
             .start_timer();
-        if self
-            .env
-            .system_params_reader()
-            .await
-            .time_travel_retention_ms()
-            == 0
-        {
-            return Ok(None);
-        }
         async fn write_sstable_infos(
             mut sst_infos: impl Iterator<Item = &SstableInfo>,
             txn: &DatabaseTransaction,
