@@ -340,10 +340,22 @@ struct DefineSlot {
     vars: Vec<String>,
     /// `vars` by [`VarId`], bound against the automaton in [`DefineTable::bind`]: whether a label
     /// belongs to the set this slot navigates over, as one index instead of a name comparison per
-    /// label per question.
+    /// label per question. Empty for the kinds that read no labels (the candidate row, a physical
+    /// `PREV`), so a pattern pays for the table only where a running navigation uses it.
     members: Vec<bool>,
     col_idx: usize,
     offset: usize,
+}
+
+impl DefineSlot {
+    /// Whether the slot navigates over the running label assignment (`FIRST`/`LAST`), the only
+    /// kinds that ask which variables a label belongs to.
+    fn reads_labels(&self) -> bool {
+        matches!(
+            self.kind,
+            DefineSlotKind::RunningFirst | DefineSlotKind::RunningLast
+        )
+    }
 }
 
 /// A `DEFINE` predicate compiled for execution: a boolean condition over a synthetic slot row.
@@ -446,6 +458,9 @@ impl DefineTable {
                 .into());
             };
             for slot in &mut def.slots {
+                if !slot.reads_labels() {
+                    continue;
+                }
                 slot.members = names
                     .iter()
                     .map(|name| slot.vars.iter().any(|v| v == name))
@@ -630,8 +645,16 @@ impl DefineMatcher<'_> {
     ) -> Datum {
         let col_at = |i: usize| self.rows[i].row.datum_at(slot.col_idx).to_owned_datum();
         // A slot reaches a matcher only through a bound table (`DefineTable::bind` is the sole
-        // constructor), so `members` covers every id the automaton can ask about.
-        debug_assert_eq!(slot.members.len(), self.defines.by_var.len());
+        // constructor), so a label-reading slot's `members` covers every id the automaton can ask
+        // about; the other kinds carry none.
+        debug_assert_eq!(
+            slot.members.len(),
+            if slot.reads_labels() {
+                self.defines.by_var.len()
+            } else {
+                0
+            }
+        );
         let in_var = |l: VarId| slot.members.get(l as usize).copied().unwrap_or(false);
         // Whether the candidate row itself belongs to the set this slot navigates over.
         let candidate_in_var = in_var(var);
@@ -2430,6 +2453,31 @@ mod tests {
                 labels: labels("xaa"),
             }]
         );
+    }
+
+    /// Only a running navigation gets a membership table; the candidate-row and `PREV` slots of
+    /// a define stay empty, so a pattern does not pay variables × slots for them.
+    #[test]
+    fn only_label_reading_slots_carry_a_membership_table() {
+        let nfa = Nfa::compile(&Pattern::Concat(vec![plus("a"), plus("b")]));
+        let defines = DefineTable::bind(
+            &nfa,
+            vec![
+                nav_eq_self("a", nav_slot(KIND_RUNNING_LAST, &["b"], 0)),
+                nav_eq_self("b", nav_slot(KIND_PREV, &[], 1)),
+            ],
+        )
+        .unwrap();
+        let sizes = |symbol: &str| -> Vec<usize> {
+            let def = defines.get(nfa.var_id(symbol).unwrap()).unwrap();
+            def.slots.iter().map(|s| s.members.len()).collect()
+        };
+        assert_eq!(
+            sizes("a"),
+            vec![2, 0],
+            "running LAST, then the candidate row"
+        );
+        assert_eq!(sizes("b"), vec![0, 0], "PREV, then the candidate row");
     }
 
     /// `SUBSET u = (a, b)` + `DEFINE a AS LAST(u.v) = a.v`: the candidate is tentatively an `a`, and
