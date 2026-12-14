@@ -16,12 +16,10 @@ use std::assert_matches;
 
 use pretty_xmlish::{Pretty, XmlNode};
 use risingwave_common::catalog::ColumnDesc;
-use risingwave_common::util::functional::SameOrElseExt;
 use risingwave_pb::plan_common::JoinType;
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{ArrangementInfo, DeltaIndexJoinNode};
 
-use super::generic::GenericPlanNode;
 use super::stream::prelude::*;
 use super::utils::{Distill, childless_record};
 use super::{ExprRewritable, PlanBase, PlanTreeNodeBinary, StreamPlanRef as PlanRef, generic};
@@ -42,9 +40,9 @@ pub struct StreamDeltaJoin {
 }
 
 impl StreamDeltaJoin {
-    pub fn new(core: generic::Join<PlanRef>) -> Result<Self> {
-        let ctx = core.ctx();
-
+    /// Creates a delta join whose output has the distribution `dist`. The union of the lookups can have
+    /// any distribution.
+    pub fn new(core: generic::Join<PlanRef>, dist: Distribution) -> Result<Self> {
         let eq_join_predicate = core
             .on
             .as_eq_predicate_ref()
@@ -59,38 +57,14 @@ impl StreamDeltaJoin {
             "delta join only supports inner join for now"
         );
 
-        // FIXME: delta join could have arbitrary distribution.
-        let dist = Distribution::SomeShard;
-
-        let watermark_columns = {
-            let from_left = core
-                .left
-                .watermark_columns()
-                .map_clone(&core.l2i_col_mapping());
-            let from_right = core
-                .right
-                .watermark_columns()
-                .map_clone(&core.r2i_col_mapping());
-            let mut res = WatermarkColumns::new();
-            for (idx, l_wtmk_group) in from_left.iter() {
-                if let Some(r_wtmk_group) = from_right.get_group(idx) {
-                    res.insert(
-                        idx,
-                        l_wtmk_group.same_or_else(r_wtmk_group, || ctx.next_watermark_group_id()),
-                    );
-                }
-            }
-            res.map_clone(&core.i2o_col_mapping())
-        };
-
         // TODO: derive from input
         let base = PlanBase::new_stream_with_core(
             &core,
             dist,
             core.stream_kind()?,
-            false, // TODO(rc): derive EOWC property from input
-            watermark_columns,
-            MonotonicityMap::new(), // TODO: derive monotonicity
+            false,                   // TODO(rc): derive EOWC property from input
+            WatermarkColumns::new(), // The lookups do not pass on watermarks.
+            MonotonicityMap::new(),  // TODO: derive monotonicity
         );
 
         Ok(Self { base, core })
@@ -142,7 +116,7 @@ impl PlanTreeNodeBinary<Stream> for StreamDeltaJoin {
         let mut core = self.core.clone();
         core.left = left;
         core.right = right;
-        Self::new(core).unwrap()
+        Self::new(core, self.distribution().clone()).unwrap()
     }
 }
 
@@ -194,7 +168,7 @@ impl TryToStreamPb for StreamDeltaJoin {
             right_table_id: right_table_catalog.id,
             left_info: Some(ArrangementInfo {
                 // TODO: remove it
-                arrange_key_orders: left_table_catalog.arrange_key_orders_protobuf(),
+                arrange_key_orders: left_table.get_out_column_index_order().to_protobuf(),
                 // TODO: remove it
                 column_descs: left_table
                     .column_descs()
@@ -210,7 +184,7 @@ impl TryToStreamPb for StreamDeltaJoin {
             }),
             right_info: Some(ArrangementInfo {
                 // TODO: remove it
-                arrange_key_orders: right_table_catalog.arrange_key_orders_protobuf(),
+                arrange_key_orders: right_table.get_out_column_index_order().to_protobuf(),
                 // TODO: remove it
                 column_descs: right_table
                     .column_descs()
@@ -226,6 +200,16 @@ impl TryToStreamPb for StreamDeltaJoin {
             }),
             output_indices: self.core.output_indices.iter().map(|&x| x as u32).collect(),
             null_safe: eq_join_predicate.null_safes(),
+            dist_key: match self.distribution() {
+                Distribution::HashShard(dist_key) => dist_key.clone(),
+                _ => self
+                    .stream_key()
+                    .expect("delta join should have a stream key")
+                    .to_vec(),
+            }
+            .into_iter()
+            .map(|idx| idx as u32)
+            .collect(),
         })))
     }
 }
@@ -238,7 +222,7 @@ impl ExprRewritable<Stream> for StreamDeltaJoin {
     fn rewrite_exprs(&self, r: &mut dyn ExprRewriter) -> PlanRef {
         let mut core = self.core.clone();
         core.rewrite_exprs(r);
-        Self::new(core).unwrap().into()
+        Self::new(core, self.distribution().clone()).unwrap().into()
     }
 }
 impl ExprVisitable for StreamDeltaJoin {

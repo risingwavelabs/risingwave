@@ -277,10 +277,11 @@ fn build_delta_join_inner(
         },
     );
 
+    let dist_key = &delta_join_node.dist_key;
     let exchange_l0m =
-        build_consistent_hash_shuffle_exchange_for_delta_join(state, node, node.stream_key.clone());
+        build_consistent_hash_shuffle_exchange_for_delta_join(state, node, dist_key.clone());
     let exchange_l1m =
-        build_consistent_hash_shuffle_exchange_for_delta_join(state, node, node.stream_key.clone());
+        build_consistent_hash_shuffle_exchange_for_delta_join(state, node, dist_key.clone());
 
     // LookupUnion's inputs might have different distribution and we need to unify them by using
     // hash shuffle.
@@ -292,7 +293,8 @@ fn build_delta_join_inner(
     // the output is not a consistent change stream when both inputs change the same join result in
     // an epoch, e.g. an update in a self join.
     let union = StreamNode {
-        operator_id: state.gen_operator_id(),
+        // The union stands for the delta join, which a share operator finds by its operator id.
+        operator_id: node.operator_id,
         identity: "Union".into(),
         fields: node.fields.clone(),
         stream_key: node.stream_key.clone(),
@@ -308,7 +310,7 @@ fn build_delta_join_inner(
         current_fragment.fragment_id,
         StreamFragmentEdge {
             dispatch_strategy: dispatch_consistent_hash_shuffle(
-                node.stream_key.clone(),
+                dist_key.clone(),
                 (0..node.fields.len() as u32).collect(),
             ),
             link_id: exchange_l0m.operator_id.as_raw_id(),
@@ -320,7 +322,7 @@ fn build_delta_join_inner(
         current_fragment.fragment_id,
         StreamFragmentEdge {
             dispatch_strategy: dispatch_consistent_hash_shuffle(
-                node.stream_key.clone(),
+                dist_key.clone(),
                 (0..node.fields.len() as u32).collect(),
             ),
             link_id: exchange_l1m.operator_id.as_raw_id(),

@@ -814,6 +814,8 @@ message DeltaIndexJoinNode {
   repeated uint32 output_indices = 11;
   // Whether each pair of `left_key` and `right_key` matches nulls.
   repeated bool null_safe = 12;
+  // The distribution key of the output.
+  repeated uint32 dist_key = 13;
 }
 
 message HopWindowNode {
@@ -976,7 +978,8 @@ message BatchPlanNode {
 
 message ArrangementInfo {
   // Order key of the arrangement, including order by columns and pk from the materialize
-  // executor.
+  // executor. The column indices refer to `column_descs`, or to the columns of the table in the plans
+  // of versions before v3.3.
   repeated common.ColumnOrder arrange_key_orders = 1;
   // Column descs of the arrangement
   repeated plan_common.ColumnDesc column_descs = 2;
