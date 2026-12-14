@@ -599,16 +599,13 @@ impl DatabaseCheckpointControl {
                             (barrier_info.prev_epoch(), None)
                         };
                     // set snapshot epoch of upstream table for snapshot backfill
-                    for snapshot_backfill_epoch in snapshot_backfill_info
-                        .upstream_mv_table_id_to_backfill_epoch
-                        .values_mut()
-                    {
-                        assert_eq!(
-                            snapshot_backfill_epoch.replace(snapshot_epoch),
-                            None,
-                            "must not set previously"
-                        );
-                    }
+                    snapshot_backfill_info.choose_snapshot(
+                        snapshot_epoch,
+                        &partial_graph_manager
+                            .control_stream_manager()
+                            .env
+                            .time_travel_pins,
+                    );
                     for fragment in info.stream_job_fragments.inner.fragments.values_mut() {
                         fill_snapshot_backfill_epoch(
                             &mut fragment.nodes,
@@ -732,16 +729,13 @@ impl DatabaseCheckpointControl {
                 notify_database_graph = false;
                 assert!(!self.state.is_paused());
                 let snapshot_epoch = barrier_info.prev_epoch();
-                for snapshot_backfill_epoch in snapshot_backfill_info
-                    .upstream_mv_table_id_to_backfill_epoch
-                    .values_mut()
-                {
-                    assert_eq!(
-                        snapshot_backfill_epoch.replace(snapshot_epoch),
-                        None,
-                        "must not set previously"
-                    );
-                }
+                snapshot_backfill_info.choose_snapshot(
+                    snapshot_epoch,
+                    &partial_graph_manager
+                        .control_stream_manager()
+                        .env
+                        .time_travel_pins,
+                );
                 for fragment in info.stream_job_fragments.inner.fragments.values_mut() {
                     fill_snapshot_backfill_epoch(
                         &mut fragment.nodes,
@@ -863,16 +857,13 @@ impl DatabaseCheckpointControl {
                     let database_id = info.streaming_job.database_id();
 
                     // 1. Fill snapshot backfill epochs.
-                    for snapshot_backfill_epoch in snapshot_backfill_info
-                        .upstream_mv_table_id_to_backfill_epoch
-                        .values_mut()
-                    {
-                        assert_eq!(
-                            snapshot_backfill_epoch.replace(snapshot_epoch),
-                            None,
-                            "must not set previously"
-                        );
-                    }
+                    snapshot_backfill_info.choose_snapshot(
+                        snapshot_epoch,
+                        &partial_graph_manager
+                            .control_stream_manager()
+                            .env
+                            .time_travel_pins,
+                    );
                     for fragment in info.stream_job_fragments.inner.fragments.values_mut() {
                         fill_snapshot_backfill_epoch(
                             &mut fragment.nodes,
