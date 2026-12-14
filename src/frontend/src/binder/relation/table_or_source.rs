@@ -685,7 +685,10 @@ impl Binder {
         Ok((
             Relation::Share(Box::new(BoundShare {
                 share_id,
-                input: BoundShareInput::Query(query),
+                input: BoundShareInput::View {
+                    query,
+                    view_id: view_catalog.id,
+                },
             })),
             columns.iter().map(|c| (false, c.clone())).collect_vec(),
         ))

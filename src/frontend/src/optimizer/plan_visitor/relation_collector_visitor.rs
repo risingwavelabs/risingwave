@@ -21,7 +21,7 @@ use super::{
 };
 use crate::PlanRef;
 use crate::optimizer::plan_node::{
-    BatchSource, ConventionMarker, LogicalScan, StreamSource, StreamTableScan,
+    BatchSource, ConventionMarker, LogicalScan, LogicalSource, StreamSource, StreamTableScan,
 };
 use crate::optimizer::plan_visitor::PlanVisitor;
 
@@ -64,6 +64,12 @@ impl LogicalPlanVisitor for RelationCollectorVisitor {
 
     fn visit_logical_scan(&mut self, plan: &LogicalScan) {
         self.relations.insert(plan.table().id.as_relation_id());
+    }
+
+    fn visit_logical_source(&mut self, plan: &LogicalSource) {
+        if let Some(catalog) = plan.source_catalog() {
+            self.relations.insert(catalog.id.as_relation_id());
+        }
     }
 }
 
