@@ -600,19 +600,28 @@ impl InflightDatabaseInfo {
     pub(super) fn assign_cdc_backfill_splits(
         &mut self,
         job_id: JobId,
+        new_fragment_id: Option<FragmentId>,
     ) -> MetaResult<Option<HashMap<ActorId, PbCdcTableSnapshotSplits>>> {
         let job = self.jobs.get_mut(&job_id).expect("should exist");
-        if let Some(tracker) = &mut job.cdc_table_backfill_tracker {
-            let cdc_scan_fragment_id = tracker.cdc_scan_fragment_id();
-            let actors = job.fragment_infos[&cdc_scan_fragment_id]
-                .actors
-                .keys()
-                .copied()
-                .collect();
-            tracker.reassign_splits(actors).map(Some)
-        } else {
-            Ok(None)
+
+        let Some(tracker) = &mut job.cdc_table_backfill_tracker else {
+            return Ok(None);
+        };
+
+        let fragment_id = new_fragment_id.unwrap_or_else(|| tracker.cdc_scan_fragment_id());
+        let actors = job.fragment_infos[&fragment_id]
+            .actors
+            .keys()
+            .copied()
+            .collect();
+
+        let assignment = tracker.reassign_splits(actors)?;
+
+        if let Some(new_fragment_id) = new_fragment_id {
+            tracker.set_cdc_scan_fragment_id(new_fragment_id);
         }
+
+        Ok(Some(assignment))
     }
 
     pub(super) fn apply_collected_command(
