@@ -22,8 +22,10 @@ use risingwave_pb::hummock::{PbSstableFilterLayout, PbSstableFilterType};
 
 use super::block_meta::BlockMeta;
 use super::v2::{SstableMeta, V2FormatBuilder};
+use super::{FormatId, WriteFormat};
 use crate::hummock::{
-    FilterBuilder, HummockError, HummockResult, MemoryLimiter, SstableBuilderOptions, SstableStore,
+    BlockedXor8FilterBuilder, BlockedXor16FilterBuilder, FilterBuilder, HummockError,
+    HummockResult, MemoryLimiter, SstableBuilderOptions, SstableStore,
 };
 
 /// The physical data block codec and the layout of its reusable filter bytes.
@@ -33,126 +35,116 @@ pub enum RawBlockFormat {
     HummockBlockedXor16,
 }
 
+impl WriteFormat {
+    pub(crate) fn raw_block_format(self, filter: PbSstableFilterType) -> Option<RawBlockFormat> {
+        if self.0.is_some() {
+            return None;
+        }
+        match filter {
+            PbSstableFilterType::SstableFilterXor8 => BlockedXor8FilterBuilder::RAW_BLOCK_FORMAT,
+            PbSstableFilterType::SstableFilterXor16 => BlockedXor16FilterBuilder::RAW_BLOCK_FORMAT,
+            _ => None,
+        }
+    }
+}
+
 /// Builds the metadata for one physical SST. Block encoding and the byte sink are shared.
 /// The format owns filter grouping, including which completed blocks close a filter.
-pub trait SstableFormatBuilder: Send {
-    fn raw_block_format(&self) -> Option<RawBlockFormat> {
-        None
-    }
-
+pub trait MetadataBuilder: Send {
     fn add_filter_key(&mut self, key: &[u8], table_id: u32);
     fn block_finished(&mut self, block: &BlockMeta, limiter: Option<Arc<MemoryLimiter>>);
     fn approximate_metadata_len(&self) -> usize;
 
-    fn supports_raw_block_filter(&self) -> bool {
-        false
-    }
-
-    fn add_raw_block_filter(&mut self, _filter: Vec<u8>) -> HummockResult<()> {
-        Err(HummockError::encode_error(
-            "SST format does not support raw block filters",
-        ))
-    }
-
     fn finish_metadata(
         &mut self,
-        input: SstableMetadataInput,
+        input: MetadataInput,
         limiter: Option<Arc<MemoryLimiter>>,
-    ) -> HummockResult<SstableWrittenMetadata>;
+    ) -> HummockResult<EncodedMetadata>;
 }
 
 /// Selects the output format at the store's composition root.
-/// Given the same options and filter selection, builders must agree on their raw encoding.
-pub type SstableWriterFormat = fn(
+pub type CreateMetadataBuilder = fn(
     &SstableBuilderOptions,
     PbSstableFilterType,
     PbSstableFilterLayout,
-) -> Box<dyn SstableFormatBuilder>;
+) -> Box<dyn MetadataBuilder>;
 
-pub enum DefaultSstableFormat<F> {
+pub(in crate::hummock::sstable) enum MetadataWriter<F> {
     Native(V2FormatBuilder<F>),
-    Registered(Box<dyn SstableFormatBuilder>),
+    Registered(FormatId, Box<dyn MetadataBuilder>),
 }
 
-impl<F: FilterBuilder> DefaultSstableFormat<F> {
-    pub(in crate::hummock::sstable) fn for_writer(
-        filter: F,
+impl<F: FilterBuilder> MetadataWriter<F> {
+    pub(in crate::hummock::sstable) fn new(
         options: &SstableBuilderOptions,
-        selection: Option<SstableWriterFormat>,
+        target: WriteFormat,
     ) -> Self {
-        if let Some(selection) = selection {
-            let kind = filter.filter_type();
-            let layout = if kind == PbSstableFilterType::SstableFilterNone {
-                PbSstableFilterLayout::Unspecified
-            } else if filter.support_blocked_raw_data() {
-                PbSstableFilterLayout::Blocked
-            } else {
-                PbSstableFilterLayout::Plain
-            };
-            drop(filter);
-            Self::Registered(selection(options, kind, layout))
-        } else {
-            Self::Native(V2FormatBuilder(filter))
+        match target.0 {
+            None => Self::Native(V2FormatBuilder(F::create(options.filter_builder_options()))),
+            Some((id, create)) => {
+                let (kind, layout) = filter_properties::<F>(
+                    F::FILTER_TYPE != PbSstableFilterType::SstableFilterNone,
+                );
+                Self::Registered(id, create(options, kind, layout))
+            }
         }
     }
 
-    fn as_builder(&self) -> &dyn SstableFormatBuilder {
+    pub(in crate::hummock::sstable) fn raw_filter(&mut self) -> Option<&mut F> {
         match self {
-            Self::Native(builder) => builder,
-            Self::Registered(builder) => builder.as_ref(),
+            Self::Native(builder) if F::RAW_BLOCK_FORMAT.is_some() => Some(&mut builder.0),
+            _ => None,
         }
     }
 
-    fn as_builder_mut(&mut self) -> &mut dyn SstableFormatBuilder {
-        match self {
-            Self::Native(builder) => builder,
-            Self::Registered(builder) => builder.as_mut(),
-        }
-    }
-}
-
-impl<F: FilterBuilder> SstableFormatBuilder for DefaultSstableFormat<F> {
-    fn raw_block_format(&self) -> Option<RawBlockFormat> {
-        self.as_builder().raw_block_format()
-    }
-
-    fn add_filter_key(&mut self, key: &[u8], table_id: u32) {
-        // Preserve static dispatch on the native per-key path.
+    pub(in crate::hummock::sstable) fn add_filter_key(&mut self, key: &[u8], table_id: u32) {
         match self {
             Self::Native(builder) => builder.add_filter_key(key, table_id),
-            Self::Registered(builder) => builder.add_filter_key(key, table_id),
+            Self::Registered(_, builder) => builder.add_filter_key(key, table_id),
         }
     }
 
-    fn block_finished(&mut self, block: &BlockMeta, limiter: Option<Arc<MemoryLimiter>>) {
-        self.as_builder_mut().block_finished(block, limiter);
+    pub(in crate::hummock::sstable) fn block_finished(
+        &mut self,
+        block: &BlockMeta,
+        limiter: Option<Arc<MemoryLimiter>>,
+    ) {
+        match self {
+            Self::Native(builder) => builder.block_finished(block, limiter),
+            Self::Registered(_, builder) => builder.block_finished(block, limiter),
+        }
     }
 
-    fn approximate_metadata_len(&self) -> usize {
+    pub(in crate::hummock::sstable) fn approximate_metadata_len(&self) -> usize {
         match self {
             Self::Native(builder) => builder.approximate_metadata_len(),
-            Self::Registered(builder) => builder.approximate_metadata_len(),
+            Self::Registered(_, builder) => builder.approximate_metadata_len(),
         }
     }
 
-    fn supports_raw_block_filter(&self) -> bool {
-        self.as_builder().supports_raw_block_filter()
-    }
-
-    fn add_raw_block_filter(&mut self, filter: Vec<u8>) -> HummockResult<()> {
-        self.as_builder_mut().add_raw_block_filter(filter)
-    }
-
-    fn finish_metadata(
-        &mut self,
-        input: SstableMetadataInput,
+    pub(in crate::hummock::sstable) fn finish_metadata(
+        self,
+        input: MetadataInput,
         limiter: Option<Arc<MemoryLimiter>>,
-    ) -> HummockResult<SstableWrittenMetadata> {
-        self.as_builder_mut().finish_metadata(input, limiter)
+    ) -> HummockResult<EncodedMetadata> {
+        match self {
+            Self::Native(mut builder) => builder.finish_metadata(input, limiter),
+            Self::Registered(id, mut builder) => {
+                let result = builder.finish_metadata(input, limiter)?;
+                if super::decode_meta_footer_version(&result.tail.encode()[result.root_offset..])?
+                    != id.0
+                {
+                    return Err(HummockError::encode_error(
+                        "SST writer returned inconsistent metadata",
+                    ));
+                }
+                Ok(result)
+            }
+        }
     }
 }
 
-pub struct SstableMetadataInput {
+pub struct MetadataInput {
     pub block_metas: Vec<BlockMeta>,
     pub key_count: u64,
     pub smallest_key: Vec<u8>,
@@ -160,18 +152,53 @@ pub struct SstableMetadataInput {
     pub data_len: u64,
 }
 
-pub struct SstableWrittenMetadata {
-    pub tail: SstableWriteTail,
-    /// Absolute entry offset used to open the metadata, which may differ from `data_len`.
-    pub meta_offset: u64,
-    pub file_size: u64,
+pub struct EncodedMetadata {
+    pub(in crate::hummock::sstable) tail: SstableWriteTail,
+    /// Start of the root relative to the metadata tail.
+    pub(in crate::hummock::sstable) root_offset: usize,
     /// Entire metadata tail size, including any index and partition bodies.
-    pub metadata_size: usize,
+    pub(in crate::hummock::sstable) metadata_size: usize,
     /// Peak metadata read memory when the open offset is not the full tail offset.
-    pub metadata_read_memory_bytes: Option<u64>,
-    pub filter_size: usize,
-    pub filter_type: PbSstableFilterType,
-    pub filter_layout: PbSstableFilterLayout,
+    pub(in crate::hummock::sstable) metadata_read_memory_bytes: Option<u64>,
+    pub(in crate::hummock::sstable) filter_size: usize,
+    pub(in crate::hummock::sstable) filter_type: PbSstableFilterType,
+    pub(in crate::hummock::sstable) filter_layout: PbSstableFilterLayout,
+}
+
+impl EncodedMetadata {
+    /// Append the root to the partition bodies in the same allocation. Only the
+    /// builder knows the absolute object offset at which this tail will be written.
+    pub fn indexed(
+        mut bytes: Vec<u8>,
+        append_root: impl FnOnce(&mut Vec<u8>),
+        estimate_read_memory: impl FnOnce(u64) -> u64,
+        filter_size: usize,
+        filter_type: PbSstableFilterType,
+        filter_layout: PbSstableFilterLayout,
+    ) -> HummockResult<Self> {
+        let root_offset = bytes.len();
+        append_root(&mut bytes);
+        let metadata_size = bytes.len();
+        let root_len = metadata_size.saturating_sub(root_offset);
+        if root_len < super::META_TRAILER_LEN || filter_size > metadata_size {
+            return Err(HummockError::encode_error("invalid SST metadata bounds"));
+        }
+        let read_memory_bytes = estimate_read_memory(root_len as u64);
+        if read_memory_bytes < root_len as u64 {
+            return Err(HummockError::encode_error(
+                "SST read estimate is smaller than its root",
+            ));
+        }
+        Ok(Self {
+            tail: SstableWriteTail(WriteTail::Encoded(bytes.into())),
+            root_offset,
+            metadata_size,
+            metadata_read_memory_bytes: Some(read_memory_bytes),
+            filter_size,
+            filter_type,
+            filter_layout,
+        })
+    }
 }
 
 /// Metadata handed to a byte sink. Full metadata can be encoded in place, retained
@@ -186,10 +213,6 @@ enum WriteTail {
 impl SstableWriteTail {
     pub(crate) fn from_full_meta(meta: SstableMeta) -> Self {
         Self(WriteTail::Cacheable(meta))
-    }
-
-    pub fn from_encoded(bytes: Bytes) -> Self {
-        Self(WriteTail::Encoded(bytes))
     }
 
     pub(in crate::hummock::sstable) fn publish_cache(
@@ -232,8 +255,7 @@ impl SstableWriteTail {
     }
 }
 
-pub(super) fn filter_properties(
-    builder: &impl FilterBuilder,
+pub fn filter_properties<F: FilterBuilder>(
     present: bool,
 ) -> (PbSstableFilterType, PbSstableFilterLayout) {
     if !present {
@@ -241,9 +263,9 @@ pub(super) fn filter_properties(
             PbSstableFilterType::SstableFilterNone,
             PbSstableFilterLayout::Unspecified,
         )
-    } else if builder.support_blocked_raw_data() {
-        (builder.filter_type(), PbSstableFilterLayout::Blocked)
+    } else if F::RAW_BLOCK_FORMAT.is_some() {
+        (F::FILTER_TYPE, PbSstableFilterLayout::Blocked)
     } else {
-        (builder.filter_type(), PbSstableFilterLayout::Plain)
+        (F::FILTER_TYPE, PbSstableFilterLayout::Plain)
     }
 }

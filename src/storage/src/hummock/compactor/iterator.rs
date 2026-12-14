@@ -31,7 +31,9 @@ use crate::hummock::sstable::SstableReadPartition;
 use crate::hummock::sstable_store::{SstableReadMeta, SstableStoreRef};
 use crate::hummock::utils::MemoryTracker;
 use crate::hummock::value::HummockValue;
-use crate::hummock::{Block, BlockHolder, BlockIterator, BlockMeta, HummockResult};
+use crate::hummock::{
+    Block, BlockHolder, BlockIterator, BlockMeta, HummockErrorInner, HummockResult,
+};
 use crate::monitor::StoreLocalStatistic;
 
 const PROGRESS_KEY_INTERVAL: usize = 100;
@@ -55,6 +57,7 @@ pub struct SstableStreamIterator {
     key_range_right: FullKey<Vec<u8>>,
     key_range_right_exclusive: bool,
     metadata_reservation: Option<Arc<MemoryTracker>>,
+    additional_reservation: Option<Arc<MemoryTracker>>,
 }
 
 impl SstableStreamIterator {
@@ -69,8 +72,8 @@ impl SstableStreamIterator {
     ) -> Self {
         let read_table_ids = HashSet::from_iter(sstable_info.table_ids.iter().copied());
         let sst_range = &sstable_info.key_range;
-        let split = metadata.format().partitions_for_key_range(&key_range);
-        let virtual_sst = metadata.format().partitions_for_key_range(sst_range);
+        let split = metadata.root().partitions_for_key_range(&key_range);
+        let virtual_sst = metadata.root().partitions_for_key_range(sst_range);
         let remaining_partitions =
             split.start.max(virtual_sst.start)..split.end.min(virtual_sst.end);
 
@@ -97,7 +100,32 @@ impl SstableStreamIterator {
             key_range_right,
             key_range_right_exclusive,
             metadata_reservation: None,
+            additional_reservation: None,
         }
+    }
+
+    fn reserve_metadata(
+        &mut self,
+        admission: &Arc<MemoryTracker>,
+        admitted_bytes: u64,
+    ) -> HummockResult<()> {
+        if self.remaining_partitions.is_empty() {
+            return Ok(());
+        }
+        let required = self
+            .metadata
+            .root()
+            .read_memory_bytes(&self.block_stream.sstable_info);
+        if required > admitted_bytes {
+            let extra = required - admitted_bytes;
+            let guard = admission
+                .try_reserve_additional(extra)
+                .ok_or(HummockErrorInner::MetadataMemoryExhausted(extra))?;
+            self.additional_reservation = Some(Arc::new(guard));
+        }
+        // In-flight fetches keep both guards alive if the waiter is cancelled.
+        self.metadata_reservation = Some(admission.clone());
+        Ok(())
     }
 
     async fn prune_from_valid_block_iter(
@@ -168,21 +196,25 @@ impl SstableStreamIterator {
                     &self.block_stream.sstable_store,
                     self.remaining_partitions.start,
                     stats,
-                    self.metadata_reservation.clone(),
+                    (
+                        self.metadata_reservation.clone(),
+                        self.additional_reservation.clone(),
+                    ),
                 )
                 .await?;
             self.remaining_partitions.start += 1;
-            let window = partition.block_window();
-            let split = filter_block_metas(window.blocks, &self.read_table_ids, &self.split_range);
+            let window = partition
+                .block_window()
+                .intersect_key_range(&self.split_range);
             let selected = filter_block_metas(
-                &window.blocks[split.clone()],
+                window.blocks,
                 &self.read_table_ids,
                 &self.block_stream.sstable_info.key_range,
             );
             if !selected.is_empty() {
-                let base = window.first_block + split.start;
-                self.block_stream
-                    .set_next_range(base + selected.start..base + selected.end);
+                self.block_stream.set_next_range(
+                    window.first_block + selected.start..window.first_block + selected.end,
+                );
                 self.current_partition = Some(partition);
             }
         }
@@ -331,6 +363,7 @@ pub struct ConcatSstableIterator {
     task_progress: Arc<TaskProgress>,
     max_io_retry_times: usize,
     metadata_reservation: Option<Arc<MemoryTracker>>,
+    admitted_metadata_bytes: u64,
 }
 
 impl ConcatSstableIterator {
@@ -354,10 +387,18 @@ impl ConcatSstableIterator {
             stats: StoreLocalStatistic::default(),
             max_io_retry_times,
             metadata_reservation: None,
+            admitted_metadata_bytes: 0,
         }
     }
 
     pub(super) fn set_metadata_reservation(&mut self, reservation: Arc<MemoryTracker>) {
+        // The task budget includes at least the largest SST in this concat stream.
+        self.admitted_metadata_bytes = self
+            .sstables
+            .iter()
+            .map(|info| info.metadata_cost().read_memory_bytes)
+            .max()
+            .unwrap_or_default();
         self.metadata_reservation = Some(reservation);
     }
 
@@ -402,16 +443,13 @@ impl ConcatSstableIterator {
                 seek_key = None;
                 continue;
             }
-            // Explicit metadata estimates cover the directory as well as its active partition.
-            // Leave the historical full-tail root fetch on its existing accounting path.
-            let root_reservation = if table_info.metadata_estimate.is_some() {
-                self.metadata_reservation.clone()
-            } else {
-                None
-            };
             let metadata = self
                 .sstable_store
-                .meta_index_with_reservation(table_info, &mut self.stats, root_reservation)
+                .meta_index_with_reservation(
+                    table_info,
+                    &mut self.stats,
+                    self.metadata_reservation.clone(),
+                )
                 .instrument_await("stream_iter_sstable".verbose())
                 .await?;
 
@@ -428,7 +466,9 @@ impl ConcatSstableIterator {
                 self.sstable_store.clone(),
                 self.max_io_retry_times,
             );
-            sstable_iter.metadata_reservation = self.metadata_reservation.clone();
+            if let Some(admission) = &self.metadata_reservation {
+                sstable_iter.reserve_metadata(admission, self.admitted_metadata_bytes)?;
+            }
             sstable_iter.seek(seek_key, &mut self.stats).await?;
             if sstable_iter.is_valid() {
                 self.sstable_iter = Some(sstable_iter);

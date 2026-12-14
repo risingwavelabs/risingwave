@@ -1129,7 +1129,7 @@ pub(crate) mod tests {
         let inputs = RawCopyInputs::prepare(
             &task,
             &context.sstable_store,
-            Some(risingwave_storage::hummock::RawBlockFormat::HummockBlockedXor16),
+            risingwave_storage::hummock::RawBlockFormat::HummockBlockedXor16,
             &context.memory_limiter,
             None,
         )

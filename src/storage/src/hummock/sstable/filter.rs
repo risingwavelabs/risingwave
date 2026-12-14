@@ -60,16 +60,14 @@ pub trait FilterBuilder: Send {
     /// block by calling `switch_block`
     fn add_raw_data(&mut self, _raw: Vec<u8>) {}
 
-    fn support_blocked_raw_data(&self) -> bool {
-        false
-    }
-
-    fn filter_type(&self) -> PbSstableFilterType;
+    const FILTER_TYPE: PbSstableFilterType;
 }
 
 pub struct NoneFilterBuilder;
 
 impl FilterBuilder for NoneFilterBuilder {
+    const FILTER_TYPE: PbSstableFilterType = PbSstableFilterType::SstableFilterNone;
+
     fn add_key(&mut self, _dist_key: &[u8], _table_id: u32) {}
 
     fn finish(&mut self, _memory_limiter: Option<Arc<MemoryLimiter>>) -> Option<Vec<u8>> {
@@ -86,9 +84,5 @@ impl FilterBuilder for NoneFilterBuilder {
 
     fn approximate_building_memory(&self) -> usize {
         0
-    }
-
-    fn filter_type(&self) -> PbSstableFilterType {
-        PbSstableFilterType::SstableFilterNone
     }
 }

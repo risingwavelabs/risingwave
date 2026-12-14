@@ -25,7 +25,6 @@ use risingwave_object_store::object::ObjectStreamingUploader;
 use tokio::task::JoinHandle;
 use zstd::zstd_safe::WriteBuf;
 
-use super::format::SstableWriterFormat;
 pub use super::format::write::SstableWriteTail;
 use super::multi_builder::UploadJoinHandle;
 use super::{Block, BlockMeta};
@@ -58,10 +57,6 @@ pub trait SstableWriter: Send {
         self,
         tail: SstableWriteTail,
     ) -> impl Future<Output = HummockResult<Self::Output>> + Send;
-
-    fn format_selection(&self) -> Option<SstableWriterFormat> {
-        None
-    }
 
     /// Get the length of data that has already been written.
     fn data_len(&self) -> usize;
@@ -283,10 +278,6 @@ impl SstableWriter for BatchUploadWriter {
         Ok(join_handle)
     }
 
-    fn format_selection(&self) -> Option<SstableWriterFormat> {
-        self.sstable_store.formats().writer
-    }
-
     fn data_len(&self) -> usize {
         self.buf.len()
     }
@@ -397,10 +388,6 @@ impl SstableWriter for StreamingUploadWriter {
             Ok(())
         });
         Ok(join_handle)
-    }
-
-    fn format_selection(&self) -> Option<SstableWriterFormat> {
-        self.sstable_store.formats().writer
     }
 
     fn data_len(&self) -> usize {

@@ -337,6 +337,13 @@ impl MemoryLimiter {
 }
 
 impl MemoryTracker {
+    /// Reserve separately releasable memory on the same limiter as the admitted task.
+    pub(crate) fn try_reserve_additional(&self, bytes: u64) -> Option<Self> {
+        self.limiter
+            .try_reserve(bytes, true)
+            .then(|| Self::new(self.limiter.clone(), bytes))
+    }
+
     pub fn try_increase_memory(&mut self, target: u64) -> bool {
         let quota = self.quota.unwrap();
         if quota >= target {

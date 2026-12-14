@@ -51,8 +51,8 @@ use crate::hummock::utils::{
 };
 use crate::hummock::write_limiter::WriteLimiterRef;
 use crate::hummock::{
-    BackwardSstableIterator, FormatAwareSstableIterator, HummockError, MemoryLimiter,
-    SstableIterator, SstableIteratorReadOptions, SstableStoreRef,
+    BackwardSstableIterator, HummockError, MemoryLimiter, SstableIterator,
+    SstableIteratorReadOptions, SstableStoreRef,
 };
 use crate::mem_table::{KeyOp, MemTable, MemTableHummockIterator, MemTableHummockRevIterator};
 use crate::monitor::{HummockStateStoreMetrics, IterLocalMetricsGuard, StoreLocalStatistic};
@@ -807,24 +807,16 @@ impl LocalHummockStorage {
 }
 
 pub type StagingDataIterator = MergeIterator<
-    HummockIteratorUnion<
-        Forward,
-        SharedBufferBatchIterator<Forward>,
-        FormatAwareSstableIterator<SstableIterator>,
-    >,
+    HummockIteratorUnion<Forward, SharedBufferBatchIterator<Forward>, SstableIterator>,
 >;
 pub type StagingDataRevIterator = MergeIterator<
-    HummockIteratorUnion<
-        Backward,
-        SharedBufferBatchIterator<Backward>,
-        FormatAwareSstableIterator<BackwardSstableIterator>,
-    >,
+    HummockIteratorUnion<Backward, SharedBufferBatchIterator<Backward>, BackwardSstableIterator>,
 >;
 pub type HummockStorageIteratorPayloadInner<'a> = MergeIterator<
     HummockIteratorUnion<
         Forward,
         StagingDataIterator,
-        FormatAwareSstableIterator<SstableIterator>,
+        SstableIterator,
         ConcatIteratorInner<SstableIterator>,
         MemTableHummockIterator<'a>,
     >,
@@ -834,7 +826,7 @@ pub type StorageRevIteratorPayloadInner<'a> = MergeIterator<
     HummockIteratorUnion<
         Backward,
         StagingDataRevIterator,
-        FormatAwareSstableIterator<BackwardSstableIterator>,
+        BackwardSstableIterator,
         ConcatIteratorInner<BackwardSstableIterator>,
         MemTableHummockRevIterator<'a>,
     >,
@@ -898,14 +890,9 @@ impl Drop for HummockStorageIteratorInner<'_> {
 #[derive(Default)]
 pub struct ForwardIteratorFactory {
     non_overlapping_iters: Vec<ConcatIteratorInner<SstableIterator>>,
-    overlapping_iters: Vec<FormatAwareSstableIterator<SstableIterator>>,
-    staging_iters: Vec<
-        HummockIteratorUnion<
-            Forward,
-            SharedBufferBatchIterator<Forward>,
-            FormatAwareSstableIterator<SstableIterator>,
-        >,
-    >,
+    overlapping_iters: Vec<SstableIterator>,
+    staging_iters:
+        Vec<HummockIteratorUnion<Forward, SharedBufferBatchIterator<Forward>, SstableIterator>>,
 }
 
 impl ForwardIteratorFactory {
@@ -991,17 +978,11 @@ impl IteratorFactory for ForwardIteratorFactory {
             .push(HummockIteratorUnion::First(batch.into_forward_iter()));
     }
 
-    fn add_staging_sst_iter(
-        &mut self,
-        iter: FormatAwareSstableIterator<Self::SstableIteratorType>,
-    ) {
+    fn add_staging_sst_iter(&mut self, iter: Self::SstableIteratorType) {
         self.staging_iters.push(HummockIteratorUnion::Second(iter));
     }
 
-    fn add_overlapping_sst_iter(
-        &mut self,
-        iter: FormatAwareSstableIterator<Self::SstableIteratorType>,
-    ) {
+    fn add_overlapping_sst_iter(&mut self, iter: Self::SstableIteratorType) {
         self.overlapping_iters.push(iter);
     }
 
@@ -1023,12 +1004,12 @@ impl IteratorFactory for ForwardIteratorFactory {
 #[derive(Default)]
 pub struct BackwardIteratorFactory {
     non_overlapping_iters: Vec<ConcatIteratorInner<BackwardSstableIterator>>,
-    overlapping_iters: Vec<FormatAwareSstableIterator<BackwardSstableIterator>>,
+    overlapping_iters: Vec<BackwardSstableIterator>,
     staging_iters: Vec<
         HummockIteratorUnion<
             Backward,
             SharedBufferBatchIterator<Backward>,
-            FormatAwareSstableIterator<BackwardSstableIterator>,
+            BackwardSstableIterator,
         >,
     >,
 }
@@ -1066,17 +1047,11 @@ impl IteratorFactory for BackwardIteratorFactory {
             .push(HummockIteratorUnion::First(batch.into_backward_iter()));
     }
 
-    fn add_staging_sst_iter(
-        &mut self,
-        iter: FormatAwareSstableIterator<Self::SstableIteratorType>,
-    ) {
+    fn add_staging_sst_iter(&mut self, iter: Self::SstableIteratorType) {
         self.staging_iters.push(HummockIteratorUnion::Second(iter));
     }
 
-    fn add_overlapping_sst_iter(
-        &mut self,
-        iter: FormatAwareSstableIterator<Self::SstableIteratorType>,
-    ) {
+    fn add_overlapping_sst_iter(&mut self, iter: Self::SstableIteratorType) {
         self.overlapping_iters.push(iter);
     }
 

@@ -71,11 +71,10 @@ impl<F: SstableWriterFactory> LocalTableBuilderFactory<F> {
 
 #[async_trait::async_trait]
 impl<F: SstableWriterFactory> TableBuilderFactory for LocalTableBuilderFactory<F> {
-    type Format =
-        risingwave_storage::hummock::sstable::format::DefaultSstableFormat<Xor16FilterBuilder>;
+    type Filter = Xor16FilterBuilder;
     type Writer = <F as SstableWriterFactory>::Writer;
 
-    async fn open_builder(&mut self) -> HummockResult<SstableBuilder<Self::Writer, Self::Format>> {
+    async fn open_builder(&mut self) -> HummockResult<SstableBuilder<Self::Writer, Self::Filter>> {
         let id = self.next_id.fetch_add(1, SeqCst);
         let tracker = self.limiter.require_memory(1).await;
         let writer_options = SstableWriterOptions {

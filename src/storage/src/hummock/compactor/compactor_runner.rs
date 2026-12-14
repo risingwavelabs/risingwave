@@ -46,9 +46,9 @@ use super::task_progress::TaskProgress;
 use super::{CompactionStatistics, TaskConfig};
 use crate::compaction_catalog_manager::{CompactionCatalogAgentRef, CompactionCatalogManagerRef};
 use crate::hummock::compactor::compaction_utils::{
-    blocked_xor_filter_key_count_threshold, build_multi_compaction_filter, can_try_fast_compaction,
+    blocked_xor_filter_key_count_threshold, build_multi_compaction_filter,
     estimate_output_key_count_for_task, estimate_task_output_capacity, generate_splits_for_task,
-    metrics_report_for_task,
+    metrics_report_for_task, raw_copy_candidate,
 };
 use crate::hummock::compactor::iterator::ConcatSstableIterator;
 use crate::hummock::compactor::task_progress::TaskProgressGuard;
@@ -385,8 +385,10 @@ pub async fn compact_with_agent(
 
     let multi_filter = build_multi_compaction_filter(&compact_task);
     let mut task_status = TaskStatus::Success;
-    let fast_candidate = can_try_fast_compaction(&compact_task, &context);
-    if !fast_candidate && let Err(e) = generate_splits_for_task(&mut compact_task, &context).await {
+    let fast_candidate = raw_copy_candidate(&compact_task, &context);
+    if fast_candidate.is_none()
+        && let Err(e) = generate_splits_for_task(&mut compact_task, &context).await
+    {
         tracing::warn!(error = %e.as_report(), "Failed to generate_splits");
         task_status = TaskStatus::ExecuteFailed;
         return (
@@ -426,7 +428,7 @@ pub async fn compact_with_agent(
         compact_task.compression_algorithm,
         parallelism,
         task_memory_capacity_with_parallelism,
-        fast_candidate,
+        fast_candidate.is_some(),
         compact_task_to_string(&compact_task),
     );
 
@@ -472,7 +474,7 @@ pub async fn compact_with_agent(
 
     // Admission reserves one worker for fast candidates. A format fallback uses
     // the original split, and only an admitted task pins its input metadata.
-    let fast_inputs = if fast_candidate {
+    let fast_inputs = if let Some(encoding) = fast_candidate {
         let inputs = tokio::select! {
             biased;
             _ = &mut shutdown_rx => {
@@ -484,7 +486,7 @@ pub async fn compact_with_agent(
             inputs = fast_compactor_runner::RawCopyInputs::prepare(
                 &compact_task,
                 &context.sstable_store,
-                fast_compactor_runner::raw_copy_output(&context, &compact_task),
+                encoding,
                 &context.memory_limiter,
                 memory_detector.clone(),
             ) => inputs,
@@ -645,7 +647,10 @@ pub async fn compact_with_agent(
                         output_ssts.push((split_index, ssts, compact_stat));
                     }
                     Some(Ok(Err(e))) => {
-                        task_status = TaskStatus::ExecuteFailed;
+                        task_status = match e.inner() {
+                            crate::hummock::HummockErrorInner::MetadataMemoryExhausted(_) => TaskStatus::NoAvailMemoryResourceCanceled,
+                            _ => TaskStatus::ExecuteFailed,
+                        };
                         tracing::warn!(
                             error = %e.as_report(),
                             "Compaction task {} failed with error",

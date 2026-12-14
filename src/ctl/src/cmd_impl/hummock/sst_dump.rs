@@ -247,7 +247,7 @@ pub async fn sst_dump_via_sstable_store(
     println!("SST object id: {}", object_id);
     println!("-------------------------------------");
 
-    let summary = metadata.format().summary();
+    let summary = metadata.root().summary();
     println!("File Size: {}", file_size);
     if let Some((left, right)) = summary.key_range {
         println!("Key Range:");
@@ -272,10 +272,10 @@ pub async fn sst_dump_via_sstable_store(
     }
     println!("Block Count: {}", summary.block_count);
     for ordinal in metadata
-        .format()
+        .root()
         .partitions_for_key_range(&Default::default())
     {
-        let range = metadata.format().partition_block_range(ordinal).unwrap();
+        let range = metadata.root().partition_block_range(ordinal).unwrap();
         if args
             .block_id
             .is_some_and(|id| !(range.start as u64..range.end as u64).contains(&id))

@@ -570,7 +570,7 @@ mod tests {
             .meta_index(&outputs[0].sst_info, &mut stats)
             .await
             .unwrap();
-        assert_eq!(root.format().summary().version, TEST_VERSION);
+        assert_eq!(root.root().summary().version, TEST_VERSION);
         assert_eq!(outputs[0].sst_info.total_key_count, 4);
         stats.discard();
     }

@@ -27,7 +27,7 @@ use crate::StateStoreIter;
 use crate::error::StorageResult;
 use crate::hummock::iterator::{Forward, HummockIterator, MergeIterator};
 use crate::hummock::value::HummockValue;
-use crate::hummock::{FormatAwareSstableIterator, HummockResult, SstableIterator};
+use crate::hummock::{HummockResult, SstableIterator};
 use crate::monitor::IterLocalMetricsGuard;
 use crate::store::{ChangeLogValue, StateStoreReadLogItem, StateStoreReadLogItemRef};
 
@@ -357,10 +357,7 @@ impl Drop for ChangeLogIterator {
 }
 
 pub struct ChangeLogIterator {
-    inner: ChangeLogIteratorInner<
-        MergeIterator<FormatAwareSstableIterator<SstableIterator>>,
-        MergeIterator<FormatAwareSstableIterator<SstableIterator>>,
-    >,
+    inner: ChangeLogIteratorInner<MergeIterator<SstableIterator>, MergeIterator<SstableIterator>>,
     initial_read: bool,
     stats_guard: IterLocalMetricsGuard,
 }
@@ -369,8 +366,8 @@ impl ChangeLogIterator {
     pub async fn new(
         epoch_range: (u64, u64),
         table_key_range: TableKeyRange,
-        new_value_iter: MergeIterator<FormatAwareSstableIterator<SstableIterator>>,
-        old_value_iter: MergeIterator<FormatAwareSstableIterator<SstableIterator>>,
+        new_value_iter: MergeIterator<SstableIterator>,
+        old_value_iter: MergeIterator<SstableIterator>,
         table_id: TableId,
         stats_guard: IterLocalMetricsGuard,
     ) -> HummockResult<Self> {

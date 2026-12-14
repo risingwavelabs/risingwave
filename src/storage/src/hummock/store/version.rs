@@ -50,9 +50,7 @@ use crate::hummock::iterator::{
     BackwardUserIterator, HummockIterator, IteratorFactory, MergeIterator, UserIterator,
 };
 use crate::hummock::local_version::pinned_version::PinnedVersion;
-use crate::hummock::sstable::{
-    FormatAwareSstableIterator, SstableIteratorReadOptions, create_sstable_iterator,
-};
+use crate::hummock::sstable::{SstableIteratorReadOptions, SstableIteratorType};
 use crate::hummock::sstable_store::SstableStoreRef;
 use crate::hummock::table_change_log_manager::TableChangeLogManager;
 use crate::hummock::utils::{
@@ -1063,12 +1061,12 @@ impl HummockVersionReader {
                             factory: &mut F| {
             if let Some(prefix_hash) = filter_prefix_hash
                 && !metadata
-                    .format()
+                    .root()
                     .prefilter(&user_key_range_ref, prefix_hash, local_stats)
             {
                 return;
             }
-            let iter = create_sstable_iterator::<F::SstableIteratorType>(
+            let iter = F::SstableIteratorType::create(
                 metadata,
                 self.sstable_store.clone(),
                 sst_read_options.clone(),
@@ -1264,7 +1262,7 @@ impl HummockVersionReader {
             sstable_store: &SstableStoreRef,
             read_options: Arc<SstableIteratorReadOptions>,
             local_stat: &mut StoreLocalStatistic,
-        ) -> HummockResult<MergeIterator<FormatAwareSstableIterator<SstableIterator>>> {
+        ) -> HummockResult<MergeIterator<SstableIterator>> {
             let iters = try_join_all(sstable_infos.map(|sstable_info| {
                 let sstable_store = sstable_store.clone();
                 let read_options = read_options.clone();
@@ -1274,7 +1272,7 @@ impl HummockVersionReader {
                         .meta_index(sstable_info, &mut local_stat)
                         .await?;
                     Ok::<_, HummockError>((
-                        create_sstable_iterator::<SstableIterator>(
+                        SstableIterator::create(
                             table_holder,
                             sstable_store,
                             read_options,

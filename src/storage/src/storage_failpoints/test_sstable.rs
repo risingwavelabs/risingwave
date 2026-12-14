@@ -145,3 +145,36 @@ async fn test_failpoints_vacuum_and_metadata() {
     }
     assert_eq!(cnt, TEST_KEYS_COUNT);
 }
+
+#[tokio::test]
+#[cfg(feature = "failpoints")]
+async fn test_failpoints_failed_seek_keeps_the_previous_metadata_window() {
+    use crate::hummock::iterator::test_utils::mock_sstable_store_with_formats;
+    use crate::hummock::sstable::format::test_format::{formats, upload};
+
+    let objects = mock_sstable_store().await.store();
+    let store = mock_sstable_store_with_formats(objects, formats(true)).await;
+    let info = upload(&store, 42, 0..4).await;
+    let mut stats = StoreLocalStatistic::default();
+    let root = store.meta_index(&info, &mut stats).await.unwrap();
+    // Make the target metadata available so the injected failure hits the data block.
+    let _pin = root.load_partition(&store, 1, &mut stats).await.unwrap();
+    stats.discard();
+    let mut iter = SstableIterator::create(
+        root,
+        store,
+        Arc::new(SstableIteratorReadOptions::default()),
+        &info,
+    );
+    iter.rewind().await.unwrap();
+    fail::cfg("mem_read_err", "return").unwrap();
+    let error = iter.seek(test_key_of(3).to_ref()).await;
+    fail::remove("mem_read_err");
+    assert!(error.is_err());
+    assert_eq!(iter.key(), test_key_of(0).to_ref());
+    assert_eq!(iter.value_meta().block_id, Some(0));
+    for row in 1..4 {
+        iter.next().await.unwrap();
+        assert_eq!(iter.key(), test_key_of(row).to_ref());
+    }
+}

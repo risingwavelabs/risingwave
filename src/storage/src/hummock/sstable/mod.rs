@@ -34,31 +34,29 @@ pub use builder::*;
 pub mod writer;
 use risingwave_common::catalog::TableId;
 pub use writer::*;
+mod backward_sstable_iterator;
 mod forward_sstable_iterator;
 pub mod multi_builder;
-pub use forward_sstable_iterator::*;
-mod backward_sstable_iterator;
-pub use backward_sstable_iterator::*;
 use risingwave_hummock_sdk::HummockSstableObjectId;
 use risingwave_hummock_sdk::key::{KeyPayloadType, UserKey, UserKeyRangeRef};
 
 mod filter;
 pub mod format;
-mod partitioned_sstable_iterator;
-pub(crate) use format::read::create_sstable_iterator;
-pub use partitioned_sstable_iterator::{FormatAwareSstableIterator, PartitionedSstableIterator};
+mod window_iterator;
+pub use window_iterator::{BackwardSstableIterator, SstableIterator, SstableIteratorType};
 mod utils;
 
 pub use filter::{
     DEFAULT_FILTER_HASH_PREALLOC_KEY_COUNT_CAP, FilterBuilder, FilterBuilderOptions,
     NoneFilterBuilder,
 };
-pub(crate) use format::DefaultSstableFormat;
 pub use format::block_meta::BlockMeta;
-pub use format::read::{BlockWindow, SstableReadFormat, SstableReadPartition, SstableRootSummary};
+pub use format::read::{BlockWindow, MetadataIndex, SstableReadPartition, SstableRootSummary};
 pub use format::v2::{MonotonicDeleteEvent, SstableMeta};
 pub use format::write::RawBlockFormat;
-pub use utils::{CompressionAlgorithm, xxhash64_checksum, xxhash64_verify};
+pub use utils::{
+    CompressionAlgorithm, put_length_prefixed_slice, xxhash64_checksum, xxhash64_verify,
+};
 use xxhash_rust::xxh64;
 
 use super::{HummockError, HummockResult};

@@ -62,6 +62,8 @@ pub enum HummockErrorInner {
     },
     #[error("Barrier read is unavailable for now. Likely the cluster is recovering")]
     ReadCurrentEpoch,
+    #[error("Cannot reserve {0} additional bytes for SST metadata")]
+    MetadataMemoryExhausted(u64),
     #[error("CompactionExecutor error: {0}")]
     CompactionExecutor(String),
     #[error("FileCache error: {0}")]

@@ -12,324 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::ops::Bound::*;
-use std::sync::Arc;
-
-use risingwave_hummock_sdk::key::FullKey;
-use risingwave_hummock_sdk::sstable_info::SstableInfo;
-use sync_point::sync_point;
-
-use super::super::{HummockResult, HummockValue};
-use crate::hummock::block_stream::PrefetchBlockStream;
-use crate::hummock::iterator::{Forward, HummockIterator, ValueMeta};
-use crate::hummock::sstable::SstableIteratorReadOptions;
-use crate::hummock::{BlockIterator, SstableStoreRef, TableHolder};
-use crate::monitor::StoreLocalStatistic;
-
-pub trait SstableIteratorType: HummockIterator + 'static {
-    fn create(
-        sstable: TableHolder,
-        sstable_store: SstableStoreRef,
-        read_options: Arc<SstableIteratorReadOptions>,
-        sstable_info_ref: &SstableInfo,
-    ) -> Self;
-}
-
-/// Iterates on a sstable.
-pub struct SstableIterator {
-    /// The iterator of the current block.
-    block_iter: Option<BlockIterator>,
-
-    /// Current block index.
-    cur_idx: usize,
-
-    preload_stream: Option<Box<PrefetchBlockStream>>,
-    /// Reference to the sst
-    pub sst: TableHolder,
-    preload_end_block_idx: usize,
-
-    sstable_store: SstableStoreRef,
-    stats: StoreLocalStatistic,
-    options: Arc<SstableIteratorReadOptions>,
-
-    // The readable block window is first restricted by table IDs and then by `scan_end_user_key`.
-    // Included/Excluded bounds set its exclusive block end; outer iterators still filter keys
-    // precisely inside the boundary block.
-    block_start_idx_inclusive: usize,
-    block_end_idx_exclusive: usize,
-}
-
-impl SstableIterator {
-    pub fn new(
-        sstable: TableHolder,
-        sstable_store: SstableStoreRef,
-        options: Arc<SstableIteratorReadOptions>,
-        sstable_info_ref: &SstableInfo,
-    ) -> Self {
-        assert!(
-            !sstable_info_ref.table_ids.is_empty(),
-            "SstableIterator: SST {} (object {}) has empty table_ids",
-            sstable_info_ref.sst_id,
-            sstable_info_ref.object_id,
-        );
-        let read_table_id_range = if let Some(read_table_id) = options.read_table_id
-            && sstable_info_ref
-                .table_ids
-                .binary_search(&read_table_id)
-                .is_ok()
-        {
-            (read_table_id, read_table_id)
-        } else {
-            (
-                *sstable_info_ref.table_ids.first().unwrap(),
-                *sstable_info_ref.table_ids.last().unwrap(),
-            )
-        };
-        assert!(
-            read_table_id_range.0 <= read_table_id_range.1,
-            "invalid table id range {} - {}",
-            read_table_id_range.0,
-            read_table_id_range.1
-        );
-        let block_metas = &sstable.meta.block_metas;
-        let block_meta_count = block_metas.len();
-        assert!(block_meta_count > 0);
-        let first_table_id = block_metas[0].table_id();
-        let last_table_id = block_metas[block_meta_count - 1].table_id();
-        assert!(
-            first_table_id <= read_table_id_range.0,
-            "table id {} not found table_ids in block_meta {:?}",
-            read_table_id_range.0,
-            block_metas
-                .iter()
-                .map(|meta| meta.table_id())
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            last_table_id >= read_table_id_range.1,
-            "table id {} not found table_ids in block_meta {:?}",
-            read_table_id_range.1,
-            block_metas
-                .iter()
-                .map(|meta| meta.table_id())
-                .collect::<Vec<_>>()
-        );
-
-        // Block table IDs follow key order. Full-range reads need neither search.
-        let block_start_idx_inclusive = if first_table_id == read_table_id_range.0 {
-            0
-        } else {
-            block_metas.partition_point(|meta| meta.table_id() < read_table_id_range.0)
-        };
-        // We assume that the table id read must exist in the sstable, otherwise it is a fatal error.
-        assert!(
-            block_start_idx_inclusive < block_meta_count,
-            "table id {} not found table_ids in block_meta {:?}",
-            read_table_id_range.0,
-            block_metas
-                .iter()
-                .map(|meta| meta.table_id())
-                .collect::<Vec<_>>()
-        );
-
-        let mut block_end_idx_exclusive = if last_table_id == read_table_id_range.1 {
-            block_meta_count
-        } else {
-            block_metas.partition_point(|meta| meta.table_id() <= read_table_id_range.1)
-        };
-        assert!(
-            block_end_idx_exclusive > block_start_idx_inclusive,
-            "block_end_idx_exclusive {} <= block_start_idx_inclusive {} block_meta_count {}",
-            block_end_idx_exclusive,
-            block_start_idx_inclusive,
-            block_meta_count
-        );
-
-        if let Some(end_bound) = options.scan_end_user_key.as_ref() {
-            let block_metas = &block_metas[block_start_idx_inclusive..block_end_idx_exclusive];
-            let range_end_idx_exclusive = match end_bound {
-                Unbounded => block_metas.len(),
-                Included(end_key) => block_metas.partition_point(|block_meta| {
-                    FullKey::decode(&block_meta.smallest_key).user_key <= end_key.as_ref()
-                }),
-                Excluded(end_key) => block_metas.partition_point(|block_meta| {
-                    FullKey::decode(&block_meta.smallest_key).user_key < end_key.as_ref()
-                }),
-            };
-            block_end_idx_exclusive = block_start_idx_inclusive + range_end_idx_exclusive;
-        }
-
-        Self {
-            block_iter: None,
-            cur_idx: 0,
-            preload_stream: None,
-            sst: sstable,
-            sstable_store,
-            stats: StoreLocalStatistic::default(),
-            options,
-            preload_end_block_idx: 0,
-            block_start_idx_inclusive,
-            block_end_idx_exclusive,
-        }
-    }
-
-    fn init_block_prefetch_range(&mut self, start_idx: usize) {
-        assert!(
-            start_idx >= self.block_start_idx_inclusive && start_idx < self.block_end_idx_exclusive
-        );
-
-        self.preload_end_block_idx = 0;
-        if !self.options.prefetch {
-            return;
-        }
-
-        // Prefetch never extends beyond the block window already clipped by the scan hard bound.
-        if start_idx + 1 < self.block_end_idx_exclusive {
-            self.preload_end_block_idx = self.block_end_idx_exclusive;
-        }
-    }
-
-    /// Seeks to a block, and then seeks to the key if `seek_key` is given.
-    async fn seek_idx(
-        &mut self,
-        idx: usize,
-        seek_key: Option<FullKey<&[u8]>>,
-    ) -> HummockResult<()> {
-        tracing::debug!(
-            target: "events::storage::sstable::block_seek",
-            "table iterator seek: sstable_object_id = {}, block_id = {}",
-            self.sst.id,
-            idx,
-        );
-
-        // When all data are in block cache, it is highly possible that this iterator will stay on a
-        // worker thread for a full time. Therefore, we use tokio's unstable API consume_budget to
-        // do cooperative scheduling.
-        tokio::task::consume_budget().await;
-
-        if idx >= self.block_end_idx_exclusive {
-            self.block_iter = None;
-            return Ok(());
-        }
-        let end = self.preload_end_block_idx.max(idx + 1);
-        let block = self
-            .sstable_store
-            .read_scan_block(
-                self.sst.block_window().slice(idx..end),
-                &mut self.preload_stream,
-                self.options.cache_policy,
-                &mut self.stats,
-            )
-            .await?;
-        self.block_iter = Some(BlockIterator::new(block));
-        let block_iter = self.block_iter.as_mut().unwrap();
-        if let Some(key) = seek_key {
-            block_iter.seek(key);
-        } else {
-            block_iter.seek_to_first();
-        }
-
-        self.cur_idx = idx;
-
-        Ok(())
-    }
-
-    fn calculate_block_idx_by_key(&self, key: FullKey<&[u8]>) -> usize {
-        self.block_start_idx_inclusive
-            + self.sst.meta.block_metas
-                [self.block_start_idx_inclusive..self.block_end_idx_exclusive]
-                .partition_point(|block_meta| {
-                    // compare by version comparator
-                    // Note: we are comparing against the `smallest_key` of the `block`, thus the
-                    // partition point should be `prev(<=)` instead of `<`.
-                    FullKey::decode(&block_meta.smallest_key).le(&key)
-                })
-                .saturating_sub(1) // considering the boundary of 0
-    }
-}
-
-impl HummockIterator for SstableIterator {
-    type Direction = Forward;
-
-    async fn next(&mut self) -> HummockResult<()> {
-        self.stats.total_key_count += 1;
-        let block_iter = self.block_iter.as_mut().expect("no block iter");
-        if !block_iter.try_next() {
-            // seek to next block
-            self.seek_idx(self.cur_idx + 1, None).await?;
-        }
-
-        Ok(())
-    }
-
-    fn key(&self) -> FullKey<&[u8]> {
-        self.block_iter.as_ref().expect("no block iter").key()
-    }
-
-    fn value(&self) -> HummockValue<&[u8]> {
-        let raw_value = self.block_iter.as_ref().expect("no block iter").value();
-
-        HummockValue::from_slice(raw_value).expect("decode error")
-    }
-
-    fn is_valid(&self) -> bool {
-        self.block_iter.as_ref().is_some_and(|i| i.is_valid())
-    }
-
-    async fn rewind(&mut self) -> HummockResult<()> {
-        if self.block_start_idx_inclusive >= self.block_end_idx_exclusive {
-            self.block_iter = None;
-            return Ok(());
-        }
-        self.init_block_prefetch_range(self.block_start_idx_inclusive);
-        // seek_idx will update the current block iter state
-        self.seek_idx(self.block_start_idx_inclusive, None).await?;
-        Ok(())
-    }
-
-    async fn seek<'a>(&'a mut self, key: FullKey<&'a [u8]>) -> HummockResult<()> {
-        if self.block_start_idx_inclusive >= self.block_end_idx_exclusive {
-            self.block_iter = None;
-            return Ok(());
-        }
-        let block_idx = self.calculate_block_idx_by_key(key);
-        self.init_block_prefetch_range(block_idx);
-
-        self.seek_idx(block_idx, Some(key)).await?;
-        if !self.is_valid() {
-            // seek to next block
-            sync_point!("SSTABLE_ITERATOR::SEEK::BEFORE_NEXT_BLOCK");
-            self.seek_idx(block_idx + 1, None).await?;
-        }
-        Ok(())
-    }
-
-    fn collect_local_statistic(&self, stats: &mut StoreLocalStatistic) {
-        stats.add(&self.stats);
-    }
-
-    fn value_meta(&self) -> ValueMeta {
-        ValueMeta {
-            object_id: Some(self.sst.id),
-            block_id: Some(self.cur_idx as _),
-        }
-    }
-}
-
-impl SstableIteratorType for SstableIterator {
-    fn create(
-        sstable: TableHolder,
-        sstable_store: SstableStoreRef,
-        options: Arc<SstableIteratorReadOptions>,
-        sstable_info_ref: &SstableInfo,
-    ) -> Self {
-        SstableIterator::new(sstable, sstable_store, options, sstable_info_ref)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::Bound;
+    use std::sync::Arc;
 
     use bytes::Bytes;
     use foyer::Hint;
@@ -340,17 +26,21 @@ mod tests {
     use risingwave_common::hash::VirtualNode;
     use risingwave_common::util::epoch::test_epoch;
     use risingwave_hummock_sdk::EpochWithGap;
-    use risingwave_hummock_sdk::key::{TableKey, UserKey};
+    use risingwave_hummock_sdk::key::{FullKey, TableKey, UserKey};
     use risingwave_hummock_sdk::sstable_info::{SstableInfo, SstableInfoInner};
 
-    use super::*;
     use crate::assert_bytes_eq;
-    use crate::hummock::CachePolicy;
+    use crate::hummock::iterator::HummockIterator;
     use crate::hummock::iterator::test_utils::mock_sstable_store;
     use crate::hummock::test_utils::{
         TEST_KEYS_COUNT, default_builder_opt_for_test, gen_default_test_sstable,
         gen_test_sstable_info, gen_test_sstable_with_table_ids, test_key_of, test_value_of,
     };
+    use crate::hummock::{
+        CachePolicy, HummockValue, SstableIterator, SstableIteratorReadOptions,
+        SstableIteratorType, SstableStoreRef, TableHolder,
+    };
+    use crate::monitor::StoreLocalStatistic;
 
     async fn inner_test_forward_iterator(
         sstable_store: SstableStoreRef,
@@ -545,14 +235,17 @@ mod tests {
 
         // Cache hits produce a singleton prefetch stream. Seeking past its end must
         // fetch the requested block instead of repeatedly polling the exhausted stream.
-        assert!(
-            sstable_iter.calculate_block_idx_by_key(test_key_of(TEST_KEYS_COUNT / 2).to_ref())
-                > sstable_iter.calculate_block_idx_by_key(test_key_of(1000).to_ref()) + 1
-        );
+        let mut first_block = None;
         for idx in [1000, TEST_KEYS_COUNT / 2, TEST_KEYS_COUNT - 1] {
             sstable_iter.seek(test_key_of(idx).to_ref()).await.unwrap();
             assert!(sstable_iter.is_valid());
             assert_eq!(sstable_iter.key(), test_key_of(idx).to_ref());
+            let block = sstable_iter.value_meta().block_id.unwrap();
+            if let Some(first) = first_block {
+                assert!(block > first + 1);
+            } else {
+                first_block = Some(block);
+            }
             assert_bytes_eq!(
                 sstable_iter.value().into_user_value().unwrap(),
                 test_value_of(idx)
@@ -629,11 +322,11 @@ mod tests {
                 iter.value().into_user_value().unwrap(),
                 reference.value().into_user_value().unwrap()
             );
-            assert_eq!(
-                iter.stats.cache_data_prefetch_count, prefetches,
-                "block {idx}"
-            );
-            assert_eq!(iter.stats.cache_data_block_total, gets, "block {idx}");
+            let mut stats = StoreLocalStatistic::default();
+            iter.collect_local_statistic(&mut stats);
+            assert_eq!(stats.cache_data_prefetch_count, prefetches, "block {idx}");
+            assert_eq!(stats.cache_data_block_total, gets, "block {idx}");
+            stats.discard();
             if idx == last {
                 assert_eq!(sstable_store.get_prefetch_memory_usage(), 0);
             } else {
@@ -709,16 +402,8 @@ mod tests {
                 &sstable_info,
             );
 
-            assert_eq!(sstable_iter.block_end_idx_exclusive, table_3_block_start);
+            assert_eq!(sstable_iter.blocks.end, table_3_block_start);
             sstable_iter.seek(test_key(2, 0).to_ref()).await.unwrap();
-            if prefetch {
-                assert_eq!(
-                    sstable_iter.preload_end_block_idx, sstable_iter.block_end_idx_exclusive,
-                    "{case}"
-                );
-            } else {
-                assert_eq!(sstable_iter.preload_end_block_idx, 0, "{case}");
-            }
             let mut key_count = 0;
             while sstable_iter.is_valid() {
                 assert_eq!(
@@ -758,8 +443,8 @@ mod tests {
             options,
             &sstable_info,
         );
-        assert_eq!(sstable_iter.block_start_idx_inclusive, table_2_block_start);
-        assert_eq!(sstable_iter.block_end_idx_exclusive, table_3_block_start);
+        assert_eq!(sstable_iter.blocks.start, table_2_block_start);
+        assert_eq!(sstable_iter.blocks.end, table_3_block_start);
         sstable_iter.rewind().await.unwrap();
         assert!(sstable_iter.is_valid());
         while sstable_iter.is_valid() {
@@ -806,10 +491,7 @@ mod tests {
         let mut sstable_iter =
             SstableIterator::create(sstable, sstable_store, options, &table_2_sstable_info);
 
-        assert_eq!(
-            sstable_iter.block_start_idx_inclusive,
-            sstable_iter.block_end_idx_exclusive
-        );
+        assert_eq!(sstable_iter.blocks.start, sstable_iter.blocks.end);
         sstable_iter.seek(test_key(2, 0).to_ref()).await.unwrap();
         assert!(!sstable_iter.is_valid());
         let mut stats = StoreLocalStatistic::default();
@@ -876,7 +558,7 @@ mod tests {
                     (k3.clone(), HummockValue::put(test_value_of(3))),
                 ];
 
-                let (sstable, _sstable_info) = gen_test_sstable_with_table_ids(
+                let (sstable, sstable_info) = gen_test_sstable_with_table_ids(
                     default_builder_opt_for_test(),
                     10,
                     kv_pairs.into_iter(),
@@ -889,6 +571,7 @@ mod tests {
                     sstable_store.clone(),
                     Arc::new(SstableIteratorReadOptions::default()),
                     &SstableInfo::from(SstableInfoInner {
+                        object_id: sstable_info.object_id,
                         table_ids: vec![1.into(), 2.into(), 3.into()],
                         ..Default::default()
                     }),
@@ -916,7 +599,7 @@ mod tests {
                     (k3.clone(), HummockValue::put(test_value_of(3))),
                 ];
 
-                let (sstable, _sstable_info) = gen_test_sstable_with_table_ids(
+                let (sstable, sstable_info) = gen_test_sstable_with_table_ids(
                     default_builder_opt_for_test(),
                     10,
                     kv_pairs.into_iter(),
@@ -930,6 +613,7 @@ mod tests {
                     sstable_store.clone(),
                     Arc::new(SstableIteratorReadOptions::default()),
                     &SstableInfo::from(SstableInfoInner {
+                        object_id: sstable_info.object_id,
                         table_ids: vec![1.into(), 2.into()],
                         ..Default::default()
                     }),
@@ -957,7 +641,7 @@ mod tests {
                     (k3.clone(), HummockValue::put(test_value_of(3))),
                 ];
 
-                let (sstable, _sstable_info) = gen_test_sstable_with_table_ids(
+                let (sstable, sstable_info) = gen_test_sstable_with_table_ids(
                     default_builder_opt_for_test(),
                     10,
                     kv_pairs.into_iter(),
@@ -971,6 +655,7 @@ mod tests {
                     sstable_store.clone(),
                     Arc::new(SstableIteratorReadOptions::default()),
                     &SstableInfo::from(SstableInfoInner {
+                        object_id: sstable_info.object_id,
                         table_ids: vec![2.into(), 3.into()],
                         ..Default::default()
                     }),
@@ -998,7 +683,7 @@ mod tests {
                     (k3.clone(), HummockValue::put(test_value_of(3))),
                 ];
 
-                let (sstable, _sstable_info) = gen_test_sstable_with_table_ids(
+                let (sstable, sstable_info) = gen_test_sstable_with_table_ids(
                     default_builder_opt_for_test(),
                     10,
                     kv_pairs.into_iter(),
@@ -1012,6 +697,7 @@ mod tests {
                     sstable_store.clone(),
                     Arc::new(SstableIteratorReadOptions::default()),
                     &SstableInfo::from(SstableInfoInner {
+                        object_id: sstable_info.object_id,
                         table_ids: vec![2.into()],
                         ..Default::default()
                     }),

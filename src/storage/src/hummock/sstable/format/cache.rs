@@ -18,7 +18,7 @@ use std::ops::Deref;
 use foyer::{HybridCache, HybridCacheEntry, HybridCacheProperties, Location};
 use risingwave_hummock_sdk::HummockSstableObjectId;
 
-use super::read::{DecodedPartition, SstableReadFormat};
+use super::read::{MetadataRoot, MetadataWindow};
 use crate::hummock::Sstable;
 
 /// A full/index entry is keyed by physical object ID. Independently loaded metadata partitions have their own keys.
@@ -72,27 +72,28 @@ pub struct SstableMetaCacheValue(CachedSstableMeta);
 
 #[derive(Debug)]
 enum CachedSstableMeta {
-    Full(Box<Sstable>),
-    Directory(Box<dyn SstableReadFormat>),
-    Partition(Box<DecodedPartition>),
+    Root(MetadataRoot),
+    Partition(Box<MetadataWindow>),
 }
 
 impl From<Sstable> for SstableMetaCacheValue {
     fn from(sstable: Sstable) -> Self {
-        Self(CachedSstableMeta::Full(Box::new(sstable)))
+        MetadataRoot::Full(Box::new(sstable)).into()
+    }
+}
+
+impl From<MetadataRoot> for SstableMetaCacheValue {
+    fn from(root: MetadataRoot) -> Self {
+        Self(CachedSstableMeta::Root(root))
     }
 }
 
 impl SstableMetaCacheValue {
-    pub fn directory(directory: impl SstableReadFormat + 'static) -> Self {
-        Self(CachedSstableMeta::Directory(Box::new(directory)))
-    }
-
-    pub(crate) fn partition(partition: DecodedPartition) -> Self {
+    pub(crate) fn partition(partition: MetadataWindow) -> Self {
         Self(CachedSstableMeta::Partition(Box::new(partition)))
     }
 
-    pub(crate) fn decoded_partition(&self) -> &DecodedPartition {
+    pub(crate) fn decoded_partition(&self) -> &MetadataWindow {
         match &self.0 {
             CachedSstableMeta::Partition(partition) => partition,
             _ => unreachable!("cached metadata partition"),
@@ -101,7 +102,7 @@ impl SstableMetaCacheValue {
 
     pub(crate) fn external_partition_count(&self) -> usize {
         match &self.0 {
-            CachedSstableMeta::Directory(root) => root.partition_count(),
+            CachedSstableMeta::Root(MetadataRoot::Indexed { index, .. }) => index.entry_count(),
             _ => 0,
         }
     }
@@ -117,7 +118,7 @@ impl SstableMetaCacheValue {
 
     pub(crate) fn full(&self) -> Option<&Sstable> {
         match &self.0 {
-            CachedSstableMeta::Full(sst) => Some(sst),
+            CachedSstableMeta::Root(MetadataRoot::Full(sst)) => Some(sst),
             _ => None,
         }
     }
@@ -125,10 +126,12 @@ impl SstableMetaCacheValue {
     pub(crate) fn estimated_meta_cache_memory_weight(&self) -> usize {
         size_of::<Self>()
             + match &self.0 {
-                CachedSstableMeta::Full(sst) => sst.heap_size(),
-                CachedSstableMeta::Directory(directory) => directory.heap_size(),
+                CachedSstableMeta::Root(MetadataRoot::Full(sst)) => {
+                    sst.estimated_meta_cache_memory_weight()
+                }
+                CachedSstableMeta::Root(MetadataRoot::Indexed { index, .. }) => index.heap_size(),
                 CachedSstableMeta::Partition(partition) => {
-                    size_of::<DecodedPartition>() + partition.estimated_heap_size()
+                    size_of::<MetadataWindow>() + partition.estimated_heap_size()
                 }
             }
     }
@@ -147,7 +150,7 @@ impl foyer::Code for SstableMetaCacheValue {
 
     fn decode(reader: &mut impl std::io::Read) -> foyer::Result<Self> {
         bincode::deserialize_from(reader)
-            .map(|sstable| Self(CachedSstableMeta::Full(sstable)))
+            .map(|sstable| Self(CachedSstableMeta::Root(MetadataRoot::Full(sstable))))
             .map_err(foyer::Error::bincode_error)
     }
 
@@ -194,18 +197,10 @@ impl SstableReadMeta {
         id
     }
 
-    pub fn format(&self) -> &dyn SstableReadFormat {
+    pub fn root(&self) -> &MetadataRoot {
         match &self.0.value().0 {
-            CachedSstableMeta::Full(sst) => sst.as_ref(),
-            CachedSstableMeta::Directory(directory) => directory.as_ref(),
+            CachedSstableMeta::Root(root) => root,
             CachedSstableMeta::Partition(_) => unreachable!("metadata index entry"),
-        }
-    }
-
-    pub(crate) fn block_count(&self) -> usize {
-        match self.0.value().full() {
-            Some(sst) => sst.block_count(),
-            None => self.format().summary().block_count,
         }
     }
 

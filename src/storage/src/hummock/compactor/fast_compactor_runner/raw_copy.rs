@@ -15,7 +15,7 @@
 use risingwave_hummock_sdk::EpochWithGap;
 use risingwave_hummock_sdk::key::FullKey;
 
-use crate::hummock::{BlockMeta, SstableReadPartition};
+use crate::hummock::{BlockMeta, TableHolder};
 
 /// Key boundaries for an input already checked against the output block codec.
 ///
@@ -23,11 +23,11 @@ use crate::hummock::{BlockMeta, SstableReadPartition};
 /// those physical layout dependencies behind this planner instead of exposing
 /// them through the normal logical metadata accessor.
 pub(super) struct RawCopyPlanner<'a> {
-    sstable: &'a SstableReadPartition,
+    sstable: &'a TableHolder,
 }
 
 impl<'a> RawCopyPlanner<'a> {
-    pub(super) fn new(sstable: &'a SstableReadPartition) -> Self {
+    pub(super) fn new(sstable: &'a TableHolder) -> Self {
         Self { sstable }
     }
 
@@ -44,7 +44,7 @@ impl<'a> RawCopyPlanner<'a> {
     }
 
     pub(super) fn raw_block_filter(&self, block_idx: usize) -> Vec<u8> {
-        self.sstable.raw_block_filter(block_idx)
+        self.sstable.filter_reader.get_block_raw_filter(block_idx)
     }
 
     pub(super) fn block_smallest_key(&self, block_idx: usize) -> &'a [u8] {
@@ -71,8 +71,6 @@ impl<'a> RawCopyPlanner<'a> {
     }
 
     pub(super) fn sstable_largest_key(&self) -> &'a [u8] {
-        self.sstable
-            .upper_key(self.block_count())
-            .expect("resident SST upper key")
+        &self.sstable.meta.largest_key
     }
 }

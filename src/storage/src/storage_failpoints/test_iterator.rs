@@ -481,7 +481,7 @@ async fn test_failpoints_fast_compactor_iterator_recreate() {
     let table = sstable_store.sstable(&info, &mut stats).await.unwrap();
     let task_progress = Arc::new(TaskProgress::default());
     let mut sstable_iter = BlockStreamIterator::new(
-        crate::hummock::SstableReadPartition::resident(table),
+        table,
         task_progress.clone(),
         sstable_store.clone(),
         info.clone(),
@@ -534,7 +534,7 @@ async fn assert_reservation_survives_cancelled_metadata_waiter<
     use tokio::time::{sleep, timeout};
 
     const WAIT: Duration = Duration::from_secs(5);
-    let bytes = limiter.get_memory_usage();
+    let bytes = limiter.quota();
     let (started, started_rx) = oneshot::channel();
     let started = Mutex::new(Some(started));
     let (resume, resume_rx) = channel();
@@ -607,6 +607,12 @@ async fn test_failpoints_metadata_reservation_survives_cancelled_waiter() {
 #[cfg(not(madsim))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_failpoints_compaction_partition_keeps_reservation_after_cancel() {
+    check_partition_reservation_on_cancel(true).await;
+    check_partition_reservation_on_cancel(false).await;
+}
+
+#[cfg(not(madsim))]
+async fn check_partition_reservation_on_cancel(has_estimate: bool) {
     use std::collections::VecDeque;
 
     use bytes::Bytes;
@@ -626,7 +632,7 @@ async fn test_failpoints_compaction_partition_keeps_reservation_after_cancel() {
 
     let objects = mock_sstable_store().await.store().clone();
     let store = mock_sstable_store_with_formats(objects, formats(true)).await;
-    let info = upload(&store, 1, 0..4).await;
+    let mut info = upload(&store, 1, 0..4).await;
     let catalog = CompactionCatalogAgent::for_test(vec![0_u32]);
 
     // Start the split at the external partition. Only the root is already cached.
@@ -636,7 +642,16 @@ async fn test_failpoints_compaction_partition_keeps_reservation_after_cancel() {
     assert!(root.cached_partition(&store, 1).is_none());
     let bytes = info.metadata_estimate.unwrap().read_memory_bytes;
     let limiter = Arc::new(MemoryLimiter::new(bytes));
-    let reservation = Arc::new(limiter.try_require_memory_within_quota(bytes).unwrap());
+    if !has_estimate {
+        let mut inner = info.get_inner();
+        inner.metadata_estimate = None;
+        info.set_inner(inner);
+    }
+    let reservation = Arc::new(
+        limiter
+            .try_require_memory_within_quota(info.metadata_cost().read_memory_bytes)
+            .unwrap(),
+    );
     let mut context = CompactorContext::new_local_compact_context(
         Arc::new(default_opts_for_test()),
         store.clone(),

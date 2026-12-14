@@ -43,7 +43,7 @@ use super::{
 };
 use crate::hummock::iterator::test_utils::{iterator_test_table_key_of, mock_sstable_store};
 use crate::hummock::recent_filter::simple::SimpleRecentFilter;
-use crate::hummock::sstable::format::{SstableFormats, test_format};
+use crate::hummock::sstable::format::{FormatRegistry, test_format};
 use crate::hummock::sstable_store::{SstableStore, SstableStoreConfig};
 use crate::hummock::table_cache_metadata::TableCacheMetadata;
 use crate::hummock::test_utils::{default_builder_opt_for_test, gen_test_sstable_with_table_ids};
@@ -55,13 +55,13 @@ async fn mock_sstable_store_with_disk_cache(
     recent_filter: Option<Arc<RecentFilter<(HummockSstableObjectId, usize)>>>,
 ) -> (SstableStoreRef, tempfile::TempDir) {
     let memory_store = mock_sstable_store().await;
-    with_disk_block_cache(memory_store, recent_filter, SstableFormats::default()).await
+    with_disk_block_cache(memory_store, recent_filter, FormatRegistry::default()).await
 }
 
 async fn with_disk_block_cache(
     memory_store: SstableStoreRef,
     recent_filter: Option<Arc<RecentFilter<(HummockSstableObjectId, usize)>>>,
-    formats: SstableFormats,
+    formats: FormatRegistry,
 ) -> (SstableStoreRef, tempfile::TempDir) {
     let cache_dir = tempfile::tempdir().unwrap();
     let device = FsDeviceBuilder::new(cache_dir.path())
@@ -242,10 +242,17 @@ async fn test_registered_metadata_window_refill_admission_and_final_bound() {
         test_format::formats(true),
     )
     .await;
-    let singleton = test_format::upload(&store, 201, 0..1).await;
+    // The native virtual SST exposes only the middle of its three physical blocks.
+    let native = mock_sstable_store_with_object_store(store.store()).await;
+    let mut virtual_sst = test_format::upload(&native, 201, 0..3).await;
+    let mut inner = virtual_sst.get_inner();
+    inner.key_range.left = crate::hummock::test_utils::test_key_of(1).encode().into();
+    inner.key_range.right = crate::hummock::test_utils::test_key_of(2).encode().into();
+    inner.key_range.right_exclusive = true;
+    virtual_sst.set_inner(inner);
     let partitioned = test_format::upload(&store, 202, 1..5).await;
     let mut stats = StoreLocalStatistic::default();
-    let resident_root = store.meta_index(&singleton, &mut stats).await.unwrap();
+    let resident_root = store.meta_index(&virtual_sst, &mut stats).await.unwrap();
     let lazy_root = store.meta_index(&partitioned, &mut stats).await.unwrap();
     assert!(lazy_root.cached_partition(&store, 1).is_none());
     stats.discard();
@@ -269,7 +276,7 @@ async fn test_registered_metadata_window_refill_admission_and_final_bound() {
         )])),
     };
     let delta = SstDeltaInfo {
-        insert_sst_infos: vec![singleton.clone(), partitioned],
+        insert_sst_infos: vec![virtual_sst.clone(), partitioned],
         delete_sst_object_ids: vec![parent],
         insert_sst_level: 0,
     };
@@ -285,10 +292,11 @@ async fn test_registered_metadata_window_refill_admission_and_final_bound() {
     store.recent_filter().insert((parent, usize::MAX));
     let tasks = generator.generate_unfiltered_tasks().await;
     assert_eq!(tasks.len(), 5);
-    assert_eq!(reads.get_sample_count() - before, 1);
+    assert_eq!(tasks[0].unit().blks, 1..2);
+    assert_eq!(reads.get_sample_count() - before, 2);
     assert_eq!(
         tasks[0].largest_key(),
-        Some(singleton.key_range.right.as_ref())
+        Some(virtual_sst.key_range.right.as_ref())
     );
 }
 

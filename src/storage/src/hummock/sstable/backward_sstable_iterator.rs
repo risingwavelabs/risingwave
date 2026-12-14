@@ -12,200 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cmp::Ordering::{Equal, Less};
-use std::ops::Range;
-use std::sync::Arc;
-
-use foyer::Hint;
-use risingwave_hummock_sdk::key::FullKey;
-use risingwave_hummock_sdk::sstable_info::SstableInfo;
-
-use crate::hummock::iterator::{Backward, HummockIterator, ValueMeta};
-use crate::hummock::sstable::SstableIteratorReadOptions;
-use crate::hummock::value::HummockValue;
-use crate::hummock::{
-    BlockIterator, HummockResult, SstableIteratorType, SstableStoreRef, TableHolder,
-};
-use crate::monitor::StoreLocalStatistic;
-
-/// Iterates backwards on a sstable.
-pub struct BackwardSstableIterator {
-    /// The iterator of the current block.
-    block_iter: Option<BlockIterator>,
-
-    /// Current block index.
-    cur_idx: usize,
-
-    /// Reference to the sstable
-    sst: TableHolder,
-
-    sstable_store: SstableStoreRef,
-
-    stats: StoreLocalStatistic,
-
-    // used for checking if the block is valid, filter out the block that is not in the table-id range
-    read_block_meta_range: Range<usize>,
-}
-
-impl BackwardSstableIterator {
-    pub fn new(
-        sstable: TableHolder,
-        sstable_store: SstableStoreRef,
-        sstable_info_ref: &SstableInfo,
-    ) -> Self {
-        assert!(
-            !sstable_info_ref.table_ids.is_empty(),
-            "BackwardSstableIterator: SST {} (object {}) has empty table_ids",
-            sstable_info_ref.sst_id,
-            sstable_info_ref.object_id,
-        );
-        let read_table_id_range = (
-            *sstable_info_ref.table_ids.first().unwrap(),
-            *sstable_info_ref.table_ids.last().unwrap(),
-        );
-        assert!(
-            read_table_id_range.0 <= read_table_id_range.1,
-            "invalid table id range {} - {}",
-            read_table_id_range.0,
-            read_table_id_range.1
-        );
-        let read_block_meta_range = sstable
-            .block_window()
-            .blocks_for_tables(read_table_id_range.0, read_table_id_range.1);
-        Self {
-            block_iter: None,
-            cur_idx: read_block_meta_range.end.saturating_sub(1),
-            sst: sstable,
-            sstable_store,
-            stats: StoreLocalStatistic::default(),
-            read_block_meta_range,
-        }
-    }
-
-    /// Seeks to a block, and then seeks to the key if `seek_key` is given.
-    async fn seek_idx(
-        &mut self,
-        idx: isize,
-        seek_key: Option<FullKey<&[u8]>>,
-    ) -> HummockResult<()> {
-        if idx >= self.read_block_meta_range.end as isize
-            || idx < self.read_block_meta_range.start as isize
-        {
-            self.block_iter = None;
-        } else {
-            let block = self
-                .sstable_store
-                .get(
-                    &self.sst,
-                    idx as usize,
-                    crate::hummock::CachePolicy::Fill(Hint::Normal),
-                    &mut self.stats,
-                )
-                .await?;
-            let mut block_iter = BlockIterator::new(block);
-            if let Some(key) = seek_key {
-                block_iter.seek_le(key);
-            } else {
-                block_iter.seek_to_last();
-            }
-
-            self.block_iter = Some(block_iter);
-            self.cur_idx = idx as usize;
-        }
-
-        Ok(())
-    }
-}
-
-impl HummockIterator for BackwardSstableIterator {
-    type Direction = Backward;
-
-    async fn next(&mut self) -> HummockResult<()> {
-        self.stats.total_key_count += 1;
-        let block_iter = self.block_iter.as_mut().expect("no block iter");
-        if block_iter.try_prev() {
-            Ok(())
-        } else {
-            // seek to the previous block
-            self.seek_idx(self.cur_idx as isize - 1, None).await
-        }
-    }
-
-    fn key(&self) -> FullKey<&[u8]> {
-        self.block_iter.as_ref().expect("no block iter").key()
-    }
-
-    fn value(&self) -> HummockValue<&[u8]> {
-        let raw_value = self.block_iter.as_ref().expect("no block iter").value();
-
-        HummockValue::from_slice(raw_value).expect("decode error")
-    }
-
-    fn is_valid(&self) -> bool {
-        self.block_iter.as_ref().is_some_and(|i| i.is_valid())
-    }
-
-    /// Instead of setting idx to 0th block, a `BackwardSstableIterator` rewinds to the last block
-    /// in the sstable.
-    async fn rewind(&mut self) -> HummockResult<()> {
-        self.seek_idx(self.read_block_meta_range.end as isize - 1, None)
-            .await
-    }
-
-    async fn seek<'a>(&'a mut self, key: FullKey<&'a [u8]>) -> HummockResult<()> {
-        if self.read_block_meta_range.is_empty() {
-            self.block_iter = None;
-            return Ok(());
-        }
-        let block_idx = self
-            .sst
-            .block_window()
-            .blocks_in(self.read_block_meta_range.clone())
-            .partition_point(|block_meta| {
-                // Compare by version comparator
-                // Note: we are comparing against the `smallest_key` of the `block`, thus the
-                // partition point should be `prev(<=)` instead of `<`.
-                let ord = FullKey::decode(&block_meta.smallest_key).cmp(&key);
-                ord == Less || ord == Equal
-            })
-            .saturating_sub(1); // considering the boundary of 0
-        let block_idx = (self.read_block_meta_range.start + block_idx) as isize;
-
-        self.seek_idx(block_idx, Some(key)).await?;
-        if !self.is_valid() {
-            // Seek to prev block
-            self.seek_idx(block_idx - 1, None).await?;
-        }
-
-        Ok(())
-    }
-
-    fn collect_local_statistic(&self, stats: &mut StoreLocalStatistic) {
-        stats.add(&self.stats)
-    }
-
-    fn value_meta(&self) -> ValueMeta {
-        ValueMeta {
-            object_id: Some(self.sst.block_window().object_id),
-            block_id: Some(self.cur_idx as _),
-        }
-    }
-}
-
-impl SstableIteratorType for BackwardSstableIterator {
-    fn create(
-        sstable: TableHolder,
-        sstable_store: SstableStoreRef,
-        _: Arc<SstableIteratorReadOptions>,
-        sstable_info_ref: &SstableInfo,
-    ) -> Self {
-        BackwardSstableIterator::new(sstable, sstable_store, sstable_info_ref)
-    }
-}
-
-/// Mirror the tests used for `SstableIterator`
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use itertools::Itertools;
     use rand::prelude::*;
     use rand::rng as thread_rng;
@@ -213,15 +23,18 @@ mod tests {
     use risingwave_common::hash::VirtualNode;
     use risingwave_common::util::epoch::test_epoch;
     use risingwave_hummock_sdk::EpochWithGap;
-    use risingwave_hummock_sdk::key::UserKey;
-    use risingwave_hummock_sdk::sstable_info::SstableInfoInner;
+    use risingwave_hummock_sdk::key::{FullKey, UserKey};
+    use risingwave_hummock_sdk::sstable_info::{SstableInfo, SstableInfoInner};
 
-    use super::*;
     use crate::assert_bytes_eq;
+    use crate::hummock::iterator::HummockIterator;
     use crate::hummock::iterator::test_utils::mock_sstable_store;
     use crate::hummock::test_utils::{
         TEST_KEYS_COUNT, default_builder_opt_for_test, gen_default_test_sstable,
         gen_test_sstable_with_table_ids, test_key_of, test_value_of,
+    };
+    use crate::hummock::{
+        BackwardSstableIterator, HummockValue, SstableIteratorReadOptions, SstableIteratorType,
     };
 
     #[tokio::test]
@@ -381,7 +194,7 @@ mod tests {
                     (k3.clone(), HummockValue::put(test_value_of(3))),
                 ];
 
-                let (sstable, _sstable_info) = gen_test_sstable_with_table_ids(
+                let (sstable, sstable_info) = gen_test_sstable_with_table_ids(
                     default_builder_opt_for_test(),
                     10,
                     kv_pairs.into_iter(),
@@ -394,6 +207,7 @@ mod tests {
                     sstable_store.clone(),
                     Arc::new(SstableIteratorReadOptions::default()),
                     &SstableInfo::from(SstableInfoInner {
+                        object_id: sstable_info.object_id,
                         table_ids: vec![1.into(), 2.into(), 3.into()],
                         ..Default::default()
                     }),
@@ -421,7 +235,7 @@ mod tests {
                     (k3.clone(), HummockValue::put(test_value_of(3))),
                 ];
 
-                let (sstable, _sstable_info) = gen_test_sstable_with_table_ids(
+                let (sstable, sstable_info) = gen_test_sstable_with_table_ids(
                     default_builder_opt_for_test(),
                     10,
                     kv_pairs.into_iter(),
@@ -435,6 +249,7 @@ mod tests {
                     sstable_store.clone(),
                     Arc::new(SstableIteratorReadOptions::default()),
                     &SstableInfo::from(SstableInfoInner {
+                        object_id: sstable_info.object_id,
                         table_ids: vec![1.into(), 2.into()],
                         ..Default::default()
                     }),
@@ -462,7 +277,7 @@ mod tests {
                     (k3.clone(), HummockValue::put(test_value_of(3))),
                 ];
 
-                let (sstable, _sstable_info) = gen_test_sstable_with_table_ids(
+                let (sstable, sstable_info) = gen_test_sstable_with_table_ids(
                     default_builder_opt_for_test(),
                     10,
                     kv_pairs.into_iter(),
@@ -476,6 +291,7 @@ mod tests {
                     sstable_store.clone(),
                     Arc::new(SstableIteratorReadOptions::default()),
                     &SstableInfo::from(SstableInfoInner {
+                        object_id: sstable_info.object_id,
                         table_ids: vec![2.into(), 3.into()],
                         ..Default::default()
                     }),
@@ -503,7 +319,7 @@ mod tests {
                     (k3.clone(), HummockValue::put(test_value_of(3))),
                 ];
 
-                let (sstable, _sstable_info) = gen_test_sstable_with_table_ids(
+                let (sstable, sstable_info) = gen_test_sstable_with_table_ids(
                     default_builder_opt_for_test(),
                     10,
                     kv_pairs.into_iter(),
@@ -517,6 +333,7 @@ mod tests {
                     sstable_store.clone(),
                     Arc::new(SstableIteratorReadOptions::default()),
                     &SstableInfo::from(SstableInfoInner {
+                        object_id: sstable_info.object_id,
                         table_ids: vec![2.into()],
                         ..Default::default()
                     }),

@@ -43,8 +43,8 @@ pub type UploadJoinHandle = JoinHandle<HummockResult<()>>;
 #[async_trait::async_trait]
 pub trait TableBuilderFactory {
     type Writer: SstableWriter<Output = UploadJoinHandle>;
-    type Format: crate::hummock::SstableFormatBuilder;
-    async fn open_builder(&mut self) -> HummockResult<SstableBuilder<Self::Writer, Self::Format>>;
+    type Filter: crate::hummock::FilterBuilder;
+    async fn open_builder(&mut self) -> HummockResult<SstableBuilder<Self::Writer, Self::Filter>>;
 }
 
 /// A wrapper for [`SstableBuilder`] which automatically split key-value pairs into multiple tables,
@@ -60,7 +60,7 @@ where
 
     sst_outputs: Vec<LocalSstableInfo>,
 
-    current_builder: Option<SstableBuilder<F::Writer, F::Format>>,
+    current_builder: Option<SstableBuilder<F::Writer, F::Filter>>,
 
     /// Statistics.
     pub compactor_metrics: Arc<CompactorMetrics>,
@@ -392,14 +392,12 @@ impl LocalTableBuilderFactory {
 
 #[async_trait::async_trait]
 impl TableBuilderFactory for LocalTableBuilderFactory {
-    type Format = crate::hummock::DefaultSstableFormat<Xor16FilterBuilder>;
+    type Filter = Xor16FilterBuilder;
     type Writer = BatchUploadWriter;
 
     async fn open_builder(
         &mut self,
-    ) -> HummockResult<
-        SstableBuilder<BatchUploadWriter, crate::hummock::DefaultSstableFormat<Xor16FilterBuilder>>,
-    > {
+    ) -> HummockResult<SstableBuilder<BatchUploadWriter, Xor16FilterBuilder>> {
         let id = self.next_id.fetch_add(1, SeqCst);
         let tracker = self
             .limiter

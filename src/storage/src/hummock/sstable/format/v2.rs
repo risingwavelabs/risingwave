@@ -19,27 +19,27 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::{Buf, BufMut};
-use risingwave_hummock_sdk::key::{FullKey, UserKeyRangeRef};
-use risingwave_hummock_sdk::key_range::KeyRange;
-use risingwave_hummock_sdk::{HummockEpoch, HummockSstableObjectId};
+use risingwave_hummock_sdk::HummockEpoch;
+use risingwave_hummock_sdk::key::FullKey;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::block_meta::BlockMeta;
-use super::read::{PartitionSource, ResidentPartition, SstableReadFormat, SstableRootSummary};
 use super::write::{
-    RawBlockFormat, SstableFormatBuilder, SstableMetadataInput, SstableWriteTail,
-    SstableWrittenMetadata, filter_properties,
+    EncodedMetadata, MetadataBuilder, MetadataInput, SstableWriteTail, filter_properties,
 };
 use super::{META_TRAILER_LEN, append_meta_trailer, decode_meta_footer_version};
 use crate::hummock::sstable::utils::{self, get_length_prefixed_slice, put_length_prefixed_slice};
 use crate::hummock::sstable::xxhash64_verify;
-use crate::hummock::{FilterBuilder, HummockError, HummockResult, MemoryLimiter, Sstable};
-use crate::monitor::StoreLocalStatistic;
+use crate::hummock::{FilterBuilder, HummockError, HummockResult, MemoryLimiter};
 
 pub(super) const OLD_VERSION: u32 = 1;
 pub(crate) const VERSION: u32 = 2;
-const FOOTER_LEN: usize = size_of::<u64>() + META_TRAILER_LEN;
+pub(super) const FOOTER: super::FooterLayout = super::FooterLayout {
+    size: FOOTER_LEN,
+    embedded_offset: SstableMeta::meta_offset_from_footer,
+};
+pub(super) const FOOTER_LEN: usize = size_of::<u64>() + META_TRAILER_LEN;
 
 struct Footer {
     meta_offset: u64,
@@ -162,7 +162,6 @@ impl SstableMeta {
         Ok(start..file_size)
     }
 
-    #[cfg(test)]
     pub(super) fn meta_offset_from_footer(footer: &[u8], start: usize) -> HummockResult<u64> {
         Self::meta_offset_from_footer_version(footer, start, decode_meta_footer_version(footer)?)
     }
@@ -388,91 +387,9 @@ impl SstableMeta {
     }
 }
 
-pub(super) fn decode_root(
-    object_id: HummockSstableObjectId,
-    bytes: &[u8],
-    _meta_offset: u64,
-    skip_bloom_filter_in_serde: bool,
-    version: u32,
-) -> HummockResult<super::cache::SstableMetaCacheValue> {
-    Sstable::from_meta_bytes_version(object_id, bytes, skip_bloom_filter_in_serde, version)
-        .map(Into::into)
-}
-
-impl SstableReadFormat for Sstable {
-    fn heap_size(&self) -> usize {
-        self.estimated_meta_cache_memory_weight()
-    }
-
-    fn summary(&self) -> SstableRootSummary<'_> {
-        SstableRootSummary {
-            version: self.meta.version,
-            block_count: self.block_count(),
-            shard_count: None,
-            key_range: Some((&self.meta.smallest_key, &self.meta.largest_key)),
-            key_count: Some(self.meta.key_count),
-            filter_bytes: Some(if self.has_filter() {
-                self.filter_reader.serialized_len()
-            } else {
-                0
-            }),
-            estimated_size: Some(self.meta.estimated_size),
-        }
-    }
-
-    fn partitions_for_key_range(&self, _range: &KeyRange) -> Range<usize> {
-        0..1
-    }
-
-    fn partition_block_range(&self, ordinal: usize) -> Option<Range<usize>> {
-        (ordinal == 0).then(|| 0..self.block_count())
-    }
-
-    fn partition_smallest_key(&self, ordinal: usize) -> Option<&[u8]> {
-        (ordinal == 0).then_some(self.meta.smallest_key.as_slice())
-    }
-
-    fn partition(&self, ordinal: usize) -> Option<PartitionSource<'_>> {
-        (ordinal == 0).then_some(PartitionSource::Resident(ResidentPartition {
-            first_block: 0,
-            blocks: &self.meta.block_metas,
-            filter: Some(&self.filter_reader),
-            upper_key: Some(&self.meta.largest_key),
-        }))
-    }
-
-    fn raw_block_format(&self) -> Option<RawBlockFormat> {
-        if self.meta.version == VERSION {
-            self.filter_reader.raw_block_format()
-        } else {
-            None
-        }
-    }
-
-    fn prefilter(
-        &self,
-        range: &UserKeyRangeRef<'_>,
-        hash: u64,
-        stats: &mut StoreLocalStatistic,
-    ) -> bool {
-        crate::hummock::hit_sstable_filter(self, range, hash, stats)
-    }
-
-    fn for_each_split_point(&self, visit: &mut dyn FnMut(u64, &[u8])) -> HummockResult<()> {
-        for block in self.block_window().blocks {
-            visit(u64::from(block.len), &block.smallest_key);
-        }
-        Ok(())
-    }
-}
-
 pub struct V2FormatBuilder<F>(pub F);
 
-impl<F: FilterBuilder> SstableFormatBuilder for V2FormatBuilder<F> {
-    fn raw_block_format(&self) -> Option<RawBlockFormat> {
-        F::RAW_BLOCK_FORMAT
-    }
-
+impl<F: FilterBuilder> MetadataBuilder for V2FormatBuilder<F> {
     fn add_filter_key(&mut self, key: &[u8], table_id: u32) {
         self.0.add_key(key, table_id);
     }
@@ -485,22 +402,13 @@ impl<F: FilterBuilder> SstableFormatBuilder for V2FormatBuilder<F> {
         self.0.approximate_len()
     }
 
-    fn supports_raw_block_filter(&self) -> bool {
-        self.0.support_blocked_raw_data()
-    }
-
-    fn add_raw_block_filter(&mut self, filter: Vec<u8>) -> HummockResult<()> {
-        self.0.add_raw_data(filter);
-        Ok(())
-    }
-
     fn finish_metadata(
         &mut self,
-        input: SstableMetadataInput,
+        input: MetadataInput,
         limiter: Option<Arc<MemoryLimiter>>,
-    ) -> HummockResult<SstableWrittenMetadata> {
+    ) -> HummockResult<EncodedMetadata> {
         let filter = self.0.finish(limiter);
-        let (filter_type, filter_layout) = filter_properties(&self.0, filter.is_some());
+        let (filter_type, filter_layout) = filter_properties::<F>(filter.is_some());
         let meta = SstableMeta::new(
             input.block_metas,
             filter.unwrap_or_default(),
@@ -509,9 +417,8 @@ impl<F: FilterBuilder> SstableFormatBuilder for V2FormatBuilder<F> {
             input.largest_key,
             input.data_len,
         );
-        Ok(SstableWrittenMetadata {
-            meta_offset: meta.meta_offset,
-            file_size: meta.estimated_size as u64,
+        Ok(EncodedMetadata {
+            root_offset: 0,
             metadata_size: meta.encoded_size(),
             metadata_read_memory_bytes: None,
             filter_size: meta.bloom_filter.len(),

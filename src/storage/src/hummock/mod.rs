@@ -131,7 +131,7 @@ pub async fn get_from_sstable_info(
     // SST filter key is the distribution key, which does not need to be the prefix of pk, and does not
     // contain `TablePrefix` and `VnodePrefix`.
     if let Some(hash) = dist_key_hash
-        && !metadata.format().prefilter(
+        && !metadata.root().prefilter(
             &(
                 Bound::Included(full_key.user_key),
                 Bound::Included(full_key.user_key),
@@ -146,7 +146,7 @@ pub async fn get_from_sstable_info(
     let mut iterator_read_options = SstableIteratorReadOptions::from_read_options(read_options);
     iterator_read_options.read_table_id = Some(full_key.user_key.table_id);
     let mut iter = IteratorStatsGuard::new(
-        create_sstable_iterator::<SstableIterator>(
+        SstableIterator::create(
             metadata,
             sstable_store_ref,
             Arc::new(iterator_read_options),

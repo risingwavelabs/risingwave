@@ -58,7 +58,7 @@ use crate::hummock::block_stream::{
 };
 use crate::hummock::none::NoneRecentFilter;
 use crate::hummock::sstable::BlockWindow;
-use crate::hummock::sstable::format::SstableFormats;
+use crate::hummock::sstable::format::FormatRegistry;
 use crate::hummock::vector::file::{VectorBlock, VectorBlockMeta, VectorFileMeta};
 use crate::hummock::vector::monitor::VectorStoreCacheStats;
 use crate::hummock::{BlockEntry, BlockHolder, HummockError, HummockResult, RecentFilterTrait};
@@ -212,7 +212,7 @@ pub struct SstableStoreConfig {
 }
 
 pub struct SstableStore {
-    formats: SstableFormats,
+    formats: FormatRegistry,
     path: Arc<str>,
     store: ObjectStoreRef,
 
@@ -246,10 +246,10 @@ pub struct SstableStore {
 
 impl SstableStore {
     pub fn new(config: SstableStoreConfig) -> Self {
-        Self::new_with_formats(config, SstableFormats::default())
+        Self::new_with_formats(config, FormatRegistry::startup())
     }
 
-    pub fn new_with_formats(config: SstableStoreConfig, formats: SstableFormats) -> Self {
+    pub fn new_with_formats(config: SstableStoreConfig, formats: FormatRegistry) -> Self {
         // TODO: We should validate path early. Otherwise object store won't report invalid path
         // error until first write attempt.
 
@@ -272,7 +272,7 @@ impl SstableStore {
         }
     }
 
-    pub fn formats(&self) -> SstableFormats {
+    pub fn formats(&self) -> FormatRegistry {
         self.formats
     }
 
@@ -309,7 +309,7 @@ impl SstableStore {
             .map_err(HummockError::foyer_error)?;
 
         Ok(Self {
-            formats: SstableFormats::default(),
+            formats: FormatRegistry::startup(),
             path: path.into(),
             store,
 
@@ -862,7 +862,7 @@ impl SstableStore {
         self.meta_index(sstable_info_ref, stats)
             .await?
             .into_resident()
-            .map_err(|meta| HummockError::invalid_format_version(meta.format().summary().version))
+            .map_err(|meta| HummockError::invalid_format_version(meta.root().summary().version))
     }
 
     /// Read an embedded metadata offset if the format supplies one.
@@ -925,6 +925,7 @@ impl SstableStore {
                     meta_offset,
                     skip_bloom_filter_in_serde,
                 )?;
+                let value = SstableMetaCacheValue::from(value);
                 let properties = value.root_cache_properties();
                 let add = (now.elapsed().as_secs_f64() * 1000.0).ceil();
                 stats_ptr.fetch_add(add as u64, Ordering::Relaxed);
@@ -977,7 +978,7 @@ impl SstableStore {
                     .read(&path, range)
                     .instrument_await("get_meta_partition_response".verbose())
                     .await?;
-                let partition = decoder.format().decode_partition(ordinal, &bytes)?;
+                let partition = decoder.root().decode_partition(ordinal, &bytes)?;
                 stats_ptr.fetch_add(
                     (now.elapsed().as_secs_f64() * 1000.0).ceil() as u64,
                     Ordering::Relaxed,

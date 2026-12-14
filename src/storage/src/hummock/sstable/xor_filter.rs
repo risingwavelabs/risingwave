@@ -150,6 +150,8 @@ fn blocked_xor_filter_serialized_len(
 }
 
 impl FilterBuilder for Xor16FilterBuilder {
+    const FILTER_TYPE: PbSstableFilterType = PbSstableFilterType::SstableFilterXor16;
+
     fn add_key(&mut self, key: &[u8], table_id: u32) {
         self.key_hash_entries
             .push(Sstable::hash_for_filter(key, table_id));
@@ -190,13 +192,11 @@ impl FilterBuilder for Xor16FilterBuilder {
         const XOR_MEMORY_PROPORTION: usize = 123;
         self.key_hash_entries.len() * XOR_MEMORY_PROPORTION
     }
-
-    fn filter_type(&self) -> PbSstableFilterType {
-        PbSstableFilterType::SstableFilterXor16
-    }
 }
 
 impl FilterBuilder for Xor8FilterBuilder {
+    const FILTER_TYPE: PbSstableFilterType = PbSstableFilterType::SstableFilterXor8;
+
     fn add_key(&mut self, key: &[u8], table_id: u32) {
         self.key_hash_entries
             .push(Sstable::hash_for_filter(key, table_id));
@@ -235,10 +235,6 @@ impl FilterBuilder for Xor8FilterBuilder {
     fn approximate_building_memory(&self) -> usize {
         const XOR_MEMORY_PROPORTION: usize = 123;
         self.key_hash_entries.len() * XOR_MEMORY_PROPORTION
-    }
-
-    fn filter_type(&self) -> PbSstableFilterType {
-        PbSstableFilterType::SstableFilterXor8
     }
 }
 
@@ -332,6 +328,7 @@ impl BlockedXor8FilterBuilder {
 }
 
 impl FilterBuilder for BlockedXor16FilterBuilder {
+    const FILTER_TYPE: PbSstableFilterType = PbSstableFilterType::SstableFilterXor16;
     const RAW_BLOCK_FORMAT: Option<RawBlockFormat> = Some(RawBlockFormat::HummockBlockedXor16);
 
     fn add_key(&mut self, key: &[u8], table_id: u32) {
@@ -375,17 +372,10 @@ impl FilterBuilder for BlockedXor16FilterBuilder {
         self.data.extend(raw);
         self.block_count += 1;
     }
-
-    fn support_blocked_raw_data(&self) -> bool {
-        true
-    }
-
-    fn filter_type(&self) -> PbSstableFilterType {
-        PbSstableFilterType::SstableFilterXor16
-    }
 }
 
 impl FilterBuilder for BlockedXor8FilterBuilder {
+    const FILTER_TYPE: PbSstableFilterType = PbSstableFilterType::SstableFilterXor8;
     const RAW_BLOCK_FORMAT: Option<RawBlockFormat> = Some(RawBlockFormat::HummockBlockedXor8);
 
     fn add_key(&mut self, key: &[u8], table_id: u32) {
@@ -427,14 +417,6 @@ impl FilterBuilder for BlockedXor8FilterBuilder {
         self.data.put_u32_le(raw.len() as u32);
         self.data.extend(raw);
         self.block_count += 1;
-    }
-
-    fn support_blocked_raw_data(&self) -> bool {
-        true
-    }
-
-    fn filter_type(&self) -> PbSstableFilterType {
-        PbSstableFilterType::SstableFilterXor8
     }
 }
 

@@ -31,7 +31,7 @@ use risingwave_object_store::object::{
 use crate::hummock::none::NoneRecentFilter;
 use crate::hummock::shared_buffer::shared_buffer_batch::SharedBufferValue;
 use crate::hummock::sstable::SstableIteratorReadOptions;
-use crate::hummock::sstable::format::SstableFormats;
+use crate::hummock::sstable::format::FormatRegistry;
 use crate::hummock::sstable_store::SstableStore;
 pub use crate::hummock::test_utils::default_builder_opt_for_test;
 use crate::hummock::test_utils::{
@@ -88,13 +88,12 @@ pub async fn mock_sstable_store_with_object_store_and_recent_filter(
     store: ObjectStoreRef,
     recent_filter: Arc<RecentFilter<(HummockSstableObjectId, usize)>>,
 ) -> SstableStoreRef {
-    mock_sstable_store_configured(store, recent_filter, SstableFormats::default()).await
+    mock_sstable_store_configured(store, recent_filter, FormatRegistry::default()).await
 }
 
-#[cfg(test)]
-pub(crate) async fn mock_sstable_store_with_formats(
+pub async fn mock_sstable_store_with_formats(
     store: ObjectStoreRef,
-    formats: SstableFormats,
+    formats: FormatRegistry,
 ) -> SstableStoreRef {
     mock_sstable_store_configured(store, Arc::new(NoneRecentFilter::default().into()), formats)
         .await
@@ -103,7 +102,7 @@ pub(crate) async fn mock_sstable_store_with_formats(
 async fn mock_sstable_store_configured(
     store: ObjectStoreRef,
     recent_filter: Arc<RecentFilter<(HummockSstableObjectId, usize)>>,
-    formats: SstableFormats,
+    formats: FormatRegistry,
 ) -> SstableStoreRef {
     let path = "test".to_owned();
     let meta_cache = HybridCacheBuilder::new()
@@ -327,4 +326,24 @@ pub async fn gen_iterator_test_sstable_with_incr_epoch(
         sstable_store,
     )
     .await
+}
+
+pub fn monitored_objects() -> (ObjectStoreRef, ObjectStoreMetrics) {
+    let metrics = ObjectStoreMetrics {
+        operation_latency: prometheus::HistogramVec::new(
+            prometheus::HistogramOpts::new("test_format_io", "Test format object requests"),
+            &["media_type", "type"],
+        )
+        .unwrap(),
+        read_bytes: prometheus::IntCounter::new("test_format_bytes", "Test format read bytes")
+            .unwrap(),
+        ..ObjectStoreMetrics::unused()
+    };
+    let objects = Arc::new(ObjectStoreImpl::InMem(
+        InMemObjectStore::for_test().monitored(
+            Arc::new(metrics.clone()),
+            Arc::new(ObjectStoreConfig::default()),
+        ),
+    ));
+    (objects, metrics)
 }

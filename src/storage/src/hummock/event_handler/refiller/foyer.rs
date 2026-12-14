@@ -216,15 +216,8 @@ impl DataCacheRefillTaskGenerator<'_> {
         for (sst_info, metadata) in self.delta.insert_sst_infos.iter().zip_eq_fast(self.ssts) {
             debug_assert_eq!(sst_info.object_id, metadata.object_id());
             debug_assert!(sst_info.table_ids.is_sorted());
-            if let Some(partition) = metadata.inline_partition() {
-                let meta = RefillMetadata {
-                    sst_right: partition
-                        .upper_key(partition.block_window().blocks.len())
-                        .is_none()
-                        .then(|| sst_info.key_range.right.clone()),
-                    partition,
-                };
-                self.add_tasks(&mut tasks, sst_info, &meta, 0..meta.blocks().len());
+            if let Some(table) = metadata.resident() {
+                self.add_tasks(&mut tasks, sst_info, SstableReadPartition::resident(table));
             } else if !check_recent
                 || *recent_match.get_or_insert_with(|| self.filter_by_recent_filter())
             {
@@ -256,11 +249,10 @@ impl DataCacheRefillTaskGenerator<'_> {
         index: &SstableReadMeta,
     ) {
         let range = &sst.key_range;
-        for ordinal in index.format().partitions_for_key_range(range) {
-            let shard_left =
-                FullKey::decode(index.format().partition_smallest_key(ordinal).unwrap());
+        for ordinal in index.root().partitions_for_key_range(range) {
+            let shard_left = FullKey::decode(index.root().partition_smallest_key(ordinal).unwrap());
             let shard_right = index
-                .format()
+                .root()
                 .partition_smallest_key(ordinal + 1)
                 .map(FullKey::decode);
             if !sst.table_ids.iter().any(|table_id| {
@@ -296,12 +288,7 @@ impl DataCacheRefillTaskGenerator<'_> {
                     continue;
                 }
             };
-            let meta = RefillMetadata {
-                partition: shard,
-                sst_right: Some(range.right.clone()),
-            };
-            let blocks = BlockMeta::blocks_for_key_range(meta.blocks(), range);
-            self.add_tasks(tasks, sst, &meta, blocks);
+            self.add_tasks(tasks, sst, shard);
         }
     }
 
@@ -309,10 +296,17 @@ impl DataCacheRefillTaskGenerator<'_> {
         &self,
         tasks: &mut Vec<DataCacheRefillTask>,
         sst: &SstableInfo,
-        meta: &RefillMetadata,
-        range: Range<usize>,
+        partition: SstableReadPartition,
     ) {
-        let blocks = meta.blocks();
+        let meta = RefillMetadata {
+            partition,
+            sst_right: Some(sst.key_range.right.clone()),
+        };
+        let window = meta.partition.block_window();
+        let visible = window.intersect_key_range(&sst.key_range);
+        let range =
+            visible.first_block - window.first_block..visible.end_block() - window.first_block;
+        let blocks = window.blocks;
         let unit = self.context.config.unit;
         let has_parent_ssts = !self.delta.delete_sst_object_ids.is_empty();
         let mut start = range.start;
@@ -331,9 +325,9 @@ impl DataCacheRefillTaskGenerator<'_> {
                     .is_some_and(|context| {
                         (start..end).any(|block| {
                             if has_parent_ssts {
-                                context.allows_normal_data_refill_block(meta, block)
+                                context.allows_normal_data_refill_block(&meta, block)
                             } else {
-                                context.allows_insert_only_data_refill_block(meta, block)
+                                context.allows_insert_only_data_refill_block(&meta, block)
                             }
                         })
                     })
@@ -427,10 +421,7 @@ impl DataCacheRefillTaskGenerator<'_> {
         let mut filtered: HashSet<SstableUnit> = HashSet::default();
         let recent_filter = self.context.sstable_store.recent_filter();
         for parent in parent_ssts {
-            for ordinal in parent
-                .format()
-                .partitions_for_key_range(&Default::default())
-            {
+            for ordinal in parent.root().partitions_for_key_range(&Default::default()) {
                 if let Some(partition) = parent.cached_partition(&sstable_store, ordinal) {
                     Self::inherit_units(
                         &RefillMetadata {

@@ -13,20 +13,17 @@
 // limitations under the License.
 
 use std::ops::Range;
-use std::sync::Arc;
 
 use risingwave_common::catalog::TableId;
 use risingwave_hummock_sdk::HummockSstableObjectId;
-use risingwave_hummock_sdk::key::UserKeyRangeRef;
+use risingwave_hummock_sdk::key::{EPOCH_LEN, FullKey, TABLE_PREFIX_LEN, UserKeyRangeRef};
 use risingwave_hummock_sdk::key_range::KeyRange;
 use risingwave_hummock_sdk::sstable_info::SstableInfo;
 
-use super::write::RawBlockFormat;
-use crate::hummock::iterator::HummockIteratorUnion;
+use super::FormatId;
 use crate::hummock::{
-    BlockMeta, FormatAwareSstableIterator, HummockError, HummockResult, MetaCacheEntry,
-    PartitionedSstableIterator, Sstable, SstableIteratorReadOptions, SstableIteratorType,
-    SstableReadMeta, SstableStore, SstableStoreRef, TableHolder, XorFilterReader,
+    BlockMeta, HummockError, HummockResult, MetaCacheEntry, Sstable, SstableReadMeta, SstableStore,
+    TableHolder, XorFilterReader,
 };
 use crate::monitor::StoreLocalStatistic;
 
@@ -45,6 +42,16 @@ impl<'a> BlockWindow<'a> {
             object_id: self.object_id,
             first_block: range.start,
             blocks: &self.blocks[range.start - self.first_block..range.end - self.first_block],
+        }
+    }
+
+    /// Keep the global ordinals even when the first matching block is inside a partition.
+    pub(crate) fn intersect_key_range(self, range: &KeyRange) -> Self {
+        let local = BlockMeta::blocks_for_key_range(self.blocks, range);
+        Self {
+            first_block: self.first_block + local.start,
+            blocks: &self.blocks[local],
+            ..self
         }
     }
 
@@ -105,10 +112,6 @@ pub struct SstableReadPartition(Partition);
 #[derive(Clone, Debug)]
 enum Partition {
     Resident(TableHolder),
-    RootResident {
-        root: SstableReadMeta,
-        ordinal: usize,
-    },
     Loaded {
         root: SstableReadMeta,
         entry: MetaCacheEntry,
@@ -136,35 +139,9 @@ impl SstableReadPartition {
         })
     }
 
-    fn root_resident(root: &SstableReadMeta, ordinal: usize) -> Self {
-        if let Some(table) = root.resident() {
-            Self::resident(table)
-        } else {
-            Self(Partition::RootResident {
-                root: root.clone(),
-                ordinal,
-            })
-        }
-    }
-
-    fn resident_data(root: &SstableReadMeta, ordinal: usize) -> ResidentPartition<'_> {
-        let Some(PartitionSource::Resident(data)) = root.format().partition(ordinal) else {
-            unreachable!("an opened resident partition is immutable")
-        };
-        data
-    }
-
     pub fn block_window(&self) -> BlockWindow<'_> {
         match &self.0 {
             Partition::Resident(sst) => sst.block_window(),
-            Partition::RootResident { root, ordinal } => {
-                let data = Self::resident_data(root, *ordinal);
-                BlockWindow {
-                    object_id: root.object_id(),
-                    first_block: data.first_block,
-                    blocks: data.blocks,
-                }
-            }
             Partition::Loaded {
                 root,
                 entry,
@@ -181,11 +158,6 @@ impl SstableReadPartition {
     pub(crate) fn may_match_hash(&self, range: &UserKeyRangeRef<'_>, hash: u64) -> bool {
         match &self.0 {
             Partition::Resident(sst) => sst.may_match_hash(range, hash),
-            Partition::RootResident { root, ordinal } => {
-                let data = Self::resident_data(root, *ordinal);
-                data.filter
-                    .is_none_or(|filter| filter.may_match(data.blocks, range, hash))
-            }
             Partition::Loaded { entry, .. } => entry
                 .value()
                 .decoded_partition()
@@ -201,76 +173,28 @@ impl SstableReadPartition {
             .map(|block| block.smallest_key.as_slice())
             .or_else(|| match &self.0 {
                 Partition::Resident(sst) => Some(sst.meta.largest_key.as_slice()),
-                Partition::RootResident { root, ordinal } => {
-                    Self::resident_data(root, *ordinal).upper_key
-                }
                 Partition::Loaded { root, ordinal, .. } => {
-                    root.format().partition_smallest_key(ordinal + 1)
+                    root.root().partition_smallest_key(ordinal + 1)
                 }
             })
     }
-
-    pub(crate) fn raw_block_filter(&self, block_idx: usize) -> Vec<u8> {
-        match &self.0 {
-            Partition::Resident(sst) => sst.filter_reader.get_block_raw_filter(block_idx),
-            Partition::RootResident { root, ordinal } => Self::resident_data(root, *ordinal)
-                .filter
-                .map_or_else(Vec::new, |filter| filter.raw_block_filter(block_idx)),
-            Partition::Loaded { entry, .. } => entry
-                .value()
-                .decoded_partition()
-                .filter
-                .as_deref()
-                .map_or_else(Vec::new, |filter| filter.raw_block_filter(block_idx)),
-        }
-    }
 }
 
-/// Filter usable while a metadata partition is pinned.
-pub trait SstablePartitionFilter: Send + Sync {
-    fn may_match(&self, blocks: &[BlockMeta], range: &UserKeyRangeRef<'_>, hash: u64) -> bool;
-
-    /// The filter allocation including its heap contents.
-    fn heap_size(&self) -> usize;
-
-    /// Reusable filter bytes when the directory advertises a compatible raw encoding.
-    fn raw_block_filter(&self, _block: usize) -> Vec<u8> {
-        Vec::new()
-    }
-}
-
-impl SstablePartitionFilter for XorFilterReader {
-    fn may_match(&self, blocks: &[BlockMeta], range: &UserKeyRangeRef<'_>, hash: u64) -> bool {
-        XorFilterReader::may_match(self, blocks, range, hash)
-    }
-
-    fn heap_size(&self) -> usize {
-        size_of::<Self>() + self.estimated_heap_size()
-    }
-
-    fn raw_block_filter(&self, block: usize) -> Vec<u8> {
-        self.get_block_raw_filter(block)
-    }
-}
-
-pub struct DecodedPartition {
+pub struct MetadataWindow {
     pub(super) block_metas: Vec<BlockMeta>,
-    filter: Option<Box<dyn SstablePartitionFilter>>,
+    filter: Option<XorFilterReader>,
 }
 
-impl std::fmt::Debug for DecodedPartition {
+impl std::fmt::Debug for MetadataWindow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DecodedPartition")
+        f.debug_struct("MetadataWindow")
             .field("block_count", &self.block_metas.len())
             .finish_non_exhaustive()
     }
 }
 
-impl DecodedPartition {
-    pub fn new(
-        block_metas: Vec<BlockMeta>,
-        filter: Option<Box<dyn SstablePartitionFilter>>,
-    ) -> Self {
+impl MetadataWindow {
+    pub fn new(block_metas: Vec<BlockMeta>, filter: Option<XorFilterReader>) -> Self {
         Self {
             block_metas,
             filter,
@@ -287,7 +211,7 @@ impl DecodedPartition {
             .is_none_or(|filter| filter.may_match(&self.block_metas, range, hash))
     }
 
-    pub(crate) fn estimated_heap_size(&self) -> usize {
+    pub fn estimated_heap_size(&self) -> usize {
         self.block_metas.capacity() * size_of::<BlockMeta>()
             + self
                 .block_metas
@@ -296,8 +220,8 @@ impl DecodedPartition {
                 .sum::<usize>()
             + self
                 .filter
-                .as_deref()
-                .map_or(0, SstablePartitionFilter::heap_size)
+                .as_ref()
+                .map_or(0, XorFilterReader::estimated_heap_size)
     }
 }
 
@@ -312,72 +236,234 @@ pub struct SstableRootSummary<'a> {
     pub estimated_size: Option<u32>,
 }
 
-/// Describes the metadata already pinned by an open SST. Resolving a partition either
-/// borrows the full tail or addresses one independently cached object range.
-pub trait SstableReadFormat: std::fmt::Debug + Send + Sync {
-    fn partition_count(&self) -> usize {
-        1
-    }
-    /// Cache weight of the owned directory, including the directory allocation and
-    /// its heap contents. The cache adds the enclosing value's inline size.
+/// The codec owns the decoded index. I/O and traversal stay in the store.
+pub trait MetadataIndex: std::fmt::Debug + Send + Sync {
+    fn entry_count(&self) -> usize;
+    /// Called only with an ordinal below `entry_count()`.
+    fn entry(&self, ordinal: usize) -> IndexEntry<'_>;
+    fn decode(&self, ordinal: usize, bytes: &[u8]) -> HummockResult<MetadataWindow>;
+    /// Peak memory for the root and one partition when the catalog predates cost estimates.
+    /// Use the same estimate as the writer for this layout.
+    fn read_memory_bytes(&self, root_bytes: u64) -> u64;
+    /// Includes the allocation of the index itself.
     fn heap_size(&self) -> usize;
-    fn raw_block_format(&self) -> Option<RawBlockFormat> {
-        None
-    }
-    fn summary(&self) -> SstableRootSummary<'_>;
-    fn partitions_for_key_range(&self, range: &KeyRange) -> Range<usize>;
-    fn partition_block_range(&self, ordinal: usize) -> Option<Range<usize>>;
-    fn partition_smallest_key(&self, ordinal: usize) -> Option<&[u8]>;
-    fn partition(&self, ordinal: usize) -> Option<PartitionSource<'_>>;
-    fn decode_partition(&self, _ordinal: usize, _bytes: &[u8]) -> HummockResult<DecodedPartition> {
-        Err(HummockError::decode_error(
-            "SST format has no external metadata partitions",
-        ))
-    }
-
-    /// Checks a prefix with the metadata available on open. Lazy formats check it on the
-    /// selected partitions instead, so a negative probe need not open unrelated partitions.
-    fn prefilter(
-        &self,
-        _range: &UserKeyRangeRef<'_>,
-        _hash: u64,
-        _stats: &mut StoreLocalStatistic,
-    ) -> bool {
-        true
-    }
-
-    /// Estimated bytes starting at each split point available in the root index.
-    fn for_each_split_point(&self, visit: &mut dyn FnMut(u64, &[u8])) -> HummockResult<()>;
 }
 
-pub struct ResidentPartition<'a> {
-    pub first_block: usize,
-    pub blocks: &'a [BlockMeta],
-    pub filter: Option<&'a dyn SstablePartitionFilter>,
-    pub upper_key: Option<&'a [u8]>,
+pub struct IndexEntry<'a> {
+    pub smallest_key: &'a [u8],
+    pub blocks: Range<usize>,
+    pub object_range: Range<usize>,
+    pub estimated_data_bytes: u64,
 }
 
-pub enum PartitionSource<'a> {
-    Resident(ResidentPartition<'a>),
-    Object {
-        range: Range<usize>,
-        first_block: usize,
+#[derive(Debug)]
+pub enum MetadataRoot {
+    Full(Box<Sstable>),
+    Indexed {
+        id: FormatId,
+        index: Box<dyn MetadataIndex>,
     },
 }
 
-impl SstableReadMeta {
-    pub(crate) fn inline_partition(&self) -> Option<SstableReadPartition> {
-        if let Some(table) = self.resident() {
-            return Some(SstableReadPartition::resident(table));
+impl MetadataRoot {
+    /// The catalog fallback counts only the encoded root for old indexed files.
+    pub(crate) fn read_memory_bytes(&self, info: &SstableInfo) -> u64 {
+        match self {
+            Self::Indexed { index, .. } if info.metadata_estimate.is_none() => {
+                let tail = info.file_size.saturating_sub(info.meta_offset);
+                index.read_memory_bytes(tail)
+            }
+            _ => info.metadata_cost().read_memory_bytes,
         }
-        let format = self.format();
-        if format.partition_count() == 1
-            && matches!(format.partition(0), Some(PartitionSource::Resident(_)))
-        {
-            Some(SstableReadPartition::root_resident(self, 0))
+    }
+
+    pub(super) fn indexed(id: FormatId, index: Box<dyn MetadataIndex>) -> HummockResult<Self> {
+        if index.entry_count() == 0 {
+            return Err(HummockError::decode_error("empty SST index"));
+        }
+        let mut next = 0;
+        let mut previous = None;
+        for ordinal in 0..index.entry_count() {
+            let entry = index.entry(ordinal);
+            if entry.blocks.start != next
+                || entry.blocks.is_empty()
+                || entry.smallest_key.len() < TABLE_PREFIX_LEN + EPOCH_LEN
+                || previous.is_some_and(|prev| prev >= FullKey::decode(entry.smallest_key))
+            {
+                return Err(HummockError::decode_error("inconsistent SST index"));
+            }
+            if entry.object_range.is_empty() {
+                return Err(HummockError::decode_error("empty SST metadata range"));
+            }
+            previous = Some(FullKey::decode(entry.smallest_key));
+            next = entry.blocks.end;
+        }
+        Ok(Self::Indexed { id, index })
+    }
+
+    pub(super) fn entry(&self, ordinal: usize) -> Option<IndexEntry<'_>> {
+        match self {
+            Self::Indexed { index, .. } if ordinal < index.entry_count() => {
+                Some(index.entry(ordinal))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn summary(&self) -> SstableRootSummary<'_> {
+        match self {
+            Self::Full(sst) => SstableRootSummary {
+                version: sst.meta.version,
+                block_count: sst.block_count(),
+                shard_count: None,
+                key_range: Some((&sst.meta.smallest_key, &sst.meta.largest_key)),
+                key_count: Some(sst.meta.key_count),
+                filter_bytes: Some(if sst.has_filter() {
+                    sst.filter_reader.serialized_len()
+                } else {
+                    0
+                }),
+                estimated_size: Some(sst.meta.estimated_size),
+            },
+            Self::Indexed { id, index } => SstableRootSummary {
+                version: id.0,
+                block_count: index.entry(index.entry_count() - 1).blocks.end,
+                shard_count: Some(index.entry_count()),
+                key_range: None,
+                key_count: None,
+                filter_bytes: None,
+                estimated_size: None,
+            },
+        }
+    }
+
+    pub fn partition_count(&self) -> usize {
+        match self {
+            Self::Full(_) => 1,
+            Self::Indexed { index, .. } => index.entry_count(),
+        }
+    }
+
+    pub fn partition_block_range(&self, ordinal: usize) -> Option<Range<usize>> {
+        match self {
+            Self::Full(sst) => (ordinal == 0).then(|| 0..sst.block_count()),
+            _ => Some(self.entry(ordinal)?.blocks),
+        }
+    }
+
+    pub fn partition_smallest_key(&self, ordinal: usize) -> Option<&[u8]> {
+        match self {
+            Self::Full(sst) => (ordinal == 0).then_some(&sst.meta.smallest_key),
+            _ => Some(self.entry(ordinal)?.smallest_key),
+        }
+    }
+
+    pub(crate) fn partition_point(
+        &self,
+        mut predicate: impl FnMut(FullKey<&[u8]>) -> bool,
+    ) -> usize {
+        let mut first = 0;
+        let mut end = self.partition_count();
+        while first < end {
+            let middle = first + (end - first) / 2;
+            let key = FullKey::decode(self.partition_smallest_key(middle).expect("partition key"));
+            if predicate(key) {
+                first = middle + 1;
+            } else {
+                end = middle;
+            }
+        }
+        first
+    }
+
+    pub fn partitions_for_key_range(&self, range: &KeyRange) -> Range<usize> {
+        if matches!(self, Self::Full(_)) {
+            return 0..1;
+        }
+        let first = if range.left.is_empty() {
+            0
         } else {
-            None
+            let left = FullKey::decode(&range.left);
+            self.partition_point(|key| key <= left).saturating_sub(1)
+        };
+        let end = if range.right.is_empty() {
+            self.partition_count()
+        } else {
+            let right = FullKey::decode(&range.right);
+            self.partition_point(|key| key < right || (!range.right_exclusive && key == right))
+        };
+        first.min(end)..end
+    }
+
+    pub(crate) fn decode_partition(
+        &self,
+        ordinal: usize,
+        bytes: &[u8],
+    ) -> HummockResult<MetadataWindow> {
+        let Self::Indexed { index, .. } = self else {
+            unreachable!("full metadata has no external partitions")
+        };
+        let window = index.decode(ordinal, bytes)?;
+        index.entry(ordinal).validate(&window)?;
+        Ok(window)
+    }
+
+    pub(crate) fn prefilter(
+        &self,
+        range: &UserKeyRangeRef<'_>,
+        hash: u64,
+        stats: &mut StoreLocalStatistic,
+    ) -> bool {
+        match self {
+            Self::Full(sst) => crate::hummock::hit_sstable_filter(sst, range, hash, stats),
+            Self::Indexed { .. } => true,
         }
+    }
+
+    pub(crate) fn for_each_split_point(&self, range: &KeyRange, mut visit: impl FnMut(u64, &[u8])) {
+        match self {
+            Self::Full(sst) => {
+                for block in sst.block_window().intersect_key_range(range).blocks {
+                    visit(u64::from(block.len), &block.smallest_key);
+                }
+            }
+            Self::Indexed { index, .. } => {
+                for ordinal in self.partitions_for_key_range(range) {
+                    let entry = index.entry(ordinal);
+                    visit(entry.estimated_data_bytes, entry.smallest_key);
+                }
+            }
+        }
+    }
+}
+
+impl IndexEntry<'_> {
+    fn validate(&self, window: &MetadataWindow) -> HummockResult<()> {
+        if self.blocks.len() != window.block_metas.len()
+            || window
+                .block_metas
+                .first()
+                .is_none_or(|b| b.smallest_key != self.smallest_key)
+        {
+            return Err(HummockError::decode_error(
+                "SST metadata window disagrees with index",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl SstableReadMeta {
+    /// Only a complete native directory provides both raw block and filter bytes.
+    pub(crate) fn into_raw_copy_source(
+        self,
+        expected: super::write::RawBlockFormat,
+    ) -> Option<TableHolder> {
+        let table = self.into_resident().ok()?;
+        (table.meta.version == super::v2::VERSION
+            && table.block_count() > 0
+            && table.filter_reader.raw_block_format() == Some(expected))
+        .then_some(table)
     }
 
     pub(crate) fn cached_partition(
@@ -385,14 +471,11 @@ impl SstableReadMeta {
         store: &SstableStore,
         ordinal: usize,
     ) -> Option<SstableReadPartition> {
-        match self.format().partition(ordinal)? {
-            PartitionSource::Resident(_) => {
-                Some(SstableReadPartition::root_resident(self, ordinal))
-            }
-            PartitionSource::Object { first_block, .. } => {
-                store.meta_partition_cached(self, ordinal, first_block)
-            }
+        if let Some(table) = self.resident() {
+            return (ordinal == 0).then(|| SstableReadPartition::resident(table));
         }
+        let entry = self.root().entry(ordinal)?;
+        store.meta_partition_cached(self, ordinal, entry.blocks.start)
     }
 
     pub async fn load_partition(
@@ -412,30 +495,23 @@ impl SstableReadMeta {
         stats: &mut StoreLocalStatistic,
         reservation: impl Send + 'static,
     ) -> HummockResult<SstableReadPartition> {
-        match self.format().partition(ordinal).ok_or_else(|| {
-            HummockError::decode_error(format!("invalid metadata partition {ordinal}"))
-        })? {
-            PartitionSource::Resident(_) => Ok(SstableReadPartition::root_resident(self, ordinal)),
-            PartitionSource::Object { range, first_block } => {
-                store
-                    .meta_partition(self, ordinal, range, first_block, stats, reservation)
-                    .await
-            }
+        if ordinal == 0
+            && let Some(table) = self.resident()
+        {
+            return Ok(SstableReadPartition::resident(table));
         }
-    }
-}
-
-pub(crate) fn create_sstable_iterator<T: SstableIteratorType>(
-    metadata: SstableReadMeta,
-    store: SstableStoreRef,
-    options: Arc<SstableIteratorReadOptions>,
-    info: &SstableInfo,
-) -> FormatAwareSstableIterator<T> {
-    assert_eq!(info.object_id, metadata.object_id());
-    match metadata.into_resident() {
-        Ok(sst) => HummockIteratorUnion::First(T::create(sst, store, options, info)),
-        Err(index) => HummockIteratorUnion::Second(PartitionedSstableIterator::new(
-            index, store, options, info,
-        )),
+        let entry = self.root().entry(ordinal).ok_or_else(|| {
+            HummockError::decode_error(format!("invalid metadata partition {ordinal}"))
+        })?;
+        store
+            .meta_partition(
+                self,
+                ordinal,
+                entry.object_range,
+                entry.blocks.start,
+                stats,
+                reservation,
+            )
+            .await
     }
 }
