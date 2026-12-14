@@ -14210,7 +14210,6 @@ dependencies = [
  "clap",
  "comfy-table 8.0.0",
  "crepe",
- "criterion",
  "easy-ext",
  "educe",
  "either",
