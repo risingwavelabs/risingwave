@@ -38,6 +38,8 @@ use risingwave_meta_model::WorkerId;
 use risingwave_pb::common::{HostAddress, WorkerNode};
 use risingwave_pb::hummock::HummockVersionStats;
 use risingwave_pb::id::PartialGraphId;
+pub(super) use risingwave_pb::id::from_partial_graph_id;
+pub(crate) use risingwave_pb::id::to_partial_graph_id;
 use risingwave_pb::source::{PbCdcTableSnapshotSplits, PbCdcTableSnapshotSplitsWithGeneration};
 use risingwave_pb::stream_plan::barrier_mutation::Mutation;
 use risingwave_pb::stream_plan::stream_node::NodeBody;
@@ -96,33 +98,6 @@ use crate::stream::{
     build_actor_connector_splits,
 };
 use crate::{MetaError, MetaResult};
-
-pub(crate) fn to_partial_graph_id(
-    database_id: DatabaseId,
-    creating_job_id: Option<JobId>,
-) -> PartialGraphId {
-    let raw_job_id = creating_job_id
-        .map(|job_id| {
-            assert_ne!(job_id, u32::MAX);
-            job_id.as_raw_id()
-        })
-        .unwrap_or(u32::MAX);
-    (((database_id.as_raw_id() as u64) << 32) | (raw_job_id as u64)).into()
-}
-
-pub(super) fn from_partial_graph_id(
-    partial_graph_id: PartialGraphId,
-) -> (DatabaseId, Option<JobId>) {
-    let id = partial_graph_id.as_raw_id();
-    let database_id = (id >> 32) as u32;
-    let raw_creating_job_id = (id & ((1 << 32) - 1)) as u32;
-    let creating_job_id = if raw_creating_job_id == u32::MAX {
-        None
-    } else {
-        Some(JobId::new(raw_creating_job_id))
-    };
-    (database_id.into(), creating_job_id)
-}
 
 pub(super) fn build_locality_fragment_state_table_mapping(
     fragment_infos: &HashMap<FragmentId, InflightFragmentInfo>,
@@ -1388,7 +1363,6 @@ impl ControlStreamManager {
             assert!(node_actors.contains_key(worker_id), "worker_id {worker_id} in nodes_to_sync_table {nodes_to_sync_table:?} but not in node_actors {node_actors:?}");
         });
 
-        let (database_id, _) = from_partial_graph_id(partial_graph_id);
         let mut node_need_collect = NodeToCollect::new();
         let table_ids_to_sync = table_ids_to_sync.collect_vec();
 
@@ -1448,7 +1422,6 @@ impl ControlStreamManager {
                                                         .into_iter()
                                                         .map(|(actor, upstreams, dispatchers)| {
                                                             BuildActorInfo {
-                                                                database_id,
                                                                 actor_id: actor.actor_id,
                                                                 fragment_upstreams: upstreams
                                                                     .into_iter()
@@ -1645,23 +1618,4 @@ pub(super) fn merge_node_rpc_errors<E: Error + Send + Sync + 'static>(
             s
         });
     anyhow!(concat).into()
-}
-
-#[cfg(test)]
-mod test_partial_graph_id {
-    use crate::barrier::rpc::{from_partial_graph_id, to_partial_graph_id};
-
-    #[test]
-    fn test_partial_graph_id_conversion() {
-        let database_id = 233.into();
-        let job_id = 233.into();
-        assert_eq!(
-            (database_id, None),
-            from_partial_graph_id(to_partial_graph_id(database_id, None))
-        );
-        assert_eq!(
-            (database_id, Some(job_id)),
-            from_partial_graph_id(to_partial_graph_id(database_id, Some(job_id)))
-        );
-    }
 }

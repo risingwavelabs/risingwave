@@ -116,9 +116,8 @@ impl ActorContext {
     pub fn create(
         stream_actor: &BuildActorInfo,
         fragment_id: FragmentId,
-        total_mem_val: Arc<TrAdder<i64>>,
+        database_id: DatabaseId,
         streaming_metrics: Arc<StreamingMetrics>,
-        meta_client: Option<MetaClient>,
         config: Arc<StreamingConfig>,
         stream_env: StreamEnvironment,
     ) -> ActorContextRef {
@@ -136,7 +135,7 @@ impl ActorContext {
         };
 
         Arc::new(Self {
-            database_id: stream_actor.database_id,
+            database_id,
             id: stream_actor.actor_id,
             fragment_id,
             mview_definition: stream_actor.mview_definition.clone(),
@@ -146,7 +145,7 @@ impl ActorContext {
                 .map_or(1, |b| Bitmap::from(b).len()),
             cur_mem_val: Arc::new(0.into()),
             last_mem_val: Arc::new(0.into()),
-            total_mem_val,
+            total_mem_val: stream_env.total_mem_usage(),
             streaming_metrics,
             initial_dispatch_num: stream_actor.dispatchers.len(),
             initial_subscriber_ids: stream_actor
@@ -155,7 +154,7 @@ impl ActorContext {
                 .copied()
                 .collect(),
             initial_upstream_actors: stream_actor.fragment_upstreams.clone(),
-            meta_client,
+            meta_client: stream_env.meta_client(),
             config,
             time_zone,
             stream_env,

@@ -88,7 +88,7 @@ struct BarrierState {
 }
 
 use risingwave_common::must_match;
-use risingwave_pb::id::FragmentId;
+use risingwave_pb::id::{FragmentId, from_partial_graph_id};
 use risingwave_pb::stream_service::{InjectBarrierRequest, PbIcebergPkIndexSinkRole};
 
 use crate::task::barrier_worker::ScoredStreamError;
@@ -370,20 +370,11 @@ impl PartialGraphManagedBarrierState {
         streaming_metrics: Arc<StreamingMetrics>,
         partial_graph_id: PartialGraphId,
     ) -> Self {
-        fn partial_graph_name(partial_graph_id: PartialGraphId) -> String {
-            // HACK: The partial graph ID encoding is owned by meta and intentionally not exposed to
-            // compute nodes. Decode it locally only for the human-readable metrics label.
-            let raw_partial_graph_id = partial_graph_id.as_raw_id();
-            let database_id = raw_partial_graph_id >> 32;
-            let raw_job_id = raw_partial_graph_id as u32;
-            if raw_job_id == u32::MAX {
-                format!("database {database_id}")
-            } else {
-                format!("database {database_id} job {raw_job_id}")
-            }
-        }
-
-        let partial_graph_name = partial_graph_name(partial_graph_id);
+        let (database_id, job_id) = from_partial_graph_id(partial_graph_id);
+        let partial_graph_name = match job_id {
+            Some(job_id) => format!("database {database_id} job {job_id}"),
+            None => format!("database {database_id}"),
+        };
         let barrier_inflight_latency = streaming_metrics
             .barrier_inflight_latency
             .with_guarded_label_values(&[&partial_graph_name]);
@@ -664,8 +655,9 @@ impl PartialGraphState {
         term_id: String,
         actor_manager: Arc<StreamActorManager>,
     ) -> Self {
+        let (database_id, _) = from_partial_graph_id(partial_graph_id);
         let (local_barrier_manager, barrier_event_rx, actor_failure_rx) =
-            LocalBarrierManager::new(term_id, actor_manager.env.clone());
+            LocalBarrierManager::new(database_id, term_id, actor_manager.env.clone());
         Self {
             partial_graph_id,
             actor_states: Default::default(),

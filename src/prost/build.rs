@@ -996,7 +996,6 @@ for_all_wrapped_id_fields! (
             partial_graph_id: PartialGraphId,
         }
         InjectBarrierRequest.BuildActorInfo {
-            database_id: DatabaseId,
             fragment_upstreams: FragmentId,
             actor_id: ActorId,
             initial_subscriber_ids: SubscriberId,
