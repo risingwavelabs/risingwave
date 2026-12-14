@@ -163,7 +163,7 @@ pub enum ErrorCode {
     InsertViolation(String),
     #[error("Invalid input syntax: {0}")]
     InvalidInputSyntax(#[message] String),
-    #[error(transparent)]
+    #[error("Invalid syntax")]
     SqlSyntaxError(
         #[from]
         #[backtrace]
