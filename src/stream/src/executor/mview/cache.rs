@@ -543,12 +543,8 @@ pub(super) mod placeholder {
     }
 
     fn is_debezium_array_placeholder(list: ListRef<'_>) -> bool {
-        if list.len() == 1 {
-            return match list.get(0) {
-                Some(Some(ScalarRefImpl::Utf8(DEBEZIUM_UNAVAILABLE_UUID))) => true,
-                Some(element) => is_debezium_placeholder(&element),
-                None => false,
-            };
+        if let Ok(element) = list.iter().exactly_one() {
+            return element == DEBEZIUM_UNAVAILABLE_UUID || is_debezium_placeholder(&element);
         }
 
         if list.len() != DEBEZIUM_UNAVAILABLE_VALUE.len() {

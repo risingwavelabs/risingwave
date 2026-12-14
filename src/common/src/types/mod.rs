@@ -110,7 +110,8 @@ pub type F32 = ordered_float::OrderedFloat<f32>;
 pub type F64 = ordered_float::OrderedFloat<f64>;
 
 pub const DEBEZIUM_UNAVAILABLE_VALUE: &str = "__debezium_unavailable_value";
-pub const DEBEZIUM_UNAVAILABLE_UUID: &str = "b68a35a7-17ad-35b3-af2a-ae46edb4545a";
+pub const DEBEZIUM_UNAVAILABLE_UUID: DatumRef<'static> =
+    Some(ScalarRefImpl::Utf8("b68a35a7-17ad-35b3-af2a-ae46edb4545a"));
 
 const DEBEZIUM_PLACEHOLDER_LEN: usize = DEBEZIUM_UNAVAILABLE_VALUE.len();
 
@@ -127,15 +128,18 @@ pub static DEBEZIUM_UNAVAILABLE_ARRAYS: DebeziumUnavailableArrays = {
         int64: [None; DEBEZIUM_PLACEHOLDER_LEN],
         date: [None; DEBEZIUM_PLACEHOLDER_LEN],
     };
+
     let mut index = 0;
     while index < bytes.len() {
         let byte = bytes[index];
         let date = Date(chrono::NaiveDate::from_epoch_days(byte as i32).unwrap());
+
         arrays.int32[index] = Some(ScalarRefImpl::Int32(byte as i32));
         arrays.int64[index] = Some(ScalarRefImpl::Int64(byte as i64));
         arrays.date[index] = Some(ScalarRefImpl::Date(date));
         index += 1;
     }
+
     arrays
 };
 
