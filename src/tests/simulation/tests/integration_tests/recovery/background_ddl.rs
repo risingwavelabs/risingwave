@@ -26,6 +26,7 @@ use risingwave_pb::common::WorkerType;
 use risingwave_pb::common::worker_node::Property;
 use risingwave_rpc_client::{HummockMetaClient, MetaClient};
 use risingwave_simulation::cluster::{Cluster, Configuration, Session};
+use risingwave_simulation::utils::AssertResult;
 use tokio::time::sleep;
 
 use crate::utils::{
@@ -440,6 +441,38 @@ async fn test_snapshot_backfill_recovery_without_time_travel() -> Result<()> {
         let count = format!("SELECT COUNT(v1) FROM {mv}");
         wait_until(&mut session, &count, "600").await?;
     }
+    Ok(())
+}
+
+/// The cluster fails after it has committed the last epoch of a snapshot backfill job, but before it
+/// has marked the job as created.
+#[tokio::test]
+async fn test_snapshot_backfill_recovery_before_marked_as_created() -> Result<()> {
+    init_logger();
+    let mut cluster = Cluster::start(Configuration::for_background_ddl()).await?;
+    let mut session = cluster.start_session();
+
+    session.run(CREATE_TABLE).await?;
+    session.run(SEED_TABLE_500).await?;
+    session.flush().await?;
+    session
+        .run("SET STREAMING_USE_SNAPSHOT_BACKFILL=true;")
+        .await?;
+    session.run(SET_BACKGROUND_DDL).await?;
+
+    fail::cfg("finish_creating_job_err", "1*return").unwrap();
+    session.run(CREATE_MV1).await?;
+    tokio::time::timeout(Duration::from_secs(300), session.run(WAIT)).await??;
+    fail::remove("finish_creating_job_err");
+    // The job is marked as created while the cluster is still recovering.
+    cluster.wait_for_recovery().await?;
+
+    session.run(SEED_TABLE_100).await?;
+    session.flush().await?;
+    session
+        .run("SELECT COUNT(v1) FROM mv1")
+        .await?
+        .assert_result_eq("600");
     Ok(())
 }
 
