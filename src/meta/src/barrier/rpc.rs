@@ -850,14 +850,11 @@ impl PartialGraphRecoverer<'_> {
                 InflightFragmentInfo::existing_table_ids(fragment_infos.values()),
             );
             if committed_epoch == barrier_info.prev_epoch() {
-                info!(
-                    "recovered creating snapshot backfill job {} catch up with upstream already",
+                return Err(anyhow!(
+                    "snapshot backfill job {} has caught up with its upstream, but has not been finished",
                     job_id
-                );
-                database_jobs
-                    .try_insert(job_id, (fragment_infos, true))
-                    .expect("non-duplicate");
-                continue;
+                )
+                .into());
             }
             let snapshot_backfill_info = StreamFragmentGraph::collect_snapshot_backfill_info_impl(
                 fragment_infos
