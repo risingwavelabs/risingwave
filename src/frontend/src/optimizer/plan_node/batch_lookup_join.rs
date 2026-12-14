@@ -23,7 +23,10 @@ use risingwave_sqlparser::ast::AsOf;
 
 use super::batch::prelude::*;
 use super::utils::{Distill, childless_record, to_batch_query_epoch};
-use super::{BatchPlanRef as PlanRef, BatchSeqScan, ExprRewritable, generic};
+use super::{
+    BatchPlanRef as PlanRef, BatchSeqScan, ExprRewritable, LocalModeLocation, LocalPlan,
+    enforce_frontend_single, generic,
+};
 use crate::TableCatalog;
 use crate::error::Result;
 use crate::expr::{Expr, ExprRewriter, ExprVisitor};
@@ -304,11 +307,13 @@ impl TryToBatchPb for BatchLookupJoin {
 }
 
 impl ToLocalBatch for BatchLookupJoin {
-    fn to_local(&self) -> Result<PlanRef> {
-        let input = RequiredDist::single()
-            .batch_enforce_if_not_satisfies(self.input().to_local()?, &Order::any())?;
+    fn to_local(&self) -> Result<LocalPlan> {
+        let input = enforce_frontend_single(self.input().to_local()?, &Order::any())?;
 
-        Ok(self.clone_with_distributed_lookup(input, false).into())
+        Ok(LocalPlan {
+            plan: self.clone_with_distributed_lookup(input.plan, false).into(),
+            location: LocalModeLocation::Frontend,
+        })
     }
 }
 

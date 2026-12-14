@@ -199,7 +199,8 @@
     delete from t1 where b = 2;
   expected_outputs:
   - batch_plan
-  - batch_local_plan
+  # Local lookup joins cannot feed a compute write; SQL execution uses distributed mode.
+  - batch_error
 - sql: |
     create table t1 (a int, b numeric, c bigint);
     create index idx1 on t1(a) include(a);
@@ -207,7 +208,7 @@
     create index idx3 on t1(c) include(c);
     update t1 set c = 3 where a = 1 and b = 2;
   expected_outputs:
-  - batch_local_plan
+  - batch_error
   - batch_plan
 - sql: |
     create table t1 (a int, b numeric, c bigint, p int);
