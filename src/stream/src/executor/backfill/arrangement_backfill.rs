@@ -18,8 +18,9 @@ use either::Either;
 use futures::stream::{select_all, select_with_strategy};
 use futures::{TryStreamExt, stream};
 use itertools::Itertools;
-use risingwave_common::array::{DataChunk, Op};
+use risingwave_common::array::{ArrayImpl, BoolArray, DataChunk, Op};
 use risingwave_common::bail;
+use risingwave_common::bitmap::Bitmap;
 use risingwave_common::hash::{VirtualNode, VnodeBitmapExt};
 use risingwave_common::util::chunk_coalesce::DataChunkBuilder;
 use risingwave_common_rate_limit::{MonitoredRateLimiter, RateLimit, RateLimiter};
@@ -70,6 +71,10 @@ pub struct ArrangementBackfillExecutor<S: StateStore, SD: ValueRowSerde> {
 
     /// Fragment id of the fragment this backfill node belongs to.
     fragment_id: FragmentId,
+
+    /// Output every upstream change with a trailing column saying whether it has been emitted.
+    /// See `StreamScanNode.emitted_column`.
+    emitted_column: bool,
 }
 
 impl<S, SD> ArrangementBackfillExecutor<S, SD>
@@ -89,6 +94,7 @@ where
         chunk_size: usize,
         rate_limit: RateLimit,
         fragment_id: FragmentId,
+        emitted_column: bool,
     ) -> Self {
         let rate_limiter = RateLimiter::new(rate_limit).monitored(upstream_table.table_id());
         Self {
@@ -102,6 +108,7 @@ where
             chunk_size,
             rate_limiter,
             fragment_id,
+            emitted_column,
         }
     }
 
@@ -634,6 +641,7 @@ where
         // So we can update our progress + persist the status.
         while let Some(Ok(msg)) = upstream.next().await {
             if let Some(msg) = mapping_message(msg, &self.output_indices) {
+                let msg = compact_if(msg, self.emitted_column);
                 // If not finished then we need to update state, otherwise no need.
                 if let Message::Barrier(barrier) = &msg {
                     if is_completely_finished {
@@ -684,6 +692,7 @@ where
         #[for_await]
         for msg in upstream {
             if let Some(msg) = mapping_message(msg?, &self.output_indices) {
+                let msg = compact_if(msg, self.emitted_column);
                 if let Message::Barrier(barrier) = &msg {
                     // If already finished, no need persist any state, but we need to advance the epoch of the state table anyway.
                     self.state_table
@@ -833,7 +842,50 @@ where
     SD: ValueRowSerde,
 {
     fn execute(self: Box<Self>) -> BoxedMessageStream {
-        self.execute_inner().boxed()
+        if self.emitted_column {
+            with_emitted_column(self.execute_inner()).boxed()
+        } else {
+            self.execute_inner().boxed()
+        }
+    }
+}
+
+/// Drops the invisible rows of a chunk that passes through, so that in the output of the backfill
+/// only the rows hidden for being ahead of the backfill are invisible.
+fn compact_if(msg: Message, compact: bool) -> Message {
+    match msg {
+        Message::Chunk(chunk) if compact => Message::Chunk(chunk.compact_vis()),
+        msg => msg,
+    }
+}
+
+/// Turns the visibility of each output chunk into a trailing emitted column and makes all rows
+/// visible: a row is emitted iff the backfill did not hide it. An update pair split by the backfill
+/// position becomes a delete and an insert.
+#[try_stream(ok = Message, error = StreamExecutorError)]
+async fn with_emitted_column(input: impl Stream<Item = StreamExecutorResult<Message>>) {
+    #[for_await]
+    for msg in input {
+        match msg? {
+            Message::Chunk(chunk) => {
+                let (ops, mut columns, visibility) = chunk.into_inner();
+                let mut ops = ops.to_vec();
+                for i in 1..ops.len() {
+                    match (ops[i - 1], ops[i]) {
+                        (Op::Delete, Op::UpdateInsert) => ops[i] = Op::Insert,
+                        (Op::UpdateDelete, Op::Insert) => ops[i - 1] = Op::Delete,
+                        _ => {}
+                    }
+                }
+                let len = ops.len();
+                columns.push(Arc::new(ArrayImpl::Bool(BoolArray::new(
+                    visibility,
+                    Bitmap::ones(len),
+                ))));
+                yield Message::Chunk(StreamChunk::new(ops, columns));
+            }
+            msg => yield msg,
+        }
     }
 }
 
@@ -969,6 +1021,7 @@ mod tests {
             1024,
             RateLimit::Disabled,
             0.into(),
+            false,
         )
         .boxed()
         .execute()

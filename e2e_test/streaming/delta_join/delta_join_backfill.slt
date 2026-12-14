@@ -1,0 +1,170 @@
+# Changes of the other input during the backfill of a delta join must not join with the rows that
+# the backfill has not emitted yet, which would count them twice.
+
+statement ok
+set rw_implicit_flush = true;
+
+statement ok
+set streaming_use_snapshot_backfill = false;
+
+statement ok
+set streaming_parallelism = 2;
+
+statement ok
+create table l (k int, v int);
+
+statement ok
+create index i_l on l(k);
+
+statement ok
+create table r (k int, v int);
+
+statement ok
+create index i_r on r(k);
+
+statement ok
+insert into l select g, g from generate_series(1, 4000) g;
+
+statement ok
+insert into r select g, -g from generate_series(1, 1000) g;
+
+statement ok
+set rw_streaming_enable_delta_join = true;
+
+statement ok
+set backfill_rate_limit = 100;
+
+statement ok
+set background_ddl = true;
+
+statement ok
+create materialized view v as
+select count(*) as c, sum(l.v) as sl, sum(r.v) as sr from l join r on l.k = r.k;
+
+statement ok
+set background_ddl = false;
+
+statement ok
+set rw_streaming_enable_delta_join = false;
+
+# These changes are made while the backfill of `l` is in progress, and match rows of `l` both
+# before and after the backfill position.
+
+statement ok
+insert into r select g, -g from generate_series(1001, 4000) g;
+
+statement ok
+update l set v = v + 100000 where k % 2 = 0;
+
+statement ok
+delete from r where k % 3 = 0;
+
+statement ok
+update r set v = v - 1 where k % 5 = 0;
+
+statement ok
+wait;
+
+query III
+select c, sl, sr from v;
+----
+2667 138734667 -5335201
+
+statement ok
+drop materialized view v;
+
+statement ok
+drop table l;
+
+statement ok
+drop table r;
+
+# A row deleted before the backfill reaches it must not join, although the last checkpoint still has
+# it. The database checkpoints rarely, so the lookup reads the arrangement of the checkpoint taken
+# before the delete.
+
+statement ok
+create database delta_join_delete_ahead with checkpoint_frequency = 10000;
+
+statement ok
+set database to delta_join_delete_ahead;
+
+statement ok
+set rw_implicit_flush = false;
+
+statement ok
+set streaming_use_snapshot_backfill = false;
+
+statement ok
+create table items (bucket int, sub int, id int primary key);
+
+statement ok
+create index items_by_bucket on items(bucket, sub);
+
+statement ok
+create table selected (bucket int primary key);
+
+statement ok
+insert into items select 1, g, g from generate_series(1, 2000) g;
+
+statement ok
+flush;
+
+statement ok
+set rw_streaming_enable_delta_join = true;
+
+statement ok
+set backfill_rate_limit = 100;
+
+statement ok
+set background_ddl = true;
+
+statement ok
+create materialized view v_delete_ahead as
+select count(*) as n, sum(items.id) as s from items join selected on items.bucket = selected.bucket;
+
+statement ok
+set background_ddl = false;
+
+# The backfill emits about 100 rows a second in primary key order, so it has not reached 1000.
+statement ok
+delete from items where id = 1000;
+
+query B retry 60 backoff 1s
+select (regexp_match(progress, '\((\d+)/'))[1]::int > 1100
+from rw_ddl_progress where ddl_statement ilike '%v_delete_ahead%';
+----
+t
+
+# Moving a row the backfill has emitted past its position splits the update: the delete is emitted
+# and the insert is not. The index is distributed by `bucket`, so both rows are in one vnode.
+statement ok
+update items set sub = 5000 where id = 1;
+
+# The first lookup of bucket 1 reads the arrangement after the backfill passed 1000.
+statement ok
+insert into selected values (1);
+
+statement ok
+wait;
+
+statement ok
+flush;
+
+query II
+select n, s from v_delete_ahead;
+----
+1999 2000000
+
+statement ok
+drop materialized view v_delete_ahead;
+
+statement ok
+drop table selected;
+
+statement ok
+drop table items;
+
+connection other
+statement ok
+drop database delta_join_delete_ahead;

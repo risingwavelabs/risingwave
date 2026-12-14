@@ -142,6 +142,7 @@ impl ExecutorBuilder for StreamScanExecutorBuilder {
                             params.config.developer.chunk_size,
                             node.rate_limit.into(),
                             params.fragment_id,
+                            node.emitted_column,
                         )
                         .boxed()
                     }};

@@ -26,11 +26,11 @@ use risingwave_storage::store::PrefetchOptions;
 
 use super::sides::{stream_lookup_arrange_prev_epoch, stream_lookup_arrange_this_epoch};
 use crate::common::metrics::MetricsInfo;
-use crate::common::table::state_table::ReplicatedStateTable;
+use crate::common::table::state_table::{ReplicatedStateTable, StateTable};
 use crate::executor::join::builder::JoinStreamChunkBuilder;
-use crate::executor::lookup::LookupExecutor;
 use crate::executor::lookup::cache::LookupCache;
 use crate::executor::lookup::sides::{ArrangeJoinSide, ArrangeMessage, StreamJoinSide};
+use crate::executor::lookup::{ArrangementVisibility, LookupExecutor};
 use crate::executor::monitor::LookupExecutorMetrics;
 use crate::executor::prelude::*;
 
@@ -95,6 +95,17 @@ pub struct LookupExecutorParams<S: StateStore, SD: ValueRowSerde> {
 
     pub state_table: ReplicatedStateTable<S, SD>,
 
+    /// The state table persisting the visible rows of the arrangement, if the arrangement input is
+    /// the output of a backfill. See [`ArrangementVisibility`].
+    pub visibility_table: Option<StateTable<S>>,
+
+    /// The last column of the stream input says whether the backfill has emitted the row. See
+    /// `StreamScanNode.emitted_column`.
+    pub stream_emitted_column: bool,
+
+    /// The last column of the arrangement input says whether the backfill has emitted the row.
+    pub arrangement_emitted_column: bool,
+
     pub watermark_epoch: AtomicU64Ref,
 
     pub chunk_size: usize,
@@ -115,20 +126,35 @@ impl<S: StateStore, SD: ValueRowSerde> LookupExecutor<S, SD> {
             null_safe,
             column_mapping,
             state_table: storage_table,
+            visibility_table,
+            stream_emitted_column,
+            arrangement_emitted_column,
             watermark_epoch,
             chunk_size,
         } = params;
 
-        let output_column_length = stream.schema().len() + arrangement.schema().len();
+        // Only the replicated table of an arrangement that receives every upstream change can tell
+        // which rows the backfill has emitted.
+        assert_eq!(
+            visibility_table.is_some(),
+            arrangement_emitted_column,
+            "a visibility table requires the emitted column on the arrangement input"
+        );
+
+        // The emitted columns are stripped on input.
+        let stream_fields =
+            &stream.schema().fields[..stream.schema().len() - stream_emitted_column as usize];
+        let arrangement_fields = &arrangement.schema().fields
+            [..arrangement.schema().len() - arrangement_emitted_column as usize];
+
+        let output_column_length = stream_fields.len() + arrangement_fields.len();
 
         // internal output schema: | stream | arrange |
         // will be rewritten using `column_mapping`.
 
-        let schema_fields = stream
-            .schema()
-            .fields
+        let schema_fields = stream_fields
             .iter()
-            .chain(arrangement.schema().fields.iter())
+            .chain(arrangement_fields.iter())
             .cloned()
             .collect_vec();
 
@@ -137,8 +163,11 @@ impl<S: StateStore, SD: ValueRowSerde> LookupExecutor<S, SD> {
         let schema = Schema::new(schema_fields);
 
         let chunk_data_types = schema.data_types();
-        let arrangement_data_types = arrangement.schema().data_types();
-        let stream_data_types = stream.schema().data_types();
+        let arrangement_data_types = arrangement_fields
+            .iter()
+            .map(|f| f.data_type())
+            .collect_vec();
+        let stream_data_types = stream_fields.iter().map(|f| f.data_type()).collect_vec();
 
         let arrangement_pk_indices = arrangement.stream_key().to_vec();
         let stream_pk_indices = stream.stream_key().to_vec();
@@ -202,6 +231,10 @@ impl<S: StateStore, SD: ValueRowSerde> LookupExecutor<S, SD> {
             "mismatched output schema"
         );
 
+        let arrangement_pk_in_output = storage_table
+            .pk_in_output_indices()
+            .expect("primary key of the arrangement should be in its output");
+
         let metrics_info = MetricsInfo::new(
             ctx.streaming_metrics.clone(),
             storage_table.table_id(),
@@ -231,6 +264,9 @@ impl<S: StateStore, SD: ValueRowSerde> LookupExecutor<S, SD> {
             column_mapping,
             key_indices_mapping,
             null_unsafe_stream_key_indices,
+            visibility: visibility_table.map(ArrangementVisibility::new),
+            stream_emitted_column,
+            arrangement_pk_in_output,
             lookup_cache: LookupCache::new(watermark_epoch, metrics_info),
             chunk_size,
         }
@@ -287,6 +323,9 @@ impl<S: StateStore, SD: ValueRowSerde> LookupExecutor<S, SD> {
             .state_table
             .init_epoch(first_barrier.epoch)
             .await?;
+        if let Some(visibility) = &mut self.visibility {
+            visibility.init(first_barrier.epoch).await?;
+        }
 
         #[for_await]
         for msg in input {
@@ -303,6 +342,9 @@ impl<S: StateStore, SD: ValueRowSerde> LookupExecutor<S, SD> {
                     if self.arrangement.use_current_epoch {
                         // When lookup this epoch, stream side barrier always come after arrangement
                         // ready, so we can forward barrier now.
+                        if let Some(visibility) = &mut self.visibility {
+                            visibility.commit(barrier.epoch).await?;
+                        }
                         yield Message::Barrier(barrier.clone());
                     }
                 }
@@ -310,8 +352,40 @@ impl<S: StateStore, SD: ValueRowSerde> LookupExecutor<S, SD> {
                     // The arrangement is ready, and we will receive a bunch of stream messages for
                     // the next poll.
                     // TODO: apply chunk as soon as we receive them, instead of batching.
-                    for chunk in &arrangement_chunks {
-                        self.arrangement.state_table.write_chunk(chunk.clone());
+                    //
+                    // With the emitted column, the replicated table receives every upstream change,
+                    // so it holds the upstream table, while the cache and the visibility bound only
+                    // take the rows the backfill has emitted.
+                    let arrangement_chunks = if self.visibility.is_some() {
+                        let (all, emitted): (Vec<_>, Vec<_>) = arrangement_chunks
+                            .into_iter()
+                            .map(split_emitted_column)
+                            .unzip();
+                        for chunk in all {
+                            self.arrangement.state_table.write_chunk(chunk);
+                        }
+                        emitted
+                    } else {
+                        for chunk in &arrangement_chunks {
+                            self.arrangement.state_table.write_chunk(chunk.clone());
+                        }
+                        arrangement_chunks
+                    };
+
+                    if let Some(visibility) = &mut self.visibility {
+                        let mut pk_buf = vec![];
+                        for chunk in &arrangement_chunks {
+                            for (_, row) in chunk.rows() {
+                                let pk = row.project(&self.arrangement_pk_in_output);
+                                let vnode = self.arrangement.state_table.compute_vnode_by_pk(pk);
+                                pk_buf.clear();
+                                self.arrangement
+                                    .state_table
+                                    .pk_serde()
+                                    .serialize(pk, &mut pk_buf);
+                                visibility.observe(vnode, &pk_buf);
+                            }
+                        }
                     }
 
                     for chunk in arrangement_chunks {
@@ -322,10 +396,18 @@ impl<S: StateStore, SD: ValueRowSerde> LookupExecutor<S, SD> {
                     if !self.arrangement.use_current_epoch {
                         // When look prev epoch, arrange ready will always come after stream
                         // barrier. So we yield barrier now.
+                        if let Some(visibility) = &mut self.visibility {
+                            visibility.commit(barrier.epoch).await?;
+                        }
                         yield Message::Barrier(barrier);
                     }
                 }
                 ArrangeMessage::Stream(chunk) => {
+                    let chunk = if self.stream_emitted_column {
+                        split_emitted_column(chunk).1
+                    } else {
+                        chunk
+                    };
                     let chunk = chunk.compact_vis();
                     let (chunk, ops) = chunk.into_parts();
 
@@ -403,7 +485,21 @@ impl<S: StateStore, SD: ValueRowSerde> LookupExecutor<S, SD> {
                 .await?;
 
             pin_mut!(all_data_iter);
+            let mut pk_buf = vec![];
             while let Some(row) = all_data_iter.try_next().await? {
+                if let Some(visibility) = &self.visibility {
+                    // Skip the rows that the backfill has not emitted yet.
+                    let pk = (&row).project(&self.arrangement_pk_in_output);
+                    let vnode = self.arrangement.state_table.compute_vnode_by_pk(pk);
+                    pk_buf.clear();
+                    self.arrangement
+                        .state_table
+                        .pk_serde()
+                        .serialize(pk, &mut pk_buf);
+                    if !visibility.is_visible(vnode, &pk_buf) {
+                        continue;
+                    }
+                }
                 all_rows.push(row);
             }
         }
@@ -418,4 +514,14 @@ impl<S: StateStore, SD: ValueRowSerde> LookupExecutor<S, SD> {
 
         Ok(all_rows.into_inner())
     }
+}
+
+/// Splits off the trailing emitted column. Returns the chunk with all its rows, and the same chunk
+/// with only the emitted rows visible.
+fn split_emitted_column(chunk: StreamChunk) -> (StreamChunk, StreamChunk) {
+    let (ops, mut columns, visibility) = chunk.into_inner();
+    let emitted = columns.pop().expect("emitted column").as_bool().to_bitmap();
+    let all = StreamChunk::with_visibility(ops.clone(), columns.clone(), visibility.clone());
+    let emitted = StreamChunk::with_visibility(ops, columns, &visibility & &emitted);
+    (all, emitted)
 }
