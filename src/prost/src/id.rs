@@ -588,6 +588,7 @@ macro_rules! impl_object_id_conversion {
 }
 
 impl_object_id_conversion!(
+    RelationId,
     DatabaseId,
     TableId,
     SchemaId,

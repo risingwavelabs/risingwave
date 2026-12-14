@@ -23,7 +23,7 @@ use pgwire::types::Format;
 use risingwave_batch::worker_manager::worker_node_manager::WorkerNodeSelector;
 use risingwave_common::bail_not_implemented;
 use risingwave_common::catalog::{FunctionId, Schema, SecretId};
-use risingwave_common::id::ObjectId;
+use risingwave_common::id::RelationId;
 use risingwave_common::session_config::QueryMode;
 use risingwave_common::types::{DataType, Datum};
 use risingwave_sqlparser::ast::{SetExpr, Statement};
@@ -271,7 +271,7 @@ pub struct BoundResult {
     pub(crate) bound: BoundStatement,
     pub(crate) param_types: Vec<DataType>,
     pub(crate) parsed_params: Option<Vec<Datum>>,
-    pub(crate) dependent_relations: HashSet<ObjectId>,
+    pub(crate) dependent_relations: HashSet<RelationId>,
     /// TODO(rc): merge with `dependent_relations`
     pub(crate) dependent_udfs: HashSet<FunctionId>,
     pub(crate) dependent_secrets: HashSet<SecretId>,

@@ -415,7 +415,7 @@ impl Binder {
                     ))
                     .into());
                 }
-                self.included_relations.insert(table.id().as_object_id());
+                self.included_relations.insert(table.id().as_relation_id());
 
                 let sink_name = table.iceberg_sink_name().ok_or_else(|| {
                     ErrorCode::CatalogError(
@@ -463,7 +463,7 @@ impl Binder {
                     ))
                     .into());
                 }
-                self.included_relations.insert(source.id.as_object_id());
+                self.included_relations.insert(source.id.as_relation_id());
                 source.with_properties.into_parts()
             }
             IcebergMetadataBaseRelation::Sink(sink) => {
@@ -477,7 +477,7 @@ impl Binder {
                     ))
                     .into());
                 }
-                self.included_relations.insert(sink.id.as_object_id());
+                self.included_relations.insert(sink.id.as_relation_id());
                 (sink.properties.clone(), sink.secret_refs.clone())
             }
         };
@@ -574,7 +574,7 @@ impl Binder {
             ),
             table_catalog.database_id,
         )?;
-        self.included_relations.insert(table_id.as_object_id());
+        self.included_relations.insert(table_id.as_relation_id());
 
         let table_indexes = self.resolve_table_indexes(db_name, schema_name, table_id)?;
 
@@ -608,7 +608,7 @@ impl Binder {
             )?;
         }
         self.included_relations
-            .insert(source_catalog.id.as_object_id());
+            .insert(source_catalog.id.as_relation_id());
         Ok((
             Relation::Source(Box::new(BoundSource {
                 catalog: source_catalog.clone(),
@@ -678,7 +678,7 @@ impl Binder {
                 let share_id = self.next_share_id();
                 self.shared_views.insert(view_catalog.id, share_id);
                 self.included_relations
-                    .insert(view_catalog.id.as_object_id());
+                    .insert(view_catalog.id.as_relation_id());
                 share_id
             }
         };
