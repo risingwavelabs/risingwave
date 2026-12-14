@@ -21,6 +21,8 @@ pub const COLLAPSED_SUFFIX: &str = "collapsed";
 pub mod jeprof;
 pub mod profile_service;
 pub mod profiler;
+#[cfg(target_os = "linux")]
+mod thread_stats;
 
 pub use profile_service::ProfileServiceImpl;
 pub use profiler::HeapProfiler;

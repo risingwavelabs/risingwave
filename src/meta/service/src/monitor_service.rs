@@ -65,9 +65,9 @@ impl MonitorService for MonitorServiceImpl {
 
     async fn get_thread_stats(
         &self,
-        _request: Request<GetThreadStatsRequest>,
+        request: Request<GetThreadStatsRequest>,
     ) -> Result<Response<GetThreadStatsResponse>, Status> {
-        Err(Status::unimplemented("not implemented in meta node"))
+        self.profile_service.get_thread_stats(request).await
     }
 
     async fn stack_trace(

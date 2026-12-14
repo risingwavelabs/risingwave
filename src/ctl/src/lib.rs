@@ -375,15 +375,16 @@ pub enum ProfileCommands {
         #[clap(long = "worker-type", value_name = "TYPE")]
         worker_types: Vec<ProfileWorkerType>,
     },
-    /// Dump a raw GDB snapshot of every native thread in the Linux compute process.
+    /// Dump a raw GDB snapshot of every native thread in the selected Linux worker process.
     ///
     /// Samples each Linux thread's current syscall before GDB attaches. Each sample includes
     /// its TID, Unix timestamp in nanoseconds, and raw /proc syscall fields when available.
-    /// GDB then pauses the compute process to capture up to 64 frames per thread with available
+    /// GDB then pauses the worker process to capture up to 64 frames per thread with available
     /// scalar arguments, integer registers, memory mappings, target architecture, and ELF build IDs.
     /// In single-node mode this pauses all services in the shared process. The worker needs
     /// ptrace permission for GDB to attach. Each capture has a 10-second deadline.
     ThreadStats {
+        /// Worker ID of a compute, compactor, or frontend node, or 0 for meta.
         #[arg(long)]
         worker_id: u32,
     },

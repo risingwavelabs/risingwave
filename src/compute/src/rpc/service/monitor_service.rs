@@ -101,17 +101,9 @@ impl MonitorService for MonitorServiceImpl {
 
     async fn get_thread_stats(
         &self,
-        _request: Request<GetThreadStatsRequest>,
+        request: Request<GetThreadStatsRequest>,
     ) -> Result<Response<GetThreadStatsResponse>, Status> {
-        #[cfg(target_os = "linux")]
-        {
-            let thread_dump = super::thread_stats::capture().await?;
-            Ok(Response::new(GetThreadStatsResponse { thread_dump }))
-        }
-        #[cfg(not(target_os = "linux"))]
-        Err(Status::unimplemented(
-            "native thread capture requires Linux",
-        ))
+        self.profile_service.get_thread_stats(request).await
     }
 
     async fn stack_trace(

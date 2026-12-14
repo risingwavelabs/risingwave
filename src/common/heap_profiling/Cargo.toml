@@ -25,5 +25,8 @@ tokio = { workspace = true }
 tonic = { workspace = true }
 tracing = "0.1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tempfile = "3"
+
 [lints]
 workspace = true

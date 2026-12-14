@@ -47,7 +47,7 @@ message StackTraceResponse {
   map<string, string> batch_traces = 9;
 }
 
-// Native thread stacks for the process serving this compute monitor endpoint.
+// Native thread stacks for the process serving this monitor endpoint.
 message GetThreadStatsRequest {}
 
 message GetThreadStatsResponse {

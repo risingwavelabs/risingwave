@@ -28,6 +28,13 @@ use tokio::io::AsyncWriteExt;
 use crate::CtlContext;
 pub use crate::common::WorkerTypeArg as ProfileWorkerType;
 
+const PROFILE_WORKER_TYPES: [WorkerType; 4] = [
+    WorkerType::Frontend,
+    WorkerType::ComputeNode,
+    WorkerType::Compactor,
+    WorkerType::Meta,
+];
+
 pub async fn cpu_profile(
     context: &CtlContext,
     sleep_s: u64,
@@ -164,13 +171,16 @@ pub async fn thread_stats(context: &CtlContext, worker_id: u32) -> anyhow::Resul
         .find(|node| node.id.as_raw_id() == worker_id)
         .with_context(|| format!("unknown worker ID {worker_id}"))?;
     ensure!(
-        worker.r#type() == WorkerType::ComputeNode,
-        "worker {worker_id} has type {:?}. Native thread capture requires a compute node",
+        PROFILE_WORKER_TYPES.contains(&worker.r#type()),
+        "worker {worker_id} has type {:?}, which does not support native thread capture",
         worker.r#type()
     );
     let client = MonitorClientPool::adhoc().get(&worker).await?;
     let response = client.get_thread_stats().await.with_context(|| {
-        format!("failed to capture thread stacks on compute worker {worker_id}")
+        format!(
+            "failed to capture thread stacks on {} worker {worker_id}",
+            worker_type_label(worker.r#type())
+        )
     })?;
     print!("{}", response.thread_dump);
     Ok(())
@@ -179,12 +189,7 @@ pub async fn thread_stats(context: &CtlContext, worker_id: u32) -> anyhow::Resul
 fn selected_worker_types(values: &[ProfileWorkerType]) -> HashSet<WorkerType> {
     // Use default set when no filter is provided.
     if values.is_empty() {
-        return HashSet::from([
-            WorkerType::Frontend,
-            WorkerType::ComputeNode,
-            WorkerType::Compactor,
-            WorkerType::Meta,
-        ]);
+        return HashSet::from(PROFILE_WORKER_TYPES);
     }
     values.iter().copied().map(WorkerType::from).collect()
 }

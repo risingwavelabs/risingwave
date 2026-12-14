@@ -19,8 +19,9 @@ use std::path::Path;
 use itertools::Itertools;
 use risingwave_common::config::ServerConfig;
 use risingwave_pb::monitor_service::{
-    AnalyzeHeapRequest, AnalyzeHeapResponse, HeapProfilingRequest, HeapProfilingResponse,
-    ListHeapProfilingRequest, ListHeapProfilingResponse, ProfilingRequest, ProfilingResponse,
+    AnalyzeHeapRequest, AnalyzeHeapResponse, GetThreadStatsRequest, GetThreadStatsResponse,
+    HeapProfilingRequest, HeapProfilingResponse, ListHeapProfilingRequest,
+    ListHeapProfilingResponse, ProfilingRequest, ProfilingResponse,
 };
 use risingwave_rpc_client::error::ToTonicStatus as _;
 use thiserror_ext::AsReport;
@@ -39,6 +40,22 @@ pub struct ProfileServiceImpl {
 impl ProfileServiceImpl {
     pub fn new(server_config: ServerConfig) -> Self {
         Self { server_config }
+    }
+
+    /// Capture the native threads in the process serving this monitor endpoint.
+    pub async fn get_thread_stats(
+        &self,
+        _request: Request<GetThreadStatsRequest>,
+    ) -> Result<Response<GetThreadStatsResponse>, Status> {
+        #[cfg(target_os = "linux")]
+        {
+            let thread_dump = crate::thread_stats::capture().await?;
+            Ok(Response::new(GetThreadStatsResponse { thread_dump }))
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(Status::unimplemented(
+            "native thread capture requires Linux",
+        ))
     }
 
     pub async fn profiling(
