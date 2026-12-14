@@ -400,6 +400,49 @@ async fn test_background_mv_barrier_recovery() -> Result<()> {
     Ok(())
 }
 
+/// Without time travel, the snapshots that new jobs read are saved anyway. So the jobs finish after a
+/// restart of the compute nodes, which have kept the snapshots in memory before.
+#[tokio::test]
+async fn test_snapshot_backfill_recovery_without_time_travel() -> Result<()> {
+    init_logger();
+    let mut cluster = Cluster::start(Configuration::for_background_ddl()).await?;
+    let mut session = cluster.start_session();
+
+    session
+        .run("ALTER SYSTEM SET time_travel_retention_ms = 0;")
+        .await?;
+    session.run(CREATE_TABLE).await?;
+    session.run(SEED_TABLE_500).await?;
+    session.flush().await?;
+    session.run("CREATE DATABASE d;").await?;
+    session
+        .run("SET STREAMING_USE_SNAPSHOT_BACKFILL=true;")
+        .await?;
+    session.run(SET_BACKGROUND_DDL).await?;
+    session.run(SET_RATE_LIMIT_2).await?;
+    session.run(CREATE_MV1).await?;
+    session.run("SET DATABASE TO d;").await?;
+    session
+        .run("CREATE MATERIALIZED VIEW mv2 AS SELECT * FROM dev.public.t;")
+        .await?;
+
+    // The snapshots are no longer the latest ones when the compute nodes are killed.
+    session.run("SET DATABASE TO dev;").await?;
+    session.run(SEED_TABLE_100).await?;
+    session.flush().await?;
+    sleep(Duration::from_secs(5)).await;
+    kill_cn_and_wait_recover(&mut cluster).await;
+
+    let mut session = cluster.start_session();
+    for (database, mv) in [("dev", "mv1"), ("d", "mv2")] {
+        session.run(format!("SET DATABASE TO {database};")).await?;
+        tokio::time::timeout(Duration::from_secs(300), session.run(WAIT)).await??;
+        let count = format!("SELECT COUNT(v1) FROM {mv}");
+        wait_until(&mut session, &count, "600").await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_background_join_mv_recovery() -> Result<()> {
     init_logger();

@@ -1534,7 +1534,17 @@ impl DatabaseCheckpointControl {
             Some(Command::CreateSubscription {
                 subscription_id,
                 upstream_mv_table_id,
+                snapshot_tx,
             }) => {
+                if let Some(snapshot_tx) = snapshot_tx {
+                    let env = &partial_graph_manager.control_stream_manager().env;
+                    let table_ids = HashSet::from([upstream_mv_table_id]);
+                    let snapshot = env
+                        .time_travel_pins
+                        .pin(table_ids, barrier_info.prev_epoch());
+                    // The receiver is dropped if the creation of the job has been cancelled.
+                    let _ = snapshot_tx.send(snapshot);
+                }
                 self.database_info.register_subscriber(
                     upstream_mv_table_id.as_job_id(),
                     subscription_id.as_subscriber_id(),
