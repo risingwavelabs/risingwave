@@ -42,13 +42,14 @@ fancy-regex = "0.19.0"
 fixedbitset = "0.5"
 futures = { version = "0.3", default-features = false, features = ["alloc"] }
 futures-async-stream = { workspace = true }
+hex = "0.4"
 iana-time-zone = "0.1"
 iceberg = { workspace = true }
 itertools = { workspace = true }
 jsonbb = { workspace = true }
 linkme = { workspace = true }
 maplit = "1"
-md5 = { package = "md-5", version = "0.10.6" }
+md5 = { package = "md-5", version = "0.11" }
 memcomparable = "0.2"
 mysql_async = { workspace = true }
 num-integer = "0.1"
@@ -87,7 +88,7 @@ scopeguard = "1.2.0"
 serde = { workspace = true }
 serde_json = { version = "1", features = ["raw_value"] }
 serde_yaml = "0.9"
-sha2 = "0.10.7"
+sha2 = "0.11"
 smallvec = { workspace = true, features = ["serde"] }
 speedate = "0.15.0"
 static_assertions = "1"
