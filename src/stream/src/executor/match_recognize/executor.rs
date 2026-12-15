@@ -153,6 +153,24 @@ fn report_scan_budget_once(report: &impl EvalErrorReport, already_reported: &mut
     });
 }
 
+/// Close a watermark pass: the generic exhaustion report, unless a stuck visit already reported.
+///
+/// Both reports end in the same rate-limited log line (`ActorContext::on_compute_error`, one per
+/// second by default), and the stuck one carries strictly more: reported as it happens, the
+/// generic line of an earlier, progressing partition — or of the stuck visit itself — would take
+/// the slot pass after pass and the stuck line with its retained-row count would never print. So
+/// the pass holds the generic report back until it knows no visit was stuck. The two counters are
+/// unaffected: each still counts every visit.
+fn report_scan_budget_unless_stuck(
+    report: &impl EvalErrorReport,
+    exhausted: bool,
+    reported_stuck: bool,
+) {
+    if exhausted && !reported_stuck {
+        report_scan_budget_once(report, &mut false);
+    }
+}
+
 /// Report a stuck visit once per pass: the budget was spent and nothing moved, so the partition
 /// will spend it again next visit with the same outcome. Only sizes are reported — never the
 /// partition key or its rows; the actor and table labels on the counter locate the query.
@@ -1707,7 +1725,7 @@ impl<S: StateStore> MatchRecognizeExecutor<S> {
                     }
                     let due_len = due.len();
                     let mut builder = StreamChunkBuilder::new(chunk_size, schema.data_types());
-                    let mut reported_budget = false;
+                    let mut budget_exhausted = false;
                     let mut reported_stuck = false;
                     let mut reported_degradations: Vec<SkipDegradation> = Vec::new();
                     let mut emptied: Vec<OwnedRow> = Vec::new();
@@ -1792,7 +1810,8 @@ impl<S: StateStore> MatchRecognizeExecutor<S> {
                         retained_rows -= evicted as i64;
                         if budget.hit {
                             metrics.match_recognize_scan_budget_exhausted_count.inc();
-                            report_scan_budget_once(&eval_error_report, &mut reported_budget);
+                            // Counted per visit; reported once, after the loop.
+                            budget_exhausted = true;
                             // Exhaustion is self-healing while each visit moves something: a
                             // cursor, a frozen boundary, a match out, rows out — or a gate
                             // verdict newly cached in `held`, which the next visit reuses and so
@@ -1824,6 +1843,11 @@ impl<S: StateStore> MatchRecognizeExecutor<S> {
                             wakeups.sync(&pk, run, revisit);
                         }
                     }
+                    report_scan_budget_unless_stuck(
+                        &eval_error_report,
+                        budget_exhausted,
+                        reported_stuck,
+                    );
                     for pk in emptied {
                         parts.remove(&pk);
                     }
@@ -4221,7 +4245,8 @@ mod tests {
                 skip: SkipMode::PastLastRow,
                 eval_error_report: report,
                 state_table,
-            });
+            })
+            .unwrap();
             let mut stream = executor.boxed().execute();
             tx.push_barrier(test_epoch(1), false);
             drain_until_barrier(&mut stream, test_epoch(1)).await;
@@ -4253,6 +4278,28 @@ mod tests {
                 })
                 .collect();
             StreamChunk::from_rows(&rows, &input_types())
+        }
+
+        /// The generic line and the stuck line share one rate-limited log slot, so a pass that
+        /// reported a stuck visit must not also send the generic one.
+        #[test]
+        fn a_pass_reports_the_generic_exhaustion_only_when_no_visit_was_stuck() {
+            let sent = |exhausted, reported_stuck| {
+                let report = CollectReport::default();
+                report_scan_budget_unless_stuck(&report, exhausted, reported_stuck);
+                report.messages().len()
+            };
+            assert_eq!(sent(false, false), 0, "nothing exhausted, nothing to say");
+            assert_eq!(
+                sent(true, false),
+                1,
+                "exhausted with progress: the generic line"
+            );
+            assert_eq!(
+                sent(true, true),
+                0,
+                "the stuck line already covers the pass"
+            );
         }
 
         #[tokio::test]

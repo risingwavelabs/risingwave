@@ -536,21 +536,29 @@ tracks the same bound. Wiring this into RisingWave's memory accounting is a plan
 
 ### Observability
 
-Five counters and one gauge are labelled `(table_id, actor_id, fragment_id)`, like the neighbouring
+Five counters and two gauges are labelled `(table_id, actor_id, fragment_id)`, like the neighbouring
 over-window set:
 
 - `stream_match_recognize_matches_emitted_count`: matches emitted.
 - `stream_match_recognize_evicted_rows_count`: rows leaving the matcher buffer, whether consumed by
   an emitted match or pruned as a dead prefix.
 - `stream_match_recognize_scan_budget_exhausted_count`: the warning for catastrophic-backtracking
-  degradation — every budget exhaustion, whether on an arrival's advance or on a watermark visit,
-  converging or not. The log line is deduplicated per pass; the counter counts every affected
-  arrival and visit. Alert on `stuck_visit_count` below, not on this.
+  degradation — every spent budget, converging or not. The unit is one budget, and a budget's
+  scope differs by path: the input path shares one budget across a whole chunk and counts once
+  per exhausted chunk, however many of its arrivals were affected; the watermark path counts once
+  per exhausted partition visit; recovery and rescaling count once per exhausted partition
+  rebuild. So its rate is not directly comparable with `stuck_visit_count`, which counts
+  watermark visits only: a chunk that starves many partitions adds one here, and a rebuild adds
+  here without ever being a stuck visit. Alert on `stuck_visit_count` below, not on this.
 - `stream_match_recognize_within_deadline_overflow_count`: buffered rows for which adding the
   `WITHIN` bound exceeds the `ORDER BY` type's range. Their deadline becomes unbounded, so the
   window never closes through watermark progress.
 - `stream_match_recognize_retained_rows` (gauge): rows currently resident in matcher memory, summed
   across the actor's partitions.
+- `stream_match_recognize_retained_partitions` (gauge): partition entries the actor holds in
+  memory. Unlike `retained_rows` it also counts emptied entries, which are kept for reuse until
+  the next watermark sweep removes them, so it can exceed the number of partitions with retained
+  rows.
 - `stream_match_recognize_stuck_visit_count`: watermark visits that exhausted the scan budget and
   made no progress at all — the alert. Exhaustion with progress is degraded latency; a stuck visit
   repeats the same work until new rows change the partition, and sustained increments mean the
@@ -558,11 +566,14 @@ over-window set:
   only the matches the truncated scan reached; a scan starved before finding any sheds nothing.
   See [Degradation under a spent budget](#degradation-under-a-spent-budget).
 
-All six are on the dev Grafana dashboard under the collapsed row "Streaming MATCH_RECOGNIZE"
+All seven are on the dev Grafana dashboard under the collapsed row "Streaming MATCH_RECOGNIZE"
 (`grafana/dashboard/dev/streaming_match_recognize.py`), per table and fragment, with actor-level
 series hidden behind the metrics level. The reports that accompany the two budget counters go
 through the actor's compute-error channel: the `user_compute_error` counter and a rate-limited
-log line naming the actor.
+log line naming the actor. Each is sent at most once per message; a watermark pass holds the
+generic exhaustion report back to its end and sends it only if no visit of the pass was stuck, so
+the stuck report — the one carrying the retained-row count — is not crowded out of the shared
+rate limit by the generic one.
 
 ## Semantic edges for CEP use
 

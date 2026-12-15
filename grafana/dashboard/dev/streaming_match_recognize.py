@@ -72,8 +72,12 @@ def _(outer_panels: Panels):
                 ),
                 panels.timeseries_ops(
                     "Match Recognize Scan Budget Exhausted",
-                    "Budget exhaustions per second, on an arrival's advance or on a watermark "
-                    "visit: a backtracking pattern over the buffered rows. The warning. "
+                    "Spent scan budgets per second: a backtracking pattern over the buffered "
+                    "rows. The warning. One budget is counted once, and its scope differs by "
+                    "path: once per exhausted input chunk (however many arrivals it affected), "
+                    "once per exhausted partition visit on a watermark, once per exhausted "
+                    "partition rebuild on recovery or rescaling. So the rate is not directly "
+                    "comparable with Stuck Visits, which counts watermark visits only. "
                     "Exhaustion is self-healing while each visit still makes progress; see Stuck "
                     "Visits for the watermark visits that do not.",
                     per_second("stream_match_recognize_scan_budget_exhausted_count"),
