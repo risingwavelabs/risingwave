@@ -23,7 +23,7 @@ use std::ops::{Deref, DerefMut};
 use async_trait::async_trait;
 pub use error::*;
 pub use risingwave_common::id::{ActorId, FragmentId, SubscriptionId};
-use sea_orm::ConnectionTrait;
+use sea_orm::{ConnectionTrait, DatabaseTransaction};
 pub use stream::*;
 use uuid::Uuid;
 
@@ -164,6 +164,13 @@ where
         } else {
             Ok(())
         }
+    }
+}
+
+/// For a counter that is only kept in memory, but has to change together with the persisted values.
+impl ValTransaction<DatabaseTransaction> for VarTransaction<'_, u64> {
+    async fn apply_to_txn(&self, _txn: &mut DatabaseTransaction) -> MetadataModelResult<()> {
+        Ok(())
     }
 }
 

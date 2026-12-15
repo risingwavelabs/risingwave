@@ -4299,7 +4299,8 @@ async fn test_schedule_group_split_with_normalize_disabled() {
     assert_eq!(ranges, vec![(64, 80), (65, 81)]);
 }
 
-/// Time travel finds the SSTs of each saved epoch, also after a commit that got an error.
+/// Time travel finds the SSTs of each saved epoch, also after a commit that got an error or was not
+/// saved.
 #[cfg(feature = "failpoints")]
 #[tokio::test]
 async fn test_failpoints_time_travel_after_interrupted_commit() {
@@ -4309,15 +4310,19 @@ async fn test_failpoints_time_travel_after_interrupted_commit() {
     use sea_orm::ActiveValue::NotSet;
     use sea_orm::ConnectionTrait;
 
-    // Each commit adds one SST. The commits of epochs 1 and 3 are interrupted. The numbers are the SSTs
-    // that time travel then finds at epochs 1 to 4.
+    // Each commit adds one SST. The commits of epochs 1 and 3, which would save a whole version and a
+    // delta, are interrupted. The numbers are the SSTs that time travel then finds at epochs 1 to 4.
     for (fail_point, saved_sst_nums) in [
         // The meta store does not commit the transaction.
-        ("commit_failed", [0, 1, 1, 2]),
+        (Some("commit_failed"), [0, 1, 1, 2]),
         // The meta store commits the transaction, but the meta node gets an error.
-        ("commit_reply_lost", [1, 2, 3, 4]),
+        (Some("commit_reply_lost"), [1, 2, 3, 4]),
+        // Time travel is disabled during the commit.
+        (None, [0, 2, 2, 4]),
     ] {
-        let (env, hummock_manager, _, worker_id) = setup_compute_env(80).await;
+        let mut opts = MetaOpts::test(false);
+        opts.hummock_time_travel_snapshot_interval = 100;
+        let (env, hummock_manager, _, worker_id) = setup_compute_env_with_meta_opts(80, opts).await;
         let conn = &env.meta_store_ref().conn;
         let table_id = TableId::new(1);
         let mut table = table::ActiveModel::from(PbTable {
@@ -4344,11 +4349,14 @@ async fn test_failpoints_time_travel_after_interrupted_commit() {
             };
             meta_client.commit_epoch(epoch, sync_result).await
         };
+        let set_retention_ms = async |retention_ms: u64| {
+            env.system_params_manager_impl_ref()
+                .set_param("time_travel_retention_ms", Some(retention_ms.to_string()))
+                .await
+                .unwrap();
+        };
 
-        env.system_params_manager_impl_ref()
-            .set_param("time_travel_retention_ms", Some("600000".to_owned()))
-            .await
-            .unwrap();
+        set_retention_ms(600000).await;
         for epoch in [1, 3] {
             // A cancelled transaction may have left another delta with the next version id.
             conn.execute_unprepared(
@@ -4358,9 +4366,13 @@ async fn test_failpoints_time_travel_after_interrupted_commit() {
             )
             .await
             .unwrap();
-            fail::cfg(fail_point, "1*return").unwrap();
+            match fail_point {
+                Some(fail_point) => fail::cfg(fail_point, "1*return").unwrap(),
+                None => set_retention_ms(0).await,
+            }
             let is_failed = commit(epoch).await.is_err();
-            assert_eq!(is_failed, fail_point == "commit_failed");
+            assert_eq!(is_failed, fail_point == Some("commit_failed"));
+            set_retention_ms(600000).await;
             commit(epoch + 1).await.unwrap();
         }
 
