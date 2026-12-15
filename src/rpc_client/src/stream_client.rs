@@ -28,7 +28,7 @@ use risingwave_pb::stream_service::*;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::Endpoint;
 
-use crate::channel::{Channel, WrappedChannelExt};
+use crate::channel::{Channel, EndpointKeepaliveExt, WrappedChannelExt};
 use crate::error::{Result, RpcError};
 use crate::{RpcClient, RpcClientPool, UnboundedBidiStreamHandle, stream_rpc_client_method_impl};
 
@@ -46,6 +46,7 @@ impl StreamClient {
     async fn new(host_addr: HostAddr, opts: &RpcClientConfig) -> Result<Self> {
         let channel = Endpoint::from_shared(format!("http://{}", &host_addr))?
             .initial_connection_window_size(MAX_CONNECTION_WINDOW_SIZE)
+            .with_keepalive(&opts.keepalive)
             .connect_timeout(Duration::from_secs(opts.connect_timeout_secs))
             .monitored_connect(
                 "grpc-stream-client",

@@ -47,7 +47,7 @@ pub mod utils;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use anyhow::Context;
 use clap::ValueEnum;
@@ -129,6 +129,41 @@ pub struct RpcClientConfig {
     /// Set to 0 to keep the previous unlimited behavior.
     #[serde(default = "default::developer::rpc_client_pool_setup_concurrency")]
     pub pool_setup_concurrency: usize,
+    #[serde(skip)]
+    #[config_doc(omitted)]
+    pub keepalive: RpcKeepaliveConfig,
+}
+
+#[serde_with::apply(Option => #[serde(with = "none_as_empty_string")])]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default = "RpcKeepaliveConfig::meta_worker_defaults")]
+pub struct RpcKeepaliveConfig {
+    /// Interval in seconds between HTTP/2 keepalive pings.
+    pub http2_keep_alive_interval: Option<NonZeroU64>,
+    /// Time in seconds to wait for a keepalive ping acknowledgement.
+    pub keep_alive_timeout: Option<NonZeroU64>,
+    /// Whether to send keepalive pings when there are no active RPCs.
+    pub keep_alive_while_idle: Option<bool>,
+}
+
+impl RpcKeepaliveConfig {
+    fn meta_worker_defaults() -> Self {
+        Self {
+            http2_keep_alive_interval: NonZeroU64::new(60),
+            keep_alive_timeout: NonZeroU64::new(60),
+            keep_alive_while_idle: Some(true),
+        }
+    }
+}
+
+impl RpcClientConfig {
+    /// Default client settings for meta's connections to compute workers.
+    pub fn for_meta_worker() -> Self {
+        Self {
+            keepalive: RpcKeepaliveConfig::meta_worker_defaults(),
+            ..Self::default()
+        }
+    }
 }
 
 pub use risingwave_common_metrics::MetricLevel;
@@ -587,6 +622,79 @@ pub mod tests {
             && let Some(item_doc) = t.get_mut(&name)
         {
             item_doc.default = format!("{}", value);
+        }
+    }
+
+    #[test]
+    fn test_meta_worker_client_keepalive_defaults() {
+        let config = RwConfig::default();
+        for client in [
+            &config.meta.developer.compute_client_config,
+            &config.meta.developer.stream_client_config,
+        ] {
+            assert_eq!(
+                client.keepalive.http2_keep_alive_interval,
+                NonZeroU64::new(60)
+            );
+            assert_eq!(client.keepalive.keep_alive_timeout, NonZeroU64::new(60));
+            assert_eq!(client.keepalive.keep_alive_while_idle, Some(true));
+        }
+        let batch = &config.batch.developer.compute_client_config;
+        assert_eq!(batch.keepalive.http2_keep_alive_interval, None);
+    }
+
+    #[test]
+    fn test_meta_worker_client_keepalive() {
+        let config: RwConfig = toml::from_str(
+            r#"
+            [meta.developer.compute_client_config]
+            http2_keep_alive_interval = 30
+            keep_alive_while_idle = false
+
+            [meta.developer.stream_client_config]
+            connect_timeout_secs = 7
+            keep_alive_timeout = 5
+            keep_alive_while_idle = true
+            "#,
+        )
+        .unwrap();
+        let compute = &config.meta.developer.compute_client_config.keepalive;
+        assert_eq!(compute.http2_keep_alive_interval, NonZeroU64::new(30));
+        assert_eq!(compute.keep_alive_timeout, NonZeroU64::new(60));
+        assert_eq!(compute.keep_alive_while_idle, Some(false));
+
+        let stream = &config.meta.developer.stream_client_config;
+        assert_eq!(stream.connect_timeout_secs, 7);
+        assert_eq!(
+            stream.keepalive.http2_keep_alive_interval,
+            NonZeroU64::new(60)
+        );
+        assert_eq!(stream.keepalive.keep_alive_timeout, NonZeroU64::new(5));
+        assert_eq!(stream.keepalive.keep_alive_while_idle, Some(true));
+    }
+
+    #[test]
+    fn test_meta_worker_client_can_disable_keepalive() {
+        let config: RwConfig = toml::from_str(
+            r#"
+            [meta.developer.stream_client_config]
+            http2_keep_alive_interval = ""
+            "#,
+        )
+        .unwrap();
+        let stream = &config.meta.developer.stream_client_config.keepalive;
+        assert_eq!(stream.http2_keep_alive_interval, None);
+        assert_eq!(stream.keep_alive_timeout, NonZeroU64::new(60));
+        assert_eq!(stream.keep_alive_while_idle, Some(true));
+    }
+
+    #[test]
+    fn test_meta_worker_client_rejects_zero_keepalive_durations() {
+        for client in ["compute_client_config", "stream_client_config"] {
+            for setting in ["http2_keep_alive_interval", "keep_alive_timeout"] {
+                let config = format!("[meta.developer.{client}]\n{setting} = 0");
+                assert!(toml::from_str::<RwConfig>(&config).is_err(), "{config}");
+            }
         }
     }
 
