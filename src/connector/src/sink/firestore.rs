@@ -143,18 +143,51 @@ impl FirestoreConfig {
     }
 
     pub async fn build_client(&self) -> Result<FirestoreDb> {
-        use gcloud_sdk::{GCP_DEFAULT_SCOPES, TokenSourceType};
         let options = self.client_options();
-        let scopes = GCP_DEFAULT_SCOPES.clone();
-        let token_source = match &self.credentials {
-            Some(credentials) => TokenSourceType::Json(credentials.clone()),
-            None => TokenSourceType::Default,
+        let client = match &self.credentials {
+            Some(credentials) => {
+                FirestoreDb::with_options_auth(options, Self::credentials(credentials)?).await
+            }
+            None => FirestoreDb::with_options(options).await,
         };
-        FirestoreDb::with_options_token_source(options, scopes, token_source)
-            .await
-            .map_err(|e| {
-                SinkError::Firestore(anyhow!(e).context("failed to create Firestore client"))
-            })
+        client.map_err(|e| {
+            SinkError::Firestore(anyhow!(e).context("failed to create Firestore client"))
+        })
+    }
+
+    /// Credentials of the key types `firestore.credentials` accepted before gcloud-sdk 0.33
+    /// ([gcloud-sdk 0.28.4](https://docs.rs/gcloud-sdk/0.28.4/src/gcloud_sdk/token_source/credentials.rs.html#14)),
+    /// dispatched as google-cloud-auth does for ADC only
+    /// ([google-cloud-auth 1.19.0](https://docs.rs/google-cloud-auth/1.19.0/src/google_cloud_auth/credentials.rs.html#747)).
+    fn credentials(
+        credentials: &str,
+    ) -> Result<gcloud_sdk::google_cloud_auth::credentials::Credentials> {
+        use gcloud_sdk::GCP_DEFAULT_SCOPES;
+        use gcloud_sdk::google_cloud_auth::credentials::{
+            external_account, impersonated, service_account, user_account,
+        };
+        let json: JsonValue = serde_json::from_str(credentials).map_err(|e| {
+            SinkError::Config(anyhow!(e).context("firestore.credentials is not valid JSON"))
+        })?;
+        let scopes = GCP_DEFAULT_SCOPES.clone();
+        match json.get("type").and_then(JsonValue::as_str) {
+            Some("service_account") => service_account::Builder::new(json)
+                .with_access_specifier(service_account::AccessSpecifier::from_scopes(scopes))
+                .build(),
+            Some("authorized_user") => user_account::Builder::new(json).with_scopes(scopes).build(),
+            Some("external_account") => external_account::Builder::new(json)
+                .with_scopes(scopes)
+                .build(),
+            Some("impersonated_service_account") => {
+                impersonated::Builder::new(json).with_scopes(scopes).build()
+            }
+            other => {
+                return Err(SinkError::Config(anyhow!(
+                    "unsupported firestore.credentials type: {other:?}"
+                )));
+            }
+        }
+        .map_err(|e| SinkError::Config(anyhow!(e).context("invalid firestore.credentials")))
     }
 
     async fn validate_decimal_mode(&self, schema: &Schema, client: &FirestoreDb) -> Result<()> {

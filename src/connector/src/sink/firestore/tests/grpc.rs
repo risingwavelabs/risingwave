@@ -61,10 +61,7 @@ impl tonic::server::UnaryService<GetDatabaseRequest> for MockAdminService {
 
     fn call(&mut self, request: tonic::Request<GetDatabaseRequest>) -> Self::Future {
         let state = self.0.clone();
-        assert_eq!(
-            request.metadata().get("authorization").unwrap(),
-            "Bearer owner"
-        );
+        assert!(request.metadata().get("authorization").is_none());
         assert_eq!(
             request
                 .metadata()
@@ -206,29 +203,16 @@ impl Drop for MockServer {
 }
 
 /// Each mock server listens on its own port, which the process-wide `FIRESTORE_EMULATOR_HOST`
-/// cannot name, and firestore-rs sends the emulator token only when that variable is set.
+/// cannot name, and firestore-rs skips the credential lookup only when that variable is set.
 async fn mock_client(config: &FirestoreConfig, api_url: String) -> Result<FirestoreDb> {
-    use gcloud_sdk::{ExternalJwtFunctionSource, Token, TokenSourceType};
-    let token_source = ExternalJwtFunctionSource::new(|| async {
-        Ok(Token::new(
-            "Bearer".to_owned(),
-            "owner".to_owned().into(),
-            (std::time::SystemTime::now() + Duration::from_secs(3600))
-                .try_into()
-                .expect("an hour from now is a valid timestamp"),
-        ))
-    });
+    use gcloud_sdk::google_cloud_auth::credentials::anonymous;
     let options = FirestoreDbOptions {
         firebase_api_url: Some(api_url),
         ..config.client_options()
     };
-    FirestoreDb::with_options_token_source(
-        options,
-        vec![],
-        TokenSourceType::ExternalSource(Box::new(token_source)),
-    )
-    .await
-    .map_err(|e| SinkError::Firestore(anyhow!(e)))
+    FirestoreDb::with_options_auth(options, anonymous::Builder::new().build())
+        .await
+        .map_err(|e| SinkError::Firestore(anyhow!(e)))
 }
 
 impl MockServer {
