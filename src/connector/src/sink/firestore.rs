@@ -18,7 +18,7 @@ use std::time::Duration;
 use anyhow::anyhow;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use firestore::{FirestoreDb, FirestoreDbOptions};
+use firestore::{FirestoreDb, FirestoreDbOptions, gcloud_sdk};
 use futures::StreamExt;
 use gcloud_sdk::google::firestore::admin::v1::GetDatabaseRequest;
 use gcloud_sdk::google::firestore::admin::v1::database::DatabaseEdition;
