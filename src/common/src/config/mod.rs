@@ -140,6 +140,23 @@ pub struct RpcClientConfig {
     /// Valid values are 1 through 2147483647.
     #[serde(skip, default = "default::developer::stream_window_size")]
     pub stream_window_size: u32,
+    #[serde(skip)]
+    #[config_doc(omitted)]
+    pub keepalive: RpcKeepaliveConfig,
+}
+
+#[serde_with::apply(Option => #[serde(with = "none_as_empty_string")])]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RpcKeepaliveConfig {
+    /// Interval in seconds between HTTP/2 keepalive pings.
+    #[serde(default)]
+    pub http2_keep_alive_interval: Option<u64>,
+    /// Time in seconds to wait for a keepalive ping acknowledgement.
+    #[serde(default)]
+    pub keep_alive_timeout: Option<u64>,
+    /// Whether to send keepalive pings when there are no active RPCs.
+    #[serde(default)]
+    pub keep_alive_while_idle: Option<bool>,
 }
 
 pub use risingwave_common_metrics::MetricLevel;
@@ -565,6 +582,33 @@ pub mod tests {
         let expected = rw_config_to_markdown();
         let actual = expect_test::expect_file!["../../../config/docs.md"];
         actual.assert_eq(&expected);
+    }
+
+    #[test]
+    fn test_meta_worker_client_keepalive() {
+        let config: RwConfig = toml::from_str(
+            r#"
+            [meta.developer.compute_client_config]
+            http2_keep_alive_interval = 30
+            keep_alive_while_idle = false
+
+            [meta.developer.stream_client_config]
+            connect_timeout_secs = 7
+            keep_alive_timeout = 5
+            keep_alive_while_idle = true
+            "#,
+        )
+        .unwrap();
+        let compute = &config.meta.developer.compute_client_config.keepalive;
+        assert_eq!(compute.http2_keep_alive_interval, Some(30));
+        assert_eq!(compute.keep_alive_timeout, None);
+        assert_eq!(compute.keep_alive_while_idle, Some(false));
+
+        let stream = &config.meta.developer.stream_client_config;
+        assert_eq!(stream.connect_timeout_secs, 7);
+        assert_eq!(stream.keepalive.http2_keep_alive_interval, None);
+        assert_eq!(stream.keepalive.keep_alive_timeout, Some(5));
+        assert_eq!(stream.keepalive.keep_alive_while_idle, Some(true));
     }
 
     #[test]
