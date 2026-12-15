@@ -4392,7 +4392,8 @@ fn get_table_object_ids(
         .collect()
 }
 
-/// Time travel finds exactly the SSTs of each saved epoch, also after a commit that got an error.
+/// Time travel finds exactly the SSTs of each saved epoch, also after a commit that got an error or was not
+/// saved.
 #[tokio::test]
 async fn test_time_travel_after_interrupted_commit() {
     use sea_orm::ConnectionTrait;
@@ -4403,12 +4404,15 @@ async fn test_time_travel_after_interrupted_commit() {
         Failure,
         /// The meta store commits the transaction, but the meta node gets an error.
         LostReply,
+        TimeTravelDisabled,
     }
-    for (interruption, split) in [
-        (Interruption::Failure, false),
-        (Interruption::LostReply, true),
-        (Interruption::LostReply, false),
-    ] {
+    let interruptions = [
+        Interruption::Failure,
+        Interruption::LostReply,
+        Interruption::TimeTravelDisabled,
+    ];
+    // The saved deltas do not contain splits of compaction groups.
+    for (interruption, split) in interruptions.into_iter().cartesian_product([true, false]) {
         if matches!(interruption, Interruption::LostReply) && !cfg!(feature = "failpoints") {
             continue;
         }
@@ -4460,6 +4464,11 @@ async fn test_time_travel_after_interrupted_commit() {
                 lose_next_reply();
                 commit(2).await.unwrap();
                 saved_versions.push((2, hummock_manager.get_current_version().await));
+            }
+            Interruption::TimeTravelDisabled => {
+                set_time_travel_retention_ms(&env, 0).await;
+                commit(2).await.unwrap();
+                set_time_travel_retention_ms(&env, 600000).await;
             }
         }
         commit(3).await.unwrap();
