@@ -995,10 +995,12 @@ impl Nfa {
                 )
                 .await?;
             let found_empty = match found {
-                Some((end, labels)) if end > i => {
+                Some(end) if end > i => {
                     // The one place ids become names: a match leaving the automaton. The liveness
-                    // and extension probes share `walk` and discard the path.
-                    let labels = self.label_names(&labels);
+                    // and extension probes share `walk` and never read the path. The names are
+                    // collected into an exactly sized vector, so a short match does not carry
+                    // the capacity of the deepest walk this scratch has served.
+                    let labels = self.label_names(&scratch.bufs.path);
                     // The diagnostic is dropped here on purpose: the executor recomputes the
                     // resume position for the matches it actually *emits* and reports from there,
                     // so a match that this scan finds but the emit path holds back or skips is not
@@ -1209,8 +1211,9 @@ impl Nfa {
     /// The one traversal behind the finder, the liveness check and the extension probe: a
     /// depth-first search from `self.start` at row `start_pos`, in transition order, with `DEFINE`
     /// predicates evaluated over the running match (`path`, the labels bound so far, is threaded to
-    /// the matcher). Returns the row position at which `goal` was met together with the labels of
-    /// the path that met it; `None` is "no such path" — or, with `budget.hit` latched, "undecided".
+    /// the matcher). Returns the row position at which `goal` was met; the labels of the path that
+    /// met it are left in `bufs.path` for the one caller that reads them (the finder). `None` is
+    /// "no such path" — or, with `budget.hit` latched, "undecided".
     ///
     /// Iterative, over an explicit heap stack. The recursive walkers this replaced — boxed
     /// `async_recursion` frames, polled through the real thread stack once per consumed row and
@@ -1241,7 +1244,7 @@ impl Nfa {
         budget: &mut ScanBudget,
         mut memo: Option<&mut Memo<'_>>,
         bufs: &mut WalkBuffers,
-    ) -> StreamExecutorResult<Option<(usize, Vec<VarId>)>> {
+    ) -> StreamExecutorResult<Option<usize>> {
         let n_states = self.states.len();
         // The buffers come from a `WalkScratch` and keep their capacity between walks; only their
         // contents are reset here. One visited scope per consumption level; `scopes[depth]` is
@@ -1283,16 +1286,10 @@ impl Nfa {
                 }
                 let (state, pos) = (top.state, top.pos);
                 match goal.enter(self, state, pos) {
-                    Enter::Verdict => {
-                        // Only the finder's caller reads the labels. The liveness and extension
-                        // probes discard them, so the buffer stays in the scratch and the next
-                        // walk does not grow it again.
-                        let labels = match goal {
-                            Goal::Accept { .. } => std::mem::take(path),
-                            Goal::Boundary { .. } | Goal::AcceptOrBlocked { .. } => Vec::new(),
-                        };
-                        return Ok(Some((pos, labels)));
-                    }
+                    // The labels stay in the scratch for the caller to read: the buffer is
+                    // never moved out, so no walk has to grow it again and no result inherits
+                    // the capacity a deeper, failed start left behind.
+                    Enter::Verdict => return Ok(Some(pos)),
                     Enter::Dead => {
                         Self::pop_failed(
                             stack,
@@ -3179,7 +3176,7 @@ mod tests {
         for (pat, rows) in cases {
             let nfa = Nfa::compile(&pat);
             let n_rows = rows.len();
-            let m = SetMatcher::new(rows);
+            let m = SetMatcher::new(&nfa, rows);
 
             // (a) One scan for every pull versus a fresh scan resumed per pull.
             let mut shared_scan = MatchScan::new();
@@ -3254,7 +3251,7 @@ mod tests {
     async fn successful_probes_keep_the_label_buffer() {
         let n_rows = 40;
         let nfa = Nfa::compile(&plus(vars("a"), false));
-        let m = SetMatcher::new(vec![BTreeSet::from(["a".to_owned()]); n_rows]);
+        let m = SetMatcher::new(&nfa, vec![BTreeSet::from(["a".to_owned()]); n_rows]);
         let mut scratch = WalkScratch::default();
 
         // Alive at the boundary from row 0: the walk bound all 40 rows.
@@ -3291,17 +3288,60 @@ mod tests {
         }
         // The extension probe accepts on every call (it is asked about a real match).
         for end in [n_rows, n_rows / 2] {
-            nfa.may_extend_with(
-                0,
-                end,
-                &m,
-                &mut ScanBudget::unlimited(),
-                true,
-                &mut scratch,
-            )
-            .await
-            .unwrap();
+            nfa.may_extend_with(0, end, &m, &mut ScanBudget::unlimited(), true, &mut scratch)
+                .await
+                .unwrap();
             assert_eq!(scratch.bufs.path.as_ptr(), buffer, "end {end}");
         }
+    }
+    /// A match's labels do not inherit the capacity of a deeper start that failed before it.
+    /// `(a b* c) | d` over alternating `a`/`d` rows that all satisfy `b`, with `c` never true:
+    /// each `a` start binds the whole suffix and dies, then the next `d` matches a single row.
+    /// The label buffer stays in the scratch throughout and each match carries exactly its own
+    /// labels — the partition holds these matches while the first `a` is still live.
+    #[tokio::test]
+    async fn a_short_match_does_not_inherit_a_failed_starts_label_capacity() {
+        let n_rows = 40;
+        let pattern = Pattern::Alt(vec![
+            Pattern::Concat(vec![
+                vars("a"),
+                Pattern::Quantified(Box::new(vars("b")), Quantifier::Star, false),
+                vars("c"),
+            ]),
+            vars("d"),
+        ]);
+        let nfa = Nfa::compile(&pattern);
+        let rows = (0..n_rows)
+            .map(|i| {
+                let own = if i % 2 == 0 { "a" } else { "d" };
+                BTreeSet::from([own.to_owned(), "b".to_owned()])
+            })
+            .collect();
+        let m = SetMatcher::new(&nfa, rows);
+
+        let mut scan = MatchScan::new();
+        let mut buffer = None;
+        let mut found = 0;
+        while let Some(mm) = nfa
+            .next_match(
+                &mut scan,
+                n_rows,
+                &m,
+                &SkipMode::PastLastRow,
+                &mut ScanBudget::unlimited(),
+                false,
+            )
+            .await
+            .unwrap()
+        {
+            assert_eq!(mm.labels, vec!["d".to_owned()]);
+            assert_eq!(mm.labels.capacity(), 1, "match at {}", mm.start);
+            // The first failed `a` start bound every row; nothing since has moved the buffer.
+            assert!(scan.scratch.bufs.path.capacity() >= n_rows - 1);
+            let at = scan.scratch.bufs.path.as_ptr();
+            assert_eq!(*buffer.get_or_insert(at), at, "match at {}", mm.start);
+            found += 1;
+        }
+        assert_eq!(found, n_rows / 2);
     }
 }
