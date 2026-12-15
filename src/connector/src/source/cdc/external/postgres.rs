@@ -54,21 +54,45 @@ pub struct PostgresOffset {
     pub lsn_commit: Option<u64>,
     #[serde(default)]
     pub lsn_proc: Option<u64>,
-    /// Only present on the initial serial backfill offset. Stream offsets and older
-    /// checkpoints have no snapshot.
+    /// Serial backfill keeps filtering until logical decoding passes the snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<PostgresSnapshot>,
+    /// Decoded transactions the next scan must see if it resumes without its buffer.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_xids: BTreeSet<i64>,
 }
 
 /// Transactions below `xmax` were visible unless they were still in progress.
 /// Only committed transactions appear in logical decoding.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostgresSnapshot {
+    /// WAL insertion point sampled after acquiring the SQL snapshot. All commits
+    /// visible to that snapshot have already inserted their commit records.
+    #[serde(default)]
+    pub wal_upper: Option<u64>,
     pub xmax: i64,
     pub in_progress: BTreeSet<i64>,
 }
 
 impl PostgresSnapshot {
+    /// A later row or a later *previous* commit proves this transaction and all
+    /// following commits are new, even after more than half an XID cycle.
+    pub fn passed_by(&self, event: &PostgresOffset) -> bool {
+        self.wal_upper.is_some_and(|upper| {
+            event.lsn >= upper || event.lsn_commit.is_some_and(|commit| commit >= upper)
+        })
+    }
+
+    /// These transactions were decoded *before* we requested the new snapshot.
+    /// Unlike a live event, a pending XID cannot be newer than the reader's own
+    /// XID. Use that bound to avoid waiting on a very old checkpoint for half
+    /// an XID cycle.
+    fn is_pending(&self, xid: i64, reader_xid: i64) -> bool {
+        let age = (reader_xid as u32).wrapping_sub(xid as u32);
+        let full_xid = reader_xid - i64::from(age);
+        full_xid >= self.xmax || self.in_progress.contains(&full_xid)
+    }
+
     /// pgoutput sends the low 32 bits of the top-level XID. Use PostgreSQL's
     /// wrapping XID ordering to reconstruct its epoch relative to the snapshot.
     pub fn is_visible(&self, txid: i64) -> bool {
@@ -164,7 +188,7 @@ impl PostgresOffset {
             lsn,
             lsn_commit,
             lsn_proc: Some(lsn_proc),
-            snapshot: None,
+            ..Default::default()
         })
     }
 }
@@ -305,24 +329,43 @@ impl ExternalTableReader for PostgresExternalTableReader {
 impl PostgresExternalTableReader {
     /// A row's WAL record can precede the scan even when its transaction commits
     /// later. Capture transaction visibility before starting the serial scan.
-    pub async fn serial_backfill_offset(&self) -> ConnectorResult<CdcOffset> {
+    pub async fn serial_backfill_offset(&self) -> ConnectorResult<PostgresOffset> {
+        let (txid, lsn, snapshot) = self.transaction_snapshot().await?;
+        Ok(PostgresOffset {
+            lsn,
+            txid,
+            snapshot: Some(snapshot),
+            ..Default::default()
+        })
+    }
+
+    async fn transaction_snapshot(&self) -> ConnectorResult<(i64, u64, PostgresSnapshot)> {
         let client = self.client.lock().await;
         let row = client
             .query_one(
-                "SELECT pg_current_wal_lsn(), txid_current(), txid_snapshot_xmax(s), \
+                "SELECT pg_current_wal_insert_lsn(), txid_current(), txid_snapshot_xmax(s), \
                         ARRAY(SELECT txid_snapshot_xip(s)) FROM txid_current_snapshot() AS s",
                 &[],
             )
             .await?;
-        Ok(CdcOffset::Postgres(PostgresOffset {
-            lsn: row.try_get::<_, PgLsn>(0)?.into(),
-            txid: row.try_get(1)?,
-            snapshot: Some(PostgresSnapshot {
+        let lsn = row.try_get::<_, PgLsn>(0)?.into();
+        Ok((
+            row.try_get(1)?,
+            lsn,
+            PostgresSnapshot {
+                wal_upper: Some(lsn),
                 xmax: row.try_get(2)?,
                 in_progress: row.try_get::<_, Vec<i64>>(3)?.into_iter().collect(),
-            }),
-            ..Default::default()
-        }))
+            },
+        ))
+    }
+
+    /// Logical decoding can precede SQL visibility while synchronous replication
+    /// is waiting. Only outstanding XIDs need to survive the next checkpoint.
+    pub async fn retain_invisible_xids(&self, xids: &mut BTreeSet<i64>) -> ConnectorResult<()> {
+        let (reader_xid, _, snapshot) = self.transaction_snapshot().await?;
+        xids.retain(|&xid| snapshot.is_pending(xid, reader_xid));
+        Ok(())
     }
 
     async fn discover_binary_collated_pk_columns(
@@ -1553,6 +1596,7 @@ mod tests {
     fn test_postgres_snapshot_visibility() {
         let epoch = 1_i64 << 32;
         let snapshot = PostgresSnapshot {
+            wal_upper: Some(200),
             xmax: epoch + 5,
             in_progress: [epoch - 1, epoch + 3].into(),
         };
@@ -1562,6 +1606,13 @@ mod tests {
         assert!(snapshot.is_visible(4));
         assert!(!snapshot.is_visible(5));
         assert!(!snapshot.is_visible(6));
+
+        let reader_xid = epoch + 8;
+        assert!(snapshot.is_pending(epoch - 1, reader_xid));
+        assert!(snapshot.is_pending(3, reader_xid));
+        assert!(snapshot.is_pending(6, reader_xid));
+        assert!(!snapshot.is_pending(4, reader_xid));
+        assert!(!snapshot.is_pending(5 + (1_i64 << 31), reader_xid));
 
         let legacy: PostgresOffset = serde_json::from_str(r#"{"txid":42,"lsn":100}"#).unwrap();
         assert!(legacy.snapshot.is_none());

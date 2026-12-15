@@ -116,9 +116,10 @@ impl<S: StateStore> CdcBackfillState<S> {
         row_count: u64,
         is_finished: bool,
     ) -> StreamExecutorResult<()> {
-        // An unfinished backfill without a snapshot cursor has no progress to persist.
-        // Skip it so recovery starts a fresh backfill instead of resuming from NULL PK cells.
-        if !is_finished && current_pk_pos.is_none() {
+        // Without a cursor, recovery starts a fresh scan. It must still wait for
+        // any PostgreSQL writes already checkpointed by the CDC source.
+        let pending_writes = matches!(&last_cdc_offset, Some(CdcOffset::Postgres(pg)) if !pg.pending_xids.is_empty());
+        if !is_finished && current_pk_pos.is_none() && !pending_writes {
             return Ok(());
         }
 
