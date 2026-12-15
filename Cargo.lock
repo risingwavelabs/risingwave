@@ -13961,7 +13961,7 @@ dependencies = [
  "linkme",
  "madsim-tokio",
  "madsim-tonic",
- "md-5 0.10.6",
+ "md-5 0.11.0",
  "moka",
  "num-traits",
  "openssl",
