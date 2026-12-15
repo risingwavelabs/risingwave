@@ -49,7 +49,7 @@ pub mod system;
 pub mod utils;
 use std::collections::BTreeMap;
 use std::fs;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use anyhow::Context;
 use clap::ValueEnum;
@@ -150,10 +150,10 @@ pub struct RpcClientConfig {
 pub struct RpcKeepaliveConfig {
     /// Interval in seconds between HTTP/2 keepalive pings.
     #[serde(default)]
-    pub http2_keep_alive_interval: Option<u64>,
+    pub http2_keep_alive_interval: Option<NonZeroU64>,
     /// Time in seconds to wait for a keepalive ping acknowledgement.
     #[serde(default)]
-    pub keep_alive_timeout: Option<u64>,
+    pub keep_alive_timeout: Option<NonZeroU64>,
     /// Whether to send keepalive pings when there are no active RPCs.
     #[serde(default)]
     pub keep_alive_while_idle: Option<bool>,
@@ -600,15 +600,25 @@ pub mod tests {
         )
         .unwrap();
         let compute = &config.meta.developer.compute_client_config.keepalive;
-        assert_eq!(compute.http2_keep_alive_interval, Some(30));
+        assert_eq!(compute.http2_keep_alive_interval, NonZeroU64::new(30));
         assert_eq!(compute.keep_alive_timeout, None);
         assert_eq!(compute.keep_alive_while_idle, Some(false));
 
         let stream = &config.meta.developer.stream_client_config;
         assert_eq!(stream.connect_timeout_secs, 7);
         assert_eq!(stream.keepalive.http2_keep_alive_interval, None);
-        assert_eq!(stream.keepalive.keep_alive_timeout, Some(5));
+        assert_eq!(stream.keepalive.keep_alive_timeout, NonZeroU64::new(5));
         assert_eq!(stream.keepalive.keep_alive_while_idle, Some(true));
+    }
+
+    #[test]
+    fn test_meta_worker_client_rejects_zero_keepalive_durations() {
+        for client in ["compute_client_config", "stream_client_config"] {
+            for setting in ["http2_keep_alive_interval", "keep_alive_timeout"] {
+                let config = format!("[meta.developer.{client}]\n{setting} = 0");
+                assert!(toml::from_str::<RwConfig>(&config).is_err(), "{config}");
+            }
+        }
     }
 
     #[test]

@@ -26,10 +26,10 @@ use tower::Service;
 impl tonic::transport::Endpoint {
     pub fn with_keepalive(mut self, config: &RpcKeepaliveConfig) -> Self {
         if let Some(interval) = config.http2_keep_alive_interval {
-            self = self.http2_keep_alive_interval(Duration::from_secs(interval));
+            self = self.http2_keep_alive_interval(Duration::from_secs(interval.get()));
         }
         if let Some(timeout) = config.keep_alive_timeout {
-            self = self.keep_alive_timeout(Duration::from_secs(timeout));
+            self = self.keep_alive_timeout(Duration::from_secs(timeout.get()));
         }
         if let Some(while_idle) = config.keep_alive_while_idle {
             self = self.keep_alive_while_idle(while_idle);

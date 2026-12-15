@@ -613,9 +613,9 @@ pub struct MetaDeveloperConfig {
     )]
     pub hummock_time_travel_filter_out_objects_list_delta_batch_size: usize,
 
-    /// Compute RPC client options. Set `http2_keep_alive_interval` (seconds) to enable keepalive
-    /// pings, `keep_alive_timeout` (seconds) to bound the wait for a reply, and
-    /// `keep_alive_while_idle` to allow pings without active RPCs.
+    /// Compute RPC client options. Set `http2_keep_alive_interval` to enable keepalive pings,
+    /// `keep_alive_timeout` to bound the wait for a reply, and `keep_alive_while_idle` to allow
+    /// pings without active RPCs. Both durations must be at least one second when set.
     #[serde(default, with = "MetaWorkerClientConfig")]
     pub compute_client_config: RpcClientConfig,
 
