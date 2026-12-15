@@ -35,6 +35,7 @@ use tokio::time::Instant;
 use self::builder::JoinChunkBuilder;
 use super::barrier_align::*;
 use super::join::hash_join::*;
+use super::join::output_watermarks::OutputWatermarks;
 use super::join::row::{JoinEncoding, JoinRow};
 use super::join::*;
 use super::watermark::*;
@@ -182,9 +183,7 @@ pub struct HashJoinExecutor<K: HashKey, S: StateStore, const T: JoinTypePrimitiv
     /// Join-key positions and cleaning flags for watermark handling.
     /// Each entry: (join-key position, `do_state_cleaning`).
     watermark_indices_in_jk: Vec<(usize, bool)>,
-    /// The output columns on which to emit watermarks, as the plan lists them. `None` for plans
-    /// created before the list, which emit on every column computed below.
-    output_watermark_columns: Option<HashSet<usize>>,
+    output_watermarks: OutputWatermarks,
 
     /// Whether the logic can be optimized for append-only stream
     append_only_optimize: bool,
@@ -575,7 +574,7 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
             inequality_pairs,
             inequality_watermarks,
             watermark_indices_in_jk,
-            output_watermark_columns,
+            output_watermarks: OutputWatermarks::new(output_watermark_columns),
             append_only_optimize,
             metrics,
             chunk_size,
@@ -918,9 +917,7 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
                 self.side_r.ht.update_watermark(val);
             }
         }
-        if let Some(cols) = &self.output_watermark_columns {
-            watermarks_to_emit.retain(|watermark| cols.contains(&watermark.col_idx));
-        }
+        self.output_watermarks.retain(&mut watermarks_to_emit);
         Ok(watermarks_to_emit)
     }
 

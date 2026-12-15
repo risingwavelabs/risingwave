@@ -17,7 +17,6 @@ use pretty_xmlish::{Pretty, XmlNode};
 use risingwave_common::bail;
 use risingwave_common::catalog::Field;
 use risingwave_common::types::DataType;
-use risingwave_common::util::functional::SameOrElseExt;
 use risingwave_common::util::sort_util::OrderType;
 use risingwave_pb::plan_common::JoinType;
 use risingwave_pb::stream_plan::stream_node::NodeBody;
@@ -27,9 +26,8 @@ use risingwave_pb::stream_plan::{
     PbJoinEncodingType,
 };
 
-use super::generic::GenericPlanNode;
 use super::stream::prelude::*;
-use super::stream_join_common::StreamJoinCommon;
+use super::stream_join_common::{JoinWatermarkDeriver, StreamJoinCommon};
 use super::utils::{
     Distill, TableCatalogBuilder, childless_record, plan_node_name, watermark_pretty,
 };
@@ -90,17 +88,9 @@ fn derive_watermark_for_hash_join(
     core: &generic::Join<PlanRef>,
     eq_join_predicate: &EqJoinPredicate,
 ) -> WatermarkDeriveResult {
-    let ctx = core.ctx();
-    let l2i = core.l2i_col_mapping();
-    let r2i = core.r2i_col_mapping();
-
+    let mut watermark_deriver = JoinWatermarkDeriver::new(core);
     let mut watermark_indices_in_jk = vec![];
     let mut inequality_pairs = vec![];
-
-    // No watermark ever closes a row that the join pads with NULL, so the padded side's columns
-    // carry no output watermark.
-    let left_padded = matches!(core.join_type, JoinType::RightOuter | JoinType::FullOuter);
-    let right_padded = matches!(core.join_type, JoinType::LeftOuter | JoinType::FullOuter);
 
     // Track if we've already found a column for state cleaning.
     // Join key state cleaning cleans both sides, so we track it separately.
@@ -112,30 +102,14 @@ fn derive_watermark_for_hash_join(
     // Only the FIRST (leftmost) join key with watermarks on both sides can do state cleaning.
     // This prioritizes the leftmost join key in PK order (since we reorder join keys
     // to put watermark columns first).
-    let mut watermark_columns = WatermarkColumns::new();
     for (idx, (left_key, right_key)) in eq_join_predicate.eq_indexes().iter().enumerate() {
-        if let Some(l_wtmk_group) = core.left.watermark_columns().get_group(*left_key)
-            && let Some(r_wtmk_group) = core.right.watermark_columns().get_group(*right_key)
-        {
+        if watermark_deriver.add_equal_key(*left_key, *right_key) {
             // Only the first join key with watermarks on both sides can do state cleaning
             let do_state_cleaning = !found_jk_state_clean;
             if do_state_cleaning {
                 found_jk_state_clean = true;
             }
             watermark_indices_in_jk.push((idx, do_state_cleaning));
-
-            if !left_padded && let Some(internal) = l2i.try_map(*left_key) {
-                watermark_columns.insert(
-                    internal,
-                    l_wtmk_group.same_or_else(r_wtmk_group, || ctx.next_watermark_group_id()),
-                );
-            }
-            if !right_padded && let Some(internal) = r2i.try_map(*right_key) {
-                watermark_columns.insert(
-                    internal,
-                    l_wtmk_group.same_or_else(r_wtmk_group, || ctx.next_watermark_group_id()),
-                );
-            }
         }
     }
 
@@ -179,29 +153,9 @@ fn derive_watermark_for_hash_join(
             (false, do_clean)
         };
 
-        let mut is_valuable_inequality = clean_left || clean_right;
+        let gives_watermark = watermark_deriver.add_inequality(left_idx, right_idx, left_is_larger);
 
-        // Add watermark columns for the inequality.
-        // We can only yield watermark from the LARGER side downstream.
-        // For `left >= right`: left is larger, yield left watermark
-        // For `left <= right`: right is larger, yield right watermark
-        if left_is_larger {
-            if !left_padded
-                && let Some(internal) = l2i.try_map(left_idx)
-                && !watermark_columns.contains(internal)
-            {
-                watermark_columns.insert(internal, ctx.next_watermark_group_id());
-                is_valuable_inequality = true;
-            }
-        } else if !right_padded
-            && let Some(internal) = r2i.try_map(right_idx)
-            && !watermark_columns.contains(internal)
-        {
-            watermark_columns.insert(internal, ctx.next_watermark_group_id());
-            is_valuable_inequality = true;
-        }
-
-        if is_valuable_inequality {
+        if clean_left || clean_right || gives_watermark {
             inequality_pairs.push((
                 conjunction_idx,
                 clean_left,
@@ -211,10 +165,8 @@ fn derive_watermark_for_hash_join(
         }
     }
 
-    let watermark_columns = watermark_columns.map_clone(&core.i2o_col_mapping());
-
     WatermarkDeriveResult {
-        watermark_columns,
+        watermark_columns: watermark_deriver.finish(),
         watermark_indices_in_jk,
         inequality_pairs,
     }

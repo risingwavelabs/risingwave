@@ -14,13 +14,13 @@
 
 use itertools::Itertools;
 use pretty_xmlish::{Pretty, XmlNode};
-use risingwave_common::util::functional::SameOrElseExt;
 use risingwave_common::util::sort_util::OrderType;
 use risingwave_pb::plan_common::{AsOfJoinDesc, AsOfJoinInequalityType, AsOfJoinType, JoinType};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{AsOfJoinNode, OutputWatermarkColumns, PbJoinEncodingType};
 
 use super::stream::prelude::*;
+use super::stream_join_common::JoinWatermarkDeriver;
 use super::utils::{
     Distill, TableCatalogBuilder, childless_record, plan_node_name, watermark_pretty,
 };
@@ -31,10 +31,9 @@ use super::{
 use crate::TableCatalog;
 use crate::expr::{ExprRewriter, ExprVisitor};
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
-use crate::optimizer::plan_node::generic::GenericPlanNode;
 use crate::optimizer::plan_node::utils::IndicesDisplay;
 use crate::optimizer::plan_node::{EqJoinPredicate, EqJoinPredicateDisplay};
-use crate::optimizer::property::{MonotonicityMap, WatermarkColumns};
+use crate::optimizer::property::MonotonicityMap;
 use crate::stream_fragmenter::BuildFragmentGraphState;
 
 /// [`StreamAsOfJoin`] implements [`super::LogicalJoin`] with hash tables.
@@ -69,59 +68,21 @@ impl StreamAsOfJoin {
             .expect("StreamAsOfJoin requires JoinOn::EqPredicate in core");
 
         let watermark_columns = {
-            let l2i = core.l2i_col_mapping();
-            let r2i = core.r2i_col_mapping();
-            // A left outer join pads the right side with NULL, which no watermark closes.
-            let right_padded = core.join_type == JoinType::AsofLeftOuter;
-            let mut watermark_columns = WatermarkColumns::new();
+            let mut deriver = JoinWatermarkDeriver::new(&core);
             for (left_idx, right_idx) in eq_join_predicate.eq_indexes() {
-                if let Some(l_wtmk_group) = core.left.watermark_columns().get_group(left_idx)
-                    && let Some(r_wtmk_group) = core.right.watermark_columns().get_group(right_idx)
-                {
-                    if let Some(internal) = l2i.try_map(left_idx) {
-                        watermark_columns.insert(
-                            internal,
-                            l_wtmk_group.same_or_else(r_wtmk_group, || {
-                                core.ctx().next_watermark_group_id()
-                            }),
-                        );
-                    }
-                    if !right_padded && let Some(internal) = r2i.try_map(right_idx) {
-                        watermark_columns.insert(
-                            internal,
-                            l_wtmk_group.same_or_else(r_wtmk_group, || {
-                                core.ctx().next_watermark_group_id()
-                            }),
-                        );
-                    }
-                }
+                deriver.add_equal_key(left_idx, right_idx);
             }
-            // As in the hash join, only the larger side of the inequality gets a watermark: a new
-            // row of the larger side may match an old row of the smaller side. An equal key already
-            // has its own watermark.
-            let left_idx = inequality_desc.left_idx as usize;
-            let right_idx = inequality_desc.right_idx as usize;
-            if core.left.watermark_columns().contains(left_idx)
-                && core.right.watermark_columns().contains(right_idx)
-            {
-                let left_is_larger = matches!(
-                    inequality_desc.inequality_type(),
-                    AsOfJoinInequalityType::AsOfInequalityTypeGt
-                        | AsOfJoinInequalityType::AsOfInequalityTypeGe
-                );
-                let larger = if left_is_larger {
-                    (l2i.try_map(left_idx))
-                        .filter(|_| !eq_join_predicate.left_eq_indexes().contains(&left_idx))
-                } else {
-                    (r2i.try_map(right_idx)).filter(|_| {
-                        !right_padded && !eq_join_predicate.right_eq_indexes().contains(&right_idx)
-                    })
-                };
-                if let Some(internal) = larger {
-                    watermark_columns.insert(internal, core.ctx().next_watermark_group_id());
-                }
-            }
-            watermark_columns.map_clone(&core.i2o_col_mapping())
+            let left_is_larger = matches!(
+                inequality_desc.inequality_type(),
+                AsOfJoinInequalityType::AsOfInequalityTypeGt
+                    | AsOfJoinInequalityType::AsOfInequalityTypeGe
+            );
+            deriver.add_inequality(
+                inequality_desc.left_idx as usize,
+                inequality_desc.right_idx as usize,
+                left_is_larger,
+            );
+            deriver.finish()
         };
 
         // TODO: derive from input

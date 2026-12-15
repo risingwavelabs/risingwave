@@ -466,7 +466,7 @@
 - id: tables for outer joins in eowc mode
   sql: |
     create table a (k int, ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
-    create table b (k int, ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
+    create table b (k int, n timestamp, ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
 - id: eowc agg cannot group by the padded side of a left join
   before:
   - tables for outer joins in eowc mode
@@ -495,6 +495,19 @@
             │ └─StreamTableScan { table: a, columns: [a.k, a.ts, a._row_id], stream_scan_type: SnapshotBackfill, stream_key: [a._row_id], pk: [_row_id], dist: UpstreamHashShard(a._row_id) }
             └─StreamExchange { dist: HashShard(b.k) }
               └─StreamTableScan { table: b, columns: [b.k, b.ts, b._row_id], stream_scan_type: SnapshotBackfill, stream_key: [b._row_id], pk: [_row_id], dist: UpstreamHashShard(b._row_id) }
+- id: eowc agg grouped by the larger side of an as-of join's inequality, which is also an equal key
+  before:
+  - tables for outer joins in eowc mode
+  sql: select a.ts, count(b.ts) from a asof left join b on a.ts = b.n and a.ts >= b.ts group by a.ts;
+  eowc_stream_plan: |-
+    StreamMaterialize { columns: [ts, count], stream_key: [ts], pk_columns: [ts], pk_conflict: NoCheck, watermark_columns: [ts] }
+    └─StreamProject { exprs: [a.ts, count(b.ts)], output_watermarks: [[a.ts]] }
+      └─StreamHashAgg [eowc] { group_key: [a.ts], aggs: [count(b.ts), count], output_watermarks: [[a.ts]] }
+        └─StreamAsOfJoin { type: AsofLeftOuter, predicate: a.ts = b.n AND (a.ts >= b.ts), output_watermarks: [[a.ts]], output: [a.ts, b.ts, a._row_id, b._row_id] }
+          ├─StreamExchange { dist: HashShard(a.ts) }
+          │ └─StreamTableScan { table: a, columns: [a.ts, a._row_id], stream_scan_type: SnapshotBackfill, stream_key: [a._row_id], pk: [_row_id], dist: UpstreamHashShard(a._row_id) }
+          └─StreamExchange { dist: HashShard(b.n) }
+            └─StreamTableScan { table: b, columns: [b.n, b.ts, b._row_id], stream_scan_type: SnapshotBackfill, stream_key: [b._row_id], pk: [_row_id], dist: UpstreamHashShard(b._row_id) }
 - id: eowc select over a full join has no watermark column
   before:
   - tables for outer joins in eowc mode

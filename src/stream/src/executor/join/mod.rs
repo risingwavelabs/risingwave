@@ -21,6 +21,7 @@ pub mod asof_join;
 pub mod builder;
 pub mod hash_join;
 pub mod join_row_set;
+pub mod output_watermarks;
 pub mod row;
 
 pub(crate) type JoinOpPrimitive = bool;

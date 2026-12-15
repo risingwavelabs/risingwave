@@ -20,8 +20,16 @@ from a asof left join b on a.k = b.k and a.ts >= b.ts
 group by a.ts
 emit on window close;
 
+# `a.ts` is also an equal key, whose other side `b.k` has no watermark.
 statement ok
-insert into b values (1, 5);
+create materialized view mv_key as
+select a.ts, count(*) as n, sum(b.ts) as b_ts
+from a asof left join b on a.ts = b.k and a.ts >= b.ts
+group by a.ts
+emit on window close;
+
+statement ok
+insert into b values (1, 5), (10, 9);
 
 statement ok
 insert into a values (1, 10), (2, 11);
@@ -46,6 +54,15 @@ select * from mv order by ts;
 ----
 10 1 8
 11 1 NULL
+
+query III
+select * from mv_key order by ts;
+----
+10 1 9
+11 1 NULL
+
+statement ok
+drop materialized view mv_key;
 
 statement ok
 drop materialized view mv;

@@ -131,7 +131,7 @@
 - id: tables for outer joins in eowc mode
   sql: |
     create table a (k int, ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
-    create table b (k int, ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
+    create table b (k int, n timestamp, ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
   expected_outputs: []
 - id: eowc agg cannot group by the padded side of a left join
   before:
@@ -149,6 +149,12 @@
   before:
   - tables for outer joins in eowc mode
   sql: select a.ts, count(b.ts) from a asof left join b on a.k = b.k and a.ts >= b.ts group by a.ts;
+  expected_outputs:
+  - eowc_stream_plan
+- id: eowc agg grouped by the larger side of an as-of join's inequality, which is also an equal key
+  before:
+  - tables for outer joins in eowc mode
+  sql: select a.ts, count(b.ts) from a asof left join b on a.ts = b.n and a.ts >= b.ts group by a.ts;
   expected_outputs:
   - eowc_stream_plan
 - id: eowc select over a full join has no watermark column
