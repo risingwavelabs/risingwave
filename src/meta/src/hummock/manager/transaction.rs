@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use risingwave_common::catalog::TableId;
@@ -27,15 +28,18 @@ use risingwave_hummock_sdk::version::{GroupDelta, HummockVersion, HummockVersion
 use risingwave_hummock_sdk::{
     CompactionGroupId, FrontendHummockVersionDelta, HummockSstableId, HummockVersionId,
 };
+use risingwave_meta_model::hummock_version_delta;
 use risingwave_pb::hummock::{
     CompatibilityVersion, GroupConstruct, HummockVersionDeltas, HummockVersionStats,
     StateTableInfoDelta,
 };
 use risingwave_pb::meta::subscribe_response::{Info, Operation};
-use sea_orm::{ConnectionTrait, EntityTrait};
+use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
+use thiserror_ext::AsReport;
 
 use super::TableCommittedEpochNotifiers;
 use super::gc::change_log_retention::RetainedChangeLogBatch;
+use crate::controller::SqlMetaStore;
 use crate::hummock::model::CompactionGroup;
 use crate::hummock::model::ext::to_table_change_log_meta_store_model;
 use crate::manager::{MetaOpts, NotificationManager};
@@ -384,6 +388,42 @@ where
         }
         Ok(())
     }
+
+    /// Retries until the meta store answers, because no other version can be saved before this is known.
+    async fn is_persisted(&self, meta_store: &SqlMetaStore) -> bool {
+        let delta = match &self.pre_applied_version {
+            Some((_, deltas, _)) if !self.disable_apply_to_txn => {
+                deltas.last().expect("should not be empty")
+            }
+            _ => return false,
+        };
+        loop {
+            match is_version_delta_persisted(meta_store, delta).await {
+                Ok(is_persisted) => return is_persisted,
+                Err(err) => {
+                    tracing::warn!(error = %err.as_report(), version_id = %delta.id, "failed to check whether a version has been persisted, will retry");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+}
+
+async fn is_version_delta_persisted(
+    meta_store: &SqlMetaStore,
+    delta: &HummockVersionDelta,
+) -> MetadataModelResult<bool> {
+    // The transaction may still be in progress after its connection has been lost. Reading the row would
+    // not wait for the end of the transaction, but writing it does.
+    let mut txn = meta_store.conn.begin().await?;
+    delta.upsert_in_transaction(&mut txn).await?;
+    txn.rollback().await?;
+
+    let persisted = hummock_version_delta::Entity::find_by_id(delta.id)
+        .one(&meta_store.conn)
+        .await?;
+    // Another delta with this id may be left over from a transaction that was cancelled.
+    Ok(persisted.is_some_and(|m| m.full_version_delta.to_protobuf() == delta.to_protobuf()))
 }
 
 pub(super) struct SingleDeltaTransaction<'a, 'b> {

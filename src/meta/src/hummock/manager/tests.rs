@@ -4299,6 +4299,190 @@ async fn test_schedule_group_split_with_normalize_disabled() {
     assert_eq!(ranges, vec![(64, 80), (65, 81)]);
 }
 
+/// Creates materialized views in one compaction group, with time travel enabled.
+async fn setup_time_travel_tables(
+    table_ids: &[TableId],
+) -> (
+    MetaSrvEnv,
+    HummockManagerRef,
+    risingwave_meta_model::WorkerId,
+) {
+    use risingwave_meta_model::table;
+    use risingwave_pb::catalog::table::PbTableType;
+    use risingwave_pb::catalog::{PbHandleConflictBehavior, PbTable};
+    use sea_orm::ActiveValue::NotSet;
+
+    let mut opts = MetaOpts::test(false);
+    opts.hummock_time_travel_snapshot_interval = 100;
+    let (env, hummock_manager, _, worker_id) = setup_compute_env_with_meta_opts(80, opts).await;
+    set_time_travel_retention_ms(&env, 600000).await;
+    for table_id in table_ids {
+        let mut table = table::ActiveModel::from(PbTable {
+            id: *table_id,
+            table_type: PbTableType::MaterializedView as i32,
+            handle_pk_conflict_behavior: PbHandleConflictBehavior::NoCheck as i32,
+            ..Default::default()
+        });
+        table.fragment_id = NotSet;
+        table::Entity::insert(table)
+            .exec(&env.meta_store_ref().conn)
+            .await
+            .unwrap();
+    }
+    register_table_ids_to_compaction_group(
+        &hummock_manager,
+        table_ids,
+        StaticCompactionGroupId::StateDefault,
+    )
+    .await;
+    (env, hummock_manager, worker_id)
+}
+
+async fn set_time_travel_retention_ms(env: &MetaSrvEnv, retention_ms: u64) {
+    env.system_params_manager_impl_ref()
+        .set_param("time_travel_retention_ms", Some(retention_ms.to_string()))
+        .await
+        .unwrap();
+}
+
+/// Commits a new SST for each table.
+async fn commit_new_ssts(
+    hummock_manager: &HummockManager,
+    worker_id: risingwave_meta_model::WorkerId,
+    table_ids: &[TableId],
+    epoch: u64,
+) -> crate::hummock::error::Result<()> {
+    let mut sstables = vec![];
+    for table_id in table_ids {
+        let sst_id = get_sst_ids(hummock_manager, 1).await[0];
+        let table_ids = vec![table_id.as_raw_id()];
+        sstables.push(gen_local_sstable_info(sst_id, table_ids, test_epoch(epoch)));
+    }
+    let commit_info = crate::hummock::manager::CommitEpochInfo {
+        sst_to_context: sstables
+            .iter()
+            .map(|sst| (sst.sst_info.object_id, worker_id as _))
+            .collect(),
+        sstables,
+        tables_to_commit: table_ids
+            .iter()
+            .map(|table_id| (*table_id, epoch))
+            .collect(),
+        ..Default::default()
+    };
+    hummock_manager.commit_epoch(commit_info).await
+}
+
+/// The SSTs that a read of the table finds.
+fn get_table_object_ids(
+    version: &HummockVersion,
+    table_id: TableId,
+) -> Vec<HummockSstableObjectId> {
+    let group_id = version.state_table_info.info()[&table_id].compaction_group_id;
+    let levels = version.get_compaction_group_levels(group_id);
+    levels
+        .l0
+        .sub_levels
+        .iter()
+        .chain(&levels.levels)
+        .flat_map(|level| &level.table_infos)
+        .filter(|sst| sst.table_ids.contains(&table_id))
+        .map(|sst| sst.object_id)
+        .sorted()
+        .collect()
+}
+
+/// Time travel finds exactly the SSTs of each saved epoch, also after a commit that got an error.
+#[tokio::test]
+async fn test_time_travel_after_interrupted_commit() {
+    use sea_orm::ConnectionTrait;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Interruption {
+        /// The meta store returns an error and does not commit the transaction.
+        Failure,
+        /// The meta store commits the transaction, but the meta node gets an error.
+        LostReply,
+    }
+    for (interruption, split) in [
+        (Interruption::Failure, false),
+        (Interruption::LostReply, true),
+        (Interruption::LostReply, false),
+    ] {
+        if matches!(interruption, Interruption::LostReply) && !cfg!(feature = "failpoints") {
+            continue;
+        }
+        let lose_next_reply = || {
+            if matches!(interruption, Interruption::LostReply) {
+                fail::cfg("commit_reply_lost", "1*return").unwrap();
+            }
+        };
+        let table_ids = [1, 2].map(TableId::new);
+        let (env, hummock_manager, worker_id) = setup_time_travel_tables(&table_ids).await;
+        let conn = &env.meta_store_ref().conn;
+        let commit =
+            async |epoch| commit_new_ssts(&hummock_manager, worker_id, &table_ids, epoch).await;
+
+        commit(1).await.unwrap();
+        let mut saved_versions = vec![(1, hummock_manager.get_current_version().await)];
+        if split {
+            lose_next_reply();
+            hummock_manager
+                .move_state_tables_to_dedicated_compaction_group(
+                    StaticCompactionGroupId::StateDefault,
+                    &table_ids[1..],
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        match interruption {
+            Interruption::Failure => {
+                // The violated constraint is only checked at the end of the transaction. The additional
+                // delta has the version id of the next commit, but is not from this commit.
+                conn.execute_unprepared(
+                    "INSERT INTO hummock_version_delta
+                         SELECT id + 1, id, 0, 0, trivial_move, full_version_delta
+                         FROM hummock_version_delta ORDER BY id DESC LIMIT 1;
+                     CREATE TABLE fail_commit (id INTEGER PRIMARY KEY,
+                         ref INTEGER REFERENCES fail_commit (id) DEFERRABLE INITIALLY DEFERRED);
+                     CREATE TRIGGER fail_commit BEFORE INSERT ON hummock_epoch_to_version
+                         BEGIN INSERT INTO fail_commit (ref) VALUES (-1); END;",
+                )
+                .await
+                .unwrap();
+                commit(2).await.unwrap_err();
+                conn.execute_unprepared("DROP TRIGGER fail_commit")
+                    .await
+                    .unwrap();
+            }
+            Interruption::LostReply => {
+                lose_next_reply();
+                commit(2).await.unwrap();
+                saved_versions.push((2, hummock_manager.get_current_version().await));
+            }
+        }
+        commit(3).await.unwrap();
+        saved_versions.push((3, hummock_manager.get_current_version().await));
+
+        for (epoch, table_id) in (1..=3).cartesian_product(table_ids) {
+            let (_, expected) = saved_versions
+                .iter()
+                .rfind(|(saved_epoch, _)| *saved_epoch <= epoch)
+                .unwrap();
+            let version = hummock_manager
+                .epoch_to_version(epoch, table_id)
+                .await
+                .unwrap();
+            assert_eq!(
+                get_table_object_ids(&version, table_id),
+                get_table_object_ids(expected, table_id),
+                "{interruption:?}, split: {split}, epoch {epoch}, table {table_id}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_time_travel_vacuum_with_cross_database_epoch_order() {
     use risingwave_meta_model::{hummock_epoch_to_version, hummock_time_travel_version};

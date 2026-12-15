@@ -324,6 +324,7 @@ impl HummockManager {
             )
             .await?;
         commit_multi_var_with_provided_txn!(
+            self.meta_store_ref(),
             txn,
             version,
             version_stats,
