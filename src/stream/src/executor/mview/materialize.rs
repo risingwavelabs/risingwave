@@ -98,7 +98,8 @@ pub struct MaterializeExecutor<S: StateStore, SD: ValueRowSerde> {
     /// leaves them unchanged and the upstream did not log them. On conflict, a placeholder in
     /// these columns is replaced with the stored row's value.
     ///
-    /// PostgreSQL TOAST values are one case.
+    /// PostgreSQL TOAST values are one case. Oracle LOB, XML and extended string values are
+    /// another.
     ///
     /// Mirrors the value passed into `MaterializeCache`. Used at runtime to prevent the
     /// `Overwrite -> NoCheck` downgrade from bypassing the placeholder replacement path.
@@ -247,10 +248,11 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
             .collect();
 
         // Extract placeholder column indices from table columns.
-        // Only for PostgreSQL CDC tables.
+        // Only for PostgreSQL and Oracle CDC tables.
         let placeholder_column_indices = if matches!(
             table_catalog.cdc_table_type(),
             risingwave_pb::catalog::table::CdcTableType::Postgres
+                | risingwave_pb::catalog::table::CdcTableType::Oracle
         ) {
             let placeholder_column_indices: Vec<usize> = table_columns
                 .iter()
@@ -486,7 +488,7 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
                                 // while outputting inconsistent changes to downstream which no one will subscribe to.
                                 // For tables with watermark TTL (indicated by `cleaned_by_ttl_watermark`), conflict check must be enabled.
                                 // TODO(ttl): differentiate between table consistency and downstream consistency.
-                                // When the table carries placeholder columns (PostgreSQL
+                                // When the table carries placeholder columns (PostgreSQL or Oracle
                                 // CDC), the `MaterializeCache` is the only place where the Debezium
                                 // placeholder is detected and swapped for the row's previous value.
                                 // Demoting to `NoCheck` here would skip the cache entirely and let
