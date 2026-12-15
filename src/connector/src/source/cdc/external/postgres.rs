@@ -57,6 +57,9 @@ pub struct PostgresOffset {
     /// Only present in serial backfill checkpoints while the source is catching up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backfill_snapshot: Option<Arc<PostgresBackfillSnapshot>>,
+    /// Decoded transactions a subsequent serial scan may need to cover.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_scan_txids: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,31 +88,32 @@ impl PostgresBackfillSnapshot {
         row_lsn: u64,
         transaction_final_lsn: Option<u64>,
     ) -> ConnectorResult<bool> {
-        if transaction_final_lsn.is_some_and(|lsn| lsn >= self.wal_lsn) {
-            return Ok(true);
-        }
         if let Some(snapshot) = &self.visibility {
-            // pgoutput sends a 32-bit XID. Project it into the epoch of the snapshot,
-            // respecting wraparound as in PostgreSQL's TransactionIdPrecedes.
-            let distance = (txid as u32).wrapping_sub(snapshot.xmax as u32) as i32;
-            return Ok(distance >= 0
-                || snapshot
-                    .in_progress
-                    .binary_search(&(snapshot.xmax + i64::from(distance)))
-                    .is_ok());
+            return Ok(transaction_final_lsn.is_some_and(|lsn| lsn >= self.wal_lsn)
+                || snapshot.is_in_progress(txid));
         }
-        if transaction_final_lsn.is_some() {
-            return Ok(false);
-        }
-        if row_lsn >= self.wal_lsn {
+        // A WAL commit record can precede the point at which a scan sees the transaction.
+        if transaction_final_lsn.unwrap_or(row_lsn) >= self.wal_lsn {
             return Ok(true);
         }
         Err(anyhow::anyhow!(
             "cannot determine transaction visibility for a legacy PostgreSQL backfill checkpoint. \
-             The change predates the saved WAL position and has no transaction final LSN. \
+             The WAL position alone cannot establish that the scan saw this transaction. \
              Recreate the CDC table to take a new visibility snapshot"
         )
         .into())
+    }
+}
+
+impl PostgresTransactionSnapshot {
+    pub fn is_in_progress(&self, txid: i64) -> bool {
+        // pgoutput sends a 32-bit XID. Project it into the snapshot epoch across wraparound.
+        let distance = (txid as u32).wrapping_sub(self.xmax as u32) as i32;
+        distance >= 0
+            || self
+                .in_progress
+                .binary_search(&(self.xmax + i64::from(distance)))
+                .is_ok()
     }
 }
 
@@ -180,6 +184,7 @@ impl PostgresOffset {
         lsn_commit: None,
         lsn_proc: Some(0),
         backfill_snapshot: None,
+        pending_scan_txids: vec![],
     };
 
     pub fn parse_debezium_offset(offset: &str) -> ConnectorResult<Self> {
@@ -208,6 +213,7 @@ impl PostgresOffset {
             lsn_commit,
             lsn_proc: Some(lsn_proc),
             backfill_snapshot: None,
+            pending_scan_txids: vec![],
         })
     }
 }
@@ -267,7 +273,9 @@ impl PostgresTextOrdering {
 }
 
 impl PostgresExternalTableReader {
-    pub async fn serial_backfill_snapshot(&self) -> ConnectorResult<PostgresBackfillSnapshot> {
+    pub async fn serial_backfill_snapshot(
+        &self,
+    ) -> ConnectorResult<(u64, PostgresTransactionSnapshot)> {
         let client = self.client.lock().await;
         // The statement snapshot is acquired before evaluating the WAL insertion position.
         // Every transaction visible in it has already inserted its commit record.
@@ -281,13 +289,13 @@ impl PostgresExternalTableReader {
                 &[],
             )
             .await?;
-        Ok(PostgresBackfillSnapshot {
-            wal_lsn: u64::from(row.get::<_, PgLsn>(0)),
-            visibility: Some(PostgresTransactionSnapshot {
+        Ok((
+            u64::from(row.get::<_, PgLsn>(0)),
+            PostgresTransactionSnapshot {
                 xmax: row.get(1),
                 in_progress: row.get(2),
-            }),
-        })
+            },
+        ))
     }
 }
 
@@ -1614,6 +1622,12 @@ mod tests {
                 .includes_change(i64::from(u32::MAX), 100, None)
                 .unwrap()
         );
+        // Even its commit record can predate the sample during a SyncRep wait.
+        assert!(
+            snapshot
+                .includes_change(i64::from(u32::MAX), 100, Some(150))
+                .unwrap()
+        );
         assert!(!snapshot.includes_change(4, 100, None).unwrap());
         assert!(snapshot.includes_change(5, 100, None).unwrap());
         assert!(!snapshot.caught_up(Some(199)));
@@ -1621,14 +1635,14 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_backfill_snapshot_without_transaction_final_lsn() {
+    fn test_legacy_backfill_requires_evidence_of_a_later_write_or_commit() {
         let snapshot = PostgresBackfillSnapshot {
             wal_lsn: 200,
             visibility: None,
         };
         assert!(snapshot.includes_change(10, 100, None).is_err());
         assert!(snapshot.includes_change(10, 200, None).unwrap());
-        assert!(!snapshot.includes_change(10, 100, Some(199)).unwrap());
+        assert!(snapshot.includes_change(10, 100, Some(199)).is_err());
         assert!(snapshot.includes_change(10, 100, Some(200)).unwrap());
     }
 

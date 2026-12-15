@@ -12,16 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::anyhow;
+use risingwave_common::array::StreamChunk;
 use risingwave_common::id::TableId;
 use risingwave_common::row;
 use risingwave_common::row::{OwnedRow, Row};
 use risingwave_common::types::{Datum, JsonbVal, ScalarImpl};
 use risingwave_common::util::epoch::EpochPair;
-use risingwave_connector::source::cdc::external::CdcOffset;
-use risingwave_connector::source::cdc::external::postgres::PostgresBackfillSnapshot;
+use risingwave_connector::source::cdc::external::postgres::{
+    PostgresBackfillSnapshot, PostgresOffset,
+};
+use risingwave_connector::source::cdc::external::{CdcOffset, DebeziumOffset};
 use risingwave_storage::StateStore;
 
 use crate::common::table::state_table::StateTable;
@@ -43,6 +47,7 @@ pub struct CdcBackfillState<S: StateStore> {
     state_table: StateTable<S>,
 
     pub(super) postgres_snapshot: Option<Arc<PostgresBackfillSnapshot>>,
+    pub(super) pending_scan_txids: Option<BTreeSet<i64>>,
     cached_state: Vec<Datum>,
 }
 
@@ -52,6 +57,7 @@ impl<S: StateStore> CdcBackfillState<S> {
             split_id: table_id.to_string(),
             state_table,
             postgres_snapshot: None,
+            pending_scan_txids: None,
             cached_state: vec![None; state_len],
         }
     }
@@ -113,6 +119,31 @@ impl<S: StateStore> CdcBackfillState<S> {
         }
     }
 
+    /// WAL decoding can precede MVCC visibility while a synchronous commit waits.
+    /// Record even changes ahead of the cursor: a checkpoint can discard their buffered rows.
+    pub(super) fn observe_postgres_chunk(
+        &mut self,
+        chunk: &StreamChunk,
+    ) -> StreamExecutorResult<()> {
+        if let Some(txids) = &mut self.pending_scan_txids {
+            let offset_idx = chunk.columns().len() - 1;
+            for (_, row) in chunk.rows() {
+                let offset = row
+                    .datum_at(offset_idx)
+                    .expect("CDC row must have an offset");
+                let offset: DebeziumOffset =
+                    serde_json::from_str(offset.into_utf8()).map_err(anyhow::Error::from)?;
+                txids.insert(
+                    offset
+                        .source_offset
+                        .txid
+                        .ok_or_else(|| anyhow!("missing PostgreSQL transaction ID"))?,
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Modify the state of the corresponding split (currently only supports single split)
     pub async fn mutate_state(
         &mut self,
@@ -121,9 +152,13 @@ impl<S: StateStore> CdcBackfillState<S> {
         row_count: u64,
         is_finished: bool,
     ) -> StreamExecutorResult<()> {
-        // An unfinished backfill without a snapshot cursor has no progress to persist.
-        // Skip it so recovery starts a fresh backfill instead of resuming from NULL PK cells.
-        if !is_finished && current_pk_pos.is_none() {
+        // Before the first snapshot row, only PostgreSQL can have consumed transactions
+        // whose visibility the first scan still needs to check.
+        let pending_txids = self
+            .pending_scan_txids
+            .as_ref()
+            .filter(|ids| !ids.is_empty());
+        if !is_finished && current_pk_pos.is_none() && pending_txids.is_none() {
             return Ok(());
         }
 
@@ -137,14 +172,19 @@ impl<S: StateStore> CdcBackfillState<S> {
         }
         state[state_len - 3] = Some(is_finished.into());
         state[state_len - 2] = Some((row_count as i64).into());
+        let last_cdc_offset = last_cdc_offset
+            .or_else(|| pending_txids.map(|_| CdcOffset::Postgres(PostgresOffset::STREAM_START)));
         state[state_len - 1] = last_cdc_offset.map(|mut cdc_offset| {
-            if let CdcOffset::Postgres(offset) = &mut cdc_offset
-                && let Some(snapshot) = &self.postgres_snapshot
-            {
-                if snapshot.caught_up(offset.lsn_commit) {
-                    self.postgres_snapshot = None;
-                } else {
-                    offset.backfill_snapshot = Some(snapshot.clone());
+            if let CdcOffset::Postgres(offset) = &mut cdc_offset {
+                if let Some(snapshot) = &self.postgres_snapshot {
+                    if snapshot.caught_up(offset.lsn_commit) {
+                        self.postgres_snapshot = None;
+                    } else {
+                        offset.backfill_snapshot = Some(snapshot.clone());
+                    }
+                }
+                if !is_finished && let Some(ids) = pending_txids {
+                    offset.pending_scan_txids.extend(ids);
                 }
             }
             let json = serde_json::to_value(cdc_offset).unwrap();
