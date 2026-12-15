@@ -676,6 +676,7 @@ impl HummockManager {
         let mut actual_version = replay_archive(
             resolved.replay_version.to_protobuf(),
             resolved.deltas.into_iter().map(|delta| delta.to_protobuf()),
+            table_id,
         )?;
         if actual_version.id != actual_version_id {
             return Err(Error::TimeTravelVersionExpired {
@@ -910,16 +911,24 @@ async fn resolve_time_travel_version(
     }))
 }
 
+/// Rebuilds a version for reads of `table_id`. It does not have the right SSTs for other tables.
+///
 /// The `HummockVersion` is actually `InHummockVersion`. It requires `refill_version`.
 fn replay_archive(
     version: PbHummockVersion,
     deltas: impl Iterator<Item = PbHummockVersionDelta>,
+    table_id: TableId,
 ) -> Result<HummockVersion> {
     // The pb version ann pb version delta are actually written by InHummockVersion and InHummockVersionDelta, respectively.
     // Using HummockVersion make it easier for `refill_version` later.
     let mut last_version = HummockVersion::from_persisted_protobuf_owned(version);
+    let mut group_id = last_version
+        .state_table_info
+        .info()
+        .get(&table_id)
+        .map(|info| info.compaction_group_id);
     for d in deltas {
-        let d = HummockVersionDelta::from_persisted_protobuf_owned(d);
+        let mut d = HummockVersionDelta::from_persisted_protobuf_owned(d);
         debug_assert!(
             !should_mark_next_time_travel_version_snapshot(&d),
             "unexpected time travel delta {:?}",
@@ -934,6 +943,16 @@ fn replay_archive(
         // Compaction deltas are not included in the time travel archive, so there may be gaps
         // between the last replayed version and this delta's previous version.
         last_version.id = d.prev_id;
+        // Splits and merges of compaction groups are not included either. But a delta has the current group of
+        // each table that it commits. The SSTs that the table already has go with it.
+        if let Some(info) = d.state_table_info_delta.get(&table_id) {
+            let levels = group_id.and_then(|id| last_version.levels.remove(&id));
+            group_id = Some(info.compaction_group_id);
+            if let Some(levels) = levels {
+                last_version.levels.insert(info.compaction_group_id, levels);
+            }
+        }
+        d.group_deltas.retain(|id, _| Some(*id) == group_id);
         last_version.apply_version_delta(&d);
     }
     Ok(last_version)
@@ -968,9 +987,10 @@ mod tests {
 
     #[test]
     fn test_replay_archive_delta_chain() {
-        let replayed = replay_archive(version(1), [delta(4, 3), delta(5, 4)].into_iter()).unwrap();
+        let replayed =
+            replay_archive(version(1), [delta(4, 3), delta(5, 4)].into_iter(), 1.into()).unwrap();
         assert_eq!(replayed.id, HummockVersionId::new(5));
 
-        assert!(replay_archive(version(3), [delta(4, 2)].into_iter()).is_err());
+        assert!(replay_archive(version(3), [delta(4, 2)].into_iter(), 1.into()).is_err());
     }
 }

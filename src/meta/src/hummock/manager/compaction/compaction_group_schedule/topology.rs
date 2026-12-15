@@ -391,9 +391,6 @@ impl HummockManager {
             self.try_send_compaction_request(left_group_id, TaskType::Dynamic);
         }
 
-        // Instead of handling DeltaType::GroupConstruct for time travel, simply enforce a version snapshot.
-        versioning.mark_next_time_travel_version_snapshot();
-
         // cancel tasks
         let mut canceled_tasks = vec![];
         // after merge, all tasks in right_group_id should be canceled
@@ -665,8 +662,6 @@ impl HummockManager {
                 self.try_send_compaction_request(*group_id, TaskType::Dynamic);
             }
         }
-        // Instead of handling DeltaType::GroupConstruct for time travel, simply enforce a version snapshot.
-        versioning.mark_next_time_travel_version_snapshot();
 
         // The expired compact tasks will be canceled.
         // Failure of cancel does not cause correctness problems, the report task will have better interception, and the operation here is designed to free up compactor compute resources more quickly.

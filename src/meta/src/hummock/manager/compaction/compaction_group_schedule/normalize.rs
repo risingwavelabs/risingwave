@@ -261,7 +261,6 @@ impl HummockManager {
                 .create_compaction_groups(new_compaction_group_id, Arc::new(config));
 
             commit_multi_var!(self.meta_store_ref(), version, compaction_groups_txn)?;
-            versioning.mark_next_time_travel_version_snapshot();
             if !self.env.opts.compaction_deterministic_test {
                 for group_id in [plan.parent_group_id, new_compaction_group_id] {
                     self.try_send_compaction_request(group_id, TaskType::Dynamic);

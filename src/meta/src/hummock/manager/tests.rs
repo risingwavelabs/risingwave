@@ -4502,6 +4502,63 @@ async fn test_time_travel_after_interrupted_commit() {
     }
 }
 
+/// Time travel finds all SSTs of a table that has moved to another compaction group, without a new whole
+/// version.
+#[tokio::test]
+async fn test_time_travel_across_compaction_group_changes() {
+    use risingwave_meta_model::hummock_time_travel_version;
+    use sea_orm::PaginatorTrait;
+
+    let table_ids = [1, 2, 3].map(TableId::new);
+    let (env, hummock_manager, worker_id) = setup_time_travel_tables(&table_ids).await;
+    let commit = async |epoch| {
+        commit_new_ssts(&hummock_manager, worker_id, &table_ids, epoch)
+            .await
+            .unwrap();
+        hummock_manager.get_current_version().await
+    };
+    let default_group_id = StaticCompactionGroupId::StateDefault;
+    let split = async |group_id, table_ids: &[TableId]| {
+        let (group_id, _) = hummock_manager
+            .move_state_tables_to_dedicated_compaction_group(group_id, table_ids, None)
+            .await
+            .unwrap();
+        group_id
+    };
+
+    let mut versions = vec![commit(1).await];
+    // [1, 2, 3] -> [1], [2, 3]
+    let group_id = split(default_group_id, &table_ids[1..]).await;
+    versions.push(commit(2).await);
+    // [1], [2, 3] -> [1, 3], [2]
+    let group_id = split(group_id, &table_ids[2..]).await;
+    hummock_manager
+        .merge_compaction_group_for_test(default_group_id, group_id, HashSet::from(table_ids))
+        .await
+        .unwrap();
+    versions.push(commit(3).await);
+
+    for (i, version) in versions.iter().enumerate() {
+        let epoch = i as u64 + 1;
+        for table_id in table_ids {
+            let saved_version = hummock_manager
+                .epoch_to_version(epoch, table_id)
+                .await
+                .unwrap();
+            assert_eq!(
+                get_table_object_ids(&saved_version, table_id),
+                get_table_object_ids(version, table_id),
+                "epoch {epoch}, table {table_id}"
+            );
+        }
+    }
+    let num_whole_versions = hummock_time_travel_version::Entity::find()
+        .count(&env.meta_store_ref().conn)
+        .await
+        .unwrap();
+    assert_eq!(num_whole_versions, 1);
+}
+
 #[tokio::test]
 async fn test_time_travel_vacuum_with_cross_database_epoch_order() {
     use risingwave_meta_model::{hummock_epoch_to_version, hummock_time_travel_version};
