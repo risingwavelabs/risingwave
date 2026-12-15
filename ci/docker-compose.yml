@@ -22,6 +22,20 @@ services:
     command:
       ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=50", "-c", "max_wal_senders=20", "-c", "ssl=on", "-c", "ssl_cert_file=/etc/postgresql/server.crt", "-c", "ssl_key_file=/etc/postgresql/server.key"]
 
+  postgres-standby-test:
+    image: postgres:16-alpine
+    user: postgres
+    environment:
+      PGPASSWORD: standby_test
+    volumes:
+      - ./postgres-conf/start-standby-test.sh:/start-standby-test.sh:ro
+    entrypoint: ["/bin/sh", "/start-standby-test.sh"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -p 5433 -U postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
   mysql:
     image: mysql:8.0
     command: --character-set-server=utf8 --collation-server=utf8_general_ci
@@ -266,6 +280,8 @@ services:
         condition: service_started
       db:
         condition: service_started
+      postgres-standby-test:
+        condition: service_healthy
       mongodb:
         condition: service_started
       mongodb-setup:

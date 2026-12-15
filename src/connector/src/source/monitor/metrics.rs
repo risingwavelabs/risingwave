@@ -118,7 +118,7 @@ impl EnumeratorMetrics {
 
         let pg_cdc_upstream_max_lsn = register_guarded_int_gauge_vec_with_registry!(
             "pg_cdc_upstream_max_lsn",
-            "PostgreSQL CDC upstream max LSN (pg_current_wal_lsn)",
+            "PostgreSQL CDC upstream WAL position (written on a primary, replayed on a standby)",
             &["source_id", "slot_name"],
             registry,
         )

@@ -21,7 +21,6 @@ import com.risingwave.java.binding.Binding;
 import com.risingwave.proto.Catalog;
 import com.risingwave.proto.Data;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.*;
 import org.slf4j.Logger;
@@ -71,8 +70,7 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
         this.config = config;
         this.tableSchema = tableSchema;
         this.user = config.getUser();
-        this.jdbcConnection =
-                DriverManager.getConnection(config.getJdbcUrl(), user, config.getPassword());
+        this.jdbcConnection = config.openConnection();
         this.isAwsRds = config.isAwsRds();
         this.dbName = config.getDbName();
         this.schemaName = config.getSchemaName();
@@ -371,19 +369,9 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
     /* Check required privilege to create/alter a publication */
     private void validatePublicationConfig(boolean isSuperUser) throws SQLException {
         boolean isPublicationCoversTable = false;
-        boolean isPublicationExists = false;
         boolean isPartialPublicationEnabled = false;
-
-        // Check whether publication exists
-        try (var stmt =
-                jdbcConnection.prepareStatement(
-                        ValidatorUtils.getSql("postgres.publication_exist"))) {
-            stmt.setString(1, pubName);
-            var res = stmt.executeQuery();
-            while (res.next()) {
-                isPublicationExists = res.getBoolean(1);
-            }
-        }
+        var publication = PostgresCdcSource.readPublicationStatus(jdbcConnection, pubName);
+        boolean isPublicationExists = publication.exists();
 
         if (!isPublicationExists && !pubAutoCreate) {
             // We require a publication on upstream to publish table cdc events
@@ -398,7 +386,7 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
                 LOG.info(
                         "creating cdc source job: publication '{}' doesn't exist, creating...",
                         pubName);
-                PostgresCdcSource.createPublication(config);
+                PostgresCdcSource.createPublication(jdbcConnection, config);
                 LOG.info("creating cdc source job: publication '{}' created successfully", pubName);
             }
             return;
@@ -598,6 +586,12 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
         // If auto create is enabled and the publication doesn't exist or doesn't cover the table,
         // we need to create or alter the publication. And we need to check the required privileges.
         if (!isPublicationCoversTable) {
+            if (publication.onStandby()) {
+                throw ValidatorUtils.invalidArgument(
+                        String.format(
+                                "Publication '%s' does not cover table '%s.%s' on the standby. Add the table on the primary and wait for replay.",
+                                pubName, schemaName, tableName));
+            }
             // check whether the user has the CREATE privilege on database
             if (!isSuperUser) {
                 validatePublicationPrivileges();

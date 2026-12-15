@@ -23,6 +23,10 @@ use crate::source::cdc::{
     CdcSourceTypeTrait, Postgres, check_alter_with_options_inner, check_common_with_options,
 };
 
+/// A standby can receive WAL ahead of the changes visible to its SQL readers.
+pub(super) const VISIBLE_WAL_LSN: &str = "CASE WHEN pg_catalog.pg_is_in_recovery() \
+    THEN pg_catalog.pg_last_wal_replay_lsn() ELSE pg_catalog.pg_current_wal_lsn() END";
+
 // ------- Runtime flags -------
 
 impl CdcSourceRuntimeFlags for Postgres {

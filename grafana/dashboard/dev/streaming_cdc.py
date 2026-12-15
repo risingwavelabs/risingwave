@@ -122,7 +122,7 @@ def _(outer_panels: Panels):
                 ),
                 panels.timeseries_bytes(
                     "PostgreSQL CDC Slot WAL Lag (bytes)",
-                    "Upstream WAL lag in bytes: pg_current_wal_lsn - confirmed_flush_lsn (computed in PromQL).",
+                    "Bytes between the upstream WAL position and the confirmed flush position of the slot. On a standby, the upstream position is the last replayed LSN.",
                     [
                         panels.target(
                             f"{metric('pg_cdc_upstream_max_lsn')} - {metric('pg_cdc_confirmed_flush_lsn')}",

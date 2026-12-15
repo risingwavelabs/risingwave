@@ -48,6 +48,7 @@ public class DbzCdcEngineRunner {
                     new DbzCdcEngine(
                             source,
                             config,
+                            config.getStreamingProperties(),
                             (success, message, error) -> {
                                 if (!success) {
                                     LOG.error(
@@ -83,6 +84,7 @@ public class DbzCdcEngineRunner {
                 new DbzCdcEngine(
                         source,
                         config,
+                        config.getStreamingProperties(),
                         (success, message, error) -> {
                             if (!success) {
                                 LOG.error(

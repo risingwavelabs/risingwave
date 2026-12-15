@@ -42,6 +42,7 @@ use crate::source::cdc::external::{
     CDC_TABLE_SPLIT_ID_START, CdcOffset, CdcOffsetParseFunc, CdcTableSnapshotSplitOption,
     DebeziumOffset, ExternalTableConfig, ExternalTableReader, SchemaTableName,
 };
+use crate::source::cdc::postgres::VISIBLE_WAL_LSN;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PostgresOffset {
@@ -200,23 +201,21 @@ impl PostgresTextOrdering {
 
 impl ExternalTableReader for PostgresExternalTableReader {
     async fn current_cdc_offset(&self) -> ConnectorResult<CdcOffset> {
-        let mut client = self.client.lock().await;
-        // start a transaction to read current lsn and txid
-        let trxn = client.transaction().await?;
-        let row = trxn.query_one("SELECT pg_current_wal_lsn()", &[]).await?;
-        let mut pg_offset = PostgresOffset::default();
-        let pg_lsn = row.get::<_, PgLsn>(0);
-        tracing::debug!("current lsn: {}", pg_lsn);
-        pg_offset.lsn = pg_lsn.into();
-
-        let txid_row = trxn.query_one("SELECT txid_current()", &[]).await?;
-        let txid: i64 = txid_row.get::<_, i64>(0);
-        pg_offset.txid = txid;
-
-        // commit the transaction
-        trxn.commit().await?;
-
-        Ok(CdcOffset::Postgres(pg_offset))
+        let client = self.client.lock().await;
+        // Standby transactions cannot allocate an XID. Sampled offsets are ordered by LSN.
+        let query = format!(
+            "SELECT {VISIBLE_WAL_LSN}, CASE WHEN pg_catalog.pg_is_in_recovery() \
+             THEN 0::bigint ELSE pg_catalog.txid_current() END"
+        );
+        let row = client.query_one(&query, &[]).await?;
+        let lsn = row
+            .get::<_, Option<PgLsn>>(0)
+            .context("PostgreSQL has not replayed a WAL record yet")?;
+        Ok(CdcOffset::Postgres(PostgresOffset {
+            lsn: lsn.into(),
+            txid: row.get(1),
+            ..Default::default()
+        }))
     }
 
     fn snapshot_read(

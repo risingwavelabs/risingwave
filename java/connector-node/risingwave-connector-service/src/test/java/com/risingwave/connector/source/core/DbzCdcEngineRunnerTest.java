@@ -146,7 +146,11 @@ public class DbzCdcEngineRunnerTest {
         boolean failStop;
 
         WaitingEngine(CdcSource source, DbzConnectorConfig config) {
-            super(source, config, (success, message, error) -> {});
+            super(
+                    source,
+                    config,
+                    config.getResolvedDebeziumProps(),
+                    (success, message, error) -> {});
         }
 
         @Override

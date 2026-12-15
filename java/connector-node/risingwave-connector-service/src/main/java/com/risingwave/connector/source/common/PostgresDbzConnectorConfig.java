@@ -19,8 +19,12 @@ package com.risingwave.connector.source.common;
 import com.risingwave.connector.api.TableSchema;
 import com.risingwave.connector.cdc.debezium.internal.ConfigurableOffsetBackingStore;
 import com.risingwave.proto.ConnectorServiceProto.GetEventStreamRequest;
+import io.debezium.heartbeat.DatabaseHeartbeatImpl;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.util.Properties;
 
 public class PostgresDbzConnectorConfig extends DbzConnectorConfig {
@@ -42,6 +46,37 @@ public class PostgresDbzConnectorConfig extends DbzConnectorConfig {
         return String.format(
                 "jdbc:postgresql://%s:%s/%s",
                 getHost(), getPort(), URLEncoder.encode(getDbName(), StandardCharsets.UTF_8));
+    }
+
+    Connection openConnection() throws SQLException {
+        var props = new Properties();
+        props.setProperty("user", getUser());
+        props.setProperty("password", getPassword());
+        var dbz = getResolvedDebeziumProps();
+        props.setProperty("sslmode", dbz.getProperty("database.sslmode"));
+        if (dbz.containsKey("database.sslrootcert")) {
+            props.setProperty("sslrootcert", dbz.getProperty("database.sslrootcert"));
+        }
+        return DriverManager.getConnection(getJdbcUrl(), props);
+    }
+
+    /** Resolve role-dependent settings on the endpoint used for this stream. */
+    @Override
+    public Properties getStreamingProperties() {
+        var props = new Properties();
+        props.putAll(getResolvedDebeziumProps());
+        try (var connection = openConnection()) {
+            var status = PostgresCdcSource.readPublicationStatus(connection, getPubName());
+            if (status.onStandby()) {
+                // Keep Debezium heartbeat records, but a standby cannot emit a WAL message.
+                props.remove(DatabaseHeartbeatImpl.HEARTBEAT_ACTION_QUERY_PROPERTY_NAME);
+            } else if (!status.exists() && isPubAutoCreate()) {
+                PostgresCdcSource.createPublication(connection, this);
+            }
+        } catch (SQLException e) {
+            throw new CdcConnectorException("Failed to prepare PostgreSQL CDC stream", e);
+        }
+        return props;
     }
 
     public String getPubName() {

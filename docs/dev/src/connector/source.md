@@ -69,3 +69,13 @@ pub trait SplitEnumerator: Sized {
 2. No `SourceExecutor` will be built until a subsequent materialized view is created. `SourceExecutor` fetches specific source instance from `source_manager` identified by table_id and holds a copy of it, and initializes the corresponding state store at this stage.
 3. When receiving a barrier, SourceExecutor will check whether it contains an assign_split mutation. If the partition assignment in the assign_split mutation is different from the current situation, the `SourceExecutor` needs to rebuild the `ConnectorSource` and other underlying services based on the information in the mutation, then starts reading from the new split and offset.
 4. Whenever receiving a barrier, the state handler always takes a snapshot of the `ConnectorSource` then labels the snapshot with an epoch number. When an error occurs, SourceExecutor takes a specific state and applies it.
+
+## PostgreSQL CDC from a physical standby
+
+On PostgreSQL 16 or later, set the `postgres-cdc` source's `hostname` to a specific standby. Create the publication on the primary with the tables you want to capture, wait for it to replay, and supply its name in `publication.name`. RisingWave creates or reuses a logical slot on that standby. Table snapshots and streaming reads both use the standby endpoint. The upstream WAL position metric reports the standby's replay position.
+
+Enable logical WAL on the primary and `hot_standby_feedback` on the standby. PostgreSQL recommends a physical replication slot between them to protect the catalog rows needed for decoding. On an idle primary, `SELECT pg_log_standby_snapshot()` can speed up logical slot creation. [PostgreSQL standby logical decoding](https://www.postgresql.org/docs/16/logicaldecoding-explanation.html)
+
+Amazon RDS for PostgreSQL supports logical decoding on read replicas starting with version 16.1. Set `rds.logical_replication` to `1` on both the primary and the read replica. [Amazon RDS read replica setup](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PostgreSQL.Replication.ReadReplicas.LogicalDecoding.html)
+
+RisingWave cannot generate heartbeat WAL on a read-only standby. For a quiet captured database on a busy cluster, monitor the logical slot's `confirmed_flush_lsn` and retained WAL. If necessary, schedule a periodic transactional `pg_logical_emit_message(true, 'heartbeat', 'risingwave')` in that database on the primary. RisingWave continues to acknowledge processed offsets through its normal checkpoint path.

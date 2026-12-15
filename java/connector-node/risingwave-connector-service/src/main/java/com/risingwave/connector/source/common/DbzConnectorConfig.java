@@ -169,6 +169,11 @@ public abstract class DbzConnectorConfig {
         return needsOffsetCommitOnCheckpoint;
     }
 
+    /** Prepare properties for a new streaming connection. */
+    public Properties getStreamingProperties() {
+        return getResolvedDebeziumProps();
+    }
+
     public Properties getResolvedDebeziumProps() {
         return resolvedDbzProps;
     }

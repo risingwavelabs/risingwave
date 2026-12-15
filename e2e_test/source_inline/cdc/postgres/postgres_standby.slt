@@ -1,0 +1,96 @@
+control substitution on
+
+# The two ports belong to the primary and physical standby in ci/postgres-conf/start-standby-test.sh.
+let TEST_PG_HOST, TEST_PRIMARY_PORT, TEST_STANDBY_PORT
+SELECT '${PG_STANDBY_TEST_HOST:postgres-standby-test}', '${PG_PRIMARY_TEST_PORT:5432}', '${PG_STANDBY_TEST_PORT:5433}';
+
+statement ok
+DROP SOURCE IF EXISTS standby_source CASCADE;
+
+system ok
+PGPASSWORD=standby_test psql -X -v ON_ERROR_STOP=1 -h "$TEST_PG_HOST" -p "$TEST_PRIMARY_PORT" -U postgres -d postgres <<'SQL'
+DROP PUBLICATION IF EXISTS standby_pub;
+DROP TABLE IF EXISTS standby_events, standby_unpublished;
+DROP ROLE IF EXISTS standby_cdc;
+CREATE ROLE standby_cdc LOGIN REPLICATION PASSWORD 'standby_test';
+CREATE TABLE standby_events (id int PRIMARY KEY, v text);
+CREATE TABLE standby_unpublished (id int PRIMARY KEY);
+GRANT SELECT ON standby_events, standby_unpublished TO standby_cdc;
+INSERT INTO standby_events VALUES (1, 'snapshot'), (2, 'remove');
+CREATE PUBLICATION standby_pub FOR TABLE standby_events;
+SQL
+
+# Wait for the publication to replay, and verify that the endpoint is a physical standby.
+system ok retry 30 backoff 1s
+test "$(PGPASSWORD=standby_test psql -XAt -h "$TEST_PG_HOST" -p "$TEST_STANDBY_PORT" -U postgres -d postgres -c "SELECT pg_is_in_recovery() AND EXISTS (SELECT FROM pg_publication WHERE pubname = 'standby_pub') AND EXISTS (SELECT FROM standby_events WHERE v = 'snapshot')")" = t
+
+statement error Create it on the primary
+CREATE SOURCE no_standby_pub WITH (
+    connector = 'postgres-cdc', hostname = '$TEST_PG_HOST', port = '$TEST_STANDBY_PORT',
+    database.name = 'postgres', username = 'standby_cdc', password = 'standby_test', publication.name = 'missing_standby_pub'
+);
+
+# On an idle primary, slot creation can wait for a running-transactions WAL record.
+system ok
+set -eu
+export PGHOST="$TEST_PG_HOST" PGUSER=postgres PGPASSWORD=standby_test PGDATABASE=postgres
+PGOPTIONS='-c statement_timeout=45000' psql -X -v ON_ERROR_STOP=1 -p "$TEST_STANDBY_PORT" -c "SELECT pg_create_logical_replication_slot('rw_standby_test', 'pgoutput') WHERE NOT EXISTS (SELECT FROM pg_replication_slots WHERE slot_name = 'rw_standby_test')" &
+slot_job=$!
+while kill -0 "$slot_job" 2>/dev/null; do
+  psql -X -v ON_ERROR_STOP=1 -p "$TEST_PRIMARY_PORT" -c 'SELECT pg_log_standby_snapshot()' >/dev/null
+  sleep 1
+done
+wait "$slot_job"
+
+statement ok
+CREATE SOURCE standby_source WITH (
+    connector = 'postgres-cdc', hostname = '$TEST_PG_HOST', port = '$TEST_STANDBY_PORT',
+    database.name = 'postgres', username = 'standby_cdc', password = 'standby_test',
+    publication.name = 'standby_pub', slot.name = 'rw_standby_test', debezium.heartbeat.interval.ms = '1000'
+);
+
+statement error Add the table on the primary
+CREATE TABLE missing_from_pub (*) FROM standby_source TABLE 'public.standby_unpublished';
+
+statement ok
+CREATE TABLE standby_result (*) FROM standby_source TABLE 'public.standby_events';
+
+statement ok
+CREATE TABLE standby_parallel (*) WITH (backfill.parallelism = '2', backfill.num_rows_per_split = '1')
+FROM standby_source TABLE 'public.standby_events';
+
+query IT retry 30 backoff 1s
+SELECT id, v FROM standby_result ORDER BY id;
+----
+1 snapshot
+2 remove
+
+query IT retry 30 backoff 1s
+SELECT id, v FROM standby_parallel ORDER BY id;
+----
+1 snapshot
+2 remove
+
+system ok
+PGPASSWORD=standby_test psql -X -v ON_ERROR_STOP=1 -h "$TEST_PG_HOST" -p "$TEST_PRIMARY_PORT" -U postgres -d postgres -c "UPDATE standby_events SET v = 'updated' WHERE id = 1; DELETE FROM standby_events WHERE id = 2; INSERT INTO standby_events VALUES (3, 'streamed');"
+
+query IT retry 30 backoff 1s
+SELECT id, v FROM standby_result ORDER BY id;
+----
+1 updated
+3 streamed
+
+query IT retry 30 backoff 1s
+SELECT id, v FROM standby_parallel ORDER BY id;
+----
+1 updated
+3 streamed
+
+statement ok
+DROP SOURCE standby_source CASCADE;
+
+system ok retry 30 backoff 1s
+PGPASSWORD=standby_test psql -X -v ON_ERROR_STOP=1 -h "$TEST_PG_HOST" -p "$TEST_STANDBY_PORT" -U postgres -d postgres -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name='rw_standby_test'"
+
+system ok
+PGPASSWORD=standby_test psql -X -v ON_ERROR_STOP=1 -h "$TEST_PG_HOST" -p "$TEST_PRIMARY_PORT" -U postgres -d postgres -c "DROP PUBLICATION standby_pub; DROP TABLE standby_events, standby_unpublished; DROP ROLE standby_cdc"
