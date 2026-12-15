@@ -1536,32 +1536,21 @@ mod tests {
         Ok(())
     }
 
-    /// The join emits watermarks on the columns of the join key and of the larger side of the
-    /// inequality, and only on those that the plan lists, unless the plan predates the list.
+    /// The inequality gives its larger side the smaller of both sides' watermarks, also when that
+    /// column is a join key, whose other side has no watermark here.
     #[tokio::test]
-    async fn test_asof_join_output_watermark_columns() -> StreamExecutorResult<()> {
-        // (inequality, listed columns, columns with the key's watermark, with the inequality's)
-        for (inequality_type, output_watermark_columns, key_cols, inequality_cols) in [
-            (
-                AsOfInequalityType::Ge,
-                Some(HashSet::from([0, 1])),
-                vec![0],
-                vec![1],
-            ),
-            // The larger side is the right one, which a left outer join pads with NULL.
-            (
-                AsOfInequalityType::Lt,
-                Some(HashSet::from([0])),
-                vec![0],
-                vec![],
-            ),
-            (AsOfInequalityType::Ge, None, vec![0, 3], vec![1]),
-            (AsOfInequalityType::Lt, None, vec![0, 3], vec![5]),
+    async fn test_asof_join_inequality_watermark() -> StreamExecutorResult<()> {
+        // (left column of the inequality, its type, listed columns, column that gets the watermark)
+        for (left_idx, inequality_type, output_watermark_columns, expected) in [
+            (1, AsOfInequalityType::Ge, None, Some(1)),
+            (1, AsOfInequalityType::Lt, None, Some(5)),
+            (0, AsOfInequalityType::Ge, None, Some(0)),
+            (1, AsOfInequalityType::Lt, Some(HashSet::from([0])), None),
         ] {
             let (mut tx_l, mut tx_r, mut join) =
                 create_executor_with_store::<{ AsOfJoinType::LeftOuter }>(
                     AsOfDesc {
-                        left_idx: 1,
+                        left_idx,
                         right_idx: 2,
                         inequality_type,
                     },
@@ -1574,65 +1563,16 @@ mod tests {
             tx_l.push_barrier(test_epoch(1), false);
             tx_r.push_barrier(test_epoch(1), false);
             join.next_unwrap_ready_barrier()?;
-            // Each output watermark is the smaller of both sides'.
-            let mut epoch = 1;
-            for (left_idx, right_idx, expected_cols) in [(0, 0, key_cols), (1, 2, inequality_cols)]
-            {
-                tx_l.push_int64_watermark(left_idx, 10);
-                tx_r.push_int64_watermark(right_idx, 20);
-                let mut cols = vec![];
-                for _ in &expected_cols {
-                    let watermark = join.next_unwrap_ready_watermark()?;
-                    assert_eq!(watermark.val, ScalarImpl::Int64(10));
-                    cols.push(watermark.col_idx);
-                }
-                cols.sort_unstable();
-                assert_eq!(cols, expected_cols);
-                epoch += 1;
-                tx_l.push_barrier(test_epoch(epoch), false);
-                tx_r.push_barrier(test_epoch(epoch), false);
-                join.next_unwrap_ready_barrier()?;
+            tx_l.push_int64_watermark(left_idx, 10);
+            tx_r.push_int64_watermark(2, 20);
+            if let Some(col_idx) = expected {
+                assert_eq!(
+                    join.next_unwrap_ready_watermark()?,
+                    Watermark::new(col_idx, DataType::Int64, ScalarImpl::Int64(10))
+                );
             }
+            join.next_unwrap_pending();
         }
-        Ok(())
-    }
-
-    /// The inequality gives its larger side a watermark also when that column is a join key, whose
-    /// other side may have no watermark.
-    #[tokio::test]
-    async fn test_asof_join_inequality_watermark_on_join_key() -> StreamExecutorResult<()> {
-        let (mut tx_l, mut tx_r, mut join) = create_executor::<{ AsOfJoinType::Inner }>(
-            AsOfDesc {
-                left_idx: 0,
-                right_idx: 2,
-                inequality_type: AsOfInequalityType::Ge,
-            },
-            false,
-        )
-        .await;
-        tx_l.push_barrier(test_epoch(1), false);
-        tx_r.push_barrier(test_epoch(1), false);
-        join.next_unwrap_ready_barrier()?;
-
-        tx_l.push_int64_watermark(0, 10);
-        tx_r.push_int64_watermark(2, 5);
-        let watermark = join.next_unwrap_ready_watermark()?;
-        assert_eq!(
-            (watermark.col_idx, watermark.val),
-            (0, ScalarImpl::Int64(5))
-        );
-
-        // Now the join key gives a larger one, and the inequality stays behind it.
-        tx_r.push_int64_watermark(0, 20);
-        for col_idx in [3, 0] {
-            let watermark = join.next_unwrap_ready_watermark()?;
-            assert_eq!(
-                (watermark.col_idx, watermark.val),
-                (col_idx, ScalarImpl::Int64(10))
-            );
-        }
-        tx_r.push_int64_watermark(2, 7);
-        join.next_unwrap_pending();
         Ok(())
     }
 

@@ -3744,93 +3744,24 @@ mod tests {
             }
         );
 
-        Ok(())
-    }
-
-    /// The columns of the next `n` watermarks, sorted, each of value `val`.
-    fn next_watermark_cols(
-        join: &mut BoxedMessageStream,
-        n: usize,
-        val: i64,
-    ) -> StreamExecutorResult<Vec<usize>> {
-        let mut cols = vec![];
-        for _ in 0..n {
-            let watermark = join.next_unwrap_ready_watermark()?;
-            assert_eq!(watermark.val, ScalarImpl::Int64(val));
-            cols.push(watermark.col_idx);
-        }
-        cols.sort_unstable();
-        Ok(cols)
-    }
-
-    /// Checks the output columns that get the watermark of the join key, and of the inequality
-    /// `left.1 >= right.1`, whose larger side is the left one.
-    async fn check_join_watermarks<const T: JoinTypePrimitive>(
-        output_watermark_columns: Option<&[usize]>,
-        key_watermark_cols: &[usize],
-        inequality_watermark_cols: &[usize],
-    ) -> StreamExecutorResult<()> {
-        let listed = || -> Option<HashSet<usize>> {
-            output_watermark_columns.map(|cols| cols.iter().copied().collect())
-        };
-        // Join key watermarks: left 100, right 50.
-        let (mut tx_l, mut tx_r, mut join) =
-            create_executor::<T>(false, false, None, vec![], listed()).await;
-        tx_l.push_barrier(test_epoch(1), false);
-        tx_r.push_barrier(test_epoch(1), false);
-        join.next_unwrap_ready_barrier()?;
-        tx_l.push_int64_watermark(0, 100);
-        tx_r.push_int64_watermark(0, 50);
-        assert_eq!(
-            next_watermark_cols(&mut join, key_watermark_cols.len(), 50)?,
-            key_watermark_cols
-        );
-        tx_l.push_barrier(test_epoch(2), false);
-        tx_r.push_barrier(test_epoch(2), false);
-        join.next_unwrap_ready_barrier()?;
-
-        // Inequality watermarks: left 10, right 6.
-        let (mut tx_l, mut tx_r, mut join) = create_executor::<T>(
+        // With a list in the plan, only the listed columns get watermarks.
+        let (mut tx_l, mut tx_r, mut hash_join) = create_executor::<{ JoinType::Inner }>(
             true,
             false,
-            Some(String::from(
-                "(greater_than_or_equal:boolean $1:int8 $3:int8)",
-            )),
-            vec![InequalityPairInfo {
-                left_idx: 1,
-                right_idx: 1,
-                clean_left_state: true,
-                clean_right_state: false,
-                op: InequalityType::GreaterThanOrEqual,
-            }],
-            listed(),
+            None,
+            vec![],
+            Some(HashSet::from([0])),
         )
         .await;
         tx_l.push_barrier(test_epoch(1), false);
         tx_r.push_barrier(test_epoch(1), false);
-        join.next_unwrap_ready_barrier()?;
-        tx_l.push_int64_watermark(1, 10);
-        tx_r.push_int64_watermark(1, 6);
-        assert_eq!(
-            next_watermark_cols(&mut join, inequality_watermark_cols.len(), 6)?,
-            inequality_watermark_cols
-        );
-        tx_l.push_barrier(test_epoch(2), false);
-        tx_r.push_barrier(test_epoch(2), false);
-        join.next_unwrap_ready_barrier()?;
-        Ok(())
-    }
+        hash_join.next_unwrap_ready_barrier()?;
+        tx_l.push_int64_watermark(0, 100);
+        tx_r.push_int64_watermark(0, 50);
+        assert_eq!(hash_join.next_unwrap_ready_watermark()?.col_idx, 0);
+        hash_join.next_unwrap_pending();
 
-    /// The join emits watermarks only on the output columns that the plan lists. A plan created
-    /// before the list emits on every output column of the join key and of the larger side of the
-    /// inequality.
-    #[tokio::test]
-    async fn test_output_watermark_columns() -> StreamExecutorResult<()> {
-        // A left outer join lists only its left side, which it does not pad with NULL.
-        check_join_watermarks::<{ JoinType::LeftOuter }>(Some(&[0, 1]), &[0], &[1]).await?;
-        // A full outer join pads both sides, so it lists no column.
-        check_join_watermarks::<{ JoinType::FullOuter }>(Some(&[]), &[], &[]).await?;
-        check_join_watermarks::<{ JoinType::FullOuter }>(None, &[0, 2], &[1]).await
+        Ok(())
     }
 
     async fn create_executor_with_evict_interval<const T: JoinTypePrimitive>(

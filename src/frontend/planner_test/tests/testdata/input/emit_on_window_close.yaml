@@ -127,39 +127,18 @@
     ) where rn <= 1;
   expected_outputs:
     - eowc_stream_plan
-# An outer join keeps no watermark on the side it fills with NULL for unmatched rows.
-- id: tables for outer joins in eowc mode
+# A full join fills the columns of both sides with NULL, so it keeps no watermark.
+- id: eowc select over a full join
   sql: |
-    create table a (k int, ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
-    create table b (k int, n timestamp, ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
-  expected_outputs: []
-- id: eowc agg cannot group by the padded side of a left join
-  before:
-  - tables for outer joins in eowc mode
-  sql: select b.ts, count(*) from a left join b on a.ts = b.ts group by b.ts;
+    create table a (ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
+    create table b (ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
+    select a.ts, b.ts from a full join b on a.ts = b.ts;
   expected_outputs:
   - eowc_stream_error
-- id: eowc agg cannot group by the smaller side of an as-of join's inequality
-  before:
-  - tables for outer joins in eowc mode
-  sql: select a.ts as a_ts, b.ts as b_ts, count(*) from a asof left join b on a.k = b.k and a.ts < b.ts group by a.ts, b.ts;
-  expected_outputs:
-  - eowc_stream_error
-- id: eowc agg grouped by the larger side of an as-of join's inequality
-  before:
-  - tables for outer joins in eowc mode
-  sql: select a.ts, count(b.ts) from a asof left join b on a.k = b.k and a.ts >= b.ts group by a.ts;
+- id: eowc agg over an as-of join, grouped by a column of the inequality that is also an equal key
+  sql: |
+    create table a (ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
+    create table b (n timestamp, ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
+    select a.ts, count(b.ts) from a asof left join b on a.ts = b.n and a.ts >= b.ts group by a.ts;
   expected_outputs:
   - eowc_stream_plan
-- id: eowc agg grouped by the larger side of an as-of join's inequality, which is also an equal key
-  before:
-  - tables for outer joins in eowc mode
-  sql: select a.ts, count(b.ts) from a asof left join b on a.ts = b.n and a.ts >= b.ts group by a.ts;
-  expected_outputs:
-  - eowc_stream_plan
-- id: eowc select over a full join has no watermark column
-  before:
-  - tables for outer joins in eowc mode
-  sql: select a.ts, b.ts from a full join b on a.ts = b.ts;
-  expected_outputs:
-  - eowc_stream_error

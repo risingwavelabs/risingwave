@@ -80,9 +80,11 @@ mod tests {
 
         // Two conditions give column 0 a watermark, and one of them lags behind.
         let mut output = OutputWatermarks::new(None);
-        assert_eq!(retain(&mut output, &[(0, 10), (0, 5)]), [(0, 10)]);
-        assert_eq!(retain(&mut output, &[(0, 7), (1, 3)]), [(1, 3)]);
-        assert_eq!(retain(&mut output, &[(0, 10), (0, 12)]), [(0, 10), (0, 12)]);
+        assert_eq!(
+            retain(&mut output, &[(0, 10), (0, 5), (1, 3)]),
+            [(0, 10), (1, 3)]
+        );
+        assert_eq!(retain(&mut output, &[(0, 7), (0, 12)]), [(0, 12)]);
 
         let mut output = OutputWatermarks::new(Some(HashSet::from([0])));
         assert_eq!(retain(&mut output, &[(0, 10), (1, 10)]), [(0, 10)]);

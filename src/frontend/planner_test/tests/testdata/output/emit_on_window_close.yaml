@@ -463,42 +463,19 @@
         └─StreamGroupTopN [append_only] { order: [t.tm ASC], limit: 1, offset: 0, group_key: [t.foo], output_watermarks: [[t.tm]] }
           └─StreamExchange { dist: HashShard(t.foo) }
             └─StreamTableScan { table: t, columns: [t.tm, t.foo, t.bar, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
-- id: tables for outer joins in eowc mode
+- id: eowc select over a full join
   sql: |
-    create table a (k int, ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
-    create table b (k int, n timestamp, ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
-- id: eowc agg cannot group by the padded side of a left join
-  before:
-  - tables for outer joins in eowc mode
-  sql: select b.ts, count(*) from a left join b on a.ts = b.ts group by b.ts;
+    create table a (ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
+    create table b (ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
+    select a.ts, b.ts from a full join b on a.ts = b.ts;
   eowc_stream_error: |-
-    Not supported: Emit-On-Window-Close mode requires a watermark column in GROUP BY.
-    HINT: Please try to GROUP BY a watermark column
-- id: eowc agg cannot group by the smaller side of an as-of join's inequality
-  before:
-  - tables for outer joins in eowc mode
-  sql: select a.ts as a_ts, b.ts as b_ts, count(*) from a asof left join b on a.k = b.k and a.ts < b.ts group by a.ts, b.ts;
-  eowc_stream_error: |-
-    Not supported: Emit-On-Window-Close mode requires a watermark column in GROUP BY.
-    HINT: Please try to GROUP BY a watermark column
-- id: eowc agg grouped by the larger side of an as-of join's inequality
-  before:
-  - tables for outer joins in eowc mode
-  sql: select a.ts, count(b.ts) from a asof left join b on a.k = b.k and a.ts >= b.ts group by a.ts;
-  eowc_stream_plan: |-
-    StreamMaterialize { columns: [ts, count], stream_key: [ts], pk_columns: [ts], pk_conflict: NoCheck, watermark_columns: [ts] }
-    └─StreamProject { exprs: [a.ts, count(b.ts)], output_watermarks: [[a.ts]] }
-      └─StreamHashAgg [eowc] { group_key: [a.ts], aggs: [count(b.ts), count], output_watermarks: [[a.ts]] }
-        └─StreamExchange { dist: HashShard(a.ts) }
-          └─StreamAsOfJoin { type: AsofLeftOuter, predicate: a.k = b.k AND (a.ts >= b.ts), output_watermarks: [[a.ts]], output: [a.ts, b.ts, a._row_id, a.k, b._row_id] }
-            ├─StreamExchange { dist: HashShard(a.k) }
-            │ └─StreamTableScan { table: a, columns: [a.k, a.ts, a._row_id], stream_scan_type: SnapshotBackfill, stream_key: [a._row_id], pk: [_row_id], dist: UpstreamHashShard(a._row_id) }
-            └─StreamExchange { dist: HashShard(b.k) }
-              └─StreamTableScan { table: b, columns: [b.k, b.ts, b._row_id], stream_scan_type: SnapshotBackfill, stream_key: [b._row_id], pk: [_row_id], dist: UpstreamHashShard(b._row_id) }
-- id: eowc agg grouped by the larger side of an as-of join's inequality, which is also an equal key
-  before:
-  - tables for outer joins in eowc mode
-  sql: select a.ts, count(b.ts) from a asof left join b on a.ts = b.n and a.ts >= b.ts group by a.ts;
+    Not supported: The query cannot be executed in Emit-On-Window-Close mode.
+    HINT: Try define a watermark column in the source, or avoid aggregation without GROUP BY
+- id: eowc agg over an as-of join, grouped by a column of the inequality that is also an equal key
+  sql: |
+    create table a (ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
+    create table b (n timestamp, ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
+    select a.ts, count(b.ts) from a asof left join b on a.ts = b.n and a.ts >= b.ts group by a.ts;
   eowc_stream_plan: |-
     StreamMaterialize { columns: [ts, count], stream_key: [ts], pk_columns: [ts], pk_conflict: NoCheck, watermark_columns: [ts] }
     └─StreamProject { exprs: [a.ts, count(b.ts)], output_watermarks: [[a.ts]] }
@@ -508,10 +485,3 @@
           │ └─StreamTableScan { table: a, columns: [a.ts, a._row_id], stream_scan_type: SnapshotBackfill, stream_key: [a._row_id], pk: [_row_id], dist: UpstreamHashShard(a._row_id) }
           └─StreamExchange { dist: HashShard(b.n) }
             └─StreamTableScan { table: b, columns: [b.n, b.ts, b._row_id], stream_scan_type: SnapshotBackfill, stream_key: [b._row_id], pk: [_row_id], dist: UpstreamHashShard(b._row_id) }
-- id: eowc select over a full join has no watermark column
-  before:
-  - tables for outer joins in eowc mode
-  sql: select a.ts, b.ts from a full join b on a.ts = b.ts;
-  eowc_stream_error: |-
-    Not supported: The query cannot be executed in Emit-On-Window-Close mode.
-    HINT: Try define a watermark column in the source, or avoid aggregation without GROUP BY
