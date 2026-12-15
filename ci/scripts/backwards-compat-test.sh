@@ -169,6 +169,7 @@ setup_new_cluster() {
   download_and_prepare_rw "$profile" common
   # Reuse the Java connector artifact produced by the `build-other` step
   # instead of rebuilding it from source during `risedev d`.
+  rm -rf ./connector-node
   download_connector_node_artifact
   # Make sure we always start w/o old config
   rm -r .risingwave/config

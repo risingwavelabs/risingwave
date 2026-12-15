@@ -23,11 +23,11 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.*;
 
-public class MySqlValidator extends DatabaseValidator implements AutoCloseable {
+public class MySqlValidator extends CdcSourceValidator implements AutoCloseable {
     private static final String REPLICATION_CLIENT = "REPLICATION CLIENT";
     private static final String BINLOG_MONITOR = "BINLOG MONITOR";
 
-    private final Map<String, String> userProps;
+    private final MysqlDbzConnectorConfig config;
 
     private final TableSchema tableSchema;
 
@@ -39,26 +39,20 @@ public class MySqlValidator extends DatabaseValidator implements AutoCloseable {
     private final boolean isBackfillTable;
 
     public MySqlValidator(
-            Map<String, String> userProps,
-            TableSchema tableSchema,
-            boolean isCdcSourceJob,
-            boolean isBackfillTable)
+            MysqlDbzConnectorConfig config, TableSchema tableSchema, boolean isBackfillTable)
             throws SQLException {
-        this.userProps = userProps;
+        this.config = config;
         this.tableSchema = tableSchema;
 
-        var dbHost = userProps.get(DbzConnectorConfig.HOST);
-        var dbPort = userProps.get(DbzConnectorConfig.PORT);
-        var jdbcUrl = String.format("jdbc:mysql://%s:%s", dbHost, dbPort);
+        var jdbcUrl = String.format("jdbc:mysql://%s:%s", config.getHost(), config.getPort());
         var properties = new Properties();
-        properties.setProperty("user", userProps.get(DbzConnectorConfig.USER));
-        properties.setProperty("password", userProps.get(DbzConnectorConfig.PASSWORD));
-        properties.setProperty(
-                "sslMode", userProps.getOrDefault(DbzConnectorConfig.MYSQL_SSL_MODE, "DISABLED"));
+        properties.setProperty("user", config.getUser());
+        properties.setProperty("password", config.getPassword());
+        properties.setProperty("sslMode", config.getSslMode());
         properties.setProperty("allowPublicKeyRetrieval", "true");
 
         this.jdbcConnection = DriverManager.getConnection(jdbcUrl, properties);
-        this.isCdcSourceJob = isCdcSourceJob;
+        this.isCdcSourceJob = config.isCdcSourceJob();
         this.isBackfillTable = isBackfillTable;
     }
 
@@ -76,7 +70,7 @@ public class MySqlValidator extends DatabaseValidator implements AutoCloseable {
             // }
 
             // "database.name" is a comma-separated list of database names
-            var dbNames = userProps.get(DbzConnectorConfig.DB_NAME);
+            var dbNames = config.getDbName();
             for (var dbName : dbNames.split(",")) {
                 // check the existence of the database
                 try (var stmt =
@@ -207,8 +201,8 @@ public class MySqlValidator extends DatabaseValidator implements AutoCloseable {
 
     private void validateTableSchema() throws SQLException {
         // check whether table exist
-        var dbName = userProps.get(DbzConnectorConfig.DB_NAME);
-        var tableName = userProps.get(DbzConnectorConfig.TABLE_NAME);
+        var dbName = config.getDbName();
+        var tableName = config.getTableName();
         try (var stmt = jdbcConnection.prepareStatement(ValidatorUtils.getSql("mysql.table"))) {
             stmt.setString(1, dbName);
             stmt.setString(2, tableName);

@@ -26,6 +26,7 @@ use risingwave_common::bitmap::BitmapBuilder;
 use risingwave_common::catalog::{CdcKeyComparison, ColumnDesc};
 use risingwave_common::row::RowExt;
 use risingwave_common::util::sort_util::OrderType;
+use risingwave_connector::WithPropertiesExt;
 use risingwave_connector::parser::{
     BigintUnsignedHandlingMode, ByteStreamSourceParser, DebeziumParser, DebeziumProps,
     EncodingProperties, JsonProperties, ProtocolProperties, SourceStreamChunkBuilder,
@@ -380,20 +381,15 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
         // Keep track of rows from the snapshot.
         let mut total_snapshot_row_count = state.row_count as u64;
 
-        let (timestamp_handling, timestamptz_handling, time_handling, bigint_unsigned_handling) =
-            get_cdc_json_parse_handling_from_properties(&self.properties);
         // Only postgres-cdc connector may trigger TOAST.
-        let handle_toast_columns: bool =
+        let handle_postgres_toast_columns: bool =
             self.external_table.table_type() == &ExternalCdcTableType::Postgres;
         // Make sure to use mapping_message after transform_upstream.
         let mut upstream = transform_upstream(
             upstream,
             self.output_columns.clone(),
-            timestamp_handling,
-            timestamptz_handling,
-            time_handling,
-            bigint_unsigned_handling,
-            handle_toast_columns,
+            self.properties.clone(),
+            handle_postgres_toast_columns,
         )
         .boxed()
         .peekable();
@@ -1105,12 +1101,11 @@ pub(crate) async fn build_reader_and_poll_upstream(
 pub async fn transform_upstream(
     upstream: BoxedMessageStream,
     output_columns: Vec<ColumnDesc>,
-    timestamp_handling: Option<TimestampHandling>,
-    timestamptz_handling: Option<TimestamptzHandling>,
-    time_handling: Option<TimeHandling>,
-    bigint_unsigned_handling: Option<BigintUnsignedHandlingMode>,
-    handle_toast_columns: bool,
+    properties: BTreeMap<String, String>,
+    handle_postgres_toast_columns: bool,
 ) {
+    let (timestamp_handling, timestamptz_handling, time_handling, bigint_unsigned_handling) =
+        get_cdc_json_parse_handling_from_properties(&properties);
     let props = SpecificParserConfig {
         encoding_config: EncodingProperties::Json(JsonProperties {
             use_schema_registry: false,
@@ -1118,7 +1113,7 @@ pub async fn transform_upstream(
             timestamptz_handling,
             time_handling,
             bigint_unsigned_handling,
-            handle_toast_columns,
+            handle_postgres_toast_columns,
         }),
         // the cdc message is generated internally so the key must exist.
         protocol_config: ProtocolProperties::Debezium(DebeziumProps::default()),
@@ -1133,6 +1128,7 @@ pub async fn transform_upstream(
         props,
         columns_with_meta.clone(),
         Arc::new(SourceContext::dummy()),
+        properties.cdc_source_type().debezium_numeric_handling(),
     )
     .await
     .map_err(StreamExecutorError::connector_error)?;
@@ -1232,7 +1228,7 @@ mod tests {
     use risingwave_common::util::sort_util::OrderType;
     use risingwave_connector::source::cdc::CdcScanOptions;
     use risingwave_connector::source::cdc::external::mock_external_table::MockExternalTableReader;
-    use risingwave_connector::source::cdc::external::mysql::MySqlOffset;
+    use risingwave_connector::source::cdc::external::mysql::MysqlOffset;
     use risingwave_connector::source::cdc::external::{
         CdcOffset, ExternalCdcTableType, ExternalTableConfig, ExternalTableReaderImpl,
         SchemaTableName,
@@ -1299,7 +1295,7 @@ mod tests {
             ColumnDesc::named("commit_ts", ColumnId::new(6), DataType::Timestamptz),
         ];
 
-        let parsed_stream = transform_upstream(upstream, columns, None, None, None, None, false);
+        let parsed_stream = transform_upstream(upstream, columns, BTreeMap::new(), false);
         pin_mut!(parsed_stream);
         // the output chunk must contain the offset column
         if let Some(message) = parsed_stream.next().await {
@@ -1426,7 +1422,7 @@ mod tests {
             },
             "db".to_owned(),
             ExternalTableConfig::default(),
-            ExternalCdcTableType::Undefined,
+            ExternalCdcTableType::Unspecified,
             Schema::new(vec![Field::with_name(DataType::Int64, "id")]),
             vec![OrderType::ascending()],
             Some(vec![CdcKeyComparison::Native]),
@@ -1597,7 +1593,7 @@ mod tests {
         state_writer
             .mutate_state(
                 Some(OwnedRow::new(vec![Some(ScalarImpl::Int64(5))])),
-                Some(CdcOffset::MySql(MySqlOffset::new("1.binlog".to_owned(), 2))),
+                Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 2))),
                 5,
                 false,
             )
@@ -1670,7 +1666,7 @@ mod tests {
         let state = restored_state.restore_state().await.unwrap();
         assert_eq!(
             state.last_cdc_offset,
-            Some(CdcOffset::MySql(MySqlOffset::new(
+            Some(CdcOffset::Mysql(MysqlOffset::new(
                 "1.binlog".to_owned(),
                 expected_position,
             )))
@@ -1734,7 +1730,7 @@ mod tests {
                     order: &[OrderType::ascending()],
                     needs_unsigned_i64_compare: &[false],
                 },
-                &Some(CdcOffset::MySql(MySqlOffset::new("1.binlog".to_owned(), 2))),
+                &Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 2))),
                 &[0, 1],
             )
             .unwrap();
@@ -1746,7 +1742,7 @@ mod tests {
         );
         assert_eq!(
             consumed_offset,
-            Some(CdcOffset::MySql(MySqlOffset::new("1.binlog".to_owned(), 4)))
+            Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 4)))
         );
         assert!(matches!(
             build_reader_and_poll_upstream(&mut upstream, &mut table_reader, &mut reader_future)
@@ -1953,7 +1949,7 @@ mod tests {
                     order: &[OrderType::ascending()],
                     needs_unsigned_i64_compare: &[false],
                 },
-                &Some(CdcOffset::MySql(MySqlOffset::new("1.binlog".to_owned(), 2))),
+                &Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 2))),
                 &[0, 1],
             )
             .unwrap();
@@ -1961,7 +1957,7 @@ mod tests {
         assert_eq!(drained_row_count, 1);
         assert_eq!(
             drained_offset,
-            Some(CdcOffset::MySql(MySqlOffset::new("1.binlog".to_owned(), 3)))
+            Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 3)))
         );
         assert_eq!(emitted_chunks.len(), 1);
         assert_eq!(emitted_chunks[0].rows().count(), 1);
@@ -2034,7 +2030,7 @@ mod tests {
                     order: &[OrderType::ascending()],
                     needs_unsigned_i64_compare: &[true],
                 },
-                &Some(CdcOffset::MySql(MySqlOffset::new("1.binlog".to_owned(), 2))),
+                &Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 2))),
                 &[0, 1],
             )
             .unwrap();
@@ -2042,7 +2038,7 @@ mod tests {
         assert_eq!(drained_row_count, 1);
         assert_eq!(
             drained_offset,
-            Some(CdcOffset::MySql(MySqlOffset::new("1.binlog".to_owned(), 3)))
+            Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 3)))
         );
         assert_eq!(emitted_chunks.len(), 1);
         assert_eq!(
@@ -2123,7 +2119,7 @@ mod tests {
                     order: &[OrderType::ascending()],
                     needs_unsigned_i64_compare: &[false],
                 },
-                &Some(CdcOffset::MySql(MySqlOffset::new("1.binlog".to_owned(), 2))),
+                &Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 2))),
                 &[0, 1],
             )
             .unwrap();
@@ -2131,7 +2127,7 @@ mod tests {
         assert_eq!(drained_row_count, 2);
         assert_eq!(
             drained_offset,
-            Some(CdcOffset::MySql(MySqlOffset::new("1.binlog".to_owned(), 3)))
+            Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 3)))
         );
         assert_eq!(emitted_chunks.len(), 1);
         assert_eq!(emitted_chunks[0].rows().count(), 2);
@@ -2228,7 +2224,7 @@ mod tests {
                     order: &[OrderType::ascending()],
                     needs_unsigned_i64_compare: &[false],
                 },
-                &Some(CdcOffset::MySql(MySqlOffset::new("1.binlog".to_owned(), 2))),
+                &Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 2))),
                 &[0, 1],
             )
             .unwrap();
@@ -2236,7 +2232,7 @@ mod tests {
         assert_eq!(drained_row_count, 2);
         assert_eq!(
             drained_offset,
-            Some(CdcOffset::MySql(MySqlOffset::new("1.binlog".to_owned(), 3)))
+            Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 3)))
         );
         assert_eq!(emitted_chunks.len(), 2);
         assert_eq!(emitted_chunks[0].rows().count(), 1);
@@ -2308,7 +2304,7 @@ mod tests {
                     order: &[OrderType::ascending()],
                     needs_unsigned_i64_compare: &[false],
                 },
-                &Some(CdcOffset::MySql(MySqlOffset::new("1.binlog".to_owned(), 3))),
+                &Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 3))),
                 &[0, 1],
             )
             .unwrap();
@@ -2316,7 +2312,7 @@ mod tests {
         assert_eq!(drained_row_count, 2);
         assert_eq!(
             drained_offset,
-            Some(CdcOffset::MySql(MySqlOffset::new("1.binlog".to_owned(), 5)))
+            Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 5)))
         );
         assert!(upstream_chunk_buffer.is_empty());
     }
@@ -2426,7 +2422,7 @@ mod tests {
         let state = restored_state.restore_state().await.unwrap();
         assert_eq!(
             state.last_cdc_offset,
-            Some(CdcOffset::MySql(MySqlOffset::new("1.binlog".to_owned(), 4)))
+            Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 4)))
         );
     }
 }

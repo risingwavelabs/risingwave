@@ -18,7 +18,8 @@ package com.risingwave.connector.source.common;
 
 import static org.junit.Assert.assertEquals;
 
-import com.risingwave.connector.api.source.SourceTypeE;
+import com.risingwave.proto.ConnectorServiceProto.GetEventStreamRequest;
+import com.risingwave.proto.ConnectorServiceProto.SourceType;
 import java.util.HashMap;
 import org.junit.Test;
 
@@ -30,7 +31,14 @@ public class DbzConnectorConfigTest {
         userProps.put("collection.name", "test.users");
         userProps.put("source.id", "user-supplied-value");
 
-        var config = new DbzConnectorConfig(SourceTypeE.MONGODB, 42, null, userProps, false, false);
+        var config =
+                CdcSourceFactory.createSource(
+                                GetEventStreamRequest.newBuilder()
+                                        .setSourceId(42)
+                                        .setSourceType(SourceType.MONGODB)
+                                        .putAllProperties(userProps)
+                                        .build())
+                        .getConfig();
 
         assertEquals("RW_CDC_42", config.getResolvedDebeziumProps().getProperty("topic.prefix"));
     }
