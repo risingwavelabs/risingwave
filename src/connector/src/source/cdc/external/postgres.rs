@@ -115,6 +115,15 @@ impl Ord for PostgresOffset {
 }
 
 impl PostgresOffset {
+    /// Lower bound for Debezium stream offsets before the first transaction is consumed.
+    /// The first transaction can have no previous commit LSN, and WAL positions start above 0.
+    pub const STREAM_START: Self = Self {
+        txid: 0,
+        lsn: 0,
+        lsn_commit: None,
+        lsn_proc: Some(0),
+    };
+
     pub fn parse_debezium_offset(offset: &str) -> ConnectorResult<Self> {
         let dbz_offset: DebeziumOffset = serde_json::from_str(offset)
             .with_context(|| format!("invalid upstream offset: {}", offset))?;

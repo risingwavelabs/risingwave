@@ -32,6 +32,7 @@ use risingwave_connector::parser::{
     SpecificParserConfig, TimeHandling, TimestampHandling, TimestamptzHandling,
 };
 use risingwave_connector::source::cdc::CdcScanOptions;
+use risingwave_connector::source::cdc::external::postgres::PostgresOffset;
 use risingwave_connector::source::cdc::external::{
     CdcOffset, CdcOffsetParseFunc, ExternalCdcTableType, ExternalTableReaderImpl,
 };
@@ -549,12 +550,12 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
         )
         .boxed()
         .peekable();
-        let mut last_binlog_offset = state.last_cdc_offset.clone();
+        let mut last_binlog_offset = state.last_cdc_offset;
 
         // CDC Backfill Algorithm:
         //
         // When the first barrier comes from upstream:
-        //  - read the current binlog offset as `binlog_low`
+        //  - initialize the low watermark for filtering upstream changes
         //  - start a snapshot read upon upstream table and iterate over the snapshot read stream
         //  - buffer the changelog event from upstream
         //
@@ -572,6 +573,19 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
         //
         // Once the backfill loop ends, we forward the upstream directly to the downstream.
         if need_backfill {
+            // A transaction can write before pg_current_wal_lsn() is sampled and commit after
+            // its row is scanned. Start at the beginning of the incoming stream and advance
+            // with consumed events, which arrive in commit order. Older checkpoints may
+            // still contain a WAL sample (no lsn_proc).
+            if self.external_table.table_type() == &ExternalCdcTableType::Postgres
+                && matches!(
+                    last_binlog_offset,
+                    None | Some(CdcOffset::Postgres(PostgresOffset { lsn_proc: None, .. }))
+                )
+            {
+                last_binlog_offset = Some(CdcOffset::Postgres(PostgresOffset::STREAM_START));
+            }
+
             // After init the state table and forward the initial barrier to downstream,
             // we now try to create the table reader with retry.
             //
@@ -1407,6 +1421,7 @@ mod tests {
     use risingwave_connector::source::cdc::CdcScanOptions;
     use risingwave_connector::source::cdc::external::mock_external_table::MockExternalTableReader;
     use risingwave_connector::source::cdc::external::mysql::MysqlOffset;
+    use risingwave_connector::source::cdc::external::postgres::PostgresOffset;
     use risingwave_connector::source::cdc::external::{
         CdcOffset, ExternalCdcTableType, ExternalTableConfig, ExternalTableReaderImpl,
         SchemaTableName,
@@ -1901,6 +1916,12 @@ mod tests {
     }
 
     fn create_mock_external_table() -> ExternalStorageTable {
+        create_mock_external_table_of_type(ExternalCdcTableType::Mock)
+    }
+
+    fn create_mock_external_table_of_type(
+        table_type: ExternalCdcTableType,
+    ) -> ExternalStorageTable {
         ExternalStorageTable::new(
             TableId::new(1234),
             SchemaTableName {
@@ -1909,7 +1930,7 @@ mod tests {
             },
             "mydb".to_owned(),
             ExternalTableConfig::default(),
-            ExternalCdcTableType::Mock,
+            table_type,
             Schema::new(vec![
                 Field::with_name(DataType::Int64, "id"),
                 Field::with_name(DataType::Float64, "price"),
@@ -2681,6 +2702,108 @@ mod tests {
             Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 5)))
         );
         assert!(upstream_chunk_buffer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_postgres_serial_backfill_late_commit() {
+        let store = MemoryStateStore::new();
+        let table = create_mock_external_table_of_type(ExternalCdcTableType::Postgres)
+            .with_mock_snapshot_errors([]);
+        let (tx, executor) = create_mock_cdc_backfill(
+            table.clone(),
+            create_cdc_state_table(store.clone()).await,
+            CdcScanOptions {
+                snapshot_barrier_interval: 10,
+                ..Default::default()
+            },
+        );
+        {
+            let executor = executor.execute_inner();
+            pin_mut!(executor);
+            for epoch in 1..=2 {
+                tx.send_barrier(Barrier::new_test_barrier(test_epoch(epoch)));
+                assert!(matches!(
+                    executor.next().await.unwrap().unwrap(),
+                    Message::Barrier(_)
+                ));
+            }
+            // The scan has copied id=1, but its upstream update is still uncommitted.
+            let Message::Chunk(snapshot) = executor.next().await.unwrap().unwrap() else {
+                panic!("expected a snapshot chunk");
+            };
+            assert_eq!(
+                snapshot.rows().next().unwrap().1.datum_at(0),
+                Some(1_i64.into())
+            );
+            tx.send_barrier(Barrier::new_test_barrier(test_epoch(3)));
+            assert!(matches!(
+                executor.next().await.unwrap().unwrap(),
+                Message::Barrier(_)
+            ));
+        }
+
+        let mut checkpoint = CdcBackfillState::new(
+            table.table_id(),
+            create_cdc_state_table(store.clone()).await,
+            5,
+        );
+        checkpoint
+            .init_epoch(Barrier::new_test_barrier(test_epoch(3)).epoch)
+            .await
+            .unwrap();
+        let state = checkpoint.restore_state().await.unwrap();
+        assert_eq!(
+            state.last_cdc_offset,
+            Some(CdcOffset::Postgres(PostgresOffset::STREAM_START))
+        );
+
+        // Simulate upgrading a backfill that checkpointed a raw WAL sample after the update
+        // record at 100, while the transaction was still open.
+        checkpoint
+            .mutate_and_commit_state(
+                state.current_pk_pos,
+                Some(CdcOffset::Postgres(PostgresOffset {
+                    lsn: 200,
+                    txid: 12,
+                    ..Default::default()
+                })),
+                state.row_count as u64,
+                false,
+                Barrier::new_test_barrier(test_epoch(4)).epoch,
+            )
+            .await
+            .unwrap();
+
+        let (mut tx, executor) = create_mock_cdc_backfill(
+            table,
+            create_cdc_state_table(store).await,
+            CdcScanOptions::default(),
+        );
+        let executor = executor.execute_inner();
+        pin_mut!(executor);
+        tx.send_barrier(Barrier::new_test_barrier(test_epoch(4)));
+        assert!(matches!(
+            executor.next().await.unwrap().unwrap(),
+            Message::Barrier(_)
+        ));
+        tx.push_chunk(create_raw_cdc_chunk(&[(
+            r#"{"payload":{"before":null,"after":{"id":1,"price":-333},"source":{"connector":"postgres"},"op":"u"}}"#,
+            r#"{"sourcePartition":{},"sourceOffset":{"lsn":100,"lsn_proc":100,"txId":10},"isHeartbeat":false}"#,
+        )]));
+        tx.send_barrier(Barrier::new_test_barrier(test_epoch(5)));
+        let Message::Chunk(update) = executor.next().await.unwrap().unwrap() else {
+            panic!("expected the late commit for the already-scanned row");
+        };
+        assert_eq!(
+            update
+                .rows()
+                .map(|(_, row)| row.to_owned_row())
+                .collect::<Vec<_>>(),
+            vec![OwnedRow::new(vec![
+                Some(1_i64.into()),
+                Some((-333.0_f64).into())
+            ])]
+        );
     }
 
     #[tokio::test]
