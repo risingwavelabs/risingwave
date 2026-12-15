@@ -26,13 +26,10 @@ use risingwave_common::types::{
     Time, Timestamp, Timestamptz, ToOwnedDatum, VectorVal, debezium_unavailable_vector,
 };
 use risingwave_connector_codec::decoder::utils::scaled_bigint_to_rust_decimal;
-use simd_json::base::ValueAsObject;
-use simd_json::prelude::{
-    TypedValue, ValueAsArray, ValueAsScalar, ValueObjectAccess, ValueTryAsScalar,
-};
 use simd_json::{BorrowedValue, ValueType};
 use thiserror_ext::AsReport;
 
+use super::json_value::{JsonValue, JsonValueExt};
 use super::{Access, AccessError, AccessResult};
 use crate::parser::DatumCow;
 use crate::schema::{InvalidOptionError, bail_invalid_option_error};
@@ -55,19 +52,14 @@ use crate::schema::{InvalidOptionError, bail_invalid_option_error};
 ///   in the future.
 /// - `Err(...)`: The input looks like a Debezium spatial object, but decoding/parsing failed (e.g. invalid
 ///   base64). This indicates a real data/format error and should not be silently ignored.
-fn try_parse_debezium_postgis_spatial_as_bytea(
-    value: &BorrowedValue<'_>,
+fn try_parse_debezium_postgis_spatial_as_bytea<'a>(
+    value: impl JsonValue<'a>,
     create_error: impl Fn() -> AccessError,
 ) -> AccessResult<Option<Box<[u8]>>> {
-    let obj = match value.as_object() {
-        Some(obj) => obj,
-        None => return Ok(None),
-    };
-
     // Strictly identify the spatial object by checking both fields and their types.
     // There may be other objects that map to bytea in the future.
-    let srid = obj.get("srid").and_then(|v| v.as_i64());
-    let wkb = obj.get("wkb").and_then(|v| v.as_str());
+    let srid = value.get("srid").and_then(JsonValue::as_i64);
+    let wkb = value.get("wkb").and_then(JsonValue::as_str);
 
     let (Some(_srid), Some(wkb)) = (srid, wkb) else {
         return Ok(None);
@@ -199,7 +191,6 @@ pub struct JsonParseOptions {
     pub varchar_handling: VarcharHandling,
     pub struct_handling: StructHandling,
     pub bigint_unsigned_handling: BigintUnsignedHandlingMode,
-    pub ignoring_keycase: bool,
     /// Convert Debezium's placeholder for an unchanged TOAST value into a sentinel of the column
     /// type, which the materialize executor replaces with the stored value.
     ///
@@ -232,7 +223,6 @@ impl JsonParseOptions {
         varchar_handling: VarcharHandling::Strict,
         struct_handling: StructHandling::Strict,
         bigint_unsigned_handling: BigintUnsignedHandlingMode::Long, // default to long mode
-        ignoring_keycase: true,
         handle_postgres_toast_columns: false,
     };
     pub const DEFAULT: JsonParseOptions = JsonParseOptions {
@@ -248,7 +238,6 @@ impl JsonParseOptions {
         varchar_handling: VarcharHandling::OnlyPrimaryTypes,
         struct_handling: StructHandling::AllowJsonString,
         bigint_unsigned_handling: BigintUnsignedHandlingMode::Long, // default to long mode
-        ignoring_keycase: true,
         handle_postgres_toast_columns: false,
     };
 
@@ -274,20 +263,21 @@ impl JsonParseOptions {
             varchar_handling: VarcharHandling::Strict,
             struct_handling: StructHandling::Strict,
             bigint_unsigned_handling,
-            ignoring_keycase: true,
             handle_postgres_toast_columns,
         }
     }
 
-    pub fn parse<'a>(
+    pub(super) fn parse<'a>(
         &self,
-        value: &'a BorrowedValue<'a>,
+        value: impl JsonValue<'a>,
         type_expected: &DataType,
     ) -> AccessResult<DatumCow<'a>> {
         let create_error = || AccessError::TypeError {
             expected: format!("{:?}", type_expected),
             got: value.value_type().to_string(),
-            value: value.to_string(),
+            value: value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned),
         };
         let v: ScalarImpl = match (type_expected, value.value_type()) {
             (_, ValueType::Null) => return Ok(DatumCow::NULL),
@@ -337,7 +327,7 @@ impl JsonParseOptions {
             (
                 DataType::Int16,
                 ValueType::I64 | ValueType::I128 | ValueType::U64 | ValueType::U128,
-            ) => value.try_as_i16().map_err(|_| create_error())?.into(),
+            ) => value.as_i16().ok_or_else(create_error)?.into(),
 
             (DataType::Int16, ValueType::String)
                 if matches!(
@@ -358,7 +348,7 @@ impl JsonParseOptions {
             (
                 DataType::Int32,
                 ValueType::I64 | ValueType::I128 | ValueType::U64 | ValueType::U128,
-            ) => value.try_as_i32().map_err(|_| create_error())?.into(),
+            ) => value.as_i32().ok_or_else(create_error)?.into(),
 
             (DataType::Int32, ValueType::String)
                 if matches!(
@@ -379,7 +369,7 @@ impl JsonParseOptions {
             (
                 DataType::Int64,
                 ValueType::I64 | ValueType::I128 | ValueType::U64 | ValueType::U128,
-            ) => value.try_as_i64().map_err(|_| create_error())?.into(),
+            ) => value.as_i64().ok_or_else(create_error)?.into(),
 
             (DataType::Int64, ValueType::String)
                 if matches!(
@@ -401,7 +391,7 @@ impl JsonParseOptions {
                 DataType::Float32,
                 ValueType::I64 | ValueType::I128 | ValueType::U64 | ValueType::U128,
             ) if matches!(self.numeric_handling, NumericHandling::Relax { .. }) => {
-                (value.try_as_i64().map_err(|_| create_error())? as f32).into()
+                (value.as_i64().ok_or_else(create_error)? as f32).into()
             }
             (DataType::Float32, ValueType::String)
                 if matches!(
@@ -418,15 +408,13 @@ impl JsonParseOptions {
                     .map_err(|_| create_error())?
                     .into()
             }
-            (DataType::Float32, ValueType::F64) => {
-                value.try_as_f32().map_err(|_| create_error())?.into()
-            }
+            (DataType::Float32, ValueType::F64) => value.as_f32().ok_or_else(create_error)?.into(),
             // ---- Float64 -----
             (
                 DataType::Float64,
                 ValueType::I64 | ValueType::I128 | ValueType::U64 | ValueType::U128,
             ) if matches!(self.numeric_handling, NumericHandling::Relax { .. }) => {
-                (value.try_as_i64().map_err(|_| create_error())? as f64).into()
+                (value.as_i64().ok_or_else(create_error)? as f64).into()
             }
             (DataType::Float64, ValueType::String)
                 if matches!(
@@ -443,17 +431,15 @@ impl JsonParseOptions {
                     .map_err(|_| create_error())?
                     .into()
             }
-            (DataType::Float64, ValueType::F64) => {
-                value.try_as_f64().map_err(|_| create_error())?.into()
-            }
+            (DataType::Float64, ValueType::F64) => value.as_f64().ok_or_else(create_error)?.into(),
             // ---- Decimal -----
             (DataType::Decimal, ValueType::I128 | ValueType::U128) => {
-                Decimal::from_str(&value.try_as_i128().map_err(|_| create_error())?.to_string())
+                Decimal::from_str(&value.as_i128().ok_or_else(create_error)?.to_string())
                     .map_err(|_| create_error())?
                     .into()
             }
             (DataType::Decimal, ValueType::I64 | ValueType::U64) => {
-                let i64_val = value.try_as_i64().map_err(|_| create_error())?;
+                let i64_val = value.as_i64().ok_or_else(create_error)?;
                 Decimal::from(i64_val).into()
             }
             (DataType::Decimal, ValueType::String) => {
@@ -486,7 +472,7 @@ impl JsonParseOptions {
             }
 
             (DataType::Decimal, ValueType::F64) => {
-                Decimal::try_from(value.try_as_f64().map_err(|_| create_error())?)
+                Decimal::try_from(value.as_f64().ok_or_else(create_error)?)
                     .map_err(|_| create_error())?
                     .into()
             }
@@ -512,7 +498,7 @@ impl JsonParseOptions {
             (
                 DataType::Date,
                 ValueType::I64 | ValueType::I128 | ValueType::U64 | ValueType::U128,
-            ) => Date::with_days_since_unix_epoch(value.try_as_i32().map_err(|_| create_error())?)
+            ) => Date::with_days_since_unix_epoch(value.as_i32().ok_or_else(create_error)?)
                 .map_err(|_| create_error())?
                 .into(),
             (DataType::Date, ValueType::String) => value
@@ -641,19 +627,21 @@ impl JsonParseOptions {
                 // https://github.com/rust-lang/rust/issues/48994
                 let mut fields = Vec::with_capacity(struct_type_info.len());
                 for (field_name, field_type) in struct_type_info.iter() {
-                    let field_value = json_object_get_case_insensitive(value, field_name)
-                            .unwrap_or_else(|| {
-                                let error = AccessError::Undefined {
-                                    name: field_name.to_owned(),
-                                    path: struct_type_info.to_string(), // TODO: this is not good, we should maintain a path stack
-                                };
-                                // TODO: is it possible to unify the logging with the one in `do_action`?
-                                static LOG_SUPPRESSOR: LazyLock<LogSuppressor> =  LazyLock::new(LogSuppressor::default);
-                                if let Ok(suppressed_count) = LOG_SUPPRESSOR.check() {
-                                    tracing::warn!(error = %error.as_report(), suppressed_count, "undefined nested field, padding with `NULL`");
-                                }
-                                &BorrowedValue::Static(simd_json::StaticNode::Null)
-                            });
+                    let Some(field_value) = json_object_get_case_insensitive(value, field_name)
+                    else {
+                        let error = AccessError::Undefined {
+                            name: field_name.to_owned(),
+                            path: struct_type_info.to_string(), /* TODO: this is not good, we should maintain a path stack */
+                        };
+                        // TODO: is it possible to unify the logging with the one in `do_action`?
+                        static LOG_SUPPRESSOR: LazyLock<LogSuppressor> =
+                            LazyLock::new(LogSuppressor::default);
+                        if let Ok(suppressed_count) = LOG_SUPPRESSOR.check() {
+                            tracing::warn!(error = %error.as_report(), suppressed_count, "undefined nested field, padding with `NULL`");
+                        }
+                        fields.push(None);
+                        continue;
+                    };
                     fields.push(
                         self.parse(field_value, field_type)
                             .map(|d| d.to_owned_datum())?,
@@ -667,7 +655,8 @@ impl JsonParseOptions {
             (DataType::Struct(_), ValueType::String)
                 if matches!(self.struct_handling, StructHandling::AllowJsonString) =>
             {
-                // TODO: avoid copy by accepting `&mut BorrowedValue` in `parse` method.
+                // TODO: Avoid copying the embedded JSON string. simd-json needs mutable
+                // input, but the accessor borrows the original string immutably.
                 let mut value = value.as_str().unwrap().as_bytes().to_vec();
                 let value =
                     simd_json::to_borrowed_value(&mut value[..]).map_err(|_| create_error())?;
@@ -679,7 +668,7 @@ impl JsonParseOptions {
             // ---- List -----
             (DataType::List(list_type), ValueType::Array) => ListValue::new({
                 let item_type = list_type.elem();
-                let array = value.as_array().unwrap();
+                let array = value.array_iter().unwrap();
                 let mut builder = item_type.create_array_builder(array.len());
                 for v in array {
                     let value = self.parse(v, item_type)?;
@@ -690,7 +679,7 @@ impl JsonParseOptions {
             .into(),
             // ---- Vector -----
             (DataType::Vector(size), ValueType::Array) => {
-                let array = value.as_array().unwrap();
+                let array = value.array_iter().unwrap();
                 if array.len() != *size {
                     Err(create_error())?
                 }
@@ -698,21 +687,21 @@ impl JsonParseOptions {
                 for v in array {
                     let value = match v.value_type() {
                         ValueType::I64 | ValueType::I128 => {
-                            let i128_value = v.try_as_i128().map_err(|_| create_error())?;
+                            let i128_value = v.as_i128().ok_or_else(create_error)?;
                             i128_value
                                 .to_string()
                                 .parse::<f32>()
                                 .map_err(|_| create_error())?
                         }
                         ValueType::U64 | ValueType::U128 => {
-                            let u128_value = v.try_as_u128().map_err(|_| create_error())?;
+                            let u128_value = v.as_u128().ok_or_else(create_error)?;
                             u128_value
                                 .to_string()
                                 .parse::<f32>()
                                 .map_err(|_| create_error())?
                         }
                         ValueType::F64 => {
-                            let f64_value = v.try_as_f64().map_err(|_| create_error())?;
+                            let f64_value = v.as_f64().ok_or_else(create_error)?;
                             if !f64_value.is_finite() {
                                 Err(create_error())?
                             }
@@ -797,15 +786,13 @@ impl JsonParseOptions {
             (DataType::Jsonb, _)
                 if matches!(self.json_value_handling, JsonValueHandling::AsValue) =>
             {
-                let value: serde_json::Value =
-                    value.clone().try_into().map_err(|_| create_error())?;
-                JsonbVal::from(value).into()
+                value.to_jsonb().ok_or_else(create_error)?.into()
             }
             // ---- Int256 -----
             (
                 DataType::Int256,
                 ValueType::I64 | ValueType::I128 | ValueType::U64 | ValueType::U128,
-            ) => Int256::from(value.try_as_i64().map_err(|_| create_error())?).into(),
+            ) => Int256::from(value.as_i64().ok_or_else(create_error)?).into(),
 
             (DataType::Int256, ValueType::String) => Int256::from_str(value.as_str().unwrap())
                 .map_err(|_| create_error())?
@@ -868,37 +855,26 @@ impl Access for JsonAccess<'_> {
         let mut value = &self.value;
 
         for (idx, &key) in path.iter().enumerate() {
-            if let Some(sub_value) = if self.options.ignoring_keycase {
-                json_object_get_case_insensitive(value, key)
-            } else {
-                value.get(key)
-            } {
-                value = sub_value;
-            } else {
-                Err(AccessError::Undefined {
+            value = json_object_get_case_insensitive(value, key).ok_or_else(|| {
+                AccessError::Undefined {
                     name: key.to_owned(),
-                    path: path.iter().take(idx).join("."),
-                })?;
-            }
+                    path: path[..idx].iter().join("."),
+                }
+            })?;
         }
-
         self.options.parse(value, type_expected)
     }
 }
 
-/// Get a value from a json object by key, case insensitive.
+/// Get a value from a JSON object by key, case insensitive.
 ///
-/// Returns `None` if the given json value is not an object, or the key is not found.
-fn json_object_get_case_insensitive<'b>(
-    v: &'b simd_json::BorrowedValue<'b>,
-    key: &str,
-) -> Option<&'b simd_json::BorrowedValue<'b>> {
-    let obj = v.as_object()?;
-    let value = obj.get(key);
+/// Returns `None` if the given JSON value is not an object, or the key is not found.
+pub(super) fn json_object_get_case_insensitive<'a, V: JsonValue<'a>>(v: V, key: &str) -> Option<V> {
+    let value = v.get(key);
     if value.is_some() {
         return value; // fast path
     }
-    for (k, v) in obj {
+    for (k, v) in v.object_iter()? {
         if k.eq_ignore_ascii_case(key) {
             return Some(v);
         }

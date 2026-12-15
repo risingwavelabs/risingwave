@@ -1291,7 +1291,6 @@ pub async fn transform_upstream(
             bigint_unsigned_handling,
             handle_postgres_toast_columns,
         }),
-        // the cdc message is generated internally so the key must exist.
         protocol_config: ProtocolProperties::Debezium(DebeziumProps::default()),
     };
 
@@ -1300,9 +1299,9 @@ pub async fn transform_upstream(
         .iter()
         .map(SourceColumnDesc::from)
         .collect_vec();
-    let mut parser = DebeziumParser::new(
+    let parser = DebeziumParser::new(
         props,
-        columns_with_meta.clone(),
+        columns_with_meta,
         Arc::new(SourceContext::dummy()),
         properties.cdc_source_type().debezium_numeric_handling(),
     )
@@ -1314,23 +1313,13 @@ pub async fn transform_upstream(
     for msg in upstream {
         let mut msg = msg?;
         if let Message::Chunk(chunk) = &mut msg {
-            let parsed_chunk = parse_debezium_chunk(&mut parser, chunk).await?;
-            let _ = std::mem::replace(chunk, parsed_chunk);
+            *chunk = parse_debezium_chunk(&parser, chunk);
         }
         yield msg;
     }
 }
 
-async fn parse_debezium_chunk(
-    parser: &mut DebeziumParser,
-    chunk: &StreamChunk,
-) -> StreamExecutorResult<StreamChunk> {
-    // here we transform the input chunk in `(payload varchar, _rw_offset varchar, _rw_table_name varchar)` schema
-    // to chunk with downstream table schema `info.schema` of MergeNode contains the schema of the
-    // table job with `_rw_offset` in the end
-    // see `gen_create_table_plan_for_cdc_source` for details
-
-    // use `SourceStreamChunkBuilder` for convenience
+fn parse_debezium_chunk(parser: &DebeziumParser, chunk: &StreamChunk) -> StreamChunk {
     let mut builder = SourceStreamChunkBuilder::new(
         parser.columns().to_vec(),
         SourceCtrlOpts {
@@ -1339,9 +1328,12 @@ async fn parse_debezium_chunk(
         },
     );
 
-    // The schema of input chunk `(payload varchar, _rw_offset varchar, _rw_table_name varchar, _row_id)`
-    // We should use the debezium parser to parse the first column,
-    // then chain the parsed row with `_rw_offset` row to get a new row.
+    // The upstream MergeNode produces the shared CDC source schema
+    // (payload jsonb, _rw_offset varchar, _rw_table_name varchar, ...).
+    // See ColumnCatalog::debezium_cdc_source_cols.
+    //
+    // Parse each visible payload into the downstream table schema,
+    // then append its original _rw_offset as the last column.
     let payloads = chunk.data_chunk().project(&[0]);
     let offsets = chunk.data_chunk().project(&[1]).compact_vis();
 
@@ -1352,14 +1344,7 @@ async fn parse_debezium_chunk(
             panic!("payload must be jsonb");
         };
 
-        parser
-            .parse_inner(
-                None,
-                Some(jsonb_ref.to_string().as_bytes().to_vec()),
-                builder.row_writer(),
-            )
-            .await
-            .unwrap();
+        parser.parse_jsonb(jsonb_ref, builder.row_writer()).unwrap();
     }
     builder.finish_current_chunk();
 
@@ -1368,17 +1353,15 @@ async fn parse_debezium_chunk(
         assert_eq!(1, iter.len());
         iter.next().unwrap()
     };
-    assert_eq!(parsed_chunk.capacity(), chunk.capacity()); // each payload is expected to generate one row
+    // rows() and compact_vis() both skip filtered input rows. Appending the offset column
+    // requires equal physical lengths, which equal visible row counts alone cannot guarantee.
+    assert_eq!(parsed_chunk.capacity(), offsets.capacity());
+    // Use the parsed chunk's visibility. Filtered input rows have no slot in
+    // either the parsed columns or the compacted offsets.
     let (ops, mut columns, vis) = parsed_chunk.into_inner();
-    // note that `vis` is not necessarily the same as the original chunk's visibilities
-
-    // concat the rows in the parsed chunk with the `_rw_offset` column
     columns.extend(offsets.into_parts().0);
 
-    Ok(StreamChunk::from_parts(
-        ops,
-        DataChunk::from_parts(columns.into(), vis),
-    ))
+    StreamChunk::from_parts(ops, DataChunk::from_parts(columns.into(), vis))
 }
 
 impl<S: StateStore> Execute for CdcBackfillExecutor<S> {
@@ -1497,6 +1480,62 @@ mod tests {
                     Some(ScalarImpl::Utf8("file: 1.binlog, pos: 100".into())),
                 ]),
             )]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_filtered_cdc_offsets() {
+        use risingwave_connector::parser::DebeziumParser;
+        use risingwave_connector::source::SourceColumnDesc;
+
+        let parser = DebeziumParser::new_for_test(vec![SourceColumnDesc::simple(
+            "id",
+            DataType::Int64,
+            ColumnId::new(1),
+        )])
+        .await
+        .unwrap();
+        let row = |payload: &str, offset: &str, table: &str| {
+            (
+                Op::Insert,
+                OwnedRow::new(vec![
+                    Some(payload.parse::<JsonbVal>().unwrap().into()),
+                    Some(ScalarImpl::Utf8(offset.into())),
+                    Some(ScalarImpl::Utf8(table.into())),
+                ]),
+            )
+        };
+        let chunk = StreamChunk::from_rows(
+            &[
+                row(
+                    r#"{"op":"u","before":{"id":1},"after":{"id":2}}"#,
+                    "a",
+                    "orders",
+                ),
+                row(r#"{"op":"c","after":{"id":99}}"#, "b", "items"),
+                row(
+                    r#"{"op":"d","before":{"id":2},"after":null}"#,
+                    "c",
+                    "orders",
+                ),
+            ],
+            &[DataType::Jsonb, DataType::Varchar, DataType::Varchar],
+        )
+        .clone_with_vis([true, false, true].into_iter().collect());
+
+        let parsed = super::parse_debezium_chunk(&parser, &chunk);
+        let expected = |offset: &str| {
+            OwnedRow::new(vec![
+                Some(ScalarImpl::Int64(2)),
+                Some(ScalarImpl::Utf8(offset.into())),
+            ])
+        };
+        assert_eq!(
+            parsed,
+            StreamChunk::from_rows(
+                &[(Op::Insert, expected("a")), (Op::Delete, expected("c")),],
+                &[DataType::Int64, DataType::Varchar]
+            )
         );
     }
 

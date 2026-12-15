@@ -15,10 +15,12 @@
 use std::collections::BTreeMap;
 
 use risingwave_common::bail;
+use risingwave_common::types::JsonbRef;
 
 use super::simd_json_parser::DebeziumJsonAccessBuilder;
 use super::{DebeziumAvroAccessBuilder, DebeziumAvroParserConfig};
 use crate::error::ConnectorResult;
+use crate::parser::unified::Access;
 use crate::parser::unified::debezium::DebeziumChangeEvent;
 use crate::parser::unified::json::{
     BigintUnsignedHandlingMode, NumericHandling, TimeHandling, TimestampHandling,
@@ -154,7 +156,7 @@ impl DebeziumParser {
         &mut self,
         key: Option<Vec<u8>>,
         payload: Option<Vec<u8>>,
-        mut writer: SourceStreamChunkRowWriter<'_>,
+        writer: SourceStreamChunkRowWriter<'_>,
     ) -> ConnectorResult<ParseResult> {
         let meta = writer.source_meta();
         // tombetone messages are handled implicitly by these accessors
@@ -169,13 +171,35 @@ impl DebeziumParser {
         };
         let row_op = DebeziumChangeEvent::new(key_accessor, payload_accessor);
 
+        Self::apply_event(row_op, writer, &self.source_ctx)
+    }
+
+    /// Shared CDC tables receive an already materialized event without a separate key.
+    pub fn parse_jsonb(
+        &self,
+        payload: JsonbRef<'_>,
+        writer: SourceStreamChunkRowWriter<'_>,
+    ) -> ConnectorResult<ParseResult> {
+        let AccessBuilderImpl::DebeziumJson(builder) = &self.payload_builder else {
+            bail!("expected a Debezium JSON parser for a shared CDC table");
+        };
+        let accessor = builder.jsonb_accessor(payload.into());
+        let event = DebeziumChangeEvent::new(None, Some(accessor));
+        Self::apply_event(event, writer, &self.source_ctx)
+    }
+
+    fn apply_event<A: Access>(
+        row_op: DebeziumChangeEvent<A>,
+        mut writer: SourceStreamChunkRowWriter<'_>,
+        source_ctx: &SourceContext,
+    ) -> ConnectorResult<ParseResult> {
         match apply_row_operation_on_stream_chunk_writer(&row_op, &mut writer) {
             Ok(_) => Ok(ParseResult::Rows),
             Err(err) => {
                 // Only try to access transaction control message if the row operation access failed
                 // to make it a fast path.
                 if let Some(transaction_control) =
-                    row_op.transaction_control(&self.source_ctx.connector_props)
+                    row_op.transaction_control(&source_ctx.connector_props)
                 {
                     Ok(ParseResult::TransactionControl(transaction_control))
                 } else {
@@ -226,7 +250,7 @@ mod tests {
     use risingwave_common::array::Op;
     use risingwave_common::catalog::{CDC_SOURCE_COLUMN_NUM, ColumnCatalog, ColumnDesc, ColumnId};
     use risingwave_common::row::Row;
-    use risingwave_common::types::{DataType, ScalarImpl, Timestamptz};
+    use risingwave_common::types::{DataType, JsonbVal, Scalar, ScalarImpl, Timestamptz};
     use risingwave_pb::plan_common::{
         AdditionalColumn, AdditionalColumnTimestamp, additional_column,
     };
@@ -235,6 +259,57 @@ mod tests {
     use crate::parser::{JsonProperties, SourceStreamChunkBuilder, TransactionControl};
     use crate::source::cdc::CdcSourceType;
     use crate::source::{ConnectorProperties, SourceCtrlOpts};
+
+    #[test]
+    fn test_resolve_operation_once() {
+        use std::cell::Cell;
+
+        use risingwave_common::types::DatumCow;
+
+        use crate::parser::AccessResult;
+        use crate::parser::unified::debezium::DebeziumJsonbAccess;
+
+        struct CountingAccess<'a> {
+            inner: DebeziumJsonbAccess<'a>,
+            op_reads: &'a Cell<usize>,
+        }
+
+        impl Access for CountingAccess<'_> {
+            fn access<'a>(&'a self, path: &[&str], ty: &DataType) -> AccessResult<DatumCow<'a>> {
+                if path == ["op"] {
+                    self.op_reads.set(self.op_reads.get() + 1);
+                }
+                self.inner.access(path, ty)
+            }
+        }
+
+        let input: JsonbVal = r#"{"op":"d","before":{"id":1,"qty":2},"after":null}"#
+            .parse()
+            .unwrap();
+        let columns = ["id", "qty"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                SourceColumnDesc::simple(name, DataType::Int64, ColumnId::new(i as i32 + 1))
+            })
+            .collect();
+        let mut builder = SourceStreamChunkBuilder::new(columns, SourceCtrlOpts::for_test());
+        let op_reads = Cell::new(0);
+        let root = CountingAccess {
+            inner: DebeziumJsonbAccess::new(
+                input.as_scalar_ref().into(),
+                &crate::parser::unified::json::JsonParseOptions::DEFAULT,
+            ),
+            op_reads: &op_reads,
+        };
+        DebeziumParser::apply_event(
+            DebeziumChangeEvent::new(None, Some(root)),
+            builder.row_writer(),
+            &SourceContext::dummy(),
+        )
+        .unwrap();
+        assert_eq!(op_reads.get(), 1);
+    }
 
     #[tokio::test]
     async fn test_parse_transaction_metadata() {
@@ -273,6 +348,21 @@ mod tests {
         // "id":"35352:3962948040" Postgres transaction ID itself and LSN of given operation separated by colon, i.e. the format is txID:LSN
         let begin_msg = r#"{"schema":null,"payload":{"status":"BEGIN","id":"35352:3962948040","event_count":null,"data_collections":null,"ts_ms":1704269323180}}"#;
         let commit_msg = r#"{"schema":null,"payload":{"status":"END","id":"35352:3962950064","event_count":11,"data_collections":[{"data_collection":"public.orders_tx","event_count":5},{"data_collection":"public.person","event_count":6}],"ts_ms":1704269323180}}"#;
+        for (msg, begin) in [(begin_msg, true), (commit_msg, false)] {
+            let jsonb: JsonbVal = msg.parse().unwrap();
+            let result = parser
+                .parse_jsonb(jsonb.as_scalar_ref(), dummy_builder.row_writer())
+                .unwrap();
+            match result {
+                ParseResult::TransactionControl(TransactionControl::Begin { id }) if begin => {
+                    assert_eq!(id.deref(), "35352")
+                }
+                ParseResult::TransactionControl(TransactionControl::Commit { id }) if !begin => {
+                    assert_eq!(id.deref(), "35352")
+                }
+                _ => panic!("unexpected JSONB transaction result: {result:?}"),
+            }
+        }
         let res = parser
             .parse_one_with_txn(
                 None,
@@ -356,9 +446,20 @@ mod tests {
             r#"{"payload":{"before":{"ID":"1","QUANTITY":"8","AMOUNT":"456.78","PAYLOAD":"BAUG","NAME":"after"},"after":null,"source":{"connector":"oracle","ts_ms":1788480002000,"schema":"APP","table":"CUSTOMERS"},"op":"d","ts_ms":1788480002010}}"#,
         ];
 
+        let mut direct =
+            SourceStreamChunkBuilder::new(parser.columns().to_vec(), SourceCtrlOpts::for_test());
         for event in events {
+            let jsonb: JsonbVal = event.parse().unwrap();
             let result = parser
-                .parse_one_with_txn(None, Some(event.as_bytes().to_vec()), builder.row_writer())
+                .parse_jsonb(jsonb.as_scalar_ref(), direct.row_writer())
+                .unwrap();
+            assert!(matches!(result, ParseResult::Rows));
+            let result = parser
+                .parse_one_with_txn(
+                    None,
+                    Some(jsonb.to_string().into_bytes()),
+                    builder.row_writer(),
+                )
                 .await
                 .unwrap();
             assert!(matches!(result, ParseResult::Rows));
@@ -366,6 +467,8 @@ mod tests {
 
         builder.finish_current_chunk();
         let chunk = builder.consume_ready_chunks().next().unwrap();
+        direct.finish_current_chunk();
+        assert_eq!(direct.consume_ready_chunks().next().unwrap(), chunk);
         assert_eq!(chunk.ops(), &[Op::Insert, Op::Insert, Op::Delete]);
         let rows = chunk
             .rows()
@@ -438,6 +541,13 @@ mod tests {
 
         let payload = r#"{ "payload": { "before": null, "after": { "O_ORDERKEY": 5, "O_CUSTKEY": 44485, "O_ORDERSTATUS": "F", "O_TOTALPRICE": "144659.20", "O_ORDERDATE": "1994-07-30" }, "source": { "version": "1.9.7.Final", "connector": "mysql", "name": "RW_CDC_1002", "ts_ms": 1695277757000, "snapshot": "last", "db": "mydb", "sequence": null, "table": "orders_new", "server_id": 0, "gtid": null, "file": "binlog.000008", "pos": 3693, "row": 0, "thread": null, "query": null }, "op": "c", "ts_ms": 1695277757017, "transaction": null } }"#;
 
+        let event: JsonbVal = payload.parse().unwrap();
+        parser
+            .parse_jsonb(event.as_scalar_ref(), builder.row_writer())
+            .unwrap();
+        builder.finish_current_chunk();
+        let direct = builder.consume_ready_chunks().next().unwrap();
+
         let res = parser
             .parse_one_with_txn(
                 None,
@@ -449,6 +559,7 @@ mod tests {
             Ok(ParseResult::Rows) => {
                 builder.finish_current_chunk();
                 let chunk = builder.consume_ready_chunks().next().unwrap();
+                assert_eq!(direct, chunk);
                 for (_, row) in chunk.rows() {
                     let commit_ts = row.datum_at(5).unwrap().into_timestamptz();
                     assert_eq!(commit_ts, Timestamptz::from_millis(1695277757000).unwrap());

@@ -13674,6 +13674,7 @@ dependencies = [
  "tracing-test",
  "typed-builder 0.23.0",
  "typetag",
+ "unicase",
  "url",
  "urlencoding",
  "uuid",
