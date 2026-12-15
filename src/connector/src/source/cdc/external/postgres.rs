@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use anyhow::Context;
@@ -54,6 +54,30 @@ pub struct PostgresOffset {
     pub lsn_commit: Option<u64>,
     #[serde(default)]
     pub lsn_proc: Option<u64>,
+    /// Only present on the initial serial backfill offset. Stream offsets and older
+    /// checkpoints have no snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<PostgresSnapshot>,
+}
+
+/// Transactions below `xmax` were visible unless they were still in progress.
+/// Only committed transactions appear in logical decoding.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostgresSnapshot {
+    pub xmax: i64,
+    pub in_progress: BTreeSet<i64>,
+}
+
+impl PostgresSnapshot {
+    /// pgoutput sends the low 32 bits of the top-level XID. Use PostgreSQL's
+    /// wrapping XID ordering to reconstruct its epoch relative to the snapshot.
+    pub fn is_visible(&self, txid: i64) -> bool {
+        let distance = (txid as u32).wrapping_sub(self.xmax as u32) as i32;
+        distance < 0
+            && !self
+                .in_progress
+                .contains(&(self.xmax + i64::from(distance)))
+    }
 }
 
 impl PartialOrd for PostgresOffset {
@@ -140,6 +164,7 @@ impl PostgresOffset {
             lsn,
             lsn_commit,
             lsn_proc: Some(lsn_proc),
+            snapshot: None,
         })
     }
 }
@@ -278,6 +303,28 @@ impl ExternalTableReader for PostgresExternalTableReader {
 }
 
 impl PostgresExternalTableReader {
+    /// A row's WAL record can precede the scan even when its transaction commits
+    /// later. Capture transaction visibility before starting the serial scan.
+    pub async fn serial_backfill_offset(&self) -> ConnectorResult<CdcOffset> {
+        let client = self.client.lock().await;
+        let row = client
+            .query_one(
+                "SELECT pg_current_wal_lsn(), txid_current(), txid_snapshot_xmax(s), \
+                        ARRAY(SELECT txid_snapshot_xip(s)) FROM txid_current_snapshot() AS s",
+                &[],
+            )
+            .await?;
+        Ok(CdcOffset::Postgres(PostgresOffset {
+            lsn: row.try_get::<_, PgLsn>(0)?.into(),
+            txid: row.try_get(1)?,
+            snapshot: Some(PostgresSnapshot {
+                xmax: row.try_get(2)?,
+                in_progress: row.try_get::<_, Vec<i64>>(3)?.into_iter().collect(),
+            }),
+            ..Default::default()
+        }))
+    }
+
     async fn discover_binary_collated_pk_columns(
         client: &tokio_postgres::Client,
         table_name: &SchemaTableName,
@@ -1464,7 +1511,7 @@ mod tests {
     use crate::connector_common::PostgresExternalTable;
     use crate::source::cdc::external::postgres::{
         PostgresCollation, PostgresExternalTableReader, PostgresIndexKey, PostgresOffset,
-        PostgresTextOrdering,
+        PostgresSnapshot, PostgresTextOrdering,
     };
     use crate::source::cdc::external::{ExternalTableConfig, ExternalTableReader, SchemaTableName};
 
@@ -1503,6 +1550,24 @@ mod tests {
     }
 
     #[test]
+    fn test_postgres_snapshot_visibility() {
+        let epoch = 1_i64 << 32;
+        let snapshot = PostgresSnapshot {
+            xmax: epoch + 5,
+            in_progress: [epoch - 1, epoch + 3].into(),
+        };
+        assert!(snapshot.is_visible(epoch - 2));
+        assert!(!snapshot.is_visible(epoch - 1));
+        assert!(!snapshot.is_visible(3));
+        assert!(snapshot.is_visible(4));
+        assert!(!snapshot.is_visible(5));
+        assert!(!snapshot.is_visible(6));
+
+        let legacy: PostgresOffset = serde_json::from_str(r#"{"txid":42,"lsn":100}"#).unwrap();
+        assert!(legacy.snapshot.is_none());
+    }
+
+    #[test]
     fn test_postgres_offset() {
         let off1 = PostgresOffset {
             txid: 4,
@@ -1533,12 +1598,14 @@ mod tests {
             lsn: 100,
             lsn_commit: Some(200),
             lsn_proc: Some(150),
+            ..Default::default()
         };
         let off2 = PostgresOffset {
             txid: 2,
             lsn: 300,
             lsn_commit: Some(250),
             lsn_proc: Some(200),
+            ..Default::default()
         };
 
         // Should compare using lsn_commit first when both have both fields
@@ -1550,6 +1617,7 @@ mod tests {
             lsn: 500,
             lsn_commit: Some(200), // same as off1
             lsn_proc: Some(160),   // higher than off1
+            ..Default::default()
         };
 
         // Should compare lsn_proc when lsn_commit is equal
@@ -1561,6 +1629,7 @@ mod tests {
             lsn: 400,
             lsn_commit: Some(100), // lower than off1's lsn_commit
             lsn_proc: None,        // missing lsn_proc
+            ..Default::default()
         };
 
         // Should fall back to lsn comparison (off1.lsn=100 < off4.lsn=400)
@@ -1572,6 +1641,7 @@ mod tests {
             lsn: 50,             // lower than off1.lsn
             lsn_commit: None,    // missing lsn_commit
             lsn_proc: Some(300), // higher than off1's lsn_proc
+            ..Default::default()
         };
 
         // Should fall back to lsn comparison (off5.lsn=50 < off1.lsn=100)
@@ -1583,12 +1653,14 @@ mod tests {
             lsn: 600,
             lsn_commit: Some(500),
             lsn_proc: Some(300),
+            ..Default::default()
         };
         let off7 = PostgresOffset {
             txid: 7,
             lsn: 700,
             lsn_commit: Some(500), // same as off6
             lsn_proc: Some(400),   // higher than off6
+            ..Default::default()
         };
 
         // Should compare lsn_proc since lsn_commit is equal
@@ -1600,6 +1672,7 @@ mod tests {
             lsn: 800,
             lsn_commit: Some(500), // same as others
             lsn_proc: Some(200),   // lower than off6
+            ..Default::default()
         };
 
         assert!(off8 < off6);
@@ -1611,6 +1684,7 @@ mod tests {
             lsn: 900,
             lsn_commit: Some(500), // same as off6
             lsn_proc: Some(300),   // same as off6
+            ..Default::default()
         };
 
         // Should be equal

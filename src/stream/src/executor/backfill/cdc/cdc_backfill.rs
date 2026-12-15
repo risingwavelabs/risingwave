@@ -72,6 +72,41 @@ fn can_poll_upstream_while_creating_reader(
     current_pk_pos.is_none() || pk_comparisons_are_known
 }
 
+/// Discard events already visible when PostgreSQL serial backfill started. A row
+/// LSN can move backwards across transactions, so even the last row of a chunk
+/// cannot be compared to the sampled WAL position. Once we find the first new
+/// event, use its Debezium offset as the inclusive lower bound for normal CDC
+/// filtering. This keeps that event eligible even if its PK is still buffered.
+fn filter_postgres_snapshot(
+    chunk: StreamChunk,
+    offset_parse_func: &CdcOffsetParseFunc,
+    low: &mut Option<CdcOffset>,
+) -> StreamExecutorResult<StreamChunk> {
+    let Some(CdcOffset::Postgres(pg)) = low.as_ref() else {
+        return Ok(chunk);
+    };
+    let Some(snapshot) = &pg.snapshot else {
+        return Ok(chunk);
+    };
+
+    let mut first_new = None;
+    let mut visibility = BitmapBuilder::zeroed(chunk.capacity());
+    for (_, row) in chunk.rows() {
+        let offset = row.iter().last().flatten().expect("cdc offset must exist");
+        let CdcOffset::Postgres(event) = offset_parse_func(offset.into_utf8())? else {
+            unreachable!("expected a PostgreSQL CDC offset");
+        };
+        if !snapshot.is_visible(event.txid) {
+            visibility.set(row.index(), true);
+            first_new.get_or_insert(CdcOffset::Postgres(event));
+        }
+    }
+    if first_new.is_some() {
+        *low = first_new;
+    }
+    Ok(chunk.clone_with_vis(visibility.finish()))
+}
+
 /// Result of handling an upstream message while no snapshot is running.
 enum NoSnapshotUpstreamOutcome {
     /// Forward the message downstream, if any, and keep going.
@@ -174,6 +209,11 @@ impl<S: StateStore> NoSnapshotUpstreamHandler<'_, S> {
                     return Ok(NoSnapshotUpstreamOutcome::Continue(None));
                 };
 
+                let chunk = filter_postgres_snapshot(
+                    chunk,
+                    self.offset_parse_func,
+                    self.last_binlog_offset,
+                )?;
                 if !chunk.has_visible_rows() {
                     return Ok(NoSnapshotUpstreamOutcome::Continue(None));
                 }
@@ -660,7 +700,12 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                     tokio::sync::Semaphore::const_new(10);
 
                 let _permit = CDC_CONN_SEMAPHORE.acquire().await.unwrap();
-                last_binlog_offset = upstream_table_reader.current_cdc_offset().await?;
+                last_binlog_offset = match &upstream_table_reader.reader {
+                    ExternalTableReaderImpl::Postgres(reader) => {
+                        Some(reader.serial_backfill_offset().await?)
+                    }
+                    _ => upstream_table_reader.current_cdc_offset().await?,
+                };
             }
 
             tracing::info!(
@@ -708,6 +753,11 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                     Message::Chunk(chunk) if handler.cursor.is_none() => {
                         // Without a snapshot cursor, the snapshot covers these changes, but the
                         // binlog offset still advances past them.
+                        let chunk = filter_postgres_snapshot(
+                            chunk,
+                            handler.offset_parse_func,
+                            handler.last_binlog_offset,
+                        )?;
                         if chunk.has_visible_rows()
                             && let Some(chunk_offset) =
                                 get_cdc_chunk_last_offset(handler.offset_parse_func, &chunk)?
@@ -969,6 +1019,11 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                     }
                                 }
                                 Message::Chunk(chunk) => {
+                                    let chunk = filter_postgres_snapshot(
+                                        chunk,
+                                        &offset_parse_func,
+                                        &mut last_binlog_offset,
+                                    )?;
                                     // skip empty upstream chunk
                                     if chunk.cardinality() == 0 {
                                         continue;
@@ -2273,6 +2328,71 @@ mod tests {
             .await
             .unwrap();
         assert!(restored_state.restore_state().await.unwrap().is_finished);
+    }
+
+    #[test]
+    fn test_postgres_commit_after_snapshot_with_earlier_row_lsn() {
+        use risingwave_connector::source::cdc::external::postgres::{
+            PostgresOffset, PostgresSnapshot,
+        };
+
+        let parser = ExternalCdcTableType::Postgres
+            .get_cdc_offset_parser()
+            .unwrap();
+        let initial = CdcOffset::Postgres(PostgresOffset {
+            lsn: 200,
+            snapshot: Some(PostgresSnapshot {
+                xmax: 45,
+                in_progress: [42].into(),
+            }),
+            ..Default::default()
+        });
+        // Restore the initial boundary as if a barrier checkpointed the scanned prefix.
+        let mut low =
+            Some(serde_json::from_value(serde_json::to_value(&initial).unwrap()).unwrap());
+        let make_chunk = |offsets: &[&str]| {
+            let rows = offsets
+                .iter()
+                .map(|offset| {
+                    (
+                        Op::Insert,
+                        OwnedRow::new(vec![Some(1_i64.into()), Some((*offset).to_owned().into())]),
+                    )
+                })
+                .collect::<Vec<_>>();
+            StreamChunk::from_rows(&rows, &[DataType::Int64, DataType::Varchar])
+        };
+        // Transaction 43 committed before the snapshot. Transaction 42 wrote first
+        // but committed after the scan copied PK 1. Both row LSNs precede 200.
+        let old = r#"{"sourcePartition":{},"sourceOffset":{"txId":43,"lsn":150,"lsn_proc":150},"isHeartbeat":false}"#;
+        let late = r#"{"sourcePartition":{},"sourceOffset":{"txId":42,"lsn":100,"lsn_proc":100,"lsn_commit":180},"isHeartbeat":false}"#;
+        let stale = super::filter_postgres_snapshot(make_chunk(&[old]), &parser, &mut low).unwrap();
+        assert_eq!(stale.cardinality(), 0);
+
+        let chunk =
+            super::filter_postgres_snapshot(make_chunk(&[old, late]), &parser, &mut low).unwrap();
+        assert_eq!(chunk.cardinality(), 1);
+        assert_eq!(low, Some(parser(late).unwrap()));
+        let pos = OwnedRow::new(vec![Some(1_i64.into())]);
+        let pk = PkCompareInfo {
+            indices: &[0],
+            order: &[OrderType::ascending()],
+            needs_unsigned_i64_compare: &[false],
+        };
+        let mut buffer = vec![chunk];
+        let (_, count, consumed) =
+            CdcBackfillExecutor::<MemoryStateStore>::consume_upstream_chunk_buffer(
+                &parser,
+                &mut buffer,
+                Some(&pos),
+                pk,
+                &low,
+                &[0],
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(consumed, low);
+        assert!(buffer.is_empty());
     }
 
     #[test]
