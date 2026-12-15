@@ -85,6 +85,7 @@ impl MockOffsetGenExecutor {
                 lsn: None,
                 lsn_commit: None,
                 lsn_proc: None,
+                lsn_tx_final: None,
                 txid: None,
                 tx_usec: None,
                 change_lsn: None,

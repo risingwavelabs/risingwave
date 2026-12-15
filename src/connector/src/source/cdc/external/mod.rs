@@ -247,6 +247,8 @@ pub struct DebeziumSourceOffset {
     pub tx_usec: Option<u64>,
     pub lsn_commit: Option<u64>,
     pub lsn_proc: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lsn_tx_final: Option<u64>,
 
     // sql server offset
     pub commit_lsn: Option<String>,

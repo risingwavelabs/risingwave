@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use anyhow::anyhow;
 use risingwave_common::id::TableId;
 use risingwave_common::row;
@@ -19,6 +21,7 @@ use risingwave_common::row::{OwnedRow, Row};
 use risingwave_common::types::{Datum, JsonbVal, ScalarImpl};
 use risingwave_common::util::epoch::EpochPair;
 use risingwave_connector::source::cdc::external::CdcOffset;
+use risingwave_connector::source::cdc::external::postgres::PostgresBackfillSnapshot;
 use risingwave_storage::StateStore;
 
 use crate::common::table::state_table::StateTable;
@@ -39,6 +42,7 @@ pub struct CdcBackfillState<S: StateStore> {
     split_id: String,
     state_table: StateTable<S>,
 
+    pub(super) postgres_snapshot: Option<Arc<PostgresBackfillSnapshot>>,
     cached_state: Vec<Datum>,
 }
 
@@ -47,6 +51,7 @@ impl<S: StateStore> CdcBackfillState<S> {
         Self {
             split_id: table_id.to_string(),
             state_table,
+            postgres_snapshot: None,
             cached_state: vec![None; state_len],
         }
     }
@@ -132,7 +137,16 @@ impl<S: StateStore> CdcBackfillState<S> {
         }
         state[state_len - 3] = Some(is_finished.into());
         state[state_len - 2] = Some((row_count as i64).into());
-        state[state_len - 1] = last_cdc_offset.clone().map(|cdc_offset| {
+        state[state_len - 1] = last_cdc_offset.map(|mut cdc_offset| {
+            if let CdcOffset::Postgres(offset) = &mut cdc_offset
+                && let Some(snapshot) = &self.postgres_snapshot
+            {
+                if snapshot.caught_up(offset.lsn_commit) {
+                    self.postgres_snapshot = None;
+                } else {
+                    offset.backfill_snapshot = Some(snapshot.clone());
+                }
+            }
             let json = serde_json::to_value(cdc_offset).unwrap();
             ScalarImpl::Jsonb(JsonbVal::from(json))
         });

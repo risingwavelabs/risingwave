@@ -14,7 +14,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::Context;
 use futures::stream::BoxStream;
@@ -54,6 +54,63 @@ pub struct PostgresOffset {
     pub lsn_commit: Option<u64>,
     #[serde(default)]
     pub lsn_proc: Option<u64>,
+    /// Only present in serial backfill checkpoints while the source is catching up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill_snapshot: Option<Arc<PostgresBackfillSnapshot>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostgresBackfillSnapshot {
+    pub wal_lsn: u64,
+    /// Older checkpoints recorded only a WAL position.
+    pub visibility: Option<PostgresTransactionSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostgresTransactionSnapshot {
+    pub xmax: i64,
+    pub in_progress: Vec<i64>,
+}
+
+impl PostgresBackfillSnapshot {
+    /// A previous commit past the sample proves that the stream has caught up, even
+    /// for a row written before the sample by a long-running transaction.
+    pub fn caught_up(&self, previous_commit: Option<u64>) -> bool {
+        previous_commit.is_some_and(|lsn| lsn >= self.wal_lsn)
+    }
+
+    pub fn includes_change(
+        &self,
+        txid: i64,
+        row_lsn: u64,
+        transaction_final_lsn: Option<u64>,
+    ) -> ConnectorResult<bool> {
+        if transaction_final_lsn.is_some_and(|lsn| lsn >= self.wal_lsn) {
+            return Ok(true);
+        }
+        if let Some(snapshot) = &self.visibility {
+            // pgoutput sends a 32-bit XID. Project it into the epoch of the snapshot,
+            // respecting wraparound as in PostgreSQL's TransactionIdPrecedes.
+            let distance = (txid as u32).wrapping_sub(snapshot.xmax as u32) as i32;
+            return Ok(distance >= 0
+                || snapshot
+                    .in_progress
+                    .binary_search(&(snapshot.xmax + i64::from(distance)))
+                    .is_ok());
+        }
+        if transaction_final_lsn.is_some() {
+            return Ok(false);
+        }
+        if row_lsn >= self.wal_lsn {
+            return Ok(true);
+        }
+        Err(anyhow::anyhow!(
+            "cannot determine transaction visibility for a legacy PostgreSQL backfill checkpoint. \
+             The change predates the saved WAL position and has no transaction final LSN. \
+             Recreate the CDC table to take a new visibility snapshot"
+        )
+        .into())
+    }
 }
 
 impl PartialOrd for PostgresOffset {
@@ -122,6 +179,7 @@ impl PostgresOffset {
         lsn: 0,
         lsn_commit: None,
         lsn_proc: Some(0),
+        backfill_snapshot: None,
     };
 
     pub fn parse_debezium_offset(offset: &str) -> ConnectorResult<Self> {
@@ -149,6 +207,7 @@ impl PostgresOffset {
             lsn,
             lsn_commit,
             lsn_proc: Some(lsn_proc),
+            backfill_snapshot: None,
         })
     }
 }
@@ -204,6 +263,31 @@ impl PostgresTextOrdering {
             },
             use_native: false,
         }
+    }
+}
+
+impl PostgresExternalTableReader {
+    pub async fn serial_backfill_snapshot(&self) -> ConnectorResult<PostgresBackfillSnapshot> {
+        let client = self.client.lock().await;
+        // The statement snapshot is acquired before evaluating the WAL insertion position.
+        // Every transaction visible in it has already inserted its commit record.
+        let row = client
+            .query_one(
+                "SELECT CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()
+                             ELSE pg_current_wal_insert_lsn() END,
+                        txid_snapshot_xmax(s),
+                        ARRAY(SELECT xid FROM txid_snapshot_xip(s) xid ORDER BY xid)
+                 FROM txid_current_snapshot() s",
+                &[],
+            )
+            .await?;
+        Ok(PostgresBackfillSnapshot {
+            wal_lsn: u64::from(row.get::<_, PgLsn>(0)),
+            visibility: Some(PostgresTransactionSnapshot {
+                xmax: row.get(1),
+                in_progress: row.get(2),
+            }),
+        })
     }
 }
 
@@ -1472,8 +1556,8 @@ mod tests {
 
     use crate::connector_common::PostgresExternalTable;
     use crate::source::cdc::external::postgres::{
-        PostgresCollation, PostgresExternalTableReader, PostgresIndexKey, PostgresOffset,
-        PostgresTextOrdering,
+        PostgresBackfillSnapshot, PostgresCollation, PostgresExternalTableReader, PostgresIndexKey,
+        PostgresOffset, PostgresTextOrdering, PostgresTransactionSnapshot,
     };
     use crate::source::cdc::external::{ExternalTableConfig, ExternalTableReader, SchemaTableName};
 
@@ -1512,6 +1596,43 @@ mod tests {
     }
 
     #[test]
+    fn test_backfill_snapshot_visibility_across_xid_wraparound() {
+        let snapshot = PostgresBackfillSnapshot {
+            wal_lsn: 200,
+            visibility: Some(PostgresTransactionSnapshot {
+                xmax: (1_i64 << 32) + 5,
+                in_progress: vec![i64::from(u32::MAX)],
+            }),
+        };
+        assert!(
+            !snapshot
+                .includes_change(i64::from(u32::MAX - 1), 100, None)
+                .unwrap()
+        );
+        assert!(
+            snapshot
+                .includes_change(i64::from(u32::MAX), 100, None)
+                .unwrap()
+        );
+        assert!(!snapshot.includes_change(4, 100, None).unwrap());
+        assert!(snapshot.includes_change(5, 100, None).unwrap());
+        assert!(!snapshot.caught_up(Some(199)));
+        assert!(snapshot.caught_up(Some(200)));
+    }
+
+    #[test]
+    fn test_legacy_backfill_snapshot_without_transaction_final_lsn() {
+        let snapshot = PostgresBackfillSnapshot {
+            wal_lsn: 200,
+            visibility: None,
+        };
+        assert!(snapshot.includes_change(10, 100, None).is_err());
+        assert!(snapshot.includes_change(10, 200, None).unwrap());
+        assert!(!snapshot.includes_change(10, 100, Some(199)).unwrap());
+        assert!(snapshot.includes_change(10, 100, Some(200)).unwrap());
+    }
+
+    #[test]
     fn test_postgres_offset() {
         let off1 = PostgresOffset {
             txid: 4,
@@ -1542,12 +1663,14 @@ mod tests {
             lsn: 100,
             lsn_commit: Some(200),
             lsn_proc: Some(150),
+            ..Default::default()
         };
         let off2 = PostgresOffset {
             txid: 2,
             lsn: 300,
             lsn_commit: Some(250),
             lsn_proc: Some(200),
+            ..Default::default()
         };
 
         // Should compare using lsn_commit first when both have both fields
@@ -1559,6 +1682,7 @@ mod tests {
             lsn: 500,
             lsn_commit: Some(200), // same as off1
             lsn_proc: Some(160),   // higher than off1
+            ..Default::default()
         };
 
         // Should compare lsn_proc when lsn_commit is equal
@@ -1570,6 +1694,7 @@ mod tests {
             lsn: 400,
             lsn_commit: Some(100), // lower than off1's lsn_commit
             lsn_proc: None,        // missing lsn_proc
+            ..Default::default()
         };
 
         // Should fall back to lsn comparison (off1.lsn=100 < off4.lsn=400)
@@ -1581,6 +1706,7 @@ mod tests {
             lsn: 50,             // lower than off1.lsn
             lsn_commit: None,    // missing lsn_commit
             lsn_proc: Some(300), // higher than off1's lsn_proc
+            ..Default::default()
         };
 
         // Should fall back to lsn comparison (off5.lsn=50 < off1.lsn=100)
@@ -1592,12 +1718,14 @@ mod tests {
             lsn: 600,
             lsn_commit: Some(500),
             lsn_proc: Some(300),
+            ..Default::default()
         };
         let off7 = PostgresOffset {
             txid: 7,
             lsn: 700,
             lsn_commit: Some(500), // same as off6
             lsn_proc: Some(400),   // higher than off6
+            ..Default::default()
         };
 
         // Should compare lsn_proc since lsn_commit is equal
@@ -1609,6 +1737,7 @@ mod tests {
             lsn: 800,
             lsn_commit: Some(500), // same as others
             lsn_proc: Some(200),   // lower than off6
+            ..Default::default()
         };
 
         assert!(off8 < off6);
@@ -1620,6 +1749,7 @@ mod tests {
             lsn: 900,
             lsn_commit: Some(500), // same as off6
             lsn_proc: Some(300),   // same as off6
+            ..Default::default()
         };
 
         // Should be equal
