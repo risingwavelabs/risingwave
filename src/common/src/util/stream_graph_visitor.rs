@@ -381,6 +381,15 @@ pub fn visit_stream_node_stream_scan(stream_node: &StreamNode, mut f: impl FnMut
     })
 }
 
+/// Whether the fragment is a part of a delta join.
+pub fn has_lookup(stream_node: &StreamNode) -> bool {
+    let mut has_lookup = false;
+    visit_stream_node_body(stream_node, |body| {
+        has_lookup |= matches!(body, NodeBody::Lookup(_));
+    });
+    has_lookup
+}
+
 pub fn visit_stream_node_source_backfill(
     stream_node: &StreamNode,
     mut f: impl FnMut(&SourceBackfillNode),

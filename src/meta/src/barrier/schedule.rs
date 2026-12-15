@@ -51,6 +51,11 @@ pub(super) struct NewBarrier<'a> {
 }
 
 impl NewBarrier<'_> {
+    /// Whether the barrier comes from the timer, so that another one follows if it is skipped.
+    pub(super) fn is_periodic(&self) -> bool {
+        self.periodic
+    }
+
     /// Reset the periodic timer of the database, unless the barrier is the periodic one, and
     /// update its checkpoint counter. Call this only after the barrier is injected; a barrier
     /// discarded before injection, e.g. a no-op or rejected reschedule intent, is dropped

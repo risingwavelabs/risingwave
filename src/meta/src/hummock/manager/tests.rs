@@ -59,7 +59,8 @@ use tokio::time::Instant;
 use crate::controller::catalog::CatalogController;
 use crate::controller::cluster::ClusterController;
 use crate::controller::streaming_job::{
-    CommittedEpochTruncateJob, ProgressTableChangeLogSubscriber, TableChangeLogTruncateInfo,
+    CommittedEpochTruncateJob, PinnedVersions, ProgressTableChangeLogSubscriber,
+    TableChangeLogTruncateInfo,
 };
 use crate::hummock::compaction::compaction_config::CompactionConfigBuilder;
 use crate::hummock::compaction::selector::{ManualCompactionOption, default_compaction_selector};
@@ -4499,10 +4500,14 @@ async fn test_time_travel_epoch_mapping_excludes_internal_tables() {
 /// pinned in memory or recorded in the catalog, and nothing is left of it afterwards.
 #[tokio::test]
 async fn test_keep_snapshot_of_job() {
-    use risingwave_meta_model::{hummock_sstable_info, hummock_time_travel_version};
+    use risingwave_meta_model::{hummock_sstable_info, hummock_time_travel_version, table};
+    use risingwave_pb::catalog::table::PbTableType;
+    use risingwave_pb::catalog::{PbHandleConflictBehavior, PbTable};
+    use sea_orm::ActiveValue::NotSet;
 
     let mut opts = MetaOpts::test(false);
     opts.time_travel_vacuum_max_version_count = Some(1);
+    opts.hummock_time_travel_snapshot_interval = 100;
     let (env, hummock_manager, _, worker_id) = setup_compute_env_with_meta_opts(80, opts).await;
     let table_id = TableId::new(1);
     register_table_ids_to_compaction_group(
@@ -4523,15 +4528,20 @@ async fn test_keep_snapshot_of_job() {
         Ok::<_, Error>(version.get_sst_infos().count())
     };
     let recorded_epochs = Arc::new(Mutex::new(HashMap::new()));
+    let min_delta_join_epoch = Arc::new(Mutex::new(None));
     let (vacuum_tx, mut vacuum_rx) = tokio::sync::mpsc::unbounded_channel();
     let (join_handle, shutdown) = start_vacuum_time_travel_metadata_loop(
         hummock_manager.clone(),
         Duration::from_millis(1),
         Box::new({
             let recorded_epochs = recorded_epochs.clone();
+            let min_delta_join_epoch = min_delta_join_epoch.clone();
             move || {
                 vacuum_tx.send(()).unwrap();
-                Box::pin(std::future::ready(Some(recorded_epochs.lock().clone())))
+                Box::pin(std::future::ready(Some(PinnedVersions {
+                    snapshot_epochs: recorded_epochs.lock().clone(),
+                    min_delta_join_epoch: *min_delta_join_epoch.lock(),
+                })))
             }
         }),
     );
@@ -4573,20 +4583,54 @@ async fn test_keep_snapshot_of_job() {
     commit(5).await;
     assert_eq!(saved_sst_num(5).await.unwrap(), 15);
 
+    // A job with a delta join also reads the later versions. Only tables in the catalog have them.
+    let mut table = table::ActiveModel::from(PbTable {
+        id: table_id,
+        table_type: PbTableType::MaterializedView as i32,
+        handle_pk_conflict_behavior: PbHandleConflictBehavior::NoCheck as i32,
+        ..Default::default()
+    });
+    table.fragment_id = NotSet;
+    table::Entity::insert(table).exec(conn).await.unwrap();
+    for epoch in 6..=8 {
+        commit(epoch).await;
+    }
+    vacuum().await;
+    *min_delta_join_epoch.lock() = Some(6);
+    for pin in [Some(pin), None] {
+        vacuum().await;
+        assert_eq!(saved_sst_num(5).await.is_ok(), pin.is_some());
+        for epoch in 6..=8 {
+            assert_eq!(saved_sst_num(epoch).await.unwrap(), epoch as usize * 3);
+        }
+    }
+
     shutdown.send(()).unwrap();
     join_handle.await.unwrap();
     // Another job chooses a snapshot with the same SSTs after the vacuum has read the pins.
-    drop(pin);
-    commit(6).await;
+    commit(9).await;
     let max_version_id = hummock_manager.get_current_version().await.id;
-    let _pin = env.time_travel_pins.pin(HashSet::from([table_id]), 7);
-    commit(7).await;
+    let _pin = env.time_travel_pins.pin(HashSet::from([table_id]), 10);
+    commit(10).await;
     hummock_manager
-        .delete_time_travel_metadata(max_version_id, HashMap::new())
+        .delete_time_travel_metadata(max_version_id, None, HashMap::new())
         .await
         .unwrap();
-    assert!(saved_sst_num(5).await.is_err());
-    assert_eq!(saved_sst_num(7).await.unwrap(), 21);
+    assert!(saved_sst_num(8).await.is_err());
+    assert_eq!(saved_sst_num(10).await.unwrap(), 30);
+
+    // While there is a pin, a version is rebuilt from at most ten deltas.
+    let whole_version_num = async || {
+        let versions = hummock_time_travel_version::Entity::find().all(conn).await;
+        versions.unwrap().len()
+    };
+    let num = whole_version_num().await;
+    for epoch in 11..=20 {
+        commit(epoch).await;
+    }
+    assert_eq!(whole_version_num().await, num);
+    commit(21).await;
+    assert_eq!(whole_version_num().await, num + 1);
 }
 
 #[tokio::test]

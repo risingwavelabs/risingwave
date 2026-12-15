@@ -31,7 +31,7 @@ mod tests {
     use risingwave_pb::stream_plan::{PbStreamNode, StreamScanNode, StreamScanType};
     use tokio::sync::{mpsc, oneshot};
 
-    use crate::barrier::Command;
+    use crate::barrier::{Command, SnapshotBackfillInfo};
     use crate::controller::catalog::*;
     use crate::manager::{LocalNotification, MetaOpts, WorkerKey};
     use crate::model::{Fragment, FragmentDownstreamRelation};
@@ -3063,7 +3063,10 @@ mod tests {
             job_id: Set(job_id),
             fragment_type_mask: Set(0),
             distribution_type: Set(fragment::DistributionType::Hash),
-            stream_node: Set(StreamNode::from(&PbStreamNode::default())),
+            stream_node: Set(StreamNode::from(&PbStreamNode {
+                node_body: Some(PbNodeBody::Lookup(Default::default())),
+                ..Default::default()
+            })),
             state_table_ids: Set(vec![TableId::new(9999)].into()),
             upstream_fragment_id: Set(I32Array::default()),
             vnode_count: Set(1),
@@ -3155,6 +3158,25 @@ mod tests {
             cross_db_progress_subscriber.progress_table_id,
             cross_db_progress_table_id
         );
+
+        // The job records its snapshot. It has a delta join, so the later versions are kept too.
+        mgr.fill_snapshot_backfill_epoch(
+            [FragmentId::new(100)].into_iter(),
+            Some(&SnapshotBackfillInfo::new(HashMap::from([(
+                upstream_table_id,
+                Some(100),
+            )]))),
+            &SnapshotBackfillInfo::default(),
+        )
+        .await?;
+        mgr.post_collect_job_fragments(job_id, &Default::default(), None, None, None, false)
+            .await?;
+        let pinned_versions = mgr.get_pinned_versions().await?;
+        assert_eq!(
+            pinned_versions.snapshot_epochs,
+            HashMap::from([(upstream_table_id, HashSet::from([100]))])
+        );
+        assert_eq!(pinned_versions.min_delta_join_epoch, Some(100));
 
         Ok(())
     }

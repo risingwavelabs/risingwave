@@ -27,7 +27,6 @@ pub mod mock_hummock_meta_client;
 pub mod model;
 pub mod test_utils;
 pub mod time_travel_pins;
-use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -35,17 +34,15 @@ pub use compactor_manager::*;
 use futures::future::BoxFuture;
 #[cfg(any(test, feature = "test"))]
 pub use mock_hummock_meta_client::MockHummockMetaClient;
-use risingwave_common::catalog::TableId;
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot::Sender;
 use tokio::task::JoinHandle;
 
 use crate::MetaOpts;
 use crate::backup_restore::BackupManagerRef;
-use crate::controller::streaming_job::TableChangeLogTruncateInfo;
+use crate::controller::streaming_job::{PinnedVersions, TableChangeLogTruncateInfo};
 
-type PinnedSnapshotEpochsFetcher =
-    Box<dyn Fn() -> BoxFuture<'static, Option<HashMap<TableId, HashSet<u64>>>> + Send>;
+type PinnedVersionsFetcher = Box<dyn Fn() -> BoxFuture<'static, Option<PinnedVersions>> + Send>;
 type TableChangeLogTruncateInfoFetcher =
     Box<dyn Fn() -> BoxFuture<'static, Option<TableChangeLogTruncateInfo>> + Send>;
 
@@ -66,7 +63,7 @@ pub fn start_hummock_workers(
     backup_manager: BackupManagerRef,
     meta_opts: &MetaOpts,
     get_table_change_log_truncate_info: TableChangeLogTruncateInfoFetcher,
-    get_pinned_snapshot_epochs: PinnedSnapshotEpochsFetcher,
+    get_pinned_versions: PinnedVersionsFetcher,
 ) -> Vec<(JoinHandle<()>, Sender<()>)> {
     // These critical tasks are put in their own timer loop deliberately, to avoid long-running ones
     // from blocking others.
@@ -89,7 +86,7 @@ pub fn start_hummock_workers(
         start_vacuum_time_travel_metadata_loop(
             hummock_manager,
             Duration::from_secs(meta_opts.time_travel_vacuum_interval_sec),
-            get_pinned_snapshot_epochs,
+            get_pinned_versions,
         ),
     ];
     workers
@@ -153,7 +150,7 @@ pub fn start_vacuum_metadata_loop(
 pub fn start_vacuum_time_travel_metadata_loop(
     hummock_manager: HummockManagerRef,
     interval: Duration,
-    get_pinned_snapshot_epochs: PinnedSnapshotEpochsFetcher,
+    get_pinned_versions: PinnedVersionsFetcher,
 ) -> (JoinHandle<()>, Sender<()>) {
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
     let join_handle = tokio::spawn(async move {
@@ -171,30 +168,26 @@ pub fn start_vacuum_time_travel_metadata_loop(
             }
             // A snapshot that is committed after this version may be pinned too, so only older ones can
             // be deleted. See `TimeTravelPins` for the order of the two kinds of pins.
-            let (max_version_id, mut pinned_snapshot_epochs) = hummock_manager
+            let (max_version_id, min_pinned_epoch) = hummock_manager
                 .on_current_version(|version| {
-                    let mut pinned_epochs = hummock_manager.env.time_travel_pins.pinned_epochs();
-                    for (table_id, epochs) in &mut pinned_epochs {
-                        let committed_epoch = version.table_committed_epoch(*table_id);
-                        epochs.retain(|epoch| Some(*epoch) <= committed_epoch);
-                    }
-                    (version.id, pinned_epochs)
+                    let min_pinned_epoch = hummock_manager.env.time_travel_pins.min_epoch();
+                    (version.id, min_pinned_epoch)
                 })
                 .await;
-            let Some(recorded_snapshot_epochs) = get_pinned_snapshot_epochs().await else {
-                tracing::warn!(
-                    "time travel vacuum paused because pinned snapshots are unavailable"
-                );
+            let Some(pinned_versions) = get_pinned_versions().await else {
+                tracing::warn!("time travel vacuum paused because pinned versions are unavailable");
                 continue;
             };
-            for (table_id, epochs) in recorded_snapshot_epochs {
-                pinned_snapshot_epochs
-                    .entry(table_id)
-                    .or_default()
-                    .extend(epochs);
-            }
+            let min_pinned_epoch = min_pinned_epoch
+                .into_iter()
+                .chain(pinned_versions.min_delta_join_epoch)
+                .min();
             if let Err(err) = hummock_manager
-                .delete_time_travel_metadata(max_version_id, pinned_snapshot_epochs)
+                .delete_time_travel_metadata(
+                    max_version_id,
+                    min_pinned_epoch,
+                    pinned_versions.snapshot_epochs,
+                )
                 .await
             {
                 tracing::warn!(error = %err.as_report(), "Vacuum time travel metadata error");

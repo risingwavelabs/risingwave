@@ -825,6 +825,7 @@ impl DatabaseCheckpointControl {
                     new_upstream_sinks: Default::default(),
                     dropped_actors: Default::default(),
                     sink_log_store_flush: Default::default(),
+                    snapshot_backfill_epoch: None,
                 });
                 let (table_ids, node_actors) = self.collect_base_info();
                 (
@@ -943,6 +944,7 @@ impl DatabaseCheckpointControl {
                         new_upstream_sinks: Default::default(),
                         dropped_actors: Default::default(),
                         sink_log_store_flush: Default::default(),
+                        snapshot_backfill_epoch: None,
                     });
 
                     let job = BatchRefreshJobCheckpointControl::new(

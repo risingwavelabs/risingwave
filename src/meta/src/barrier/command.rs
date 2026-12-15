@@ -1179,6 +1179,7 @@ impl Command {
                         .replace_sink
                         .map(|old_sink_id| vec![old_sink_id])
                         .unwrap_or_default(),
+                    snapshot_backfill_epoch: None,
                 };
                 edges.apply_to_add_mutation(&mut add_mutation);
 
@@ -1427,6 +1428,7 @@ impl Command {
                 new_upstream_sinks: Default::default(),
                 dropped_actors: Default::default(),
                 sink_log_store_flush: Default::default(),
+                snapshot_backfill_epoch: None,
             })
         }
     }

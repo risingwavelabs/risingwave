@@ -51,6 +51,9 @@ message AddMutation {
   repeated uint32 dropped_actors = 9;
   // Sink ids whose log store must be drained before this add barrier can be collected.
   repeated uint32 sink_log_store_flush = 10;
+  // The epoch of the upstream snapshot that a snapshot backfill job starts from. Only set in the first
+  // barrier of a job that is not connected to the live upstream yet.
+  optional uint64 snapshot_backfill_epoch = 11;
 }
 
 message StopMutation {
@@ -922,6 +925,11 @@ message StreamScanNode {
 
   // Full scan range pushdown (eq_conds + range bounds on PK).
   batch_plan.ScanRange pk_scan_range = 13;
+
+  // Whether a snapshot backfill skips the snapshot and only consumes the changes after it. Joining the
+  // snapshot of one input of a delta join with the others gives the whole result, so the scans of the
+  // others skip it.
+  bool skip_snapshot = 14;
 }
 
 // Config options for CDC backfill

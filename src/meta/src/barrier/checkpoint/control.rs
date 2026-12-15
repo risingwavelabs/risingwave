@@ -368,10 +368,13 @@ impl CheckpointControl {
                 // Skip new barrier for database which is not running.
                 return Ok(());
             };
-            if partial_graph_manager.pending_barrier_num(database.partial_graph_id)
-                >= self.in_flight_barrier_nums
+            if new_barrier.is_periodic()
+                && partial_graph_manager.pending_barrier_num(database.partial_graph_id)
+                    >= self.in_flight_barrier_nums
             {
-                // Skip new barrier with no explicit command when the database should pause inject additional barrier
+                // Skip new periodic barrier when the database should pause inject additional barrier.
+                // A forced checkpoint is requested only once, and the job that needs it may rely on
+                // getting it before any other barrier.
                 return Ok(());
             }
             database.handle_new_barrier(

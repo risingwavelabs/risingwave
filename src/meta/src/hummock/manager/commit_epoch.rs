@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cmp::min;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -50,6 +51,10 @@ use crate::hummock::time_travel::should_mark_next_time_travel_version_snapshot;
 use crate::hummock::{
     CommittedTableChangeLogProgress, HummockManager, commit_multi_var_with_provided_txn,
 };
+
+/// The most deltas that a version is rebuilt from while a job reads past versions. Each of them adds small
+/// files, because the deltas do not include compactions.
+const MAX_TIME_TRAVEL_DELTAS_WITH_PIN: u64 = 10;
 
 pub struct NewTableFragmentInfo {
     pub table_ids: HashSet<TableId>,
@@ -294,20 +299,23 @@ impl HummockManager {
             );
             table_metrics.inc_write_throughput(stats_value as u64);
         }
-        let saves_time_travel_metadata = !pinned_table_ids.is_empty()
+        let has_pin = self.env.time_travel_pins.min_epoch().is_some();
+        let saves_time_travel_metadata = has_pin
             || self
                 .env
                 .system_params_reader()
                 .await
                 .time_travel_retention_ms()
                 > 0;
+        let mut snapshot_interval = self.env.opts.hummock_time_travel_snapshot_interval;
+        if has_pin {
+            snapshot_interval = min(snapshot_interval, MAX_TIME_TRAVEL_DELTAS_WITH_PIN);
+        }
         let mut time_travel_version = None;
         if !saves_time_travel_metadata {
             // The next saved version can not be rebuilt from the last one without this commit.
             versioning.time_travel_snapshot_interval_counter = u64::MAX;
-        } else if versioning.time_travel_snapshot_interval_counter
-            >= self.env.opts.hummock_time_travel_snapshot_interval
-        {
+        } else if versioning.time_travel_snapshot_interval_counter >= snapshot_interval {
             versioning.time_travel_snapshot_interval_counter = 0;
             time_travel_version = Some(version.latest_version());
         } else {

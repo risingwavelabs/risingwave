@@ -222,10 +222,11 @@ async fn test_latest_committed_watermark_and_retention() {
         storage.start_epoch(epoch2, HashSet::from([table_id]));
         local.seal_current_epoch(epoch2, seal_options(b"b"));
         test_env.commit_epoch(epoch1).await;
-        let snapshot = || {
+        let latest = || HummockReadEpoch::LatestCommitted(storage.get_pinned_version().id);
+        let snapshot = |epoch| {
             storage
                 .new_read_snapshot(
-                    HummockReadEpoch::LatestCommitted(storage.get_pinned_version().id),
+                    epoch,
                     NewReadSnapshotOptions {
                         table_id,
                         table_option: TableOption {
@@ -237,7 +238,7 @@ async fn test_latest_committed_watermark_and_retention() {
                 .unwrap()
                 .unwrap()
         };
-        let captured = snapshot();
+        let captured = [latest(), HummockReadEpoch::Committed(epoch1)].map(snapshot);
         let read =
             async |snapshot: &risingwave_storage::hummock::store::HummockStorageReadSnapshot| {
                 let range = prefixed_range_with_vnode(
@@ -278,7 +279,9 @@ async fn test_latest_committed_watermark_and_retention() {
         } else {
             vec![Bytes::from("a"), Bytes::from("b")]
         };
-        assert_eq!(read(&captured).await, original);
+        for captured in &captured {
+            assert_eq!(read(captured).await, original);
+        }
         local
             .ingest_batch(vec![(key("c"), StorageValue::new_put("c"))])
             .await
@@ -286,8 +289,23 @@ async fn test_latest_committed_watermark_and_retention() {
         storage.start_epoch(epoch3, HashSet::from([table_id]));
         local.seal_current_epoch(epoch3, seal_options(b"c"));
         test_env.commit_epoch(epoch2).await;
-        assert_eq!(read(&captured).await, original);
-        assert_eq!(read(&snapshot()).await, vec![Bytes::from("c")]);
+        for captured in &captured {
+            assert_eq!(read(captured).await, original);
+        }
+        assert_eq!(read(&snapshot(latest())).await, vec![Bytes::from("c")]);
+
+        // The snapshots also keep their version when it is no longer one of the recent ones.
+        let mut epoch = epoch3;
+        for _ in 0..default_opts_for_test().max_cached_recent_versions_number {
+            let next_epoch = epoch.next_epoch();
+            storage.start_epoch(next_epoch, HashSet::from([table_id]));
+            local.seal_current_epoch(next_epoch, SealCurrentEpochOptions::for_test());
+            test_env.commit_epoch(epoch).await;
+            epoch = next_epoch;
+        }
+        for captured in &captured {
+            assert_eq!(read(captured).await, original);
+        }
     }
 }
 

@@ -210,6 +210,7 @@ impl StreamActorManager {
             node.rate_limit.into(),
             self.streaming_metrics.clone(),
             node.snapshot_backfill_epoch,
+            node.skip_snapshot,
         )?
         .boxed();
 

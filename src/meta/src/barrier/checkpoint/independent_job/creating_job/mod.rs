@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod barrier_control;
+mod replay;
 mod status;
 
 use std::cmp::max;
@@ -37,12 +38,12 @@ use status::CreatingStreamingJobStatus;
 use tracing::{debug, info};
 
 use self::barrier_control::CreatingStreamingJobBarrierStats;
+use self::replay::ReplayControl;
 use super::super::state::RenderResult;
 use super::{
     IndependentCheckpointJob, IndependentCheckpointJobControl, IndependentCheckpointJobStatus,
     IndependentJobControl, IndependentJobInfo, InitialPartialGraphRequest, SnapshotPhaseControl,
     add_initial_partial_graph, build_initial_add_mutation,
-    snapshot_backfill_max_pending_barrier_num,
 };
 use crate::MetaResult;
 use crate::barrier::command::{
@@ -83,8 +84,7 @@ pub(crate) struct CreatingStreamingJobControl {
     node_actors: HashMap<WorkerId, HashSet<ActorId>>,
 
     status: CreatingStreamingJobStatus,
-    max_lagged_barrier_num: usize,
-    max_pending_barrier_num: usize,
+    replay: ReplayControl,
 
     upstream_lag: LabelGuardedIntGauge,
 }
@@ -168,6 +168,7 @@ impl CreatingStreamingJobControl {
             &fragment_infos,
             &info.fragment_backfill_ordering,
             actor_splits,
+            snapshot_epoch,
         );
 
         let node_actors = InflightFragmentInfo::actor_ids_to_collect(fragment_infos.values());
@@ -179,22 +180,17 @@ impl CreatingStreamingJobControl {
             fragment_infos.values(),
         );
         let partial_graph_id = independent_job_info.partial_graph_id;
-        let max_lagged_barrier_num = partial_graph_manager
-            .control_stream_manager()
-            .env
-            .opts
-            .snapshot_backfill_finish_max_lagged_barriers;
-        let opts = &partial_graph_manager.control_stream_manager().env.opts;
-        let max_pending_barrier_num = snapshot_backfill_max_pending_barrier_num(
-            opts.in_flight_barrier_nums,
-            opts.snapshot_backfill_barrier_amplification_factor,
+        let replay = ReplayControl::new(
+            &partial_graph_manager.control_stream_manager().env,
+            &fragment_infos,
+            &independent_job_info.snapshot_backfill_upstream_tables,
+            snapshot_epoch,
         );
 
         let mut job = Self {
             control: IndependentJobControl::new(independent_job_info),
             status: CreatingStreamingJobStatus::PlaceHolder, // filled in later code
-            max_lagged_barrier_num,
-            max_pending_barrier_num,
+            replay,
             upstream_lag: GLOBAL_META_METRICS
                 .snapshot_backfill_lag
                 .with_guarded_label_values(&[&format!("{}", job_id)]),
@@ -669,6 +665,12 @@ impl CreatingStreamingJobControl {
         );
 
         let node_actors = InflightFragmentInfo::actor_ids_to_collect(fragment_infos.values());
+        let replay = ReplayControl::new(
+            &partial_graph_recoverer.control_stream_manager().env,
+            &fragment_infos,
+            &control.info.snapshot_backfill_upstream_tables,
+            snapshot_epoch,
+        );
 
         let mut upstream_fragment_downstreams: FragmentDownstreamRelation = Default::default();
         for (upstream_fragment_id, downstreams) in fragment_relations {
@@ -733,17 +735,6 @@ impl CreatingStreamingJobControl {
             )?
         };
 
-        let max_lagged_barrier_num = partial_graph_recoverer
-            .control_stream_manager()
-            .env
-            .opts
-            .snapshot_backfill_finish_max_lagged_barriers;
-        let opts = &partial_graph_recoverer.control_stream_manager().env.opts;
-        let max_pending_barrier_num = snapshot_backfill_max_pending_barrier_num(
-            opts.in_flight_barrier_nums,
-            opts.snapshot_backfill_barrier_amplification_factor,
-        );
-
         partial_graph_recoverer.recover_graph(
             partial_graph_id,
             term_id,
@@ -759,8 +750,7 @@ impl CreatingStreamingJobControl {
             control,
             node_actors,
             status,
-            max_lagged_barrier_num,
-            max_pending_barrier_num,
+            replay,
             upstream_lag: GLOBAL_META_METRICS
                 .snapshot_backfill_lag
                 .with_guarded_label_values(&[&format!("{}", job_id)]),
@@ -916,7 +906,7 @@ impl CreatingStreamingJobControl {
         for (barrier_to_inject, mutation) in self.status.on_new_upstream_epoch(
             partial_graph_manager,
             self.control.info.partial_graph_id,
-            self.max_pending_barrier_num,
+            &self.replay,
             barrier_info,
             mutation.take(),
         ) {
@@ -952,7 +942,7 @@ impl CreatingStreamingJobControl {
                 .values()
                 .flat_map(|resp| &resp.create_mview_progress),
         );
-        self.is_ready_to_consume_upstream() && pending_barrier_num <= self.max_lagged_barrier_num
+        self.is_ready_to_consume_upstream() && self.replay.is_close_to_upstream(pending_barrier_num)
     }
 
     fn is_ready_to_consume_upstream(&self) -> bool {
@@ -983,8 +973,9 @@ impl CreatingStreamingJobControl {
 
         // A job that is ready to consume upstream has finished initialization and is not resetting,
         // so its partial graph must be running.
-        partial_graph_manager.pending_barrier_num(self.control.info.partial_graph_id)
-            <= self.max_lagged_barrier_num
+        self.replay.is_close_to_upstream(
+            partial_graph_manager.pending_barrier_num(self.control.info.partial_graph_id),
+        )
     }
 }
 
@@ -1111,6 +1102,7 @@ impl CreatingStreamingJobControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::barrier::snapshot_backfill_max_pending_barrier_num;
 
     #[test]
     fn test_finishing_progress_before_first_checkpoint() {
@@ -1128,8 +1120,7 @@ mod tests {
                 Epoch::from_physical_time(2000).0,
                 TrackingJob::recovered(job_id, &HashMap::new()),
             ),
-            max_lagged_barrier_num: 10,
-            max_pending_barrier_num: 10,
+            replay: ReplayControl::for_test(),
             upstream_lag: GLOBAL_META_METRICS
                 .snapshot_backfill_lag
                 .with_guarded_label_values(&[&job_id.to_string()]),

@@ -23,8 +23,10 @@ use risingwave_hummock_sdk::HummockEpoch;
 ///
 /// The catalog records the snapshots of a job, which keeps them. But it can do so only after a snapshot
 /// has been committed, which may be older than the time travel retention by then. So a snapshot is pinned
-/// here when it is chosen, and the command that records it owns the pin. A snapshot that is pinned before
-/// it is committed is also saved if time travel is disabled.
+/// here when it is chosen, and the command that records it owns the pin.
+///
+/// A pin keeps its snapshot and all later versions, and they are also saved if time travel is disabled. A
+/// job with a delta join reads such versions, so it has a pin until it is created.
 #[derive(Debug, Default)]
 pub struct TimeTravelPins {
     pins: Mutex<Vec<Weak<TimeTravelPin>>>,
@@ -67,17 +69,12 @@ impl TimeTravelPins {
         table_ids
     }
 
-    pub fn pinned_epochs(&self) -> HashMap<TableId, HashSet<HummockEpoch>> {
-        let mut epochs: HashMap<_, HashSet<_>> = HashMap::new();
-        self.pins.lock().retain(|pin| {
-            let Some(pin) = pin.upgrade() else {
-                return false;
-            };
-            for table_id in &pin.table_ids {
-                epochs.entry(*table_id).or_default().insert(pin.epoch);
-            }
-            true
-        });
-        epochs
+    pub fn min_epoch(&self) -> Option<HummockEpoch> {
+        let mut pins = self.pins.lock();
+        pins.retain(|pin| pin.strong_count() > 0);
+        pins.iter()
+            .filter_map(Weak::upgrade)
+            .map(|pin| pin.epoch)
+            .min()
     }
 }

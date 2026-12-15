@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cmp::min;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 
@@ -30,7 +31,7 @@ use risingwave_common::system_param::AdaptiveParallelismStrategy;
 use risingwave_common::system_param::adaptive_parallelism_strategy::parse_strategy;
 use risingwave_common::util::iter_util::ZipEqDebug;
 use risingwave_common::util::stream_graph_visitor::{
-    visit_stream_node_body, visit_stream_node_mut, visit_stream_node_stream_scan,
+    has_lookup, visit_stream_node_body, visit_stream_node_mut, visit_stream_node_stream_scan,
 };
 use risingwave_common::{bail, current_cluster_version};
 use risingwave_connector::allow_alter_on_fly_fields::check_sink_allow_alter_on_fly_fields;
@@ -150,6 +151,17 @@ pub struct ProgressTableChangeLogSubscriber {
     pub upstream_table_id: TableId,
     pub progress_table_id: TableId,
 }
+
+/// The past versions of tables that the jobs being created read.
+#[derive(Debug, Default)]
+pub struct PinnedVersions {
+    /// The snapshots that the jobs start from
+    pub snapshot_epochs: HashMap<TableId, HashSet<u64>>,
+    /// The oldest snapshot of a job with a delta join. Such a job also reads later versions, so all of
+    /// them are kept until it is created.
+    pub min_delta_join_epoch: Option<u64>,
+}
+
 fn serverless_backfill_resource_group_placeholder(job_id: JobId) -> String {
     format!("SERVERLESS_BACKFILL_RESOURCE_GROUP_TBD_FOR_{job_id}")
 }
@@ -495,7 +507,7 @@ impl CatalogController {
         })
     }
 
-    pub async fn get_pinned_snapshot_epochs(&self) -> MetaResult<HashMap<TableId, HashSet<u64>>> {
+    pub async fn get_pinned_versions(&self) -> MetaResult<PinnedVersions> {
         // Hold the catalog read lock across both queries so a job cannot transition out of
         // `Creating` while its fragments are being inspected.
         let inner = self.inner.read().await;
@@ -507,15 +519,26 @@ impl CatalogController {
             .all(&inner.db)
             .await?;
         if creating_job_ids.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(PinnedVersions::default());
         }
         let fragments = Fragment::find()
             .filter(fragment::Column::JobId.is_in(creating_job_ids))
             .all(&inner.db)
-            .await?;
-        let mut pinned_snapshot_epochs: HashMap<TableId, HashSet<u64>> = HashMap::new();
-        for fragment in fragments {
-            visit_stream_node_stream_scan(&fragment.stream_node.to_protobuf(), |stream_scan| {
+            .await?
+            .into_iter()
+            .map(|fragment| {
+                let stream_node = fragment.stream_node.to_protobuf();
+                (fragment, stream_node)
+            })
+            .collect_vec();
+        let delta_join_job_ids: HashSet<_> = fragments
+            .iter()
+            .filter(|(_, stream_node)| has_lookup(stream_node))
+            .map(|(fragment, _)| fragment.job_id)
+            .collect();
+        let mut pinned_versions = PinnedVersions::default();
+        for (fragment, stream_node) in fragments {
+            visit_stream_node_stream_scan(&stream_node, |stream_scan| {
                 let scan_type = match StreamScanType::try_from(stream_scan.stream_scan_type) {
                     Ok(scan_type) => scan_type,
                     Err(err) => {
@@ -544,13 +567,18 @@ impl CatalogController {
                     );
                     return;
                 };
-                pinned_snapshot_epochs
+                pinned_versions
+                    .snapshot_epochs
                     .entry(stream_scan.table_id)
                     .or_default()
                     .insert(epoch);
+                if delta_join_job_ids.contains(&fragment.job_id) {
+                    let min_epoch = pinned_versions.min_delta_join_epoch.get_or_insert(epoch);
+                    *min_epoch = min(*min_epoch, epoch);
+                }
             });
         }
-        Ok(pinned_snapshot_epochs)
+        Ok(pinned_versions)
     }
 
     #[expect(clippy::too_many_arguments)]
