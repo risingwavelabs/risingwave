@@ -13954,7 +13954,7 @@ dependencies = [
  "ginepro",
  "hex",
  "hex-literal",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "iceberg",
  "itertools 0.14.0",
  "jsonbb",

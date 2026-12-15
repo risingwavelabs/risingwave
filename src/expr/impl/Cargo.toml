@@ -38,7 +38,7 @@ futures-async-stream = { workspace = true }
 futures-util = "0.3"
 ginepro = { git = "https://github.com/risingwavelabs/ginepro.git", rev = "eb9f4db63dd27aedce55657ed29fceeb5c68511c", optional = true }
 hex = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 iceberg = { workspace = true }
 itertools = { workspace = true }
 jsonbb = { workspace = true }
