@@ -53,6 +53,14 @@ public class DbzConnectorConfigTest {
     }
 
     @Test
+    public void postgresHeartbeatRequiresASafeResumePosition() {
+        var source = new PostgresCdcSource(GetEventStreamRequest.getDefaultInstance());
+        assertFalse(source.shouldForwardHeartbeat(Map.of("lsn", 250L, "ts_usec", 42L)));
+        assertTrue(source.shouldForwardHeartbeat(Map.of("lsn", 200L, "lsn_proc", 200L)));
+        assertTrue(source.shouldForwardHeartbeat(Map.of("lsn", 300L, "txId", 42L)));
+    }
+
+    @Test
     public void postgresJdbcUrlPreservesLiteralDatabaseName() {
         for (var database :
                 new String[] {

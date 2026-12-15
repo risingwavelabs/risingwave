@@ -97,7 +97,7 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
             LOG.info("Detected upstream Postgres major version: {}", pgVersion);
             if (pgVersion > 18) {
                 throw ValidatorUtils.failedPrecondition(
-                        "Postgres major version should be less than or equal to 17.");
+                        "Postgres major version should be less than or equal to 18.");
             }
 
             try (var stmt = jdbcConnection.createStatement()) {
@@ -371,19 +371,9 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
     /* Check required privilege to create/alter a publication */
     private void validatePublicationConfig(boolean isSuperUser) throws SQLException {
         boolean isPublicationCoversTable = false;
-        boolean isPublicationExists = false;
         boolean isPartialPublicationEnabled = false;
-
-        // Check whether publication exists
-        try (var stmt =
-                jdbcConnection.prepareStatement(
-                        ValidatorUtils.getSql("postgres.publication_exist"))) {
-            stmt.setString(1, pubName);
-            var res = stmt.executeQuery();
-            while (res.next()) {
-                isPublicationExists = res.getBoolean(1);
-            }
-        }
+        var publication = PostgresCdcSource.checkPublication(jdbcConnection, pubName);
+        boolean isPublicationExists = publication.exists();
 
         if (!isPublicationExists && !pubAutoCreate) {
             // We require a publication on upstream to publish table cdc events
@@ -598,6 +588,13 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
         // If auto create is enabled and the publication doesn't exist or doesn't cover the table,
         // we need to create or alter the publication. And we need to check the required privileges.
         if (!isPublicationCoversTable) {
+            if (publication.standby()) {
+                throw ValidatorUtils.invalidArgument(
+                        String.format(
+                                "Publication '%s' does not cover table '%s.%s' on the standby. "
+                                        + "Add the table to the publication on the primary and wait for replication.",
+                                pubName, schemaName, tableName));
+            }
             // check whether the user has the CREATE privilege on database
             if (!isSuperUser) {
                 validatePublicationPrivileges();
