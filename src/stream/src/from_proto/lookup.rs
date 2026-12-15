@@ -20,6 +20,7 @@ use risingwave_common::util::value_encoding::BasicSerde;
 use risingwave_common::util::value_encoding::column_aware_row_encoding::ColumnAwareSerde;
 use risingwave_pb::plan_common::StorageTableDesc;
 use risingwave_pb::stream_plan::LookupNode;
+use risingwave_storage::table::batch_table::BatchTable;
 
 use super::*;
 use crate::common::table::state_table::{StateTableBuilder, StateTableOpConsistencyLevel};
@@ -70,6 +71,12 @@ impl ExecutorBuilder for LookupExecutorBuilder {
 
         let versioned = table_desc.versioned;
         let vnodes = Some(Arc::new(params.vnode_bitmap.clone()));
+        let committed_table = BatchTable::new_partial(
+            store.clone(),
+            column_ids.clone(),
+            vnodes.clone(),
+            table_desc,
+        );
 
         macro_rules! build_lookup {
             ($SD:ident) => {{
@@ -108,6 +115,7 @@ impl ExecutorBuilder for LookupExecutorBuilder {
                     null_safe: lookup.null_safe.clone(),
                     column_mapping: lookup.column_mapping.iter().map(|x| *x as usize).collect(),
                     state_table,
+                    committed_table,
                     watermark_epoch: params.watermark_epoch,
                     chunk_size: params.config.developer.chunk_size,
                 });

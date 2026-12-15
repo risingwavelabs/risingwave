@@ -1,11 +1,9 @@
 # The lookups of a delta join need a table that is distributed by the join key and ordered by it first.
-# The tables here differ in that, and in where the columns of their primary keys are.
+# The tables here differ in that, and in where the columns of their primary keys are. They change while
+# the views are created.
 
 statement ok
 set rw_implicit_flush = true;
-
-statement ok
-set streaming_use_snapshot_backfill = false;
 
 statement ok
 create table t (k int, id int primary key, ts int);
@@ -44,6 +42,12 @@ create materialized view agg as select max(ts) as max_ts, k from t group by k or
 statement ok
 set rw_streaming_enable_delta_join = true;
 
+statement ok
+set backfill_rate_limit = 50;
+
+statement ok
+set background_ddl = true;
+
 # `i_top` can not be used, because its column `ts` is not selected.
 statement ok
 create materialized view v1 as select top.id, r.x from top join r on top.k = r.k;
@@ -60,6 +64,9 @@ create materialized view v4 as
 select t.k, t.id, count(*) over (partition by t.k) as c from t join r on t.k = r.k;
 
 statement ok
+set background_ddl = false;
+
+statement ok
 update t set ts = ts - 1 where id % 3 = 0;
 
 statement ok
@@ -73,6 +80,9 @@ delete from r where k % 7 = 0;
 
 statement ok
 update t set k = (k + 1) % 200, ts = ts - 3 where id % 11 = 0;
+
+statement ok
+wait;
 
 statement ok
 update t set ts = ts - 4 where id % 2 = 0;

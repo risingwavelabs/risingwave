@@ -170,6 +170,10 @@ pub enum BackfillType {
     UpstreamOnlySink,
     ArrangementBackfill,
     SnapshotBackfill,
+    /// Frontend-only variant for batch refresh materialized views and Iceberg sinks with a pk index.
+    /// It is serialized as `StreamScanType::SnapshotBackfill`, but such a job never joins the graph
+    /// of the database: it keeps reading the change log of its upstream.
+    SnapshotBackfillIndependent,
     /// Frontend-only variant for sinks created with `since_timestamp`.
     /// It is serialized as `StreamScanType::SnapshotBackfill`, but derives
     /// the same upsert stream kind as upstream-only sinks.
@@ -187,7 +191,9 @@ impl BackfillType {
     pub fn is_snapshot_backfill(self) -> bool {
         matches!(
             self,
-            BackfillType::SnapshotBackfill | BackfillType::SnapshotBackfillSinceTimestamp
+            BackfillType::SnapshotBackfill
+                | BackfillType::SnapshotBackfillIndependent
+                | BackfillType::SnapshotBackfillSinceTimestamp
         )
     }
 
@@ -201,9 +207,9 @@ impl BackfillType {
                 StreamScanType::UpstreamOnly
             }
             BackfillType::ArrangementBackfill => StreamScanType::ArrangementBackfill,
-            BackfillType::SnapshotBackfill | BackfillType::SnapshotBackfillSinceTimestamp => {
-                StreamScanType::SnapshotBackfill
-            }
+            BackfillType::SnapshotBackfill
+            | BackfillType::SnapshotBackfillIndependent
+            | BackfillType::SnapshotBackfillSinceTimestamp => StreamScanType::SnapshotBackfill,
         }
     }
 }

@@ -37,9 +37,6 @@ create index i_r on r(k);
 statement ok
 set rw_streaming_enable_delta_join = true;
 
-statement ok
-set streaming_use_snapshot_backfill = false;
-
 # Slow down reading the log store of `l`, so that its changes arrive well after they are committed.
 statement ok
 set backfill_rate_limit = 100;

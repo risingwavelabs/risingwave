@@ -1,0 +1,126 @@
+# Both inputs of a delta join change while the view is created, before and after a recovery. A change
+# must join with the other input as of this change, although the other input has moved on.
+#
+# The snapshot of `l`, the first input, takes more than 15 seconds, so the job is more than 100
+# checkpoints behind when it has consumed it.
+
+statement ok
+set rw_implicit_flush = true;
+
+statement ok
+set streaming_parallelism = 2;
+
+statement ok
+create database delta_join_backfill with barrier_interval_ms = 100;
+
+statement ok
+set database to delta_join_backfill;
+
+statement ok
+create table l (k int, id int primary key, v int);
+
+statement ok
+create index i_l on l(k);
+
+statement ok
+create table r (k int, id int primary key, v int);
+
+statement ok
+create index i_r on r(k);
+
+statement ok
+insert into l select g % 1000, g, g from generate_series(1, 6000) g;
+
+statement ok
+insert into r select g, g, -g from generate_series(0, 499) g;
+
+statement ok
+set rw_streaming_enable_delta_join = true;
+
+statement ok
+set backfill_rate_limit = 200;
+
+statement ok
+set background_ddl = true;
+
+statement ok
+create materialized view v as
+select l.id as l_id, r.id as r_id, l.v as l_v, r.v as r_v from l join r on l.k = r.k;
+
+statement ok
+set background_ddl = false;
+
+sleep 3s
+
+# The new rows of `r` match rows of `l` that are deleted or moved right after.
+statement ok
+insert into r select g, g, -g from generate_series(500, 999) g;
+
+statement ok
+delete from l where id % 7 = 0;
+
+statement ok
+update l set k = (k + 1) % 1000 where id % 5 = 0;
+
+query I
+select count(*) from rw_ddl_progress;
+----
+1
+
+statement ok
+recover;
+
+statement ok
+update r set v = v - 1, k = (k + 3) % 1000 where id % 2 = 0;
+
+statement ok
+update l set v = v + 10000 where id % 3 = 0;
+
+sleep 4s
+
+statement ok
+delete from r where id % 11 = 0;
+
+statement ok
+insert into l select g % 1000, g, g from generate_series(6001, 7000) g;
+
+sleep 6s
+
+statement ok
+update r set v = v - 1;
+
+statement ok
+update l set k = (k + 500) % 1000 where id % 13 = 0;
+
+statement ok
+wait;
+
+# The view follows both inputs afterwards.
+statement ok
+update r set k = (k + 1) % 1000;
+
+statement ok
+delete from l where id % 17 = 0;
+
+query I
+select count(*) from v;
+----
+5258
+
+query IIII
+select * from v except select l.id, r.id, l.v, r.v from l join r on l.k = r.k;
+----
+
+query IIII
+select l.id, r.id, l.v, r.v from l join r on l.k = r.k except select * from v;
+----
+
+statement ok
+drop table l cascade;
+
+statement ok
+drop table r cascade;
+
+connection other
+statement ok
+drop database delta_join_backfill;

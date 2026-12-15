@@ -1,9 +1,6 @@
 statement ok
 set rw_implicit_flush = true;
 
-statement ok
-set streaming_use_snapshot_backfill = false;
-
 # An update of a row joins with itself in a self join. Both inputs change the same join result in
 # one epoch, so the delta join must emit the changes in a consistent order.
 

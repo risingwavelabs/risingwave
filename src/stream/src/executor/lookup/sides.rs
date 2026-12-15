@@ -19,7 +19,7 @@ use std::pin::Pin;
 use anyhow::Context;
 use either::Either;
 use futures::future::select;
-use futures::{Stream, StreamExt, future};
+use futures::{Stream, StreamExt, TryStreamExt, future};
 use futures_async_stream::try_stream;
 use risingwave_common::array::StreamChunk;
 use risingwave_common::bail;
@@ -27,13 +27,17 @@ use risingwave_common::catalog::ColumnDesc;
 use risingwave_common::row::OwnedRow;
 use risingwave_common::types::DataType;
 use risingwave_common::util::sort_util::ColumnOrder;
+use risingwave_hummock_sdk::HummockReadEpoch;
 use risingwave_pb::stream_plan::lookup_node::ReceiveFirst;
 use risingwave_storage::StateStore;
 use risingwave_storage::row_serde::value_serde::ValueRowSerde;
 use risingwave_storage::store::PrefetchOptions;
+use risingwave_storage::table::batch_table::BatchTable;
+use tokio::sync::OnceCell;
 
 use crate::common::table::state_table::{ReplicatedStateTable, RowStream};
 use crate::executor::error::StreamExecutorError;
+use crate::executor::lookup::versions::UpstreamVersions;
 use crate::executor::{Barrier, BoxedMessageStream, Message, MessageStream, StreamExecutorResult};
 
 /// Join side of Arrange Executor's stream
@@ -57,19 +61,96 @@ pub(crate) struct ArrangeJoinSide<S: StateStore, SD: ValueRowSerde> {
     /// Whether to join with the arrangement of the current epoch
     pub use_current_epoch: bool,
 
+    /// The arrangement once the job is connected to its upstream. It follows the arrangement input.
     pub state_table: ReplicatedStateTable<S, SD>,
+
+    /// The same table, to read the versions that the upstream has committed.
+    pub committed_table: BatchTable<S>,
+
+    /// `None` before the first barrier
+    pub upstream: Option<UpstreamVersions>,
+
+    /// The committed version that the stream rows of this epoch join. It is opened for the first row,
+    /// because the upstream may commit it later than the job enters the epoch.
+    pub committed_snapshot: OnceCell<S::ReadSnapshot>,
 }
 
 impl<S: StateStore, SD: ValueRowSerde> ArrangeJoinSide<S, SD> {
+    /// Starts the epoch after `barrier`. The barrier has to be yielded before, because the state table
+    /// waits until the epoch that it ends is committed.
+    pub async fn start_epoch(&mut self, barrier: &Barrier) -> StreamExecutorResult<()> {
+        let was_live = self.is_live();
+        self.upstream = Some(match self.upstream {
+            Some(upstream) => upstream.after(barrier),
+            None => UpstreamVersions::new(barrier),
+        });
+        self.committed_snapshot = OnceCell::new();
+        if self.is_live() && !was_live {
+            self.state_table.init_epoch(barrier.epoch).await?;
+        }
+        Ok(())
+    }
+
+    /// Has to be called before `barrier` is yielded.
+    pub async fn finish_epoch(&mut self, barrier: &Barrier) -> StreamExecutorResult<()> {
+        if self.is_live() {
+            self.state_table
+                .commit_assert_no_update_vnode_bitmap(barrier.epoch)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// A committed version already has the changes.
+    pub fn write_chunk(&mut self, chunk: StreamChunk) {
+        if self.is_live() {
+            self.state_table.write_chunk(chunk);
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        self.upstream == Some(UpstreamVersions::Live)
+    }
+
     /// The rows of the arrangement for a join key.
-    pub async fn rows(&self, key: &OwnedRow) -> StreamExecutorResult<impl RowStream<'_>> {
-        self.state_table
-            .iter_with_prefix(
-                key,
-                &(Bound::<OwnedRow>::Unbounded, Bound::<OwnedRow>::Unbounded),
-                PrefetchOptions::default(),
-            )
-            .await
+    pub async fn rows<'a>(&'a self, key: &'a OwnedRow) -> StreamExecutorResult<impl RowStream<'a>> {
+        Ok(match self.upstream.expect("should have started an epoch") {
+            UpstreamVersions::Committed {
+                prev_epoch,
+                curr_epoch,
+            } => {
+                let epoch = if self.use_current_epoch {
+                    curr_epoch
+                } else {
+                    prev_epoch
+                };
+                let table = &self.committed_table;
+                let snapshot = self
+                    .committed_snapshot
+                    .get_or_try_init(|| table.new_read_snapshot(HummockReadEpoch::Committed(epoch)))
+                    .await?;
+                table
+                    .iter_snapshot_with_pk_bounds(
+                        snapshot,
+                        key,
+                        ..,
+                        false,
+                        PrefetchOptions::default(),
+                    )
+                    .await?
+                    .map_err(Into::into)
+                    .left_stream()
+            }
+            UpstreamVersions::Live => self
+                .state_table
+                .iter_with_prefix(
+                    key,
+                    &(Bound::<OwnedRow>::Unbounded, Bound::<OwnedRow>::Unbounded),
+                    PrefetchOptions::default(),
+                )
+                .await?
+                .right_stream(),
+        })
     }
 }
 
