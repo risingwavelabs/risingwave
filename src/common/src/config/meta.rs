@@ -427,6 +427,25 @@ where
     Ok(value)
 }
 
+/// Expose keepalive options in meta's compute and stream client tables.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RpcClientConfig")]
+struct MetaWorkerClientConfig {
+    #[serde(flatten, getter = "Clone::clone")]
+    rpc: RpcClientConfig,
+    #[serde(flatten)]
+    keepalive: RpcKeepaliveConfig,
+}
+
+impl From<MetaWorkerClientConfig> for RpcClientConfig {
+    fn from(config: MetaWorkerClientConfig) -> Self {
+        Self {
+            keepalive: config.keepalive,
+            ..config.rpc
+        }
+    }
+}
+
 /// The subsections `[meta.developer]`.
 ///
 /// It is put at [`MetaConfig::developer`].
@@ -506,10 +525,21 @@ pub struct MetaDeveloperConfig {
     )]
     pub hummock_time_travel_filter_out_objects_list_delta_batch_size: usize,
 
-    #[serde(default)]
+    /// Compute RPC client options. By default, the client sends a ping every 60 seconds
+    /// (`http2_keep_alive_interval`) and waits up to 60 seconds for a reply (`keep_alive_timeout`).
+    /// Pings continue without active RPCs (`keep_alive_while_idle = true`). Set the interval to
+    /// an empty string to disable pings. Numeric durations must be at least one second.
+    #[serde(
+        default = "RpcClientConfig::for_meta_worker",
+        with = "MetaWorkerClientConfig"
+    )]
     pub compute_client_config: RpcClientConfig,
 
-    #[serde(default)]
+    /// Stream RPC client options. Supports the same keepalive settings as `compute_client_config`.
+    #[serde(
+        default = "RpcClientConfig::for_meta_worker",
+        with = "MetaWorkerClientConfig"
+    )]
     pub stream_client_config: RpcClientConfig,
 
     #[serde(default)]

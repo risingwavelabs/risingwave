@@ -42,6 +42,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::Streaming;
 use tonic::transport::{Channel, Endpoint};
 
+use crate::channel::EndpointKeepaliveExt;
 use crate::error::{Result, RpcError};
 use crate::{RpcClient, RpcClientPool};
 
@@ -64,6 +65,7 @@ impl ComputeClient {
         let channel = Endpoint::from_shared(format!("http://{}", &addr))?
             .initial_connection_window_size(MAX_CONNECTION_WINDOW_SIZE)
             .initial_stream_window_size(STREAM_WINDOW_SIZE)
+            .with_keepalive(&opts.keepalive)
             .connect_timeout(Duration::from_secs(opts.connect_timeout_secs))
             .monitored_connect(
                 "grpc-compute-client",
