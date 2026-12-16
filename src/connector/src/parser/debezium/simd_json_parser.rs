@@ -20,7 +20,7 @@ use simd_json::prelude::MutableObject;
 
 use crate::error::ConnectorResult;
 use crate::parser::unified::AccessImpl;
-use crate::parser::unified::debezium::MongoJsonAccess;
+use crate::parser::unified::debezium::{DebeziumJsonbAccess, MongoJsonAccess};
 use crate::parser::unified::json::{
     BigintUnsignedHandlingMode, JsonAccess, JsonParseOptions, NumericHandling, TimeHandling,
     TimestampHandling, TimestamptzHandling,
@@ -54,6 +54,13 @@ impl DebeziumJsonAccessBuilder {
                 handle_postgres_toast_columns,
             ),
         })
+    }
+
+    pub(super) fn jsonb_accessor<'a>(
+        &'a self,
+        event: jsonbb::ValueRef<'a>,
+    ) -> DebeziumJsonbAccess<'a> {
+        DebeziumJsonbAccess::new(event, &self.json_parse_options)
     }
 
     pub fn new_for_schema_event() -> ConnectorResult<Self> {

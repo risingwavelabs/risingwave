@@ -28,6 +28,7 @@ use crate::source::SourceColumnDesc;
 pub mod bytes;
 pub mod debezium;
 pub mod json;
+mod json_value;
 pub mod kv_event;
 pub mod maxwell;
 pub mod util;
@@ -63,8 +64,12 @@ pub enum ChangeEventOperation {
 pub trait ChangeEvent {
     /// Access the operation type.
     fn op(&self) -> AccessResult<ChangeEventOperation>;
-    /// Access the field.
-    fn access_field(&self, desc: &SourceColumnDesc) -> AccessResult<DatumCow<'_>>;
+    /// Access a field using the operation already resolved for this row.
+    fn access_field(
+        &self,
+        op: ChangeEventOperation,
+        desc: &SourceColumnDesc,
+    ) -> AccessResult<DatumCow<'_>>;
 }
 
 impl<A> ChangeEvent for (ChangeEventOperation, A)
@@ -75,7 +80,11 @@ where
         Ok(self.0)
     }
 
-    fn access_field(&self, desc: &SourceColumnDesc) -> AccessResult<DatumCow<'_>> {
+    fn access_field(
+        &self,
+        _op: ChangeEventOperation,
+        desc: &SourceColumnDesc,
+    ) -> AccessResult<DatumCow<'_>> {
         self.1.access(&[desc.name.as_str()], &desc.data_type)
     }
 }

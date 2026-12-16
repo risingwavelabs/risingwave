@@ -27,6 +27,9 @@ use thiserror_ext::AsReport;
 
 use super::{Access, AccessError, AccessResult, ChangeEvent, ChangeEventOperation};
 
+mod jsonb;
+pub(crate) use jsonb::DebeziumJsonbAccess;
+
 /// JDBC type constants found in Debezium schema change events.
 mod debezium_sql_types {
     pub const STRUCT: i32 = 2002;
@@ -631,8 +634,12 @@ impl<A> ChangeEvent for DebeziumChangeEvent<A>
 where
     A: Access,
 {
-    fn access_field(&self, desc: &SourceColumnDesc) -> super::AccessResult<DatumCow<'_>> {
-        match self.op()? {
+    fn access_field(
+        &self,
+        op: ChangeEventOperation,
+        desc: &SourceColumnDesc,
+    ) -> super::AccessResult<DatumCow<'_>> {
+        match op {
             ChangeEventOperation::Delete
                 if desc.additional_column.column_type.is_none()
                     || self.value_accessor.is_none() =>

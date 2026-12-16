@@ -51,7 +51,11 @@ where
         })
     }
 
-    fn access_field(&self, desc: &SourceColumnDesc) -> super::AccessResult<DatumCow<'_>> {
+    fn access_field(
+        &self,
+        _op: ChangeEventOperation,
+        desc: &SourceColumnDesc,
+    ) -> super::AccessResult<DatumCow<'_>> {
         const DATA: &str = "data";
         self.0.access(&[DATA, &desc.name], &desc.data_type)
     }
