@@ -18,7 +18,6 @@ use std::fmt::{Debug, Display, Formatter};
 use std::num::NonZeroU64;
 
 use anyhow::anyhow;
-use async_recursion::async_recursion;
 use enum_as_inner::EnumAsInner;
 use futures::TryStreamExt;
 use itertools::Itertools;
@@ -27,7 +26,6 @@ use pgwire::pg_server::SessionId;
 use risingwave_batch::error::BatchError;
 use risingwave_batch::worker_manager::worker_node_manager::WorkerNodeSelector;
 use risingwave_common::bitmap::{Bitmap, BitmapBuilder};
-use risingwave_common::catalog::Schema;
 use risingwave_common::hash::table_distribution::TableDistribution;
 use risingwave_common::hash::{WorkerSlotId, WorkerSlotMapping};
 use risingwave_common::util::scan_range::ScanRange;
@@ -44,6 +42,7 @@ use risingwave_connector::source::{
 };
 use risingwave_pb::batch_plan::plan_node::NodeBody;
 use risingwave_pb::batch_plan::{ExchangeInfo, ScanRange as ScanRangeProto};
+use risingwave_pb::common::WorkerNode;
 use risingwave_pb::plan_common::Field as PbField;
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
@@ -114,6 +113,9 @@ impl StageId {
     }
 }
 
+// The fragmenter allocates the root ID before visiting any child stages.
+const ROOT_STAGE_ID: StageId = StageId(0);
+
 // Root stage always has only one task.
 pub const ROOT_TASK_ID: u64 = 0;
 // Root task has only one output.
@@ -183,8 +185,7 @@ pub struct BatchPlanFragmenter {
 
     batch_parallelism: usize,
 
-    stage_graph_builder: Option<StageGraphBuilder>,
-    stage_graph: Option<StageGraph>,
+    stage_graph_builder: StageGraphBuilder,
 }
 
 impl Default for QueryId {
@@ -219,35 +220,14 @@ impl BatchPlanFragmenter {
 
         let mut plan_fragmenter = Self {
             query_id: Default::default(),
-            next_stage_id: 0.into(),
+            next_stage_id: ROOT_STAGE_ID,
             worker_node_manager,
             catalog_reader,
             batch_parallelism,
-            stage_graph_builder: Some(StageGraphBuilder::new(batch_parallelism)),
-            stage_graph: None,
+            stage_graph_builder: StageGraphBuilder::new(batch_parallelism),
         };
-        plan_fragmenter.split_into_stage(batch_node)?;
+        plan_fragmenter.new_stage(batch_node)?;
         Ok(plan_fragmenter)
-    }
-
-    /// Split the plan node into each stages, based on exchange node.
-    fn split_into_stage(&mut self, batch_node: PlanRef) -> SchedulerResult<()> {
-        let root_stage_id = self.new_stage(
-            batch_node,
-            Some(Distribution::Single.to_prost(
-                1,
-                &self.catalog_reader,
-                &self.worker_node_manager,
-                self.batch_parallelism,
-            )?),
-        )?;
-        self.stage_graph = Some(
-            self.stage_graph_builder
-                .take()
-                .unwrap()
-                .build(root_stage_id),
-        );
-        Ok(())
     }
 }
 
@@ -336,7 +316,6 @@ pub enum UnpartitionedData {
 
 #[derive(Debug, Clone)]
 pub struct SourceFetchInfo {
-    pub schema: Schema,
     /// These are user-configured connector properties.
     /// e.g. host, username, etc...
     pub connector: ConnectorProperties,
@@ -350,7 +329,6 @@ pub enum SourceScanInfo {
     /// Split Info
     Incomplete(SourceFetchInfo),
     Unpartitioned(UnpartitionedData),
-    Complete(Vec<SplitImpl>),
 }
 
 impl SourceScanInfo {
@@ -358,31 +336,32 @@ impl SourceScanInfo {
         Self::Incomplete(fetch_info)
     }
 
-    pub async fn complete(self, batch_parallelism: usize) -> SchedulerResult<Self> {
-        match self {
-            SourceScanInfo::Incomplete(fetch_info) => fetch_info.complete(batch_parallelism).await,
-            SourceScanInfo::Unpartitioned(data) => data.complete(batch_parallelism),
-            SourceScanInfo::Complete(_) => {
-                unreachable!("Never call complete when SourceScanInfo is already complete")
-            }
-        }
-    }
-
-    pub fn split_info(&self) -> SchedulerResult<&Vec<SplitImpl>> {
-        match self {
-            Self::Incomplete(_) => Err(SchedulerError::Internal(anyhow!(
-                "Should not get split info from incomplete source scan info"
-            ))),
-            Self::Unpartitioned(_) => Err(SchedulerError::Internal(anyhow!(
-                "Should not get split info from unpartitioned source scan info"
-            ))),
-            Self::Complete(split_info) => Ok(split_info),
-        }
+    async fn complete_tasks(self, batch_parallelism: usize) -> SchedulerResult<StageTasks> {
+        // Limit concurrent object-store reads. Other sources use one task per split.
+        let limit_files = matches!(
+            &self,
+            Self::Incomplete(SourceFetchInfo {
+                connector: ConnectorProperties::Gcs(_)
+                    | ConnectorProperties::OpendalS3(_)
+                    | ConnectorProperties::Azblob(_),
+                ..
+            })
+        );
+        let splits = match self {
+            Self::Incomplete(fetch_info) => fetch_info.complete().await?,
+            Self::Unpartitioned(data) => data.complete(batch_parallelism)?,
+        };
+        let target = if limit_files {
+            batch_parallelism / 2
+        } else {
+            splits.len()
+        };
+        Ok(StageTasks::Source(StageTasks::chunks(splits, target)))
     }
 }
 
 impl UnpartitionedData {
-    fn complete(self, batch_parallelism: usize) -> SchedulerResult<SourceScanInfo> {
+    fn complete(self, batch_parallelism: usize) -> SchedulerResult<Vec<SplitImpl>> {
         let splits = match self {
             UnpartitionedData::Iceberg { task, limit } => {
                 IcebergScanTaskPlanner::plan_splits(task, batch_parallelism, limit)?
@@ -391,12 +370,12 @@ impl UnpartitionedData {
                     .collect()
             }
         };
-        Ok(SourceScanInfo::Complete(splits))
+        Ok(splits)
     }
 }
 
 impl SourceFetchInfo {
-    async fn complete(self, _batch_parallelism: usize) -> SchedulerResult<SourceScanInfo> {
+    async fn complete(self) -> SchedulerResult<Vec<SplitImpl>> {
         match (self.connector, self.fetch_parameters) {
             (
                 ConnectorProperties::Kafka(prop),
@@ -412,7 +391,7 @@ impl SourceFetchInfo {
                     .map(SplitImpl::Kafka)
                     .collect_vec();
 
-                Ok(SourceScanInfo::Complete(split_info))
+                Ok(split_info)
             }
             (ConnectorProperties::Datagen(prop), SourceFetchParameters::Empty) => {
                 let mut datagen_enumerator =
@@ -421,7 +400,7 @@ impl SourceFetchInfo {
                 let split_info = datagen_enumerator.list_splits().await?;
                 let res = split_info.into_iter().map(SplitImpl::Datagen).collect_vec();
 
-                Ok(SourceScanInfo::Complete(res))
+                Ok(res)
             }
             (ConnectorProperties::OpendalS3(prop), SourceFetchParameters::Empty) => {
                 let lister: OpendalEnumerator<OpendalS3> = OpendalEnumerator::new_s3_source(
@@ -437,7 +416,7 @@ impl SourceFetchInfo {
                     .map(SplitImpl::OpendalS3)
                     .collect_vec();
 
-                Ok(SourceScanInfo::Complete(res))
+                Ok(res)
             }
             (ConnectorProperties::Gcs(prop), SourceFetchParameters::Empty) => {
                 let lister: OpendalEnumerator<OpendalGcs> =
@@ -446,7 +425,7 @@ impl SourceFetchInfo {
                 let batch_res: Vec<_> = stream.try_collect().await?;
                 let res = batch_res.into_iter().map(SplitImpl::Gcs).collect_vec();
 
-                Ok(SourceScanInfo::Complete(res))
+                Ok(res)
             }
             (ConnectorProperties::Azblob(prop), SourceFetchParameters::Empty) => {
                 let lister: OpendalEnumerator<OpendalAzblob> =
@@ -455,7 +434,7 @@ impl SourceFetchInfo {
                 let batch_res: Vec<_> = stream.try_collect().await?;
                 let res = batch_res.into_iter().map(SplitImpl::Azblob).collect_vec();
 
-                Ok(SourceScanInfo::Complete(res))
+                Ok(res)
             }
             (ConnectorProperties::BatchPosixFs(prop), SourceFetchParameters::Empty) => {
                 use risingwave_connector::source::SplitEnumerator;
@@ -470,7 +449,7 @@ impl SourceFetchInfo {
                     .map(SplitImpl::BatchPosixFs)
                     .collect_vec();
 
-                Ok(SourceScanInfo::Complete(res))
+                Ok(res)
             }
             (connector, _) => Err(SchedulerError::Internal(anyhow!(
                 "Unsupported to query directly from this {} source, \
@@ -512,14 +491,6 @@ impl TableScanInfo {
             partitions: None,
         }
     }
-
-    pub fn name(&self) -> &str {
-        self.name.as_ref()
-    }
-
-    pub fn partitions(&self) -> Option<&HashMap<WorkerSlotId, TablePartitionInfo>> {
-        self.partitions.as_ref()
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -540,24 +511,124 @@ pub struct FileScanInfo {
     pub file_location: Vec<String>,
 }
 
+/// Source discovery is asynchronous. Only the builder can hold pending work.
+enum StageTaskPlan {
+    Ready(StageTasks),
+    PendingSource(Box<SourceScanInfo>),
+}
+
+/// Each entry owns the input of one task, indexed by task ID.
+#[cfg_attr(test, derive(Clone))]
+pub(super) enum StageTasks {
+    Table(Vec<(WorkerSlotId, TablePartitionInfo)>),
+    SystemTable,
+    Lookup(Vec<WorkerSlotId>),
+    Source(Vec<Vec<SplitImpl>>),
+    File(Vec<Vec<String>>),
+    /// Tasks without a scan partition can still read distinct exchange outputs.
+    NoScanPartition(usize),
+}
+
+impl StageTasks {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Table(partitions) => partitions.len(),
+            Self::SystemTable => 1,
+            Self::Lookup(slots) => slots.len(),
+            Self::Source(splits) => splits.len(),
+            Self::File(files) => files.len(),
+            Self::NoScanPartition(n) => *n,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn chunks<T>(inputs: Vec<T>, target: usize) -> Vec<Vec<T>> {
+        // An empty scan still needs one task to finish the exchange. The target
+        // can be zero, e.g. half of a single available serving slot.
+        if inputs.is_empty() || target <= 1 {
+            return vec![inputs];
+        }
+        let size = inputs.len().div_ceil(target);
+        inputs
+            .into_iter()
+            .chunks(size)
+            .into_iter()
+            .map(|group| group.collect())
+            .collect()
+    }
+}
+
+pub(super) struct ScheduledTask {
+    pub worker: WorkerNode,
+    pub partition: Option<PartitionInfo>,
+}
+
+pub(super) fn set_file_scan_partition(node: &mut NodeBody, files: Vec<String>) {
+    match node {
+        NodeBody::FileScan(scan) => scan.file_location = files,
+        NodeBody::GcsFileScan(scan) => scan.file_location = files,
+        NodeBody::AzblobFileScan(scan) => scan.file_location = files,
+        _ => unreachable!("expected a file scan"),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DmlInfo {
+    table_id: TableId,
+    /// Ordered writes from a session must reach the same reader. Unpinned
+    /// writes are spread across the destination's slots by task ID.
+    pinned_session: Option<SessionId>,
+}
+
+impl DmlInfo {
+    fn new(
+        table_id: TableId,
+        distribution: &Distribution,
+        session_id: SessionId,
+        enable_distributed_dml: bool,
+    ) -> Self {
+        // A local VALUES insert is Single even when distributed DML is enabled.
+        // Conversely, an Iceberg source can require a shuffle without opting
+        // the session into distributed DML.
+        let pin = !enable_distributed_dml || matches!(distribution, Distribution::Single);
+        Self {
+            table_id,
+            pinned_session: pin.then_some(session_id),
+        }
+    }
+}
+
+fn get_table_dml_vnode_mapping(
+    table_id: TableId,
+    catalog: &CatalogReader,
+    selector: &WorkerNodeSelector,
+) -> SchedulerResult<WorkerSlotMapping> {
+    let fragment_id = {
+        let guard = catalog.read_guard();
+        let table = guard
+            .get_any_table_by_id(table_id)
+            .map_err(|e| SchedulerError::Internal(anyhow!(e)))?;
+        // Older tables may not have a separate DML fragment.
+        table.dml_fragment_id.unwrap_or(table.fragment_id)
+    };
+    Ok(selector
+        .manager
+        .get_streaming_fragment_mapping(&fragment_id)?)
+}
+
 /// Fragment part of `Query`.
 #[cfg_attr(test, derive(Clone))]
 pub struct QueryStage {
     pub id: StageId,
     pub root: ExecutionPlanNode,
-    pub exchange_info: Option<ExchangeInfo>,
-    pub parallelism: Option<u32>,
-    /// Indicates whether this stage contains a table scan node and the table's information if so.
-    pub table_scan_info: Option<TableScanInfo>,
-    pub source_info: Option<SourceScanInfo>,
-    pub file_scan_info: Option<FileScanInfo>,
+    /// How each task distributes its output to the parent stage. The root has one output.
+    pub exchange_info: ExchangeInfo,
+    pub(super) tasks: StageTasks,
     pub has_lookup_join: bool,
-    pub dml_table_id: Option<TableId>,
-    pub session_id: SessionId,
-    pub batch_enable_distributed_dml: bool,
-
-    /// Used to generate exchange information when complete source scan information.
-    children_exchange_distribution: Option<HashMap<StageId, Distribution>>,
+    dml: Option<DmlInfo>,
 }
 
 impl QueryStage {
@@ -565,7 +636,7 @@ impl QueryStage {
     /// Hummock iterators to read data from table. The iterator is initialized during
     /// the executor building process on the batch execution engine.
     pub fn has_table_scan(&self) -> bool {
-        self.table_scan_info.is_some()
+        matches!(self.tasks, StageTasks::Table(_) | StageTasks::SystemTable)
     }
 
     /// If true, this stage contains lookup join executor.
@@ -574,57 +645,76 @@ impl QueryStage {
         self.has_lookup_join
     }
 
-    pub fn with_exchange_info(
-        self,
-        exchange_info: Option<ExchangeInfo>,
-        parallelism: Option<u32>,
-    ) -> Self {
-        if let Some(exchange_info) = exchange_info {
-            Self {
-                id: self.id,
-                root: self.root,
-                exchange_info: Some(exchange_info),
-                parallelism,
-                table_scan_info: self.table_scan_info,
-                source_info: self.source_info,
-                file_scan_info: self.file_scan_info,
-                has_lookup_join: self.has_lookup_join,
-                dml_table_id: self.dml_table_id,
-                session_id: self.session_id,
-                batch_enable_distributed_dml: self.batch_enable_distributed_dml,
-                children_exchange_distribution: self.children_exchange_distribution,
-            }
+    /// Resolve concrete workers only at dispatch. Task IDs and inputs are already fixed.
+    pub(super) fn scheduled_tasks(
+        &self,
+        selector: &WorkerNodeSelector,
+        catalog: &CatalogReader,
+    ) -> SchedulerResult<Vec<ScheduledTask>> {
+        let dml_workers = if let Some(dml) = self.dml {
+            let mapping = get_table_dml_vnode_mapping(dml.table_id, catalog, selector)?;
+            let slots = mapping.iter_unique().collect_vec();
+            let candidates = selector.manager.get_workers_by_worker_slot_ids(&slots)?;
+            Some((dml, candidates))
         } else {
-            self
-        }
-    }
-
-    pub fn with_exchange_info_and_complete_source_info(
-        self,
-        exchange_info: Option<ExchangeInfo>,
-        source_info: SourceScanInfo,
-        task_parallelism: u32,
-    ) -> Self {
-        assert!(matches!(source_info, SourceScanInfo::Complete(_)));
-        let exchange_info = if let Some(exchange_info) = exchange_info {
-            Some(exchange_info)
-        } else {
-            self.exchange_info
+            None
         };
-        Self {
-            id: self.id,
-            root: self.root,
-            exchange_info,
-            parallelism: Some(task_parallelism),
-            table_scan_info: self.table_scan_info,
-            source_info: Some(source_info),
-            file_scan_info: self.file_scan_info,
-            has_lookup_join: self.has_lookup_join,
-            dml_table_id: self.dml_table_id,
-            session_id: self.session_id,
-            batch_enable_distributed_dml: self.batch_enable_distributed_dml,
-            children_exchange_distribution: None,
+
+        let mut tasks = Vec::with_capacity(self.tasks.len());
+        let mut push_task = |slot: Option<WorkerSlotId>, partition| -> SchedulerResult<()> {
+            let worker = if let Some((dml, candidates)) = &dml_workers {
+                // Only the destination's streaming workers have a DML reader. A scan
+                // in the same task still reads its original partition on that worker.
+                let task_id = tasks.len();
+                let index = dml
+                    .pinned_session
+                    .map_or(task_id, |session| session.0 as usize);
+                candidates[index % candidates.len()].clone()
+            } else if let Some(slot) = slot {
+                selector
+                    .manager
+                    .worker_node(slot.worker_id())
+                    .ok_or_else(|| {
+                        BatchError::Internal(anyhow!(
+                            "No worker node found for worker slot id: {slot}"
+                        ))
+                    })?
+            } else {
+                selector.next_random_worker()?
+            };
+            tasks.push(ScheduledTask { worker, partition });
+            Ok(())
+        };
+
+        match &self.tasks {
+            StageTasks::Table(partitions) => {
+                for (slot, partition) in partitions {
+                    push_task(Some(*slot), Some(PartitionInfo::Table(partition.clone())))?;
+                }
+            }
+            StageTasks::Lookup(slots) => {
+                for &slot in slots {
+                    push_task(Some(slot), None)?;
+                }
+            }
+            StageTasks::Source(groups) => {
+                for splits in groups {
+                    push_task(None, Some(PartitionInfo::Source(splits.clone())))?;
+                }
+            }
+            StageTasks::File(groups) => {
+                for files in groups {
+                    push_task(None, Some(PartitionInfo::File(files.clone())))?;
+                }
+            }
+            StageTasks::SystemTable => push_task(None, None)?,
+            StageTasks::NoScanPartition(count) => {
+                for _ in 0..*count {
+                    push_task(None, None)?;
+                }
+            }
         }
+        Ok(tasks)
     }
 }
 
@@ -632,7 +722,7 @@ impl Debug for QueryStage {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("QueryStage")
             .field("id", &self.id)
-            .field("parallelism", &self.parallelism)
+            .field("parallelism", &self.tasks.len())
             .field("exchange_info", &self.exchange_info)
             .field("has_table_scan", &self.has_table_scan())
             .finish()
@@ -646,7 +736,7 @@ impl Serialize for QueryStage {
     {
         let mut state = serializer.serialize_struct("QueryStage", 3)?;
         state.serialize_field("root", &self.root)?;
-        state.serialize_field("parallelism", &self.parallelism)?;
+        state.serialize_field("parallelism", &self.tasks.len())?;
         state.serialize_field("exchange_info", &self.exchange_info)?;
         state.end()
     }
@@ -655,79 +745,43 @@ impl Serialize for QueryStage {
 struct QueryStageBuilder {
     id: StageId,
     root: Option<ExecutionPlanNode>,
-    parallelism: Option<u32>,
-    exchange_info: Option<ExchangeInfo>,
-
-    children_stages: Vec<StageId>,
-    /// See also [`QueryStage::table_scan_info`].
-    table_scan_info: Option<TableScanInfo>,
-    source_info: Option<SourceScanInfo>,
-    file_scan_file: Option<FileScanInfo>,
+    tasks: StageTaskPlan,
     has_lookup_join: bool,
-    dml_table_id: Option<TableId>,
-    session_id: SessionId,
-    batch_enable_distributed_dml: bool,
-
+    dml: Option<DmlInfo>,
     children_exchange_distribution: HashMap<StageId, Distribution>,
 }
 
 impl QueryStageBuilder {
-    fn new(
-        id: StageId,
-        parallelism: Option<u32>,
-        exchange_info: Option<ExchangeInfo>,
-        table_scan_info: Option<TableScanInfo>,
-        source_info: Option<SourceScanInfo>,
-        file_scan_file: Option<FileScanInfo>,
-        has_lookup_join: bool,
-        dml_table_id: Option<TableId>,
-        session_id: SessionId,
-        batch_enable_distributed_dml: bool,
-    ) -> Self {
+    fn new(id: StageId, tasks: StageTaskPlan, has_lookup_join: bool, dml: Option<DmlInfo>) -> Self {
         Self {
             id,
             root: None,
-            parallelism,
-            exchange_info,
-            children_stages: vec![],
-            table_scan_info,
-            source_info,
-            file_scan_file,
+            tasks,
             has_lookup_join,
-            dml_table_id,
-            session_id,
-            batch_enable_distributed_dml,
+            dml,
             children_exchange_distribution: HashMap::new(),
         }
     }
 
-    fn finish(self, stage_graph_builder: &mut StageGraphBuilder) -> StageId {
-        let children_exchange_distribution = if self.parallelism.is_none() {
-            Some(self.children_exchange_distribution)
-        } else {
-            None
+    async fn finish(
+        self,
+        exchange_info: ExchangeInfo,
+        batch_parallelism: usize,
+    ) -> SchedulerResult<QueryStage> {
+        let tasks = match self.tasks {
+            StageTaskPlan::Ready(tasks) => tasks,
+            StageTaskPlan::PendingSource(source) => {
+                source.complete_tasks(batch_parallelism).await?
+            }
         };
-        let stage = QueryStage {
+        Ok(QueryStage {
             id: self.id,
             root: self.root.unwrap(),
-            exchange_info: self.exchange_info,
-            parallelism: self.parallelism,
-            table_scan_info: self.table_scan_info,
-            source_info: self.source_info,
-            file_scan_info: self.file_scan_file,
+            exchange_info,
+            tasks,
             has_lookup_join: self.has_lookup_join,
-            dml_table_id: self.dml_table_id,
-            session_id: self.session_id,
-            batch_enable_distributed_dml: self.batch_enable_distributed_dml,
-            children_exchange_distribution,
-        };
-
-        let stage_id = stage.id;
-        stage_graph_builder.add_node(stage);
-        for child_stage_id in self.children_stages {
-            stage_graph_builder.link_to_child(self.id, child_stage_id);
-        }
-        stage_id
+            dml: self.dml,
+        })
     }
 }
 
@@ -743,11 +797,6 @@ pub struct StageGraph {
     parent_edges: HashMap<StageId, HashSet<StageId>>,
 
     batch_parallelism: usize,
-}
-
-enum StageCompleteInfo {
-    ExchangeInfo((Option<ExchangeInfo>, Option<u32>)),
-    ExchangeWithSourceInfo((Option<ExchangeInfo>, SourceScanInfo, u32)),
 }
 
 impl StageGraph {
@@ -775,159 +824,6 @@ impl StageGraph {
         }
 
         ret.into_iter().rev()
-    }
-
-    async fn complete(
-        self,
-        catalog_reader: &CatalogReader,
-        worker_node_manager: &WorkerNodeSelector,
-    ) -> SchedulerResult<StageGraph> {
-        let mut complete_stages = HashMap::new();
-        self.complete_stage(
-            self.root_stage_id,
-            None,
-            &mut complete_stages,
-            catalog_reader,
-            worker_node_manager,
-        )
-        .await?;
-        let mut stages = self.stages;
-        Ok(StageGraph {
-            root_stage_id: self.root_stage_id,
-            stages: complete_stages
-                .into_iter()
-                .map(|(stage_id, info)| {
-                    let stage = stages.remove(&stage_id).expect("should exist");
-                    let stage = match info {
-                        StageCompleteInfo::ExchangeInfo((exchange_info, parallelism)) => {
-                            stage.with_exchange_info(exchange_info, parallelism)
-                        }
-                        StageCompleteInfo::ExchangeWithSourceInfo((
-                            exchange_info,
-                            source_info,
-                            parallelism,
-                        )) => stage.with_exchange_info_and_complete_source_info(
-                            exchange_info,
-                            source_info,
-                            parallelism,
-                        ),
-                    };
-                    (stage_id, stage)
-                })
-                .collect(),
-            child_edges: self.child_edges,
-            parent_edges: self.parent_edges,
-            batch_parallelism: self.batch_parallelism,
-        })
-    }
-
-    #[async_recursion]
-    async fn complete_stage(
-        &self,
-        stage_id: StageId,
-        exchange_info: Option<ExchangeInfo>,
-        complete_stages: &mut HashMap<StageId, StageCompleteInfo>,
-        catalog_reader: &CatalogReader,
-        worker_node_manager: &WorkerNodeSelector,
-    ) -> SchedulerResult<()> {
-        let stage = &self.stages[&stage_id];
-        let parallelism = if stage.parallelism.is_some() {
-            // If the stage has parallelism, it means it's a complete stage.
-            complete_stages.insert(
-                stage.id,
-                StageCompleteInfo::ExchangeInfo((exchange_info, stage.parallelism)),
-            );
-            None
-        } else if matches!(
-            stage.source_info,
-            Some(SourceScanInfo::Incomplete(_)) | Some(SourceScanInfo::Unpartitioned(_))
-        ) {
-            let complete_source_info = stage
-                .source_info
-                .as_ref()
-                .unwrap()
-                .clone()
-                .complete(self.batch_parallelism)
-                .await?;
-
-            // For batch reading file source, the number of files involved is typically large.
-            // In order to avoid generating a task for each file, the parallelism of tasks is limited here.
-            // The minimum `task_parallelism` is 1. Additionally, `task_parallelism`
-            // must be greater than the number of files to read. Therefore, we first take the
-            // minimum of the number of files and (self.batch_parallelism / 2). If the number of
-            // files is 0, we set task_parallelism to 1.
-
-            let task_parallelism = match &stage.source_info {
-                Some(SourceScanInfo::Incomplete(source_fetch_info)) => {
-                    match source_fetch_info.connector {
-                        ConnectorProperties::Gcs(_)
-                        | ConnectorProperties::OpendalS3(_)
-                        | ConnectorProperties::Azblob(_) => (min(
-                            complete_source_info.split_info().unwrap().len() as u32,
-                            (self.batch_parallelism / 2) as u32,
-                        ))
-                        .max(1),
-                        _ => complete_source_info.split_info().unwrap().len() as u32,
-                    }
-                }
-                _ => complete_source_info.split_info().unwrap().len() as u32,
-            };
-            // For file source batch read, all the files  to be read are divide into several parts to prevent the task from taking up too many resources.
-            // todo(wcy-fdu): Currently it will be divided into half of batch_parallelism groups, and this will be changed to configurable later.
-            let complete_stage_info = StageCompleteInfo::ExchangeWithSourceInfo((
-                exchange_info,
-                complete_source_info,
-                task_parallelism,
-            ));
-            complete_stages.insert(stage.id, complete_stage_info);
-            Some(task_parallelism)
-        } else {
-            assert!(stage.file_scan_info.is_some());
-            let parallelism = min(
-                self.batch_parallelism / 2,
-                stage.file_scan_info.as_ref().unwrap().file_location.len(),
-            );
-            complete_stages.insert(
-                stage.id,
-                StageCompleteInfo::ExchangeInfo((exchange_info, Some(parallelism as u32))),
-            );
-            None
-        };
-
-        for child_stage_id in self
-            .child_edges
-            .get(&stage.id)
-            .map(|edges| edges.iter())
-            .into_iter()
-            .flatten()
-        {
-            let exchange_info = if let Some(parallelism) = parallelism {
-                let exchange_distribution = stage
-                    .children_exchange_distribution
-                    .as_ref()
-                    .unwrap()
-                    .get(child_stage_id)
-                    .expect("Exchange distribution is not consistent with the stage graph");
-                Some(exchange_distribution.to_prost(
-                    parallelism,
-                    catalog_reader,
-                    worker_node_manager,
-                    self.batch_parallelism,
-                )?)
-            } else {
-                None
-            };
-            self.complete_stage(
-                *child_stage_id,
-                exchange_info,
-                complete_stages,
-                catalog_reader,
-                worker_node_manager,
-            )
-            .await?;
-        }
-
-        Ok(())
     }
 
     /// Converts the `StageGraph` into a `petgraph::graph::Graph<String, String>`.
@@ -960,7 +856,7 @@ impl StageGraph {
 }
 
 struct StageGraphBuilder {
-    stages: HashMap<StageId, QueryStage>,
+    stages: HashMap<StageId, QueryStageBuilder>,
     child_edges: HashMap<StageId, HashSet<StageId>>,
     parent_edges: HashMap<StageId, HashSet<StageId>>,
     batch_parallelism: usize,
@@ -976,14 +872,46 @@ impl StageGraphBuilder {
         }
     }
 
-    pub fn build(self, root_stage_id: StageId) -> StageGraph {
-        StageGraph {
-            root_stage_id,
-            stages: self.stages,
+    async fn build(
+        mut self,
+        catalog_reader: &CatalogReader,
+        worker_node_manager: &WorkerNodeSelector,
+    ) -> SchedulerResult<StageGraph> {
+        let root_exchange = Distribution::Single.to_prost(
+            1,
+            catalog_reader,
+            worker_node_manager,
+            self.batch_parallelism,
+        )?;
+        let mut stages = HashMap::with_capacity(self.stages.len());
+        let mut pending = vec![(ROOT_STAGE_ID, root_exchange)];
+        // Each exchange creates a new child stage. Visit its parent first so we
+        // know the consumer task count before constructing the child's outputs.
+        while let Some((id, exchange_info)) = pending.pop() {
+            let mut builder = self.stages.remove(&id).unwrap();
+            let children = std::mem::take(&mut builder.children_exchange_distribution);
+            let stage = builder
+                .finish(exchange_info, self.batch_parallelism)
+                .await?;
+            for (child_id, distribution) in children {
+                let child_exchange = distribution.to_prost(
+                    stage.tasks.len() as u32,
+                    catalog_reader,
+                    worker_node_manager,
+                    self.batch_parallelism,
+                )?;
+                pending.push((child_id, child_exchange));
+            }
+            stages.insert(id, stage);
+        }
+        debug_assert!(self.stages.is_empty());
+        Ok(StageGraph {
+            root_stage_id: ROOT_STAGE_ID,
+            stages,
             child_edges: self.child_edges,
             parent_edges: self.parent_edges,
             batch_parallelism: self.batch_parallelism,
-        }
+        })
     }
 
     /// Link parent stage and child stage. Maintain the mappings of parent -> child and child ->
@@ -999,36 +927,31 @@ impl StageGraphBuilder {
             .insert(parent_id);
     }
 
-    pub fn add_node(&mut self, stage: QueryStage) {
+    pub fn add_node(&mut self, stage: QueryStageBuilder) {
         // Insert here so that left/root stages also has linkage.
         self.child_edges.insert(stage.id, HashSet::new());
         self.parent_edges.insert(stage.id, HashSet::new());
+        for &child_id in stage.children_exchange_distribution.keys() {
+            self.link_to_child(stage.id, child_id);
+        }
         self.stages.insert(stage.id, stage);
     }
 }
 
 impl BatchPlanFragmenter {
-    /// After split, the `stage_graph` in the framenter may has the stage with incomplete source
-    /// info, we need to fetch the source info to complete the stage in this function.
-    /// Why separate this two step(`split()` and `generate_complete_query()`)?
-    /// The step of fetching source info is a async operation so that we can't do it in the split
-    /// step.
+    /// Source enumeration requires async I/O, so finish it after splitting the plan.
     pub async fn generate_complete_query(self) -> SchedulerResult<Query> {
-        let stage_graph = self.stage_graph.unwrap();
-        let new_stage_graph = stage_graph
-            .complete(&self.catalog_reader, &self.worker_node_manager)
+        let stage_graph = self
+            .stage_graph_builder
+            .build(&self.catalog_reader, &self.worker_node_manager)
             .await?;
         Ok(Query {
             query_id: self.query_id,
-            stage_graph: new_stage_graph,
+            stage_graph,
         })
     }
 
-    fn new_stage(
-        &mut self,
-        root: PlanRef,
-        exchange_info: Option<ExchangeInfo>,
-    ) -> SchedulerResult<StageId> {
+    fn new_stage(&mut self, root: PlanRef) -> SchedulerResult<StageId> {
         let next_stage_id = self.next_stage_id;
         self.next_stage_id.inc();
 
@@ -1047,93 +970,87 @@ impl BatchPlanFragmenter {
         }
 
         let mut has_lookup_join = false;
-        let parallelism = match root.distribution() {
+        let tasks = match root.distribution() {
             Distribution::Single => {
                 // A lookup join on a lookup table with a singleton distribution is gathered
                 // into a single task. Mark `has_lookup_join` so that epoch unpin is delayed
                 // until the end of the query.
-                has_lookup_join = self
-                    .collect_stage_lookup_join_parallelism(root.clone())?
-                    .is_some();
+                let lookup_slots = self.collect_stage_lookup_join_slots(root.clone())?;
+                has_lookup_join = lookup_slots.is_some();
 
-                if let Some(info) = &mut table_scan_info {
-                    if let Some(partitions) = &mut info.partitions {
-                        if partitions.len() != 1 {
-                            // This is rare case, but it's possible on the internal state of the
-                            // Source operator.
+                let tasks = if let Some(info) = table_scan_info {
+                    if let Some(partitions) = info.partitions {
+                        // A single task must cover every vnode. Keep one arbitrary slot
+                        // and expand its bitmap if the mapping has multiple partitions.
+                        let count = partitions.len();
+                        let (slot, mut partition) = partitions
+                            .into_iter()
+                            .next()
+                            .ok_or(BatchError::EmptyWorkerNodes)?;
+                        if count != 1 {
                             tracing::warn!(
-                                "The stage has single distribution, but contains a scan of table `{}` with {} partitions. A single random worker will be assigned",
+                                "Single stage scans table `{}` with {} partitions, assigning all vnodes to one task",
                                 info.name,
-                                partitions.len()
+                                count
                             );
-
-                            *partitions = partitions
-                                .drain()
-                                .take(1)
-                                .update(|(_, info)| {
-                                    info.vnode_bitmap = Bitmap::ones(info.vnode_bitmap.len());
-                                })
-                                .collect();
+                            partition.vnode_bitmap = Bitmap::ones(partition.vnode_bitmap.len());
                         }
+                        StageTasks::Table(vec![(slot, partition)])
                     } else {
-                        // System table
+                        StageTasks::SystemTable
                     }
                 } else if source_info.is_some() {
                     return Err(SchedulerError::Internal(anyhow!(
                         "The stage has single distribution, but contains a source operator"
                     )));
-                }
-                1
+                } else if let Some(info) = file_scan_info {
+                    StageTasks::File(vec![info.file_location])
+                } else if let Some(mut slots) = lookup_slots {
+                    // Single gathers the input into task 0, which uses the first lookup
+                    // slot. The distributed lookup executor reads all vnodes there.
+                    slots.truncate(1);
+                    StageTasks::Lookup(slots)
+                } else {
+                    StageTasks::NoScanPartition(1)
+                };
+                StageTaskPlan::Ready(tasks)
             }
             _ => {
-                if let Some(table_scan_info) = &table_scan_info {
-                    table_scan_info
+                if let Some(info) = table_scan_info {
+                    let partitions = info
                         .partitions
-                        .as_ref()
-                        .map(|m| m.len())
-                        .unwrap_or(1)
-                } else if let Some(lookup_join_parallelism) =
-                    self.collect_stage_lookup_join_parallelism(root.clone())?
-                {
+                        .expect("system table scans have single distribution");
+                    StageTaskPlan::Ready(StageTasks::Table(partitions.into_iter().collect()))
+                } else if let Some(slots) = self.collect_stage_lookup_join_slots(root.clone())? {
                     has_lookup_join = true;
-                    lookup_join_parallelism
-                } else if source_info.is_some() {
-                    0
-                } else if file_scan_info.is_some() {
-                    1
+                    StageTaskPlan::Ready(StageTasks::Lookup(slots))
+                } else if let Some(source) = source_info {
+                    StageTaskPlan::PendingSource(Box::new(source))
+                } else if let Some(info) = file_scan_info {
+                    StageTaskPlan::Ready(StageTasks::File(StageTasks::chunks(
+                        info.file_location,
+                        self.batch_parallelism,
+                    )))
                 } else {
-                    self.batch_parallelism
+                    StageTaskPlan::Ready(StageTasks::NoScanPartition(self.batch_parallelism))
                 }
             }
         };
-        if source_info.is_none() && file_scan_info.is_none() && parallelism == 0 {
+        if let StageTaskPlan::Ready(tasks) = &tasks
+            && tasks.is_empty()
+        {
             return Err(BatchError::EmptyWorkerNodes.into());
         }
-        let parallelism = if parallelism == 0 {
-            None
-        } else {
-            Some(parallelism as u32)
-        };
-        let dml_table_id = Self::collect_dml_table_id(&root);
         let mut builder = QueryStageBuilder::new(
             next_stage_id,
-            parallelism,
-            exchange_info,
-            table_scan_info,
-            source_info,
-            file_scan_info,
+            tasks,
             has_lookup_join,
-            dml_table_id,
-            root.ctx().session_ctx().session_id(),
-            root.ctx()
-                .session_ctx()
-                .config()
-                .batch_enable_distributed_dml(),
+            Self::collect_dml_info(&root),
         );
 
         self.visit_node(root, &mut builder, None)?;
-
-        Ok(builder.finish(self.stage_graph_builder.as_mut().unwrap()))
+        self.stage_graph_builder.add_node(builder);
+        Ok(next_stage_id)
     }
 
     fn visit_node(
@@ -1170,23 +1087,11 @@ impl BatchPlanFragmenter {
         parent_exec_node: Option<&mut ExecutionPlanNode>,
     ) -> SchedulerResult<()> {
         let mut execution_plan_node = ExecutionPlanNode::try_from(node.clone())?;
-        let child_exchange_info = if let Some(parallelism) = builder.parallelism {
-            Some(node.distribution().to_prost(
-                parallelism,
-                &self.catalog_reader,
-                &self.worker_node_manager,
-                self.batch_parallelism,
-            )?)
-        } else {
-            None
-        };
-        let child_stage_id = self.new_stage(node.inputs()[0].clone(), child_exchange_info)?;
+        let child_stage_id = self.new_stage(node.inputs()[0].clone())?;
         execution_plan_node.source_stage_id = Some(child_stage_id);
-        if builder.parallelism.is_none() {
-            builder
-                .children_exchange_distribution
-                .insert(child_stage_id, node.distribution().clone());
-        }
+        builder
+            .children_exchange_distribution
+            .insert(child_stage_id, node.distribution().clone());
 
         if let Some(parent) = parent_exec_node {
             parent.children.push(execution_plan_node);
@@ -1194,7 +1099,6 @@ impl BatchPlanFragmenter {
             builder.root = Some(execution_plan_node);
         }
 
-        builder.children_stages.push(child_stage_id);
         Ok(())
     }
 
@@ -1216,7 +1120,6 @@ impl BatchPlanFragmenter {
                     ConnectorProperties::extract(source_catalog.with_properties.clone(), false)?;
                 let timestamp_bound = batch_kafka_scan.kafka_timestamp_range_value();
                 return Ok(Some(SourceScanInfo::new(SourceFetchInfo {
-                    schema: batch_kafka_scan.base.schema().clone(),
                     connector: property,
                     fetch_parameters: SourceFetchParameters::KafkaTimebound {
                         lower: timestamp_bound.0,
@@ -1239,7 +1142,6 @@ impl BatchPlanFragmenter {
                 let property =
                     ConnectorProperties::extract(source_catalog.with_properties.clone(), false)?;
                 return Ok(Some(SourceScanInfo::new(SourceFetchInfo {
-                    schema: source_node.base.schema().clone(),
                     connector: property,
                     fetch_parameters: SourceFetchParameters::Empty,
                 })));
@@ -1310,28 +1212,33 @@ impl BatchPlanFragmenter {
         }
     }
 
-    /// Returns the dml table id if any.
-    fn collect_dml_table_id(node: &PlanRef) -> Option<TableId> {
-        if node.node_type() == BatchPlanNodeType::BatchExchange {
+    fn collect_dml_info(node: &PlanRef) -> Option<DmlInfo> {
+        let table_id = if node.node_type() == BatchPlanNodeType::BatchExchange {
             return None;
-        }
-        if let Some(insert) = node.as_batch_insert() {
-            Some(insert.core.table_id)
+        } else if let Some(insert) = node.as_batch_insert() {
+            insert.core.table_id
         } else if let Some(update) = node.as_batch_update() {
-            Some(update.core.table_id)
+            update.core.table_id
         } else if let Some(delete) = node.as_batch_delete() {
-            Some(delete.core.table_id)
+            delete.core.table_id
         } else {
-            node.inputs()
-                .into_iter()
-                .find_map(|n| Self::collect_dml_table_id(&n))
-        }
+            return node.inputs().iter().find_map(Self::collect_dml_info);
+        };
+
+        let ctx = node.ctx();
+        let session = ctx.session_ctx();
+        Some(DmlInfo::new(
+            table_id,
+            node.distribution(),
+            session.session_id(),
+            session.config().batch_enable_distributed_dml(),
+        ))
     }
 
-    fn collect_stage_lookup_join_parallelism(
+    fn collect_stage_lookup_join_slots(
         &self,
         node: PlanRef,
-    ) -> SchedulerResult<Option<usize>> {
+    ) -> SchedulerResult<Option<Vec<WorkerSlotId>>> {
         if node.node_type() == BatchPlanNodeType::BatchExchange {
             // Do not visit next stage.
             return Ok(None);
@@ -1341,12 +1248,12 @@ impl BatchPlanFragmenter {
             let vnode_mapping = self
                 .worker_node_manager
                 .fragment_mapping(table_catalog.fragment_id, self.batch_parallelism)?;
-            let parallelism = vnode_mapping.iter().sorted().dedup().count();
-            Ok(Some(parallelism))
+            // Use the same slot order as the upstream consistent-hash exchange.
+            Ok(Some(vnode_mapping.iter_unique().collect_vec()))
         } else {
             node.inputs()
                 .into_iter()
-                .find_map(|n| self.collect_stage_lookup_join_parallelism(n).transpose())
+                .find_map(|n| self.collect_stage_lookup_join_slots(n).transpose())
                 .transpose()
         }
     }
@@ -1447,14 +1354,198 @@ fn derive_partitions(
 mod tests {
     use std::collections::{HashMap, HashSet};
 
+    use risingwave_batch::worker_manager::worker_node_manager::WorkerNodeSelector;
+    use risingwave_common::catalog::{DEFAULT_DATABASE_NAME, DEFAULT_SCHEMA_NAME};
+    use risingwave_common::hash::{WorkerSlotId, WorkerSlotMapping};
     use risingwave_pb::batch_plan::plan_node::NodeBody;
+    use risingwave_pb::common::WorkerNode;
+    use risingwave_pb::common::worker_node::Property;
 
+    use super::{DmlInfo, PartitionInfo, QueryStage, StageId, StageTasks, set_file_scan_partition};
+    use crate::catalog::root_catalog::SchemaPath;
     use crate::optimizer::plan_node::BatchPlanNodeType;
-    use crate::scheduler::plan_fragmenter::StageId;
+    use crate::optimizer::property::Distribution;
+    use crate::scheduler::distributed::tests::create_query;
+    use crate::test_utils::LocalFrontend;
+
+    #[tokio::test]
+    async fn test_local_values_plans_without_workers() {
+        use risingwave_sqlparser::parser::Parser;
+
+        use crate::handler::HandlerArgs;
+        use crate::handler::query::{gen_batch_plan_by_statement, gen_batch_plan_fragmenter};
+        use crate::optimizer::OptimizerContext;
+
+        let frontend = LocalFrontend::new(Default::default()).await;
+        frontend
+            .run_sql("CREATE TABLE dst (c bigint)")
+            .await
+            .unwrap();
+        let session = frontend.session_ref();
+        for setting in [
+            "SET query_mode = local",
+            "SET batch_enable_distributed_dml = true",
+        ] {
+            frontend
+                .run_sql_with_session(session.clone(), setting)
+                .await
+                .unwrap();
+        }
+        // Fragmentation, including EXPLAIN, must not need a destination worker.
+        let fragmenter = {
+            let sql = "INSERT INTO dst VALUES (1)";
+            let stmt = Parser::parse_sql(sql).unwrap().remove(0);
+            let args = HandlerArgs::new(session.clone(), &stmt, sql.into()).unwrap();
+            let context = OptimizerContext::from_handler_args(args).unwrap();
+            let plan = gen_batch_plan_by_statement(&session, context.into(), stmt)
+                .unwrap()
+                .unwrap_rw()
+                .unwrap();
+            gen_batch_plan_fragmenter(&session, plan)
+                .unwrap()
+                .plan_fragmenter
+        };
+        let query = fragmenter.generate_complete_query().await.unwrap();
+        let writer = query
+            .stage_graph
+            .stages
+            .values()
+            .find(|s| s.dml.is_some())
+            .unwrap();
+        assert!(matches!(writer.tasks, StageTasks::NoScanPartition(1)));
+        assert_eq!(
+            writer.dml.unwrap().pinned_session,
+            Some(session.session_id())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scan_and_dml_worker_placement() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        frontend
+            .run_sql("CREATE TABLE dst (c bigint)")
+            .await
+            .unwrap();
+        let session = frontend.session_ref();
+        let env = session.env();
+        let catalog = env.catalog_reader();
+        let dst = catalog
+            .read_guard()
+            .get_created_table_by_name(
+                DEFAULT_DATABASE_NAME,
+                SchemaPath::Name(DEFAULT_SCHEMA_NAME),
+                "dst",
+            )
+            .unwrap()
+            .0
+            .clone();
+
+        // The scan fixture has one partition on worker 0. Workers 1 and 2
+        // host the destination's DML readers.
+        let manager = env.worker_node_manager_ref();
+        for id in 0..3u32 {
+            manager.add_worker_node(WorkerNode {
+                id: id.into(),
+                property: Some(Property {
+                    is_serving: id == 0,
+                    is_streaming: id != 0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        let query = create_query().await;
+        let mut scan = query.stage(2.into()).clone();
+        let selector = WorkerNodeSelector::new(manager.clone());
+        let worker_ids = |stage: &QueryStage| {
+            stage.scheduled_tasks(&selector, catalog).map(|tasks| {
+                tasks
+                    .into_iter()
+                    .map(|task| task.worker.id.as_raw_id())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(worker_ids(&scan).unwrap(), [0]);
+        let dml =
+            |distribution, enabled| Some(DmlInfo::new(dst.id, &distribution, (1, 0), enabled));
+        scan.dml = dml(Distribution::Single, false);
+        assert!(worker_ids(&scan).is_err());
+        manager.insert_streaming_fragment_mapping(
+            dst.dml_fragment_id.unwrap_or(dst.fragment_id),
+            WorkerSlotMapping::new_uniform(
+                [1u32, 2]
+                    .into_iter()
+                    .map(|id| WorkerSlotId::new(id.into(), 0)),
+                2,
+            ),
+        );
+        {
+            let tasks = scan.scheduled_tasks(&selector, catalog).unwrap();
+            assert_eq!(tasks.len(), 1);
+            let task = &tasks[0];
+            assert_eq!(task.worker.id.as_raw_id(), 2);
+            assert!(matches!(task.partition, Some(PartitionInfo::Table(_))));
+        }
+
+        scan.dml = None;
+        // The task index must follow the lookup exchange's slot order.
+        scan.tasks = StageTasks::Lookup(vec![
+            WorkerSlotId::new(2u32.into(), 0),
+            WorkerSlotId::new(1u32.into(), 0),
+        ]);
+        assert_eq!(worker_ids(&scan).unwrap(), [2, 1]);
+
+        scan.tasks = StageTasks::Lookup(vec![WorkerSlotId::new(3u32.into(), 0)]);
+        assert!(worker_ids(&scan).is_err());
+
+        scan.tasks = StageTasks::NoScanPartition(2);
+        scan.dml = dml(Distribution::HashShard(vec![0]), true);
+        assert_eq!(worker_ids(&scan).unwrap(), [1, 2]);
+
+        // A sharded writer without the session opt-in remains pinned.
+        scan.dml = dml(Distribution::HashShard(vec![0]), false);
+        assert_eq!(worker_ids(&scan).unwrap(), [2, 2]);
+    }
+
+    #[test]
+    fn test_scan_partitions() {
+        assert_eq!(
+            StageTasks::chunks(Vec::<String>::new(), 0),
+            [Vec::<String>::new()]
+        );
+        assert_eq!(StageTasks::chunks(vec![1, 2], 0), [vec![1, 2]]);
+
+        let files = (0..5).map(|n| format!("{n}.parquet")).collect::<Vec<_>>();
+        let groups = StageTasks::chunks(files, 4);
+        assert_eq!(
+            groups,
+            [
+                vec!["0.parquet", "1.parquet"],
+                vec!["2.parquet", "3.parquet"],
+                vec!["4.parquet"]
+            ]
+        );
+        for paths in groups {
+            for mut node in [
+                NodeBody::FileScan(Default::default()),
+                NodeBody::GcsFileScan(Default::default()),
+                NodeBody::AzblobFileScan(Default::default()),
+            ] {
+                set_file_scan_partition(&mut node, paths.clone());
+                let actual = match node {
+                    NodeBody::FileScan(scan) => scan.file_location,
+                    NodeBody::GcsFileScan(scan) => scan.file_location,
+                    NodeBody::AzblobFileScan(scan) => scan.file_location,
+                    _ => unreachable!(),
+                };
+                assert_eq!(actual, paths);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn test_fragmenter() {
-        let query = crate::scheduler::distributed::tests::create_query().await;
+        let query = create_query().await;
 
         assert_eq!(query.stage_graph.root_stage_id, 0.into());
         assert_eq!(query.stage_graph.stages.len(), 4);
@@ -1512,12 +1603,20 @@ mod tests {
         );
         assert_eq!(root_exchange.root.source_stage_id, Some(1.into()));
         assert!(matches!(root_exchange.root.node, NodeBody::Exchange(_)));
-        assert_eq!(root_exchange.parallelism, Some(1));
+        assert_eq!(root_exchange.tasks.len(), 1);
+        assert_eq!(
+            root_exchange.exchange_info.mode(),
+            risingwave_pb::batch_plan::exchange_info::DistributionMode::Single
+        );
         assert!(!root_exchange.has_table_scan());
 
         let join_node = query.stage_graph.stages.get(&1.into()).unwrap();
         assert_eq!(join_node.root.node_type(), BatchPlanNodeType::BatchHashJoin);
-        assert_eq!(join_node.parallelism, Some(24));
+        assert!(matches!(join_node.tasks, StageTasks::NoScanPartition(24)));
+        assert_eq!(
+            join_node.exchange_info.mode(),
+            risingwave_pb::batch_plan::exchange_info::DistributionMode::Single
+        );
 
         assert!(matches!(join_node.root.node, NodeBody::HashJoin(_)));
         assert_eq!(join_node.root.source_stage_id, None);
@@ -1549,5 +1648,13 @@ mod tests {
         assert_eq!(scan_node2.root.source_stage_id, None);
         assert_eq!(1, scan_node2.root.children.len());
         assert!(scan_node2.has_table_scan());
+
+        for scan in [scan_node1, scan_node2] {
+            use risingwave_pb::batch_plan::exchange_info::Distribution;
+            let Some(Distribution::HashInfo(hash)) = &scan.exchange_info.distribution else {
+                panic!("expected a hash exchange");
+            };
+            assert_eq!(hash.output_count as usize, join_node.tasks.len());
+        }
     }
 }

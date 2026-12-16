@@ -15,7 +15,6 @@
 //! Local execution for batch query.
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -24,14 +23,11 @@ use futures::{FutureExt, StreamExt};
 use futures_async_stream::try_stream;
 use itertools::Itertools;
 use pgwire::pg_server::BoxedError;
-use risingwave_batch::error::BatchError;
 use risingwave_batch::executor::ExecutorBuilder;
 use risingwave_batch::task::{ShutdownToken, TaskId};
 use risingwave_batch::worker_manager::worker_node_manager::WorkerNodeSelector;
 use risingwave_common::array::DataChunk;
 use risingwave_common::bail;
-use risingwave_common::hash::WorkerSlotMapping;
-use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common::util::tracing::{InstrumentStream, TracingContext};
 use risingwave_connector::source::SplitMetaData;
 use risingwave_pb::batch_plan::exchange_info::DistributionMode;
@@ -41,12 +37,11 @@ use risingwave_pb::batch_plan::{
     ExchangeInfo, ExchangeSource, LocalExecutePlan, PbTaskId, PlanFragment, PlanNode as PbPlanNode,
     TaskOutputId,
 };
-use risingwave_pb::common::WorkerNode;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::debug;
 
-use super::plan_fragmenter::{PartitionInfo, QueryStage};
+use super::plan_fragmenter::{PartitionInfo, QueryStage, set_file_scan_partition};
 use crate::catalog::{FragmentId, TableId};
 use crate::error::RwError;
 use crate::optimizer::plan_node::BatchPlanNodeType;
@@ -207,22 +202,27 @@ impl LocalQueryExecution {
     /// from the the root of the plan to the leaves. The first exchange operator contains
     /// the pushed-down plan fragment.
     fn create_plan_fragment(&self) -> SchedulerResult<PlanFragment> {
-        let next_executor_id = Arc::new(AtomicU32::new(0));
+        let mut next_executor_id = 0;
         let root_stage_id = self.query.root_stage_id();
         let root_stage = self.query.stage_graph.stages.get(&root_stage_id).unwrap();
-        assert_eq!(root_stage.parallelism.unwrap(), 1);
+        assert_eq!(root_stage.tasks.len(), 1);
         let second_stage_id = self.query.stage_graph.get_child_stages(&root_stage_id);
         let plan_node_prost = match second_stage_id {
             None => {
                 debug!("Local execution mode converts a plan with a single stage");
-                self.convert_plan_node(&root_stage.root, &mut None, None, next_executor_id)?
+                self.convert_plan_node(&root_stage.root, &mut None, None, &mut next_executor_id)?
             }
             Some(second_stage_ids) => {
                 debug!("Local execution mode converts a plan with two stages");
                 if second_stage_ids.is_empty() {
                     // This branch is defensive programming. The semantics should be the same as
                     // `None`.
-                    self.convert_plan_node(&root_stage.root, &mut None, None, next_executor_id)?
+                    self.convert_plan_node(
+                        &root_stage.root,
+                        &mut None,
+                        None,
+                        &mut next_executor_id,
+                    )?
                 } else {
                     let mut second_stages = HashMap::new();
                     for second_stage_id in second_stage_ids {
@@ -235,7 +235,7 @@ impl LocalQueryExecution {
                         &root_stage.root,
                         &mut stage_id_to_plan,
                         None,
-                        next_executor_id,
+                        &mut next_executor_id,
                     )?;
                     assert!(
                         stage_id_to_plan.as_ref().unwrap().is_empty(),
@@ -260,13 +260,13 @@ impl LocalQueryExecution {
         execution_plan_node: &ExecutionPlanNode,
         second_stages: &mut Option<HashMap<StageId, &'a QueryStage>>,
         partition: Option<PartitionInfo>,
-        next_executor_id: Arc<AtomicU32>,
+        next_executor_id: &mut u32,
     ) -> SchedulerResult<PbPlanNode> {
         let identity = format!(
             "{:?}-{}",
-            execution_plan_node.plan_node_type,
-            next_executor_id.fetch_add(1, Ordering::Relaxed)
+            execution_plan_node.plan_node_type, *next_executor_id
         );
+        *next_executor_id += 1;
         match execution_plan_node.plan_node_type {
             BatchPlanNodeType::BatchExchange => {
                 let exchange_source_stage_id = execution_plan_node
@@ -296,172 +296,49 @@ impl LocalQueryExecution {
 
                 let tracing_context = TracingContext::from_current_span().to_protobuf();
 
-                if let Some(table_scan_info) = second_stage.table_scan_info.clone()
-                    && let Some(vnode_bitmaps) = table_scan_info.partitions()
-                {
-                    // Similar to the distributed case (StageRunner::schedule_tasks).
-                    // Set `vnode_ranges` of the scan node in `local_execute_plan` of each
-                    // `exchange_source`.
-                    let (worker_ids, vnode_bitmaps): (Vec<_>, Vec<_>) =
-                        vnode_bitmaps.clone().into_iter().unzip();
-                    let workers = self
-                        .worker_node_manager
-                        .manager
-                        .get_workers_by_worker_slot_ids(&worker_ids)?;
-                    for (idx, (worker_node, partition)) in
-                        (workers.into_iter().zip_eq_fast(vnode_bitmaps.into_iter())).enumerate()
-                    {
-                        let second_stage_plan_node = self.convert_plan_node(
-                            &second_stage.root,
-                            &mut None,
-                            Some(PartitionInfo::Table(partition)),
-                            next_executor_id.clone(),
-                        )?;
-                        let second_stage_plan_fragment = PlanFragment {
-                            root: Some(second_stage_plan_node),
-                            exchange_info: Some(ExchangeInfo {
-                                mode: DistributionMode::Single as i32,
-                                ..Default::default()
-                            }),
-                        };
-                        let local_execute_plan = LocalExecutePlan {
-                            plan: Some(second_stage_plan_fragment),
-                            tracing_context: tracing_context.clone(),
-                        };
-                        let exchange_source = ExchangeSource {
-                            task_output_id: Some(TaskOutputId {
-                                task_id: Some(PbTaskId {
-                                    task_id: idx as u64,
-                                    stage_id: exchange_source_stage_id.into(),
-                                    query_id: self.query.query_id.id.clone(),
-                                }),
-                                output_id: 0,
-                            }),
-                            host: Some(worker_node.host.as_ref().unwrap().clone()),
-                            local_execute_plan: Some(Plan(local_execute_plan)),
-                        };
-                        sources.push(exchange_source);
-                    }
-                } else if let Some(source_info) = &second_stage.source_info {
-                    // For file source batch read, all the files  to be read  are divide into several parts to prevent the task from taking up too many resources.
-
-                    let chunk_size = (source_info.split_info().unwrap().len() as f32
-                        / (self.worker_node_manager.schedule_unit_count()) as f32)
-                        .ceil() as usize;
-                    for (id, split) in source_info
-                        .split_info()
-                        .unwrap()
-                        .chunks(chunk_size)
-                        .enumerate()
-                    {
-                        let second_stage_plan_node = self.convert_plan_node(
-                            &second_stage.root,
-                            &mut None,
-                            Some(PartitionInfo::Source(split.to_vec())),
-                            next_executor_id.clone(),
-                        )?;
-                        let second_stage_plan_fragment = PlanFragment {
-                            root: Some(second_stage_plan_node),
-                            exchange_info: Some(ExchangeInfo {
-                                mode: DistributionMode::Single as i32,
-                                ..Default::default()
-                            }),
-                        };
-                        let local_execute_plan = LocalExecutePlan {
-                            plan: Some(second_stage_plan_fragment),
-                            tracing_context: tracing_context.clone(),
-                        };
-                        // NOTE: select a random work node here.
-                        let worker_node = self.worker_node_manager.next_random_worker()?;
-                        let exchange_source = ExchangeSource {
-                            task_output_id: Some(TaskOutputId {
-                                task_id: Some(PbTaskId {
-                                    task_id: id as u64,
-                                    stage_id: exchange_source_stage_id.into(),
-                                    query_id: self.query.query_id.id.clone(),
-                                }),
-                                output_id: 0,
-                            }),
-                            host: Some(worker_node.host.as_ref().unwrap().clone()),
-                            local_execute_plan: Some(Plan(local_execute_plan)),
-                        };
-                        sources.push(exchange_source);
-                    }
-                } else if let Some(file_scan_info) = &second_stage.file_scan_info {
-                    let chunk_size = (file_scan_info.file_location.len() as f32
-                        / (self.worker_node_manager.schedule_unit_count()) as f32)
-                        .ceil() as usize;
-                    for (id, files) in file_scan_info.file_location.chunks(chunk_size).enumerate() {
-                        let second_stage_plan_node = self.convert_plan_node(
-                            &second_stage.root,
-                            &mut None,
-                            Some(PartitionInfo::File(files.to_vec())),
-                            next_executor_id.clone(),
-                        )?;
-                        let second_stage_plan_fragment = PlanFragment {
-                            root: Some(second_stage_plan_node),
-                            exchange_info: Some(ExchangeInfo {
-                                mode: DistributionMode::Single as i32,
-                                ..Default::default()
-                            }),
-                        };
-                        let local_execute_plan = LocalExecutePlan {
-                            plan: Some(second_stage_plan_fragment),
-                            tracing_context: tracing_context.clone(),
-                        };
-                        // NOTE: select a random work node here.
-                        let worker_node = self.worker_node_manager.next_random_worker()?;
-                        let exchange_source = ExchangeSource {
-                            task_output_id: Some(TaskOutputId {
-                                task_id: Some(PbTaskId {
-                                    task_id: id as u64,
-                                    stage_id: exchange_source_stage_id.into(),
-                                    query_id: self.query.query_id.id.clone(),
-                                }),
-                                output_id: 0,
-                            }),
-                            host: Some(worker_node.host.as_ref().unwrap().clone()),
-                            local_execute_plan: Some(Plan(local_execute_plan)),
-                        };
-                        sources.push(exchange_source);
-                    }
-                } else {
-                    let second_stage_plan_node = self.convert_plan_node(
+                let tasks = second_stage
+                    .scheduled_tasks(&self.worker_node_manager, self.front_env.catalog_reader())?;
+                let mut create_plan = |partition| -> SchedulerResult<LocalExecutePlan> {
+                    let root = self.convert_plan_node(
                         &second_stage.root,
                         &mut None,
-                        None,
+                        partition,
                         next_executor_id,
                     )?;
-                    let second_stage_plan_fragment = PlanFragment {
-                        root: Some(second_stage_plan_node),
-                        exchange_info: Some(ExchangeInfo {
-                            mode: DistributionMode::Single as i32,
-                            ..Default::default()
-                        }),
-                    };
-
-                    let local_execute_plan = LocalExecutePlan {
-                        plan: Some(second_stage_plan_fragment),
-                        tracing_context,
-                    };
-
-                    let workers = self.choose_worker(second_stage)?;
-                    *sources = workers
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, worker_node)| ExchangeSource {
-                            task_output_id: Some(TaskOutputId {
-                                task_id: Some(PbTaskId {
-                                    task_id: idx as u64,
-                                    stage_id: exchange_source_stage_id.into(),
-                                    query_id: self.query.query_id.id.clone(),
-                                }),
-                                output_id: 0,
+                    Ok(LocalExecutePlan {
+                        plan: Some(PlanFragment {
+                            root: Some(root),
+                            exchange_info: Some(ExchangeInfo {
+                                mode: DistributionMode::Single as i32,
+                                ..Default::default()
                             }),
-                            host: Some(worker_node.host.as_ref().unwrap().clone()),
-                            local_execute_plan: Some(Plan(local_execute_plan.clone())),
-                        })
-                        .collect();
+                        }),
+                        tracing_context: tracing_context.clone(),
+                    })
+                };
+                // A local second-stage plan has no child exchanges, so only the scan
+                // partition can change the converted plan. Tasks without a partition
+                // can reuse it across workers. Build it lazily so partitioned scans
+                // never pay for an extra conversion.
+                let mut shared_plan: Option<LocalExecutePlan> = None;
+                for (task_id, task) in tasks.into_iter().enumerate() {
+                    let plan = match (task.partition, &shared_plan) {
+                        (Some(partition), _) => create_plan(Some(partition))?,
+                        (None, Some(plan)) => plan.clone(),
+                        (None, None) => shared_plan.insert(create_plan(None)?).clone(),
+                    };
+                    sources.push(ExchangeSource {
+                        task_output_id: Some(TaskOutputId {
+                            task_id: Some(PbTaskId {
+                                task_id: task_id as u64,
+                                stage_id: exchange_source_stage_id.into(),
+                                query_id: self.query.query_id.id.clone(),
+                            }),
+                            output_id: 0,
+                        }),
+                        host: task.worker.host,
+                        local_execute_plan: Some(Plan(plan)),
+                    });
                 }
 
                 Ok(PbPlanNode {
@@ -516,16 +393,9 @@ impl LocalQueryExecution {
             }
             BatchPlanNodeType::BatchFileScan => {
                 let mut node_body = execution_plan_node.node.clone();
-                match &mut node_body {
-                    NodeBody::FileScan(file_scan_node) => {
-                        if let Some(partition) = partition {
-                            let partition = partition
-                                .into_file()
-                                .expect("PartitionInfo should be FilePartitionInfo here");
-                            file_scan_node.file_location = partition;
-                        }
-                    }
-                    _ => unreachable!(),
+                if let Some(partition) = partition {
+                    let files = partition.into_file().expect("expected a file partition");
+                    set_file_scan_partition(&mut node_body, files);
                 }
 
                 Ok(PbPlanNode {
@@ -623,7 +493,7 @@ impl LocalQueryExecution {
                             e,
                             second_stages,
                             partition.clone(),
-                            next_executor_id.clone(),
+                            next_executor_id,
                         )
                     })
                     .collect::<SchedulerResult<Vec<PbPlanNode>>>()?;
@@ -644,50 +514,5 @@ impl LocalQueryExecution {
             .get_any_table_by_id(table_id)
             .map(|table| table.fragment_id)
             .map_err(|e| SchedulerError::Internal(anyhow!(e)))
-    }
-
-    #[inline(always)]
-    fn get_table_dml_vnode_mapping(&self, table_id: TableId) -> SchedulerResult<WorkerSlotMapping> {
-        let guard = self.front_env.catalog_reader().read_guard();
-
-        let table = guard
-            .get_any_table_by_id(table_id)
-            .map_err(|e| SchedulerError::Internal(anyhow!(e)))?;
-
-        let fragment_id = match table.dml_fragment_id.as_ref() {
-            Some(dml_fragment_id) => dml_fragment_id,
-            // Backward compatibility for those table without `dml_fragment_id`.
-            None => &table.fragment_id,
-        };
-
-        self.worker_node_manager
-            .manager
-            .get_streaming_fragment_mapping(fragment_id)
-            .map_err(|e| e.into())
-    }
-
-    fn choose_worker(&self, stage: &QueryStage) -> SchedulerResult<Vec<WorkerNode>> {
-        if let Some(table_id) = stage.dml_table_id.as_ref() {
-            // dml should use streaming vnode mapping
-            let vnode_mapping = self.get_table_dml_vnode_mapping(*table_id)?;
-            let worker_node = {
-                let worker_ids = vnode_mapping.iter_unique().collect_vec();
-                let candidates = self
-                    .worker_node_manager
-                    .manager
-                    .get_workers_by_worker_slot_ids(&worker_ids)?;
-                if candidates.is_empty() {
-                    return Err(BatchError::EmptyWorkerNodes.into());
-                }
-                candidates[stage.session_id.0 as usize % candidates.len()].clone()
-            };
-            Ok(vec![worker_node])
-        } else {
-            let mut workers = Vec::with_capacity(stage.parallelism.unwrap() as usize);
-            for _ in 0..stage.parallelism.unwrap() {
-                workers.push(self.worker_node_manager.next_random_worker()?);
-            }
-            Ok(workers)
-        }
     }
 }
