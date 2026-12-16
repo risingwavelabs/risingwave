@@ -1,4 +1,4 @@
-# Test: Publication reuse causes column mismatch
+# Test publication coverage when reusing an existing publication.
 # This test requires PostgreSQL 15+ for partial publication support
 control substitution on
 
@@ -84,6 +84,13 @@ create table t2_fail (
     password_hash varchar,
     created_at timestamp
 ) from s2_fail table 'public.users';
+
+# Even with all columns published, the snapshot would include rows omitted from CDC.
+system ok
+psql -v ON_ERROR_STOP=1 -c "ALTER PUBLICATION rw_test_publication SET TABLE users WHERE (id > 1)"
+
+statement error Publication 'rw_test_publication' has a row filter for table 'public.users'
+create table t2_filtered (*) from s2_fail table 'public.users';
 
 # Clean up failed source
 statement ok

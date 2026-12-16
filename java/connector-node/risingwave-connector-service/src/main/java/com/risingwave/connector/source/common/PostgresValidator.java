@@ -528,17 +528,23 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
             // For PostgreSQL < 12 that doesn't support generated columns, ignore the error
             LOG.debug("Failed to query generated columns (likely PG < 12): {}", e.getMessage());
         }
-        // PG 15 and up supports partial publication of table
-        // check whether publication covers all columns of the table schema
+        // PostgreSQL 15 added both column lists and row filters to pg_publication_tables.
         if (isPartialPublicationEnabled) {
             try (var stmt =
                     jdbcConnection.prepareStatement(
-                            ValidatorUtils.getSql("postgres.publication_attnames"))) {
+                            ValidatorUtils.getSql("postgres.publication_table_info"))) {
                 stmt.setString(1, schemaName);
                 stmt.setString(2, tableName);
                 stmt.setString(3, pubName);
                 var res = stmt.executeQuery();
                 while (res.next()) {
+                    if (res.getBoolean("has_row_filter")) {
+                        throw ValidatorUtils.invalidArgument(
+                                String.format(
+                                        "Publication '%s' has a row filter for table '%s.%s'. "
+                                                + "RisingWave snapshots read all rows. Use a publication without a row filter for this table.",
+                                        pubName, schemaName, tableName));
+                    }
                     String[] columnsPub = (String[]) res.getArray("attnames").getArray();
                     List<String> attNames = Arrays.asList(columnsPub);
                     for (int i = 0; i < tableSchema.getNumColumns(); i++) {

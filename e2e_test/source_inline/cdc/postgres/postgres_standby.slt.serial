@@ -13,12 +13,13 @@ bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
 system ok
 bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary -c "
     DROP PUBLICATION IF EXISTS rw_standby_pub;
-    DROP TABLE IF EXISTS standby_items, standby_excluded;
+    DROP TABLE IF EXISTS standby_items, standby_excluded, standby_filtered;
     CREATE TABLE standby_items (id int PRIMARY KEY, v int);
     CREATE TABLE standby_excluded (id int PRIMARY KEY);
+    CREATE TABLE standby_filtered (id int PRIMARY KEY);
     INSERT INTO standby_items VALUES (1, 10), (2, 20), (3, 30);
     INSERT INTO standby_items SELECT i, 10 * i FROM generate_series(6, 1002) i;
-    CREATE PUBLICATION rw_standby_pub FOR TABLE standby_items;
+    CREATE PUBLICATION rw_standby_pub FOR TABLE standby_items, standby_filtered WHERE (id > 1);
 "
 
 system ok retry 30 backoff 1s
@@ -90,6 +91,10 @@ curl -fsS "${RW_META_METRICS_URL:-http://127.0.0.1:1250/metrics}" | \
 
 statement error Add the table to the publication on the primary
 CREATE TABLE excluded (*) FROM standby_cdc TABLE 'public.standby_excluded';
+
+# Only the filtered table should be rejected in this shared publication.
+statement error Publication 'rw_standby_pub' has a row filter for table 'public.standby_filtered'
+CREATE TABLE filtered (*) FROM standby_cdc TABLE 'public.standby_filtered';
 
 # Keep the serial scan in progress until the changes to already scanned keys arrive.
 statement ok
@@ -210,5 +215,5 @@ bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
 system ok
 bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary -c "
     DROP PUBLICATION rw_standby_pub;
-    DROP TABLE standby_items, standby_excluded;
+    DROP TABLE standby_items, standby_excluded, standby_filtered;
 "
