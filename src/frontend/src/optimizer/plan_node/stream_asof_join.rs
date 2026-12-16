@@ -42,10 +42,6 @@ pub struct StreamAsOfJoin {
     pub base: PlanBase<Stream>,
     core: generic::Join<PlanRef>,
 
-    /// Whether can optimize for append-only stream.
-    /// It is true if input of both side is append-only
-    is_append_only: bool,
-
     /// inequality description
     inequality_desc: AsOfJoinDesc,
 }
@@ -98,7 +94,6 @@ impl StreamAsOfJoin {
         Ok(Self {
             base,
             core,
-            is_append_only: stream_kind.is_append_only(),
             inequality_desc,
         })
     }
@@ -189,7 +184,6 @@ impl Distill for StreamAsOfJoin {
 
         let name = plan_node_name!("StreamAsOfJoin",
             { "window", self.left().watermark_columns().contains(ljk) && self.right().watermark_columns().contains(rjk) },
-            { "append_only", self.is_append_only },
         );
         let verbose = self.base.ctx().is_explain_verbose();
         let mut vec = Vec::with_capacity(6);

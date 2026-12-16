@@ -20,6 +20,14 @@ from a asof left join b on a.k = b.k and a.ts >= b.ts
 group by a.ts
 emit on window close;
 
+# An inner join also retracts the old match when a closer one arrives, so `min` has to take deletes.
+statement ok
+create materialized view mv_inner as
+select a.ts, min(b.ts) as b_ts
+from a asof join b on a.k = b.k and a.ts >= b.ts
+group by a.ts
+emit on window close;
+
 statement ok
 insert into b values (1, 5);
 
@@ -46,6 +54,14 @@ select * from mv order by ts;
 ----
 10 1 8
 11 1 NULL
+
+query II
+select * from mv_inner;
+----
+10 8
+
+statement ok
+drop materialized view mv_inner;
 
 statement ok
 drop materialized view mv;
