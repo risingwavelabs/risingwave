@@ -16,7 +16,7 @@ use risingwave_common::config::{
     EvictionConfig, ObjectStoreConfig, RwConfig, StorageMemoryConfig, extract_storage_memory_config,
 };
 use risingwave_common::system_param::reader::{SystemParamsRead, SystemParamsReader};
-use risingwave_common::system_param::system_params_for_test;
+use risingwave_common::system_param::{StateStoreUrl, system_params_for_test};
 
 #[derive(Clone, Debug)]
 pub struct StorageOpts {
@@ -137,7 +137,7 @@ pub struct StorageOpts {
     pub vector_meta_cache_eviction_config: EvictionConfig,
 
     /// The storage url for storing backups.
-    pub backup_storage_url: String,
+    pub backup_storage_url: StateStoreUrl,
     /// The storage directory for storing backups.
     pub backup_storage_directory: String,
     /// max time which wait for preload. 0 represent do not do any preload.
@@ -294,7 +294,7 @@ impl From<(&RwConfig, &SystemParamsReader, &StorageMemoryConfig)> for StorageOpt
             compact_iter_recreate_timeout_ms: c.storage.compact_iter_recreate_timeout_ms,
 
             max_preload_io_retry_times: c.storage.max_preload_io_retry_times,
-            backup_storage_url: p.backup_storage_url().to_owned(),
+            backup_storage_url: p.backup_storage_url().into(),
             backup_storage_directory: p.backup_storage_directory().to_owned(),
             compactor_max_sst_key_count: c.storage.compactor_max_sst_key_count,
             compactor_max_task_multiplier: c.storage.compactor_max_task_multiplier,

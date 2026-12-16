@@ -99,7 +99,10 @@ async fn get_object_store() -> Arc<ObjectStoreImpl> {
         .get_or_init(|| async {
             let hummock_url = STATE_STORE_URL.get().unwrap();
             let object_store = build_remote_object_store(
-                hummock_url.strip_prefix("hummock+").unwrap_or("memory"),
+                hummock_url
+                    .expose()
+                    .strip_prefix("hummock+")
+                    .unwrap_or("memory"),
                 Arc::new(GLOBAL_OBJECT_STORE_METRICS.clone()),
                 "rw-cdc-schema-history",
                 Arc::new(ObjectStoreConfig::default()),
@@ -127,7 +130,7 @@ pub extern "system" fn Java_com_risingwave_java_binding_Binding_initObjectStoreF
         let data_directory_str: Cow<'_, str> = (&data_directory_str).into();
 
         // Set the global variables (only if not already set)
-        let _ = STATE_STORE_URL.set(state_store_url_str.to_string());
+        let _ = STATE_STORE_URL.set(state_store_url_str.to_string().into());
         let _ = DATA_DIRECTORY.set(data_directory_str.to_string());
 
         Ok(())

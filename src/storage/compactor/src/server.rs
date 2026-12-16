@@ -80,7 +80,6 @@ pub async fn prepare_start_parameters(
     let compactor_metrics = Arc::new(GLOBAL_COMPACTOR_METRICS.clone());
 
     let state_store_url = system_params_reader.state_store();
-    let state_store_url = state_store_url.expose();
 
     let storage_memory_config = extract_storage_memory_config(&config);
     let storage_opts: Arc<StorageOpts> = Arc::new(StorageOpts::from((
@@ -127,6 +126,7 @@ pub async fn prepare_start_parameters(
 
     let object_store = build_remote_object_store(
         state_store_url
+            .expose()
             .strip_prefix("hummock+")
             .expect("object store must be hummock for compactor server"),
         object_metrics,
