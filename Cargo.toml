@@ -325,7 +325,7 @@ tonic = { package = "madsim-tonic", git = "https://github.com/risingwavelabs/mad
     "zstd",
 ] }
 tonic-build = { package = "madsim-tonic-build", git = "https://github.com/risingwavelabs/madsim.git", rev = "445ad746e7aef82764f60e95882ade730d3d5d68" }
-tracing-opentelemetry = "=0.32.0"
+tracing-opentelemetry = "0.34.0"
 
 [workspace.lints.rust]
 # `forbid` will also prevent the misuse of `#[allow(unused)]`
