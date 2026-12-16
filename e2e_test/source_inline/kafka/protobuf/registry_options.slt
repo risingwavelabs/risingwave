@@ -68,6 +68,16 @@ FORMAT plain ENCODE protobuf(
     message = 'test.User'
 );
 
+statement error is only supported for sources
+create sink sr_pb_options_sink from sr_pb_options_t with (
+    ${RISEDEV_KAFKA_WITH_OPTIONS_COMMON},
+    topic = 'sr_pb_options_plain')
+FORMAT plain ENCODE protobuf(
+    schema.registry = '${RISEDEV_SCHEMA_REGISTRY_URL}',
+    schema.registry.wire.format = 'none',
+    message = 'test.User'
+);
+
 statement ok
 drop table sr_pb_options_t;
 
@@ -105,6 +115,26 @@ query IT retry 5 backoff 2s
 select id, name from sr_pb_options_framed;
 ----
 0 User_0
+
+# `REFRESH SCHEMA` keeps using the same options. `age` is only in the new version of the subject.
+statement error
+select age from sr_pb_options_plain;
+
+system ok
+python3 e2e_test/source_inline/kafka/protobuf/pb.py "${RISEDEV_KAFKA_BOOTSTRAP_SERVERS}" "${RISEDEV_SCHEMA_REGISTRY_URL}" "sr_pb_options" 1 user_with_more_fields
+
+statement ok
+alter table sr_pb_options_plain refresh schema;
+
+# Produce `User { id: 43 }` without the header.
+system ok
+echo '082b' | rpk topic produce sr_pb_options_plain -f '%v{hex}\n'
+
+query II retry 5 backoff 2s
+select id, age from sr_pb_options_plain order by id;
+----
+42 NULL
+43 0
 
 statement ok
 drop table sr_pb_options_plain;

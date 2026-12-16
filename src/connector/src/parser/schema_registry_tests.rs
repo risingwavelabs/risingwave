@@ -35,6 +35,7 @@ use crate::parser::{
     AccessBuilder as _, AvroParserConfig, EncodingProperties, ProtobufAccessBuilder,
     ProtobufParserConfig, SpecificParserConfig,
 };
+use crate::schema::SchemaLoader;
 use crate::source::SourceMeta;
 
 /// A registry that has `orders.proto` and its import in group `sales`. Like Apicurio, it only
@@ -211,6 +212,44 @@ async fn test_registry_subject_avro() {
         .unwrap();
     assert_eq!(columns.len(), 1);
     assert_eq!(columns[0].name, "id");
+}
+
+/// Sinks read the header through `SchemaLoader` instead of the source parsers.
+#[tokio::test]
+async fn test_registry_header_for_sink() {
+    let url = spawn_registry().await;
+    let mut options = BTreeMap::from(
+        [
+            ("schema.registry", url.as_str()),
+            ("schema.registry.name.strategy", "record_name_strategy"),
+            ("schema.registry.retries.max", "0"),
+            ("message", "orders.avsc"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned())),
+    );
+    let loader = SchemaLoader::from_format_options("events", &options)
+        .await
+        .unwrap();
+    assert!(
+        loader
+            .load_val_schema::<apache_avro::Schema>()
+            .await
+            .is_err()
+    );
+
+    options.insert(
+        "schema.registry.header".to_owned(),
+        "X-Registry-GroupId=sales".to_owned(),
+    );
+    let loader = SchemaLoader::from_format_options("events", &options)
+        .await
+        .unwrap();
+    assert!(
+        loader
+            .load_val_schema::<apache_avro::Schema>()
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
