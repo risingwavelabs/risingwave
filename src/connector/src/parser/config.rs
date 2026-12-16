@@ -27,6 +27,7 @@ use crate::connector_common::AwsAuthProps;
 use crate::error::ConnectorResult;
 use crate::parser::PROTOBUF_MESSAGES_AS_JSONB;
 use crate::schema::AWS_GLUE_SCHEMA_ARN_KEY;
+use crate::schema::apicurio::ApicurioConfig;
 use crate::schema::pulsar_schema::PulsarSchemaConfig;
 use crate::schema::schema_registry::SchemaRegistryConfig;
 use crate::source::cdc::CDC_MONGODB_STRONG_SCHEMA_KEY;
@@ -227,7 +228,8 @@ impl SpecificParserConfig {
             }
             (SourceFormat::Plain, SourceEncode::Protobuf)
             | (SourceFormat::Upsert, SourceEncode::Protobuf) => {
-                if info.row_schema_location.is_empty() {
+                let apicurio = ApicurioConfig::from_options(&format_encode_options_with_secret)?;
+                if apicurio.is_none() && info.row_schema_location.is_empty() {
                     bail!("protobuf file location not provided");
                 }
                 let mut messages_as_jsonb = if let Some(messages_as_jsonb) =
@@ -245,7 +247,9 @@ impl SpecificParserConfig {
                     messages_as_jsonb,
                     ..Default::default()
                 };
-                config.schema_location = if info.use_schema_registry {
+                config.schema_location = if let Some(apicurio) = apicurio {
+                    SchemaLocation::Apicurio(apicurio)
+                } else if info.use_schema_registry {
                     SchemaLocation::Confluent {
                         urls: info.row_schema_location.clone(),
                         client_config: SchemaRegistryConfig::from(
@@ -362,6 +366,8 @@ pub enum SchemaLocation {
         client_config: PulsarSchemaConfig,
         topic: String,
     },
+    /// Core API of Apicurio Registry.
+    Apicurio(ApicurioConfig),
 }
 
 // TODO: `SpecificParserConfig` shall not `impl`/`derive` a `Default`

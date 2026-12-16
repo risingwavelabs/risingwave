@@ -14,6 +14,7 @@
 
 use crate::error::ConnectorError;
 
+pub mod apicurio;
 pub mod avro;
 mod loader;
 pub mod protobuf;

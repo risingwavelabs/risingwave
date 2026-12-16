@@ -14,6 +14,7 @@
 
 //! bind columns from external schema
 
+use risingwave_connector::schema::apicurio::uses_apicurio;
 use risingwave_connector::source::ADBC_SNOWFLAKE_CONNECTOR;
 
 use super::*;
@@ -172,8 +173,14 @@ async fn bind_columns_from_source_for_non_cdc(
         | (Format::Plain, Encode::Bytes)
         | (Format::DebeziumMongo, Encode::Json) => None,
         (Format::Plain, Encode::Protobuf) | (Format::Upsert, Encode::Protobuf) => {
+            // Like Pulsar, Apicurio options are parsed by `SpecificParserConfig` and don't populate
+            // the legacy `row_schema_location` fields.
             let (row_schema_location, use_schema_registry) =
-                get_schema_location(&mut format_encode_options_to_consume)?;
+                if uses_apicurio(format_encode_options_to_consume.keys()) {
+                    Default::default()
+                } else {
+                    get_schema_location(&mut format_encode_options_to_consume)?
+                };
             let message_name = consume_string_from_options(
                 &mut format_encode_options_to_consume,
                 MESSAGE_NAME_KEY,
