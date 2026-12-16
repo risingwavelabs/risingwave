@@ -5395,9 +5395,9 @@ checksum = "8fcfdc7a0362c9f4444381a9e697c79d435fe65b52a37466fc2c1184cee9edc6"
 
 [[package]]
 name = "firestore"
-version = "0.57.3"
+version = "0.58.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6513be1346e8d5cac47f1ced296992d497db284b4bc79fc0d3898b2a81f0cf04"
+checksum = "e5d650ddef91d2b323ea9641594e531c274204c2f15c349b6f3bc6383c484b74"
 dependencies = [
  "async-trait",
  "backoff",
@@ -5411,6 +5411,7 @@ dependencies = [
  "rsb_derive",
  "rvstruct",
  "serde",
+ "serde_json",
  "struct-path",
  "tokio",
  "tokio-stream 0.1.17",
@@ -6014,20 +6015,21 @@ dependencies = [
 
 [[package]]
 name = "gcloud-sdk"
-version = "0.32.5"
+version = "0.33.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6de73f47b976e56b5875327fd29206c9fa26b94d6b5f3d8187511fc39fb6e471"
+checksum = "bfbb81834c9b141d0e2f1f16178e265a90479544175b3a850bad424a449a570a"
 dependencies = [
  "async-trait",
  "bytes",
  "futures",
+ "google-cloud-auth",
  "hyper",
  "jiff",
- "jsonwebtoken 11.1.0",
  "once_cell",
  "prost 0.14.3",
  "prost-types 0.14.3",
  "reqwest 0.13.4",
+ "rustls",
  "secret-vault-value",
  "serde",
  "serde_json",
@@ -6037,7 +6039,6 @@ dependencies = [
  "tower",
  "tower-layer",
  "tracing",
- "url",
 ]
 
 [[package]]
@@ -6266,6 +6267,84 @@ dependencies = [
  "futures-core",
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "google-cloud-auth"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76c32ec5fc751fadaad12f9d135ac1e2672d28fa84190319d654c99075699b22"
+dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "bytes",
+ "google-cloud-gax",
+ "hex",
+ "hmac 0.13.0",
+ "http",
+ "jiff",
+ "jsonwebtoken 11.1.0",
+ "reqwest 0.13.4",
+ "rustc_version",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "google-cloud-gax"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc64ee071c0d22cb68662b454f1bea5424506cafeaddc51260fbc585bac1d29d"
+dependencies = [
+ "bytes",
+ "futures",
+ "google-cloud-rpc",
+ "google-cloud-wkt",
+ "http",
+ "pin-project",
+ "rand 0.10.1",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream 0.1.17",
+]
+
+[[package]]
+name = "google-cloud-rpc"
+version = "1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2162c08a89118130979ba261080e960e44cdcb2d6e2ab8ca9b1da245285d353"
+dependencies = [
+ "bytes",
+ "google-cloud-wkt",
+ "serde",
+ "serde_json",
+ "serde_with",
+]
+
+[[package]]
+name = "google-cloud-wkt"
+version = "1.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75d00ec306dbc2cf7adf222409ec22515c39308124e3d357ecb163ffa61172ba"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "thiserror 2.0.21",
+ "time",
+ "url",
 ]
 
 [[package]]
@@ -7648,11 +7727,9 @@ dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.11",
  "js-sys",
- "pem 3.0.6",
  "serde",
  "serde_json",
  "signature",
- "simple_asn1",
  "zeroize",
 ]
 
@@ -12401,7 +12478,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.9.0+2.10.1"
-source = "git+https://github.com/risingwavelabs/rust-rdkafka?rev=a7f7ad947688aae33c8c3db3757a2d65e6586f4d#a7f7ad947688aae33c8c3db3757a2d65e6586f4d"
+source = "git+https://github.com/risingwavelabs/rust-rdkafka?rev=9e0767519667d459d96054eb89abb9c2a96823f5#9e0767519667d459d96054eb89abb9c2a96823f5"
 dependencies = [
  "cmake",
  "curl-sys",
@@ -13590,7 +13667,6 @@ dependencies = [
  "gcloud-gax",
  "gcloud-googleapis",
  "gcloud-pubsub",
- "gcloud-sdk",
  "gcp-bigquery-client",
  "glob",
  "iceberg",
@@ -13878,14 +13954,14 @@ dependencies = [
  "ginepro",
  "hex",
  "hex-literal",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "iceberg",
  "itertools 0.14.0",
  "jsonbb",
  "linkme",
  "madsim-tokio",
  "madsim-tonic",
- "md-5 0.10.6",
+ "md-5 0.11.0",
  "moka",
  "num-traits",
  "openssl",
@@ -13902,8 +13978,8 @@ dependencies = [
  "self_cell",
  "serde",
  "serde_json",
- "sha1 0.10.6",
- "sha2 0.10.9",
+ "sha1 0.11.0",
+ "sha2 0.11.0",
  "smallvec",
  "sql-json-path",
  "thiserror 2.0.21",
@@ -13957,6 +14033,7 @@ dependencies = [
  "fixedbitset 0.5.7",
  "futures",
  "futures-async-stream",
+ "hex",
  "iana-time-zone",
  "iceberg",
  "itertools 0.14.0",
@@ -13965,7 +14042,7 @@ dependencies = [
  "madsim-tokio",
  "madsim-tonic",
  "maplit",
- "md-5 0.10.6",
+ "md-5 0.11.0",
  "memcomparable",
  "mysql_async",
  "num-integer",
@@ -14006,7 +14083,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "smallvec",
  "speedate",
  "static_assertions",

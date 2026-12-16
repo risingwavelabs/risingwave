@@ -103,3 +103,85 @@ pub trait ExprVisitor {
     fn visit_now(&mut self, _: &Now) {}
     fn visit_secret_ref(&mut self, _: &SecretRef) {}
 }
+
+/// Find a scalar function matching a predicate, including lambda wrappers and bodies.
+pub(crate) struct FunctionCallFinder<P> {
+    predicate: P,
+    found: bool,
+}
+
+impl<P: FnMut(&FunctionCall) -> bool> FunctionCallFinder<P> {
+    pub fn new(predicate: P) -> Self {
+        Self {
+            predicate,
+            found: false,
+        }
+    }
+
+    pub fn found(&self) -> bool {
+        self.found
+    }
+}
+
+impl<P: FnMut(&FunctionCall) -> bool> ExprVisitor for FunctionCallFinder<P> {
+    fn visit_expr(&mut self, expr: &ExprImpl) {
+        if !self.found {
+            default_visit_expr(self, expr);
+        }
+    }
+
+    fn visit_function_call(&mut self, call: &FunctionCall) {
+        self.found |= (self.predicate)(call);
+        for input in call.inputs() {
+            self.visit_expr(input);
+            if self.found {
+                break;
+            }
+        }
+    }
+
+    fn visit_function_call_with_lambda(&mut self, call: &FunctionCallWithLambda) {
+        self.found |= (self.predicate)(call.base());
+        for input in call.inputs_with_lambda_arg() {
+            self.visit_expr(input);
+            if self.found {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::types::DataType;
+
+    use super::*;
+    use crate::expr::ExprType;
+
+    #[test]
+    fn function_call_finder_visits_lambda_wrapper_and_body() {
+        let body = FunctionCall::new_unchecked(
+            ExprType::PgGetUserbyid,
+            vec![ExprImpl::literal_int(1)],
+            DataType::Varchar,
+        )
+        .into();
+        let expr = FunctionCallWithLambda::new_unchecked(
+            ExprType::ArrayTransform,
+            vec![ExprImpl::literal_null(DataType::Int32.list())],
+            body,
+            DataType::Varchar.list(),
+        )
+        .into();
+        for (function, expected) in [
+            (ExprType::ArrayTransform, true),
+            (ExprType::PgGetUserbyid, true),
+            (ExprType::Add, false),
+        ] {
+            let mut finder =
+                FunctionCallFinder::new(|call: &FunctionCall| call.func_type() == function);
+            finder.visit_expr(&expr);
+            assert_eq!(finder.found(), expected);
+        }
+    }
+}

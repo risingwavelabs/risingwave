@@ -20,13 +20,14 @@ use risingwave_pb::expr::ExprNode;
 use super::batch::prelude::*;
 use super::utils::{Distill, childless_record};
 use super::{
-    BatchPlanRef as PlanRef, ExprRewritable, PlanBase, PlanTreeNodeUnary, ToBatchPb,
-    ToDistributedBatch, generic,
+    BatchExchange, BatchPlanRef as PlanRef, ExprRewritable, LocalModeLocation, LocalPlan, PlanBase,
+    PlanTreeNodeUnary, ToBatchPb, ToDistributedBatch, generic,
 };
 use crate::error::Result;
 use crate::expr::{Expr, ExprImpl, ExprRewriter, ExprVisitor};
 use crate::optimizer::plan_node::ToLocalBatch;
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
+use crate::optimizer::property::Distribution;
 use crate::utils::ColIndexMappingRewriteExt;
 
 /// `BatchProject` implements [`super::LogicalProject`] to evaluate specified expressions on input
@@ -101,9 +102,21 @@ impl ToBatchPb for BatchProject {
 }
 
 impl ToLocalBatch for BatchProject {
-    fn to_local(&self) -> Result<PlanRef> {
-        let new_input = self.input().to_local()?;
-        Ok(self.clone_with_input(new_input).into())
+    fn to_local(&self) -> Result<LocalPlan> {
+        let mut input = self.input().to_local()?;
+        if self.requires_frontend_context() {
+            if input.location == LocalModeLocation::Compute
+                || input.plan.distribution() != &Distribution::Single
+            {
+                let order = input.plan.order().clone();
+                input.plan = BatchExchange::new(input.plan, order, Distribution::Single).into();
+            }
+            input.location = LocalModeLocation::Frontend;
+        }
+        Ok(LocalPlan {
+            plan: self.clone_with_input(input.plan).into(),
+            location: input.location,
+        })
     }
 }
 

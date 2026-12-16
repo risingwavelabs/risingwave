@@ -19,7 +19,7 @@ use risingwave_pb::batch_plan::plan_node::NodeBody;
 use super::batch::prelude::*;
 use super::utils::{Distill, childless_record};
 use super::{
-    BatchPlanRef as PlanRef, ExprRewritable, PlanBase, PlanTreeNodeUnary, ToBatchPb,
+    BatchPlanRef as PlanRef, ExprRewritable, LocalPlan, PlanBase, PlanTreeNodeUnary, ToBatchPb,
     ToDistributedBatch,
 };
 use crate::error::Result;
@@ -81,9 +81,12 @@ impl ToBatchPb for BatchSort {
 }
 
 impl ToLocalBatch for BatchSort {
-    fn to_local(&self) -> Result<PlanRef> {
-        let new_input = self.input().to_local()?;
-        Ok(self.clone_with_input(new_input).into())
+    fn to_local(&self) -> Result<LocalPlan> {
+        let LocalPlan { plan, location } = self.input().to_local()?;
+        Ok(LocalPlan {
+            plan: self.clone_with_input(plan).into(),
+            location,
+        })
     }
 }
 

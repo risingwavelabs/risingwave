@@ -199,8 +199,8 @@ SELECT count(*) FROM oracle_shared_orders_events_changelog;
 # Each RisingWave table should receive only changes from its own upstream table.
 system ok
 PYTHONPATH=e2e_test/source_inline/cdc/oracle python3 - <<'PY'
-from oracle_test_utils import begin_tx, end_tx
-begin_tx("oracle_shared_dml", [
+from oracle_test_utils import execute_oracle_sqls
+execute_oracle_sqls([
     "UPDATE APP.CUSTOMERS SET NAME = 'customer-updated' WHERE ID = 1",
     "INSERT INTO APP.CUSTOMERS (ID, NAME) VALUES (2, 'customer-inserted')",
     "UPDATE APP.RW_E2_ORDERS SET NAME = 'order-updated' WHERE ID = 10",
@@ -211,7 +211,6 @@ begin_tx("oracle_shared_dml", [
     "DELETE FROM APP.\"rw_e2_quoted\" WHERE \"id\" = 31",
     "INSERT INTO APP.\"rw_e2_quoted\" (\"id\", \"Name\") VALUES (32, 'quoted-inserted')",
 ])
-end_tx("oracle_shared_dml")
 PY
 
 query T rowsort retry 30 backoff 1s
@@ -298,12 +297,11 @@ SELECT "ID", "NAME" FROM oracle_shared_buffered_customers;
 
 system ok
 PYTHONPATH=e2e_test/source_inline/cdc/oracle python3 - <<'PY'
-from oracle_test_utils import begin_tx, end_tx
-begin_tx("oracle_shared_buffered_dml", [
+from oracle_test_utils import execute_oracle_sqls
+execute_oracle_sqls([
     "UPDATE APP.CUSTOMERS SET NAME = 'customer-buffered' WHERE ID = 1",
     "INSERT INTO APP.CUSTOMERS (ID, NAME) VALUES (3, 'customer-buffered-inserted')",
 ])
-end_tx("oracle_shared_buffered_dml")
 PY
 
 query T rowsort retry 30 backoff 1s

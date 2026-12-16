@@ -485,8 +485,9 @@ zmij = { git = "https://github.com/risingwavelabs/zmij.git", tag = "1.0.23-ryu" 
 chrono-tz = { git = "https://github.com/risingwavelabs/chrono-tz.git", tag = "v0.10.4-2026f" }
 
 # Keep the relaxed zstd-sys requirement for older Parquet dependencies.
-# The fork bundles librdkafka 2.10.1 with our termination busy-loop and OIDC token refresh fixes.
-rdkafka-sys = { git = "https://github.com/risingwavelabs/rust-rdkafka", package = "rdkafka-sys", rev = "a7f7ad947688aae33c8c3db3757a2d65e6586f4d" }
+# The fork bundles librdkafka 2.10.1 with fixes for the termination busy-loop, OIDC token refresh,
+# and a deadlock during offset validation retries.
+rdkafka-sys = { git = "https://github.com/risingwavelabs/rust-rdkafka", package = "rdkafka-sys", rev = "9e0767519667d459d96054eb89abb9c2a96823f5" }
 # Define `HAVE_POLL` so the bundled curl >= 8.11 waits with poll(), not select(), which fails on fds >= 1024.
 # Remove once a curl-sys release defines it.
 curl-sys = { git = "https://github.com/risingwavelabs/curl-rust", rev = "34bd2b01bdb84adc7fc4c95d5e82c8d014233e98" }
