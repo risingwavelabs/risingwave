@@ -27,7 +27,8 @@ use futures::pin_mut;
 use itertools::Itertools;
 use risingwave_common::bail;
 use risingwave_common::bitmap::Bitmap;
-use risingwave_common::catalog::Field;
+use risingwave_common::catalog::{Field, FieldLike, Schema};
+use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common::util::retry::exponential_backoff;
 use risingwave_connector::connector_common::IcebergSinkCompactionUpdate;
 use risingwave_connector::dispatch_sink;
@@ -346,7 +347,8 @@ impl TwoPhaseCommitHandler {
 }
 
 struct CoordinationHandleManager {
-    param: SinkParam,
+    sink_id: SinkId,
+    schema: Schema,
     writer_handles: HashMap<HandleId, SinkWriterCoordinationHandle>,
     next_handle_id: HandleId,
     new_writer_rx: UnboundedReceiver<SinkWriterCoordinationHandle>,
@@ -355,27 +357,41 @@ struct CoordinationHandleManager {
     stop_rx: oneshot::Receiver<CoordinatorStopRequest>,
 }
 
+// Field equality ignores names, but the sink maps columns by name and position.
+fn matches_sink_schema(schema: &Schema, other: &[impl FieldLike]) -> bool {
+    schema.len() == other.len()
+        && schema
+            .fields()
+            .iter()
+            .zip_eq_fast(other)
+            .all(|(field, other)| {
+                field.name == other.name() && &field.data_type == other.data_type()
+            })
+}
+
 impl CoordinationHandleManager {
     fn start(
         &mut self,
         log_store_rewind_start_epoch: Option<u64>,
         handle_ids: impl IntoIterator<Item = HandleId>,
     ) -> anyhow::Result<()> {
-        let mut param = None;
+        let mut schema: Option<Schema> = None;
         for handle_id in handle_ids {
             let handle = self
                 .writer_handles
                 .get_mut(&handle_id)
                 .ok_or_else(|| anyhow!("failed to find handle {} to start", handle_id))?;
-            if let Some(param) = &param {
-                if handle.param() != param {
-                    bail!("aligned sink writers have different parameters");
+            let param = handle.param();
+            if param.sink_id != self.sink_id {
+                bail!("aligned writers belong to a different sink");
+            }
+            // Resolved properties such as secret file paths can differ across workers.
+            if let Some(schema) = &schema {
+                if !matches_sink_schema(schema, &param.columns) {
+                    bail!("aligned sink writers have different schemas");
                 }
             } else {
-                if handle.param().sink_id != self.param.sink_id {
-                    bail!("aligned writers belong to a different sink");
-                }
-                param = Some(handle.param().clone());
+                schema = Some(param.schema());
             }
 
             handle.start(log_store_rewind_start_epoch).map_err(|_| {
@@ -387,8 +403,8 @@ impl CoordinationHandleManager {
             })?;
         }
         // Adopt the new schema only after all aligned writers have started successfully.
-        if let Some(param) = param {
-            self.param = param;
+        if let Some(schema) = schema {
+            self.schema = schema;
         }
         Ok(())
     }
@@ -683,7 +699,8 @@ impl CoordinatorWorker {
         let mut worker = CoordinatorWorker {
             control_rx,
             handle_manager: CoordinationHandleManager {
-                param,
+                sink_id: param.sink_id,
+                schema: param.schema(),
                 writer_handles: HashMap::new(),
                 next_handle_id: 0,
                 new_writer_rx,
@@ -692,6 +709,8 @@ impl CoordinatorWorker {
             last_writer_acked_epoch: None,
             curr_state: CoordinatorWorkerState::Running,
         };
+
+        drop(param);
 
         // The commit coordinator is kept outside the coordination loop, so that it can still be
         // used for the final drain after the loop returns on a stop request.
@@ -739,7 +758,7 @@ impl CoordinatorWorker {
                 // may cancel an in-flight commit of the drain. The worker then exits without
                 // reusing the coordinator, as after a crash, and the epochs left pending are
                 // committed in recovery.
-                let sink_id = self.handle_manager.param.sink_id;
+                let sink_id = self.handle_manager.sink_id;
                 let result = select! {
                     result = self.drain_and_stop(db, coordinator, target_epoch) => result,
                     _ = reply_tx.closed() => {
@@ -780,7 +799,7 @@ impl CoordinatorWorker {
         target_epoch: u64,
     ) -> anyhow::Result<()> {
         self.handle_manager.writer_handles.clear();
-        let sink_id = self.handle_manager.param.sink_id;
+        let sink_id = self.handle_manager.sink_id;
 
         let mut last_committed_epoch = None;
         for (epoch, state, metadata, schema_change) in
@@ -969,7 +988,7 @@ impl CoordinatorWorker {
             .iter()
             .map(Field::from)
             .collect_vec();
-        if original_schema != self.handle_manager.param.schema().fields {
+        if !matches_sink_schema(&self.handle_manager.schema, &original_schema) {
             bail!("schema change does not match the running sink schema");
         }
         match coordinator {
@@ -989,7 +1008,7 @@ impl CoordinatorWorker {
         coordinator: &mut SinkCommitCoordinator,
         subscriber: SinkCommittedEpochSubscriber,
     ) -> CoordinationResult<()> {
-        let sink_id = self.handle_manager.param.sink_id;
+        let sink_id = self.handle_manager.sink_id;
 
         let coordinator_init_permit = COORDINATOR_INIT_SEMAPHORE
             .acquire()
@@ -1278,6 +1297,8 @@ mod precheck_tests {
 
     use async_trait::async_trait;
     use futures::StreamExt;
+    use risingwave_common::catalog::{ColumnDesc, ColumnId};
+    use risingwave_common::types::DataType;
     use risingwave_connector::sink::catalog::SinkType;
     use risingwave_connector::sink::{SinglePhaseCommitCoordinator, TwoPhaseCommitCoordinator};
     use risingwave_pb::connector_service::SinkMetadata;
@@ -1357,13 +1378,8 @@ mod precheck_tests {
         }
     }
 
-    fn fixture() -> (
-        CoordinatorWorker,
-        TwoPhaseCommitHandler,
-        tokio::sync::mpsc::UnboundedSender<SinkWriterCoordinationHandle>,
-        oneshot::Sender<CoordinatorStopRequest>,
-    ) {
-        let param = SinkParam {
+    fn test_sink_param() -> SinkParam {
+        SinkParam {
             sink_id: SinkId::new(1),
             sink_name: "test".into(),
             properties: Default::default(),
@@ -1374,7 +1390,16 @@ mod precheck_tests {
             format_desc: None,
             db_name: "test".into(),
             sink_from_name: "test".into(),
-        };
+        }
+    }
+
+    fn fixture() -> (
+        CoordinatorWorker,
+        TwoPhaseCommitHandler,
+        tokio::sync::mpsc::UnboundedSender<SinkWriterCoordinationHandle>,
+        oneshot::Sender<CoordinatorStopRequest>,
+    ) {
+        let param = test_sink_param();
         let (new_writer_tx, new_writer_rx) = unbounded_channel();
         let (_control_tx, control_rx) = unbounded_channel();
         let (stop_tx, stop_rx) = oneshot::channel();
@@ -1388,7 +1413,8 @@ mod precheck_tests {
         let worker = CoordinatorWorker {
             control_rx,
             handle_manager: CoordinationHandleManager {
-                param,
+                sink_id: param.sink_id,
+                schema: param.schema(),
                 writer_handles: HashMap::from([(0, handle)]),
                 next_handle_id: 1,
                 new_writer_rx,
@@ -1410,12 +1436,8 @@ mod precheck_tests {
 
     #[tokio::test]
     async fn precheck_schema_refresh_waits_for_applied_transition() {
-        use risingwave_common::catalog::{ColumnDesc, ColumnId};
-        use risingwave_common::types::DataType;
-
         let (mut worker, mut handler, writer_tx, _stop) = fixture();
-        let original_param = worker.handle_manager.param.clone();
-        let mut new_param = original_param.clone();
+        let mut new_param = test_sink_param();
         new_param.columns.push(ColumnDesc::named(
             "added",
             ColumnId::new(77),
@@ -1423,17 +1445,22 @@ mod precheck_tests {
         ));
         let mut responses = vec![];
         let mut new_handles = HashSet::new();
-        for bitmap in [
-            Bitmap::from_bool_slice(&[true, false]),
-            Bitmap::from_bool_slice(&[false, true]),
+        for (worker_id, bitmap) in [
+            (1, Bitmap::from_bool_slice(&[true, false])),
+            (2, Bitmap::from_bool_slice(&[false, true])),
         ] {
+            let mut writer_param = new_param.clone();
+            writer_param.properties.insert(
+                "private_key_file".into(),
+                format!("/secrets/{worker_id}/42"),
+            );
             let (response_tx, response_rx) = unbounded_channel();
             responses.push(response_rx);
             writer_tx
                 .send(SinkWriterCoordinationHandle::new(
                     futures::stream::pending().boxed(),
                     response_tx,
-                    new_param.clone(),
+                    writer_param,
                     bitmap,
                 ))
                 .unwrap();
@@ -1443,8 +1470,8 @@ mod precheck_tests {
                 panic!("expected writer registration");
             };
             new_handles.insert(handle_id);
-            // Registration alone must not replace the old generation's parameters.
-            assert_eq!(worker.handle_manager.param, original_param);
+            // Registration alone must not replace the running schema.
+            assert!(worker.handle_manager.schema.is_empty());
         }
         worker.handle_manager.writer_handles.remove(&0);
         handler
@@ -1461,7 +1488,7 @@ mod precheck_tests {
             worker.curr_state,
             CoordinatorWorkerState::WaitingForFlushed(_)
         ));
-        assert_eq!(worker.handle_manager.param, original_param);
+        assert!(worker.handle_manager.schema.is_empty());
         for response in &mut responses {
             assert!(response.try_recv().is_err());
         }
@@ -1484,7 +1511,10 @@ mod precheck_tests {
             worker.next_event(&mut handler).await,
             Ok(CoordinatorWorkerEvent::Request(_))
         ));
-        assert_eq!(worker.handle_manager.param, new_param);
+        assert!(matches_sink_schema(
+            &worker.handle_manager.schema,
+            &new_param.columns
+        ));
         assert!(matches!(worker.curr_state, CoordinatorWorkerState::Running));
         for response in &mut responses {
             assert!(response.try_recv().unwrap().is_ok());
@@ -1494,12 +1524,7 @@ mod precheck_tests {
             fail: Arc::new(AtomicBool::new(false)),
         }));
         let next_change = PbSinkSchemaChange {
-            original_schema: new_param
-                .schema()
-                .fields
-                .iter()
-                .map(Field::to_prost)
-                .collect(),
+            original_schema: new_param.schema().to_prost(),
             ..Default::default()
         };
         worker
@@ -1514,16 +1539,16 @@ mod precheck_tests {
     }
 
     #[tokio::test]
-    async fn precheck_schema_refresh_rejects_inconsistent_writer_parameters() {
+    async fn precheck_schema_refresh_rejects_inconsistent_writer_schemas() {
         let (mut worker, _handler, _writer_tx, _stop) = fixture();
-        let original_param = worker.handle_manager.param.clone();
         let mut responses = vec![];
         worker.handle_manager.writer_handles.clear();
         for id in 0..2 {
-            let mut param = original_param.clone();
-            if id == 0 {
-                param.sink_name = "different".to_owned();
-            }
+            let mut param = test_sink_param();
+            let name = if id == 0 { "id" } else { "renamed" };
+            param
+                .columns
+                .push(ColumnDesc::named(name, ColumnId::new(1), DataType::Int64));
             let (response_tx, response_rx) = unbounded_channel();
             responses.push(response_rx);
             worker.handle_manager.writer_handles.insert(
@@ -1537,8 +1562,8 @@ mod precheck_tests {
             );
         }
         let error = worker.handle_manager.start(Some(1), [0, 1]).unwrap_err();
-        assert!(error.to_string().contains("different parameters"));
-        assert_eq!(worker.handle_manager.param, original_param);
+        assert!(error.to_string().contains("different schemas"));
+        assert!(worker.handle_manager.schema.is_empty());
         assert!(responses[1].try_recv().is_err());
     }
 
@@ -1588,14 +1613,8 @@ mod precheck_tests {
 
     #[tokio::test]
     async fn precheck_checks_running_schema_before_external_probe() {
-        use risingwave_common::catalog::{ColumnDesc, ColumnId};
-        use risingwave_common::types::DataType;
         let (mut worker, mut handler, _tx, _stop) = fixture();
-        worker.handle_manager.param.columns.push(ColumnDesc::named(
-            "id",
-            ColumnId::new(0),
-            DataType::Int64,
-        ));
+        worker.handle_manager.schema = Schema::new(vec![Field::new("id", DataType::Int64)]);
         let calls = Arc::new(AtomicUsize::new(0));
         let mut coordinator = SinkCommitCoordinator::SinglePhase(Box::new(ProbeCoordinator {
             calls: calls.clone(),
@@ -1605,19 +1624,24 @@ mod precheck_tests {
             original_schema: vec![Field::new("id", DataType::Int64).to_prost()],
             ..Default::default()
         };
-        let result = worker
+        worker
             .check_schema_change(&mut coordinator, &mut handler, &BTreeMap::new(), &check)
-            .await;
-        result.unwrap();
-        let result = worker
-            .check_schema_change(
-                &mut coordinator,
-                &mut handler,
-                &BTreeMap::new(),
-                &PbSinkSchemaChange::default(),
-            )
-            .await;
-        assert!(result.unwrap_err().to_string().contains("does not match"));
+            .await
+            .unwrap();
+        for original_schema in [
+            vec![],
+            vec![Field::new("renamed", DataType::Int64).to_prost()],
+            vec![Field::new("id", DataType::Int32).to_prost()],
+        ] {
+            let change = PbSinkSchemaChange {
+                original_schema,
+                ..Default::default()
+            };
+            let result = worker
+                .check_schema_change(&mut coordinator, &mut handler, &BTreeMap::new(), &change)
+                .await;
+            assert!(result.unwrap_err().to_string().contains("does not match"));
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
