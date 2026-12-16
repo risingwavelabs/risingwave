@@ -7596,8 +7596,9 @@ dependencies = [
 
 [[package]]
 name = "jsonbb"
-version = "0.2.4"
-source = "git+https://github.com/risingwavelabs/jsonbb.git?rev=c1e8ff188128cc2647162ee40e8495d28d1a31d9#c1e8ff188128cc2647162ee40e8495d28d1a31d9"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a4e36feebb9c5dce88084217b329ba9f0579839bab2a8e02dea2bc8b8b6f7f6"
 dependencies = [
  "bytes",
  "serde",
