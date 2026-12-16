@@ -156,6 +156,14 @@ final class OracleTestFixture implements AutoCloseable {
         return container.getMappedPort(1521).toString();
     }
 
+    void pause() {
+        container.getDockerClient().pauseContainerCmd(container.getContainerId()).exec();
+    }
+
+    void unpause() {
+        container.getDockerClient().unpauseContainerCmd(container.getContainerId()).exec();
+    }
+
     @Override
     public void close() throws Exception {
         for (var dataSource : dataSources.values()) {
