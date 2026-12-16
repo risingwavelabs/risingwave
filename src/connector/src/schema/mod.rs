@@ -56,6 +56,8 @@ pub enum SchemaFetchError {
     AwsGlue(#[from] Box<aws_sdk_glue::operation::get_schema_version::GetSchemaVersionError>),
     #[error(transparent)]
     MalformedResponse(#[from] MalformedResponseError),
+    #[error(transparent)]
+    Apicurio(#[from] Box<apicurio::FetchError>),
     #[error("schema version id invalid: {0}")]
     InvalidUuid(#[from] uuid::Error),
     #[error("schema compilation error: {0}")]

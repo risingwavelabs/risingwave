@@ -25,7 +25,7 @@ use crate::error::ConnectorResult;
 use crate::parser::unified::AccessImpl;
 use crate::parser::utils::bytes_from_url;
 use crate::parser::{AccessBuilder, EncodingProperties, SchemaLocation};
-use crate::schema::apicurio::load_protobuf;
+use crate::schema::apicurio::ApicurioSchemaLoader;
 use crate::schema::schema_registry::{Client, WireFormatError, extract_schema_id, handle_sr_list};
 use crate::schema::{
     ConfluentSchemaLoader, InvalidOptionError, SchemaLoader, bail_invalid_option_error,
@@ -105,6 +105,14 @@ impl TryFrom<&SchemaLocation> for WireType {
     }
 }
 
+async fn load_from_registry(loader: SchemaLoader) -> ConnectorResult<DescriptorPool> {
+    let (_schema_id, root_file_descriptor) = loader
+        .load_val_schema::<FileDescriptor>()
+        .await
+        .context("load schema failed")?;
+    Ok(root_file_descriptor.parent_pool().clone())
+}
+
 #[derive(Debug, Clone)]
 pub struct ProtobufParserConfig {
     wire_type: WireType,
@@ -131,18 +139,14 @@ impl ProtobufParserConfig {
             } => {
                 let url = handle_sr_list(urls.as_str())?;
                 let client = Client::new(url, &client_config)?;
-                let loader = SchemaLoader::Confluent(ConfluentSchemaLoader {
+                load_from_registry(SchemaLoader::Confluent(ConfluentSchemaLoader {
                     client,
                     name_strategy,
                     topic,
                     key_record_name: None,
                     val_record_name: Some(message_name.clone()),
-                });
-                let (_schema_id, root_file_descriptor) = loader
-                    .load_val_schema::<FileDescriptor>()
-                    .await
-                    .context("load schema failed")?;
-                root_file_descriptor.parent_pool().clone()
+                }))
+                .await?
             }
             SchemaLocation::File {
                 url,
@@ -161,7 +165,8 @@ impl ProtobufParserConfig {
                 "encode protobuf from Pulsar schema registry not supported yet"
             ),
             SchemaLocation::Apicurio(config) => {
-                load_protobuf(&config).await.context("load schema failed")?
+                let loader = ApicurioSchemaLoader::new(config).context("load schema failed")?;
+                load_from_registry(SchemaLoader::Apicurio(loader)).await?
             }
         };
 
