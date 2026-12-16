@@ -27,6 +27,7 @@ use risingwave_backup::storage::{MetaSnapshotStorage, ObjectStoreMetaSnapshotSto
 use risingwave_backup::{MetaSnapshotId, meta_snapshot_v1, meta_snapshot_v2};
 use risingwave_common::catalog::TableId;
 use risingwave_common::config::ObjectStoreConfig;
+use risingwave_common::system_param::StateStoreUrl;
 use risingwave_common::system_param::local_manager::SystemParamsReaderRef;
 use risingwave_common::system_param::reader::SystemParamsRead;
 use risingwave_object_store::object::build_remote_object_store;
@@ -50,7 +51,7 @@ async fn create_snapshot_store(
 ) -> StorageResult<ObjectStoreMetaSnapshotStorage> {
     let backup_object_store = Arc::new(
         build_remote_object_store(
-            &config.0,
+            config.0.expose(),
             Arc::new(ObjectStoreMetrics::unused()),
             "Meta Backup",
             Arc::new(object_store_config.clone()),
@@ -63,7 +64,7 @@ async fn create_snapshot_store(
 
 type InflightRequest = Shared<Pin<Box<dyn Future<Output = Result<PinnedVersion, String>> + Send>>>;
 /// (url, dir)
-type StoreConfig = (String, String);
+type StoreConfig = (StateStoreUrl, String);
 /// `BackupReader` helps to access historical hummock versions,
 /// which are persisted in meta snapshots (aka backups).
 pub struct BackupReader {
@@ -76,11 +77,11 @@ pub struct BackupReader {
 
 impl BackupReader {
     pub async fn new(
-        storage_url: &str,
+        storage_url: &StateStoreUrl,
         storage_directory: &str,
         object_store_config: &ObjectStoreConfig,
     ) -> StorageResult<BackupReaderRef> {
-        let config = (storage_url.to_owned(), storage_directory.to_owned());
+        let config = (storage_url.clone(), storage_directory.to_owned());
         let store = create_snapshot_store(&config, object_store_config).await?;
         tracing::info!(
             "backup reader is initialized: url={}, dir={}",
@@ -268,7 +269,7 @@ impl BackupReader {
             }
             let p = rx.borrow().load();
             let config = (
-                p.backup_storage_url().to_owned(),
+                p.backup_storage_url().into(),
                 p.backup_storage_directory().to_owned(),
             );
             if config == self.store.load().1 {
@@ -277,7 +278,7 @@ impl BackupReader {
             if let Err(e) = self.set_store(config.clone()).await {
                 // Retry is driven by periodic system params notification.
                 tracing::warn!(
-                    url = config.0, dir = config.1,
+                    url = config.0.to_string(), dir = config.1,
                     error = %e.as_report(),
                     "failed to update backup reader",
                 );
