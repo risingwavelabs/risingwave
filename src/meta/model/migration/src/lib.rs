@@ -81,6 +81,7 @@ mod m20261013_000000_backfill_iceberg_writer_fragment_flag;
 mod m20261031_000000_sql_server_cdc_table_name_with_database;
 mod m20261103_000000_function_purity_options;
 mod m20261117_000000_implicit_cross_db_subscription;
+mod m20261118_000000_bounded_jobs;
 mod utils;
 
 pub struct Migrator;
@@ -199,6 +200,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261031_000000_sql_server_cdc_table_name_with_database::Migration),
             Box::new(m20261103_000000_function_purity_options::Migration),
             Box::new(m20261117_000000_implicit_cross_db_subscription::Migration),
+            Box::new(m20261118_000000_bounded_jobs::Migration),
         ]
     }
 }

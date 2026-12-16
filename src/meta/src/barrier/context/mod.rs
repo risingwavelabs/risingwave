@@ -26,19 +26,18 @@ use risingwave_common::util::epoch::EpochPair;
 use risingwave_meta_model::SinkId;
 use risingwave_pb::common::WorkerNode;
 use risingwave_pb::hummock::HummockVersionStats;
-use risingwave_pb::stream_service::barrier_complete_response::PbRefreshFinishedActor;
 use risingwave_rpc_client::StreamingControlHandle;
 
 use crate::MetaResult;
 use crate::barrier::checkpoint::independent_job::BatchRefreshJobTriggerContext;
 use crate::barrier::command::{PostCollectCommand, SinceTimestampResolvedEpoch};
-use crate::barrier::load_progress::LoadReport;
+use crate::barrier::load_tracker::LoadUpdate;
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::schedule::{MarkReadyOptions, ScheduledBarriers};
 use crate::barrier::{
-    BarrierManagerStatus, BarrierWorkerRuntimeInfoSnapshot, CreateStreamingJobCommandInfo,
-    CreateStreamingJobType, DatabaseRuntimeInfoSnapshot, IndependentStreamingJobType,
-    RecoveryReason, Scheduled, SnapshotBackfillInfo,
+    BarrierManagerStatus, BarrierScheduler, BarrierWorkerRuntimeInfoSnapshot,
+    CreateStreamingJobCommandInfo, CreateStreamingJobType, DatabaseRuntimeInfoSnapshot,
+    IndependentStreamingJobType, RecoveryReason, Scheduled, SnapshotBackfillInfo,
 };
 use crate::hummock::{CommitEpochInfo, HummockManagerRef};
 use crate::manager::iceberg_pk_index_sink::{
@@ -149,14 +148,9 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
         database_id: DatabaseId,
     ) -> MetaResult<DatabaseRuntimeInfoSnapshot>;
 
-    fn handle_refresh_load_progress(
+    fn apply_load_update(
         &self,
-        refresh_load_progress: Vec<LoadReport>,
-    ) -> impl Future<Output = MetaResult<()>> + Send + '_;
-
-    fn handle_refresh_finished_actors(
-        &self,
-        refresh_finished_actors: Vec<PbRefreshFinishedActor>,
+        update: LoadUpdate,
     ) -> impl Future<Output = MetaResult<()>> + Send + '_;
 
     /// Load the trigger context for a batch refresh job: fragment metadata, job model,
@@ -204,6 +198,8 @@ pub(super) struct GlobalBarrierWorkerContextImpl {
 
     pub(super) refresh_manager: GlobalRefreshManagerRef,
 
+    barrier_scheduler: BarrierScheduler,
+
     sink_manager: SinkCoordinatorManager,
 
     pub(super) iceberg_pk_index_sink_manager: IcebergPkIndexSinkManager,
@@ -221,6 +217,7 @@ impl GlobalBarrierWorkerContextImpl {
         scale_controller: ScaleControllerRef,
         env: MetaSrvEnv,
         refresh_manager: GlobalRefreshManagerRef,
+        barrier_scheduler: BarrierScheduler,
         sink_manager: SinkCoordinatorManager,
         iceberg_pk_index_sink_manager: IcebergPkIndexSinkManager,
     ) -> Self {
@@ -234,6 +231,7 @@ impl GlobalBarrierWorkerContextImpl {
             _scale_controller: scale_controller,
             env,
             refresh_manager,
+            barrier_scheduler,
             sink_manager,
             iceberg_pk_index_sink_manager,
         }

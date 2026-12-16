@@ -545,6 +545,7 @@ pub async fn start_service_as_election_leader(
         scale_controller.clone(),
         refresh_manager.clone(),
         initial_workers_tx,
+        barrier_scheduler.clone(),
     )
     .await;
     tracing::info!("GlobalBarrierManager started");

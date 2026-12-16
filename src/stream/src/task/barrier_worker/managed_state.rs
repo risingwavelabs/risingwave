@@ -33,11 +33,11 @@ use risingwave_pb::connector_service::SinkMetadata;
 use risingwave_pb::stream_plan::LoadId;
 use risingwave_pb::stream_plan::barrier::BarrierKind;
 use risingwave_pb::stream_service::barrier_complete_response::load_progress::{
-    Failed, ListFinished, Progress, ReaderDone,
+    Failed, ListFinished, MergeDone, Progress, ReaderDone,
 };
 use risingwave_pb::stream_service::barrier_complete_response::{
     IcebergPkIndexSinkMetadata as PbIcebergPkIndexSinkMetadata, PbCdcSourceOffsetUpdated,
-    PbLoadProgress, PbRefreshFinishedActor,
+    PbLoadProgress,
 };
 use risingwave_storage::StateStoreImpl;
 use tokio::sync::mpsc;
@@ -310,8 +310,6 @@ pub(crate) struct EpochBarrierEvent {
     pub(crate) cdc_source_offset_updated: Vec<PbCdcSourceOffsetUpdated>,
     /// Iceberg pk-index sink metadata reports.
     pub(crate) iceberg_pk_index_sink_metadata: Vec<PbIcebergPkIndexSinkMetadata>,
-    /// Materialize actors that have finished their part of a table refresh.
-    pub(crate) refresh_finished_actors: Vec<PbRefreshFinishedActor>,
 }
 
 impl EpochBarrierEvent {
@@ -324,7 +322,6 @@ impl EpochBarrierEvent {
             cdc_table_backfill_progress: Default::default(),
             cdc_source_offset_updated: Default::default(),
             iceberg_pk_index_sink_metadata: Default::default(),
-            refresh_finished_actors: Default::default(),
         }
     }
 }
@@ -924,13 +921,6 @@ impl PartialGraphState {
                 } => {
                     self.report_load_progress(epoch, actor_id, source_id, progress);
                 }
-                LocalBarrierEvent::RefreshFinished {
-                    epoch,
-                    actor_id,
-                    table_id,
-                } => {
-                    self.report_refresh_finished(epoch, actor_id, table_id);
-                }
                 LocalBarrierEvent::RegisterBarrierSender {
                     actor_id,
                     barrier_sender,
@@ -1057,6 +1047,7 @@ impl PartialGraphState {
             let progress = match progress {
                 LoadProgress::ListFinished => Progress::ListFinished(ListFinished {}),
                 LoadProgress::ReaderDone => Progress::ReaderDone(ReaderDone {}),
+                LoadProgress::MergeDone => Progress::MergeDone(MergeDone {}),
                 LoadProgress::Failed => Progress::Failed(Failed {}),
             };
             self.graph_state
@@ -1126,31 +1117,6 @@ impl PartialGraphState {
                 %sink_id,
                 ?role,
                 "ignore iceberg v3 sink metadata report from non-inflight actor"
-            );
-        }
-    }
-
-    /// Report that a materialize actor has finished its part of a table refresh for a specific epoch
-    pub(super) fn report_refresh_finished(
-        &mut self,
-        epoch: EpochPair,
-        actor_id: ActorId,
-        table_id: TableId,
-    ) {
-        if let Some(actor_state) = self.actor_states.get(&actor_id)
-            && actor_state.inflight_barriers.contains(&epoch.prev)
-        {
-            self.graph_state
-                .event_mut(epoch)
-                .refresh_finished_actors
-                .push(PbRefreshFinishedActor {
-                    reporter_actor_id: actor_id,
-                    table_id,
-                });
-        } else {
-            warn!(
-                ?epoch,
-                %actor_id, %table_id, "ignore refresh finished table"
             );
         }
     }
