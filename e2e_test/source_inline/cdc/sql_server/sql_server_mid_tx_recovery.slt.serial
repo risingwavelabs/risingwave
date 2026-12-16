@@ -1,0 +1,87 @@
+# Restarting the SQL Server CDC reader partway through one upstream transaction must not skip the
+# rest of that transaction.
+#
+# The source rate limit freezes ingestion partway through a single 10000-row UPDATE, so the
+# persisted offset points inside that transaction. Changing the rate limit and RECOVER both restart
+# the reader from that offset.
+
+control substitution on
+
+system ok
+sqlcmd -C -d master -Q "IF DB_ID('mid_tx_db') IS NOT NULL BEGIN ALTER DATABASE mid_tx_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE mid_tx_db; END; CREATE DATABASE mid_tx_db;" -b
+
+system ok
+sqlcmd -C -d mid_tx_db -i e2e_test/source_inline/cdc/sql_server/sql_server_mid_tx_recovery_prepare.sql -b
+
+statement ok
+create source mssql_mid_tx_source with (
+    connector = 'sqlserver-cdc',
+    hostname = '${SQLCMDSERVER:sqlserver-server}',
+    port = '${SQLCMDPORT:1433}',
+    username = '${SQLCMDUSER:SA}',
+    password = '${SQLCMDPASSWORD}',
+    database.name = 'mid_tx_db',
+);
+
+statement ok
+create table rw_mid_tx (id int primary key, ver int)
+from mssql_mid_tx_source table 'mid_tx_db.dbo.mid_tx';
+
+query II retry 60 backoff 1s
+select count(*), sum(ver) from rw_mid_tx;
+----
+10000 0
+
+statement ok
+alter source mssql_mid_tx_source set source_rate_limit to 100;
+
+# One upstream transaction with 10000 changes. At 100 rows per second it takes about 100 seconds to
+# ingest.
+system ok
+sqlcmd -C -d mid_tx_db -Q "UPDATE dbo.mid_tx SET ver = 1;" -b
+
+query T retry 60 backoff 1s
+select count(*) between 1 and 9999 from rw_mid_tx where ver = 1;
+----
+t
+
+# Pause ingestion. The reader restarts from an offset inside the transaction.
+statement ok
+alter source mssql_mid_tx_source set source_rate_limit to 0;
+
+statement ok
+flush;
+
+# Check that ingestion stopped partway through the transaction. If this fails, the pause came too
+# late and the rest of the test would not cover a mid-transaction restart.
+query T
+select count(*) between 1 and 9999 from rw_mid_tx where ver = 1;
+----
+t
+
+onlyif can-use-recover
+statement ok
+recover;
+
+statement ok
+alter source mssql_mid_tx_source set source_rate_limit to default;
+
+# A later transaction. Once it arrives, every earlier change must have arrived too.
+system ok
+sqlcmd -C -d mid_tx_db -Q "INSERT INTO dbo.mid_tx VALUES (10001, 2);" -b
+
+query I retry 60 backoff 1s
+select count(*) from rw_mid_tx where id = 10001;
+----
+1
+
+query II retry 10 backoff 1s
+select count(*) filter (where ver = 1), count(*) from rw_mid_tx;
+----
+10000 10001
+
+statement ok
+drop source mssql_mid_tx_source cascade;
+
+system ok
+sqlcmd -C -d master -Q "ALTER DATABASE mid_tx_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE mid_tx_db;" -b
