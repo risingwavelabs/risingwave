@@ -270,7 +270,6 @@ impl HummockManager {
     ) -> Result<HummockManagerRef> {
         let sys_params = env.system_params_reader().await;
         let state_store_url = sys_params.state_store();
-        let state_store_url = state_store_url.expose();
 
         let state_store_dir: &str = sys_params.data_directory();
         let use_new_object_prefix_strategy: bool = sys_params.use_new_object_prefix_strategy();
@@ -281,7 +280,10 @@ impl HummockManager {
         object_store_config.set_atomic_write_dir();
         let object_store = Arc::new(
             build_remote_object_store(
-                state_store_url.strip_prefix("hummock+").unwrap_or("memory"),
+                state_store_url
+                    .expose()
+                    .strip_prefix("hummock+")
+                    .unwrap_or("memory"),
                 metrics.object_store_metric.clone(),
                 "Version Checkpoint",
                 Arc::new(object_store_config),
