@@ -29,35 +29,17 @@ RUN rustup self update \
   && rustup component add rustfmt \
   && rustup target add wasm32-wasip1
 
-# TODO: cargo-chef doesn't work well now, because we update Cargo.lock very often.
-# We may consider sccache instead.
-
-# RUN cargo install --git https://github.com/xxchan/cargo-chef cargo-chef --locked --rev 11f9fed
-
-# FROM rust-base AS rust-planner
-
-# RUN mkdir -p /risingwave
-# WORKDIR /risingwave
-# COPY ./ /risingwave
-
-# RUN cargo chef prepare --recipe-path recipe.json
-
-# FROM rust-base AS rust-builder
-
-# RUN mkdir -p /risingwave
-# WORKDIR /risingwave
-
-# COPY --from=rust-planner /risingwave/recipe.json recipe.json
-
-# # Build dependencies - this can be cached if the dependencies don't change
-# RUN cargo chef cook --profile production --recipe-path recipe.json
+# Only manifests, the lockfile and target layout affect the dependency layer.
+FROM rust-base AS rust-plan
+RUN --mount=type=bind,target=/src cd /src && \
+  cargo metadata --locked --no-deps --format-version=1 | python3 docker/prepare-rust-deps.py /recipe
 
 FROM rust-base AS debug-tools
 
 RUN cargo install flamegraph
 RUN cargo install addr2line --features bin --bin addr2line
 
-FROM rust-base AS rust-builder
+FROM rust-base AS rust-node
 
 # Only the Rust build needs Node.js for the embedded dashboard.
 COPY dashboard/.node-version /tmp/dashboard-node-version
@@ -79,20 +61,31 @@ ENV PATH=/opt/node/bin:$PATH
 COPY dashboard/package.json /tmp/dashboard-package.json
 RUN npm install --global "$(node -p 'require("/tmp/dashboard-package.json").packageManager')"
 
+FROM rust-node AS rust-deps
+ENV OPENSSL_STATIC=1
+ARG CARGO_PROFILE
+ARG RW_CARGO_ARGS="-p risingwave_cmd_all --profile ${CARGO_PROFILE} --features rw-static-link,udf,datafusion"
+# The read-only recipe never lands in the cached image. Remove all placeholder
+# artifacts before Cargo sees the actual workspace, including its build scripts.
+RUN --mount=type=bind,from=rust-plan,source=/recipe,target=/recipe \
+  cd /recipe && cargo fetch --locked && \
+  cargo build --locked --target-dir /risingwave/target ${RW_CARGO_ARGS} && \
+  cargo clean --workspace --profile "${CARGO_PROFILE}" --target-dir /risingwave/target
+
+FROM rust-deps AS rust-builder
+
 # Build application
 ARG GIT_SHA
 ENV GIT_SHA=$GIT_SHA
 
-ARG CARGO_PROFILE
 ENV CARGO_PROFILE=$CARGO_PROFILE
 
 COPY ./ /risingwave
 WORKDIR /risingwave
 
 ENV ENABLE_BUILD_DASHBOARD=1
-ENV OPENSSL_STATIC=1
 
-RUN bash docker/build-with-dashboard.sh -p risingwave_cmd_all --profile "${CARGO_PROFILE}" --features "rw-static-link" --features udf --features datafusion && \
+RUN bash docker/build-with-dashboard.sh ${RW_CARGO_ARGS} && \
   mkdir -p /risingwave/bin && \
   mv /risingwave/target/${CARGO_PROFILE}/risingwave /risingwave/bin/ && \
   mv /risingwave/target/${CARGO_PROFILE}/risingwave.dwp /risingwave/bin/ && \
@@ -154,10 +147,11 @@ RUN rustup show && sed -i '1s/^/default_toolchain = "stable"\n/' ~/.rustup/setti
 RUN mkdir -p /risingwave/bin/connector-node && mkdir -p /risingwave/lib
 
 COPY --from=rust-builder /risingwave/bin/risingwave /risingwave/bin/risingwave
-COPY --from=java-builder /risingwave/bin/connector-node /risingwave/bin/connector-node
+# Keep the Java layer reusable from the registry when only Rust changes.
+COPY --link --from=java-builder /risingwave/bin/connector-node /risingwave/bin/connector-node
 COPY --from=rust-builder /risingwave/bin/jeprof /usr/local/bin/jeprof
-COPY --from=debug-tools /root/.cargo/bin/flamegraph /usr/local/bin/flamegraph
-COPY --from=debug-tools /root/.cargo/bin/addr2line /usr/local/bin/addr2line
+COPY --link --from=debug-tools /root/.cargo/bin/flamegraph /usr/local/bin/flamegraph
+COPY --link --from=debug-tools /root/.cargo/bin/addr2line /usr/local/bin/addr2line
 
 COPY --from=rust-builder /risingwave/lib/adbc /risingwave/lib/adbc
 

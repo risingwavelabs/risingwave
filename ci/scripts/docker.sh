@@ -33,6 +33,7 @@ docker buildx create \
   --driver=docker-container
 
 cache_ref="ghcr.io/risingwavelabs/risingwave-build-cache:${arch}"
+deps_cache_ref="${cache_ref}-rust-deps-${CARGO_PROFILE}"
 build_args=(
   -f docker/Dockerfile
   --build-arg "GIT_SHA=${BUILDKITE_COMMIT}"
@@ -40,6 +41,7 @@ build_args=(
   --progress plain
   --builder=container
   --cache-from "type=registry,ref=${cache_ref}"
+  --cache-from "type=registry,ref=${deps_cache_ref}"
 )
 pull_args=()
 if [[ "${ALWAYS_PULL:-false}" = "true" ]]; then
@@ -70,6 +72,14 @@ if [ "$container_status" != "running" ]; then
   docker logs "$container_id"
   exit 1
 fi
+
+echo "--- cache Rust dependencies for subsequent builds"
+# Export the dependency stage alone. The runtime image omits these layers,
+# while mode=max on the full build would also upload the application source.
+docker buildx build "${build_args[@]}" \
+  --target rust-deps --output type=cacheonly \
+  --cache-to "type=registry,ref=${deps_cache_ref},mode=min,compression=zstd,ignore-error=true" \
+  .
 
 echo "--- export and push the image with debug symbols"
 # Publish single-architecture manifests for multi-arch-docker.sh.
