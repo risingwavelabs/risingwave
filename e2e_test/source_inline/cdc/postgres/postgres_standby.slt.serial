@@ -64,6 +64,9 @@ bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
     -c "SELECT pg_last_wal_receive_lsn() > pg_last_wal_replay_lsn()" | grep -qx t
 
 statement ok
+SET cdc_source_wait_streaming_start_timeout = 8;
+
+statement ok
 CREATE SOURCE standby_cdc WITH (
     connector = 'postgres-cdc',
     hostname = '${PG_CDC_STANDBY_HOST:pg-cdc-standby}', port = '${PG_CDC_STANDBY_PORT:5432}',
@@ -71,6 +74,9 @@ CREATE SOURCE standby_cdc WITH (
     publication.name = 'rw_standby_pub', publication.create.enable = 'false',
     slot.name = 'rw_standby_slot', debezium.heartbeat.interval.ms = '1000'
 );
+
+statement ok
+SET cdc_source_wait_streaming_start_timeout = DEFAULT;
 
 # The local slot lag gauge must exclude WAL received but not yet replayed.
 system ok retry 40 backoff 1s
@@ -116,10 +122,25 @@ SELECT id, s.v, p.v FROM standby_serial s FULL JOIN standby_parallel p USING (id
 3 30 30
 4 40 40
 
-# Disconnect the logical walsender, then write while the reader reconnects.
+# Disconnect after a checkpoint. Leave the publication idle for longer than the
+# startup timeout. A reader stuck in a restart loop cannot keep one walsender
+# active for this long. Only then send the first new transaction.
+statement ok
+FLUSH;
+
 system ok
 bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
-    -c "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = 'rw_standby_slot' AND active" | grep -qx t
+    -c "SELECT pg_terminate_backend(active_pid, 5000) FROM pg_replication_slots WHERE slot_name = 'rw_standby_slot' AND active" | grep -qx t
+
+onlyif can-use-recover
+statement ok
+RECOVER;
+
+system ok retry 60 backoff 1s
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby -c "
+    SELECT now() - backend_start > interval '15 seconds'
+    FROM pg_replication_slots JOIN pg_stat_activity ON active_pid = pid
+    WHERE slot_name = 'rw_standby_slot'" | grep -qx t
 
 system ok
 bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary -c "INSERT INTO standby_items VALUES (5, 50)"
@@ -131,6 +152,32 @@ SELECT id, s.v, p.v FROM standby_serial s FULL JOIN standby_parallel p USING (id
 3 30 30
 4 40 40
 5 50 50
+
+# Make the backfill last long enough to commit after the first row is scanned.
+system ok
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary \
+    -c "INSERT INTO standby_items SELECT i, 10 * i FROM generate_series(6, 1001) AS i"
+
+query I retry 30 backoff 1s
+SELECT count(*) FROM standby_serial;
+----
+1000
+
+system ok
+bash e2e_test/source_inline/cdc/postgres/standby_open_transaction.sh
+
+query I retry 30 backoff 1s
+SELECT v FROM standby_serial WHERE id = 1;
+----
+111
+
+statement ok
+ALTER TABLE standby_during_tx SET backfill_rate_limit = 10000;
+
+query II retry 30 backoff 1s
+SELECT count(*), min(v) FILTER (WHERE id = 1) FROM standby_during_tx;
+----
+1000 111
 
 statement ok
 DROP SOURCE standby_cdc CASCADE;
