@@ -19,7 +19,6 @@ package com.risingwave.connector.source.common;
 import com.risingwave.connector.api.source.SourceTypeE;
 import com.risingwave.proto.ConnectorServiceProto.GetEventStreamRequest;
 import io.debezium.connector.postgresql.PostgresOffsetContext;
-import io.debezium.connector.postgresql.SourceInfo;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
@@ -48,12 +47,9 @@ public class PostgresCdcSource extends CdcSource {
 
     @Override
     public boolean shouldForwardHeartbeat(Map<String, ?> offset) {
-        // Before decoding its first record, Debezium initializes a standby's LSN from
-        // pg_last_wal_receive_lsn(). Resuming there can skip transactions still waiting for
-        // replay. Keep the slot's start position until we have a processed LSN. A primary
-        // assigns an XID when reading its initial position, so its heartbeats are unchanged.
-        return offset.get(PostgresOffsetContext.LAST_COMPLETELY_PROCESSED_LSN_KEY) != null
-                || offset.get(SourceInfo.TXID_KEY) != null;
+        // Before decoding any changes, Debezium can already have a transaction ID on a
+        // primary or the receive LSN on a standby. Wait for a processed LSN before checkpointing.
+        return offset.get(PostgresOffsetContext.LAST_COMPLETELY_PROCESSED_LSN_KEY) != null;
     }
 
     record PublicationStatus(boolean exists, boolean standby, boolean publishesAllDml) {}

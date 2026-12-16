@@ -366,11 +366,12 @@ and `pg_cdc_confirmed_flush_lsn` measures local logical slot lag in bytes. Monit
 physical replication lag separately on the primary, along with retained WAL on
 both servers and slot conflicts on the standby.
 
-Debezium heartbeats continue on a standby without writing WAL. Until decoding
-establishes a safe resume position, RisingWave ignores initial heartbeats that
-carry only the received WAL position. On recovery, a standby reader can report
-a live replication connection while it waits for the next transaction to locate
-the resume point. Slot feedback remains disabled during that search.
+On both primaries and standbys, RisingWave ignores Debezium heartbeats until
+their offsets include a processed LSN (`lsn_proc`). A transaction ID alone does
+not establish a resume position. On a standby, heartbeats do not write WAL.
+On recovery, a standby reader can report a live replication connection while
+it waits for the next transaction to locate the resume point. Slot feedback
+remains disabled during that search.
 
 If published tables are idle while other tables generate WAL, the slot may
 retain WAL. Operators can optionally schedule

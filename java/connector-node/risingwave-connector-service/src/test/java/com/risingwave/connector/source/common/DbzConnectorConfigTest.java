@@ -66,11 +66,13 @@ public class DbzConnectorConfigTest {
     }
 
     @Test
-    public void postgresHeartbeatRequiresASafeResumePosition() {
+    public void postgresHeartbeatRequiresProcessedLsn() {
         var source = new PostgresCdcSource(GetEventStreamRequest.getDefaultInstance());
         assertFalse(source.shouldForwardHeartbeat(Map.of("lsn", 250L, "ts_usec", 42L)));
+        assertFalse(source.shouldForwardHeartbeat(Map.of("lsn", 300L, "txId", 42L)));
         assertTrue(source.shouldForwardHeartbeat(Map.of("lsn", 200L, "lsn_proc", 200L)));
-        assertTrue(source.shouldForwardHeartbeat(Map.of("lsn", 300L, "txId", 42L)));
+        assertTrue(
+                source.shouldForwardHeartbeat(Map.of("lsn", 300L, "lsn_proc", 200L, "txId", 42L)));
     }
 
     @Test
