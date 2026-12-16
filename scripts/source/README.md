@@ -1,4 +1,10 @@
-This folder contains scripts to prepare data for testing sources.
+This folder contains utilities for running and testing sources.
+
+## PostgreSQL CDC
+
+Run [postgres_cdc_heartbeat.sh](postgres_cdc_heartbeat.sh) outside RisingWave
+to emit periodic logical messages on the primary for an idle publication.
+See the [setup and monitoring guide](../../docs/dev/src/connector/intro.md#optional-postgresql-cdc-heartbeat-on-the-primary).
 
 ## Kafka
 

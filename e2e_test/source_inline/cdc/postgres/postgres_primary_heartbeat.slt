@@ -1,0 +1,31 @@
+# Reject a tight loop and read-only connections before emitting any messages.
+system ok
+if scripts/source/postgres_cdc_heartbeat.sh 0 1; then exit 1; fi
+if scripts/source/postgres_cdc_heartbeat.sh 1 -1; then exit 1; fi
+if PGOPTIONS='-c default_transaction_read_only=on' scripts/source/postgres_cdc_heartbeat.sh 1 1; then exit 1; fi
+
+# Inspect pgoutput directly so the connector's own primary heartbeat cannot
+# satisfy the assertion. A temporary slot is released even on failure.
+system ok
+psql -XqAt -v ON_ERROR_STOP=1 <<'SQL'
+DROP PUBLICATION IF EXISTS rw_heartbeat_pub;
+DROP TABLE IF EXISTS rw_heartbeat_idle, rw_heartbeat_busy;
+CREATE TABLE rw_heartbeat_idle (id int PRIMARY KEY);
+CREATE TABLE rw_heartbeat_busy (id int PRIMARY KEY);
+CREATE PUBLICATION rw_heartbeat_pub FOR TABLE rw_heartbeat_idle;
+SELECT pg_create_logical_replication_slot('rw_primary_heartbeat', 'pgoutput', true) \gset
+INSERT INTO rw_heartbeat_busy SELECT generate_series(1, 100);
+\set ticks `scripts/source/postgres_cdc_heartbeat.sh 1 2`
+-- Match the emitted LSNs. A pgoutput 'M' record with flag 1 is transactional.
+SELECT count(*), count(DISTINCT xid::text)
+FROM pg_logical_slot_get_binary_changes('rw_primary_heartbeat', NULL, NULL,
+    'proto_version', '1', 'publication_names', 'rw_heartbeat_pub', 'messages', 'true')
+WHERE lsn::text = ANY (string_to_array(:'ticks', E'\n'))
+    AND get_byte(data, 0) = ascii('M') AND get_byte(data, 1) = 1;
+SELECT count(*) FROM rw_heartbeat_idle;
+DROP PUBLICATION rw_heartbeat_pub;
+DROP TABLE rw_heartbeat_idle, rw_heartbeat_busy;
+SQL
+----
+2|2
+0

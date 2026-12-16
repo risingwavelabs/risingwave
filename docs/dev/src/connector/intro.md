@@ -279,6 +279,42 @@ and [#16514](https://github.com/risingwavelabs/risingwave/pull/16514) (Docker ba
 3. Add environment variables you want to use in the `slt` tests in `src/risedevtool/src/risedev_env.rs`.
 4. Write tests according to the style explained in the previous section.
 
+### Optional PostgreSQL CDC heartbeat on the primary
+
+When a publication is idle, writes to unrelated tables can generate WAL faster
+than a standby's logical slot advances. For a `postgres-cdc` source using
+`pgoutput`, you can run [postgres_cdc_heartbeat.sh](https://github.com/risingwavelabs/risingwave/blob/main/scripts/source/postgres_cdc_heartbeat.sh)
+outside RisingWave. The script emits a small transactional logical message in
+the published database. It needs no heartbeat table or publication changes.
+One process per database covers all publications there that consume logical
+messages. It runs at a fixed interval even when published tables are busy.
+
+Use Bash and `psql` 16 or later. Configure a primary connection for the script
+using libpq settings and a password file or service definition. Its role needs
+`CONNECT` on the database and permission to execute `pg_logical_emit_message`.
+Keep the source pointed at the standby with only its own credentials.
+Standby CDC works without the script. The connector's built-in heartbeat uses
+PL/pgSQL (enabled by default) and only calls `pg_logical_emit_message` on a
+primary. Standby readers do not need permission to execute that function.
+
+```sh
+# Run on a host with access to the primary, from the repository root.
+PGHOST=orders-primary.example.com PGDATABASE=shop PGUSER=heartbeat \
+  scripts/source/postgres_cdc_heartbeat.sh 60
+```
+
+The first message is immediate. The interval defaults to 60 seconds and accepts
+whole seconds from 1 to 86400. An optional second argument limits the number of
+messages, so `scripts/source/postgres_cdc_heartbeat.sh 60 1` sends one and exits
+for use with cron. The script prints each message's LSN, rejects read-only
+connections and exits on errors. Stop it with Ctrl+C or supervise it for
+automatic restarts after a disconnect.
+
+Check `confirmed_flush_lsn` and `restart_lsn` in `pg_replication_slots` on the
+standby. Allow time for replay, RisingWave checkpoints and Debezium's offset
+flush (60 seconds by default). A heartbeat cannot free WAL pinned by a stalled
+consumer or a long-running transaction.
+
 ### CDC primary-key ordering validation
 
 CDC snapshot/stream merging compares primary keys in RisingWave, so upstream snapshot
