@@ -78,9 +78,17 @@ impl MockOffsetGenExecutor {
         let dbz_offset = DebeziumOffset {
             source_partition: Default::default(),
             source_offset: DebeziumSourceOffset {
+                last_snapshot_record: None,
+                snapshot: None,
                 file: Some("1.binlog".to_owned()),
                 pos: Some(start_offset as _),
-                ..Default::default()
+                lsn: None,
+                lsn_commit: None,
+                lsn_proc: None,
+                txid: None,
+                tx_usec: None,
+                change_lsn: None,
+                commit_lsn: None,
             },
             is_heartbeat: false,
         };

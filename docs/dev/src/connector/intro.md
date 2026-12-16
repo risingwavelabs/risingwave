@@ -355,13 +355,7 @@ CREATE TABLE orders (*) FROM orders_pg TABLE 'public.orders';
 ```
 
 Backfill uses the replay LSN because received WAL can contain changes that are
-still invisible to SQL queries. A row's WAL record may also precede the boundary
-while its transaction commits later. For `pgoutput`, the reader compares the
-[final LSN from BEGIN](https://www.postgresql.org/docs/16/protocol-logicalrep-message-formats.html)
-with the snapshot boundary. This position is never used to acknowledge the slot
-or resume decoding.
-
-The difference between `pg_cdc_upstream_max_lsn`
+still invisible to SQL queries. The difference between `pg_cdc_upstream_max_lsn`
 and `pg_cdc_confirmed_flush_lsn` measures local logical slot lag in bytes. Monitor
 physical replication lag separately on the primary, along with retained WAL on
 both servers and slot conflicts on the standby.

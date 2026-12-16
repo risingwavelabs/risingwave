@@ -14,6 +14,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
 
 use anyhow::Context;
 use futures::stream::BoxStream;
@@ -21,6 +22,7 @@ use futures::{StreamExt, pin_mut};
 use futures_async_stream::{for_await, try_stream};
 use itertools::Itertools;
 use risingwave_common::catalog::{Field, Schema};
+use risingwave_common::log::LogSuppressor;
 use risingwave_common::row::{OwnedRow, Row};
 use risingwave_common::types::{DataType, Datum, ScalarImpl, ToOwnedDatum};
 use risingwave_common::util::iter_util::ZipEqFast;
@@ -45,8 +47,8 @@ use crate::source::cdc::postgres::CURRENT_LSN;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PostgresOffset {
     pub txid: i64,
-    // Snapshot comparison position. For pgoutput rows this is the transaction's
-    // final LSN. Older offsets and other plugins only carry the record LSN.
+    // In postgres, an LSN is a 64-bit integer, representing a byte position in the write-ahead log stream.
+    // It is printed as two hexadecimal numbers of up to 8 digits each, separated by a slash; for example, 16/B374D848
     pub lsn: u64,
     // Additional LSN fields for improved tracking
     #[serde(default)]
@@ -57,23 +59,59 @@ pub struct PostgresOffset {
 
 impl PartialOrd for PostgresOffset {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        match (self.lsn_proc, other.lsn_proc) {
-            // Debezium orders changes within a transaction by their processed LSN.
-            (Some(left), Some(right)) => {
-                Some((self.lsn_commit, left).cmp(&(other.lsn_commit, right)))
-            }
-            (None, None) => Some(self.lsn.cmp(&other.lsn)),
-            // A snapshot boundary can coincide with multiple distinct stream positions.
-            // Compare visibility explicitly with CdcOffset::cmp_to_backfill_boundary.
-            _ => None,
-        }
+        Some(self.cmp(other))
     }
 }
 
 impl Eq for PostgresOffset {}
 impl PartialEq for PostgresOffset {
     fn eq(&self, other: &Self) -> bool {
-        self.partial_cmp(other) == Some(Ordering::Equal)
+        match (
+            self.lsn_commit,
+            self.lsn_proc,
+            other.lsn_commit,
+            other.lsn_proc,
+        ) {
+            (_, Some(_), _, Some(_)) => {
+                self.lsn_commit == other.lsn_commit && self.lsn_proc == other.lsn_proc
+            }
+            _ => self.lsn == other.lsn,
+        }
+    }
+}
+
+// only compare the lsn field, prefer lsn_commit and lsn_proc if both available
+impl Ord for PostgresOffset {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (
+            self.lsn_commit,
+            self.lsn_proc,
+            other.lsn_commit,
+            other.lsn_proc,
+        ) {
+            (_, Some(self_proc), _, Some(other_proc)) => {
+                // if both have `lsn_commit` and `lsn_proc`, compare `lsn_commit` first, then `lsn_proc`
+                // if `lsn_commit` is None, fall back to `lsn_proc`
+                match self.lsn_commit.cmp(&other.lsn_commit) {
+                    Ordering::Equal => self_proc.cmp(&other_proc),
+                    other_result => other_result,
+                }
+            }
+            _ => {
+                // Fall back to lsn comparison when either lsn_commit or lsn_proc is missing
+                static LOG_SUPPRESSOR: LazyLock<LogSuppressor> =
+                    LazyLock::new(LogSuppressor::default);
+                if let Ok(suppressed_count) = LOG_SUPPRESSOR.check() {
+                    tracing::warn!(
+                        suppressed_count,
+                        self_lsn = self.lsn,
+                        other_lsn = other.lsn,
+                        "lsn_commit and lsn_proc are missing, fall back to lsn comparison"
+                    );
+                }
+                self.lsn.cmp(&other.lsn)
+            }
+        }
     }
 }
 
@@ -82,13 +120,9 @@ impl PostgresOffset {
         let dbz_offset: DebeziumOffset = serde_json::from_str(offset)
             .with_context(|| format!("invalid upstream offset: {}", offset))?;
 
-        // pgoutput BEGIN carries the current transaction's final LSN. In contrast,
-        // lsn_commit belongs to the previous commit and lsn is the physical record.
-        // Keep the original Debezium offset intact for resume and slot feedback.
         let lsn = dbz_offset
             .source_offset
-            .lsn_tx
-            .or(dbz_offset.source_offset.lsn)
+            .lsn
             .context("invalid postgres lsn")?;
 
         // `lsn_commit` may not be present in the offset for the first tx.
@@ -1431,9 +1465,7 @@ mod tests {
         PostgresCollation, PostgresExternalTableReader, PostgresIndexKey, PostgresOffset,
         PostgresTextOrdering,
     };
-    use crate::source::cdc::external::{
-        CdcOffset, ExternalTableConfig, ExternalTableReader, SchemaTableName,
-    };
+    use crate::source::cdc::external::{ExternalTableConfig, ExternalTableReader, SchemaTableName};
 
     #[ignore]
     #[tokio::test]
@@ -1522,7 +1554,7 @@ mod tests {
         // Should compare lsn_proc when lsn_commit is equal
         assert!(off1 < off3);
 
-        // A snapshot has no stream position.
+        // Test with missing lsn_proc - should fall back to lsn comparison
         let off4 = PostgresOffset {
             txid: 4,
             lsn: 400,
@@ -1530,11 +1562,10 @@ mod tests {
             lsn_proc: None,        // missing lsn_proc
         };
 
-        assert_eq!(off1.partial_cmp(&off4), None);
-        assert_eq!(off4.partial_cmp(&off1), None);
-        assert_ne!(off1, off4);
+        // Should fall back to lsn comparison (off1.lsn=100 < off4.lsn=400)
+        assert!(off1 < off4);
 
-        // The first transaction has no previous commit.
+        // Test with missing lsn_commit - should fall back to lsn comparison
         let off5 = PostgresOffset {
             txid: 5,
             lsn: 50,             // lower than off1.lsn
@@ -1542,6 +1573,7 @@ mod tests {
             lsn_proc: Some(300), // higher than off1's lsn_proc
         };
 
+        // Should fall back to lsn comparison (off5.lsn=50 < off1.lsn=100)
         assert!(off5 < off1);
 
         // Additional test cases: equal lsn_commit values with different lsn_proc
@@ -1582,42 +1614,6 @@ mod tests {
 
         // Should be equal
         assert_eq!(off6.partial_cmp(&off9), Some(Ordering::Equal));
-    }
-
-    #[test]
-    fn test_transaction_spanning_snapshot_boundary() {
-        let snapshot = CdcOffset::Postgres(PostgresOffset {
-            lsn: 200,
-            ..Default::default()
-        });
-        let parse = PostgresExternalTableReader::get_cdc_offset_parser();
-        let event = |record: u64, commit: u64| {
-            let offset = serde_json::json!({
-                "sourcePartition": {},
-                "sourceOffset": {
-                    "lsn": record, "lsn_proc": record, "lsn_commit": 80,
-                    "lsn_tx": commit, "txId": 42
-                },
-                "isHeartbeat": false
-            });
-            parse(&offset.to_string()).unwrap()
-        };
-        assert!(!event(100, 150).reaches_backfill_boundary(&snapshot));
-        assert!(event(100, 300).advances_backfill_boundary(&snapshot));
-
-        // Both rows meet the inclusive boundary, but remain distinct for stream recovery.
-        let first = event(100, 200);
-        let second = event(110, 200);
-        for row in [&first, &second] {
-            assert!(row.reaches_backfill_boundary(&snapshot));
-            assert!(!row.advances_backfill_boundary(&snapshot));
-            assert_ne!(row, &snapshot);
-            assert_eq!(row.partial_cmp(&snapshot), None);
-            assert_eq!(snapshot.partial_cmp(row), None);
-        }
-        assert!(first < second);
-        assert!(second.advances_backfill_boundary(&first));
-        assert!(!first.reaches_backfill_boundary(&second));
     }
 
     #[test]

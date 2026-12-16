@@ -153,32 +153,6 @@ SELECT id, s.v, p.v FROM standby_serial s FULL JOIN standby_parallel p USING (id
 4 40 40
 5 50 50
 
-# Make the backfill last long enough to commit after the first row is scanned.
-system ok
-bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary \
-    -c "INSERT INTO standby_items SELECT i, 10 * i FROM generate_series(6, 1001) AS i"
-
-query I retry 30 backoff 1s
-SELECT count(*) FROM standby_serial;
-----
-1000
-
-system ok
-bash e2e_test/source_inline/cdc/postgres/standby_open_transaction.sh
-
-query I retry 30 backoff 1s
-SELECT v FROM standby_serial WHERE id = 1;
-----
-111
-
-statement ok
-ALTER TABLE standby_during_tx SET backfill_rate_limit = 10000;
-
-query II retry 30 backoff 1s
-SELECT count(*), min(v) FILTER (WHERE id = 1) FROM standby_during_tx;
-----
-1000 111
-
 statement ok
 DROP SOURCE standby_cdc CASCADE;
 

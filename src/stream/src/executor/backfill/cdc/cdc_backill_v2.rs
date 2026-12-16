@@ -845,7 +845,7 @@ impl<S: StateStore> ParallelizedCdcBackfillExecutor<S> {
                                 actor_cdc_offset_high = None;
                                 should_report_actor_backfill_done = true;
                             } else if let Some(ref chunk_offset) = chunk_cdc_offset
-                                && chunk_offset.reaches_backfill_boundary(high)
+                                && *chunk_offset >= *high
                             {
                                 // Report backfill completion once the latest CDC offset exceeds the highest offset tracked during the backfill.
                                 actor_cdc_offset_high = None;

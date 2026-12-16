@@ -487,7 +487,7 @@ fn mark_cdc_chunk_inner(
         let visible = {
             // filter changelog events with binlog range
             let in_binlog_range = if let Some(binlog_low) = &last_cdc_offset {
-                event_offset.reaches_backfill_boundary(binlog_low)
+                binlog_low <= &event_offset
             } else {
                 true
             };
