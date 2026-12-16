@@ -19,6 +19,7 @@ pub mod sql_server;
 
 pub mod mysql;
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, anyhow};
@@ -202,6 +203,31 @@ pub enum CdcOffset {
     Postgres(PostgresOffset),
     SqlServer(SqlServerOffset),
     Oracle(OracleOffset),
+}
+
+impl CdcOffset {
+    /// A backfill starts at a snapshot boundary and later tracks a consumed stream position.
+    /// For PostgreSQL, compare a row's transaction LSN with the snapshot only.
+    fn cmp_to_backfill_boundary(&self, boundary: &Self) -> Option<Ordering> {
+        match (self, boundary) {
+            (Self::Postgres(event), Self::Postgres(snapshot)) if snapshot.lsn_proc.is_none() => {
+                Some(event.lsn.cmp(&snapshot.lsn))
+            }
+            _ => self.partial_cmp(boundary),
+        }
+    }
+
+    /// Include changes exactly at the snapshot boundary.
+    pub fn reaches_backfill_boundary(&self, boundary: &Self) -> bool {
+        self.cmp_to_backfill_boundary(boundary)
+            .is_some_and(Ordering::is_ge)
+    }
+
+    /// Advance the saved position only when the change is strictly newer.
+    pub fn advances_backfill_boundary(&self, boundary: &Self) -> bool {
+        self.cmp_to_backfill_boundary(boundary)
+            .is_some_and(Ordering::is_gt)
+    }
 }
 
 // Example debezium offset for Postgres:

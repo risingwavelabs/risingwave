@@ -395,7 +395,7 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                 )?;
                 let in_binlog_range = last_binlog_offset
                     .as_ref()
-                    .is_none_or(|binlog_low| *binlog_low <= event_offset);
+                    .is_none_or(|binlog_low| event_offset.reaches_backfill_boundary(binlog_low));
 
                 let row_pk = row.project(pk_compare.indices);
                 let reached_current_pos = cmp_pk_unsigned_aware(
@@ -480,7 +480,7 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
         let consumed_offset = chunk_offset.filter(|chunk_offset| {
             last_binlog_offset
                 .as_ref()
-                .is_none_or(|last| *last < *chunk_offset)
+                .is_none_or(|last| chunk_offset.advances_backfill_boundary(last))
         });
         Ok((chunk, consumed_offset))
     }
@@ -714,7 +714,7 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                             && handler
                                 .last_binlog_offset
                                 .as_ref()
-                                .is_none_or(|last| *last < chunk_offset)
+                                .is_none_or(|last| chunk_offset.advances_backfill_boundary(last))
                         {
                             *handler.last_binlog_offset = Some(chunk_offset);
                         }
@@ -988,7 +988,8 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                     // events before `last_binlog_offset`.
                                     if let (Some(last_binlog_offset), Some(chunk_offset)) =
                                         (last_binlog_offset.as_ref(), chunk_binlog_offset)
-                                        && chunk_offset < *last_binlog_offset
+                                        && !chunk_offset
+                                            .reaches_backfill_boundary(last_binlog_offset)
                                     {
                                         tracing::trace!(
                                             "skip changelog chunk: chunk_offset {:?}, capacity {}",

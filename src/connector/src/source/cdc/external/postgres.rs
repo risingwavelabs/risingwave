@@ -57,27 +57,23 @@ pub struct PostgresOffset {
 
 impl PartialOrd for PostgresOffset {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+        match (self.lsn_proc, other.lsn_proc) {
+            // Debezium orders changes within a transaction by their processed LSN.
+            (Some(left), Some(right)) => {
+                Some((self.lsn_commit, left).cmp(&(other.lsn_commit, right)))
+            }
+            (None, None) => Some(self.lsn.cmp(&other.lsn)),
+            // A snapshot boundary can coincide with multiple distinct stream positions.
+            // Compare visibility explicitly with CdcOffset::cmp_to_backfill_boundary.
+            _ => None,
+        }
     }
 }
 
 impl Eq for PostgresOffset {}
 impl PartialEq for PostgresOffset {
     fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Ord for PostgresOffset {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (self.lsn_proc, other.lsn_proc) {
-            // Preserve Debezium's ordering within the stream, including individual
-            // changes in the same transaction and recovery from older checkpoints.
-            (Some(left), Some(right)) => (self.lsn_commit, left).cmp(&(other.lsn_commit, right)),
-            // A snapshot has no processed LSN. A row written before its boundary
-            // can still be invisible if its transaction commits after the boundary.
-            _ => self.lsn.cmp(&other.lsn),
-        }
+        self.partial_cmp(other) == Some(Ordering::Equal)
     }
 }
 
@@ -1435,7 +1431,9 @@ mod tests {
         PostgresCollation, PostgresExternalTableReader, PostgresIndexKey, PostgresOffset,
         PostgresTextOrdering,
     };
-    use crate::source::cdc::external::{ExternalTableConfig, ExternalTableReader, SchemaTableName};
+    use crate::source::cdc::external::{
+        CdcOffset, ExternalTableConfig, ExternalTableReader, SchemaTableName,
+    };
 
     #[ignore]
     #[tokio::test]
@@ -1524,7 +1522,7 @@ mod tests {
         // Should compare lsn_proc when lsn_commit is equal
         assert!(off1 < off3);
 
-        // Test with missing lsn_proc - should fall back to lsn comparison
+        // A snapshot has no stream position.
         let off4 = PostgresOffset {
             txid: 4,
             lsn: 400,
@@ -1532,10 +1530,11 @@ mod tests {
             lsn_proc: None,        // missing lsn_proc
         };
 
-        // Should fall back to lsn comparison (off1.lsn=100 < off4.lsn=400)
-        assert!(off1 < off4);
+        assert_eq!(off1.partial_cmp(&off4), None);
+        assert_eq!(off4.partial_cmp(&off1), None);
+        assert_ne!(off1, off4);
 
-        // Test with missing lsn_commit - should fall back to lsn comparison
+        // The first transaction has no previous commit.
         let off5 = PostgresOffset {
             txid: 5,
             lsn: 50,             // lower than off1.lsn
@@ -1543,7 +1542,6 @@ mod tests {
             lsn_proc: Some(300), // higher than off1's lsn_proc
         };
 
-        // Should fall back to lsn comparison (off5.lsn=50 < off1.lsn=100)
         assert!(off5 < off1);
 
         // Additional test cases: equal lsn_commit values with different lsn_proc
@@ -1588,20 +1586,38 @@ mod tests {
 
     #[test]
     fn test_transaction_spanning_snapshot_boundary() {
-        let snapshot = PostgresOffset {
+        let snapshot = CdcOffset::Postgres(PostgresOffset {
             lsn: 200,
             ..Default::default()
-        };
+        });
+        let parse = PostgresExternalTableReader::get_cdc_offset_parser();
         let event = |record: u64, commit: u64| {
-            PostgresOffset::parse_debezium_offset(&format!(
-                r#"{{"sourcePartition":{{}},"sourceOffset":{{"lsn":{record},"lsn_proc":{record},"lsn_commit":80,"lsn_tx":{commit},"txId":42}},"isHeartbeat":false}}"#
-            ))
-            .unwrap()
+            let offset = serde_json::json!({
+                "sourcePartition": {},
+                "sourceOffset": {
+                    "lsn": record, "lsn_proc": record, "lsn_commit": 80,
+                    "lsn_tx": commit, "txId": 42
+                },
+                "isHeartbeat": false
+            });
+            parse(&offset.to_string()).unwrap()
         };
-        assert!(event(100, 150) < snapshot);
-        assert!(event(100, 300) > snapshot);
-        assert!(snapshot < event(110, 300));
-        assert!(event(100, 300) < event(110, 300));
+        assert!(!event(100, 150).reaches_backfill_boundary(&snapshot));
+        assert!(event(100, 300).advances_backfill_boundary(&snapshot));
+
+        // Both rows meet the inclusive boundary, but remain distinct for stream recovery.
+        let first = event(100, 200);
+        let second = event(110, 200);
+        for row in [&first, &second] {
+            assert!(row.reaches_backfill_boundary(&snapshot));
+            assert!(!row.advances_backfill_boundary(&snapshot));
+            assert_ne!(row, &snapshot);
+            assert_eq!(row.partial_cmp(&snapshot), None);
+            assert_eq!(snapshot.partial_cmp(row), None);
+        }
+        assert!(first < second);
+        assert!(second.advances_backfill_boundary(&first));
+        assert!(!first.reaches_backfill_boundary(&second));
     }
 
     #[test]
