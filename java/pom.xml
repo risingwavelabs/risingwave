@@ -64,9 +64,7 @@
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <!-- dependency versions -->
         <protobuf.version>3.25.8</protobuf.version> <!-- https://github.com/grpc/grpc-java/issues/11015 -->
-        <grpc.version>1.75.0</grpc.version>
-        <!-- The 1.75.0 osx-aarch_64 generator is x86_64-only and requires Rosetta. -->
-        <protoc-gen-grpc-java.version>1.76.0</protoc-gen-grpc-java.version>
+        <grpc.version>1.76.0</grpc.version>
         <log4j.version>2.25.5</log4j.version>
         <slf4j.version>2.0.17</slf4j.version>
         <debezium.version>3.2.4.Final-rw-SNAPSHOT</debezium.version>
