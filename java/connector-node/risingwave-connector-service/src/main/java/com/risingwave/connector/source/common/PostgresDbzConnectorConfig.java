@@ -32,6 +32,7 @@ public class PostgresDbzConnectorConfig extends DbzConnectorConfig {
     public static final String TEST_ONLY_FORCE_RDS = "test.only.force.rds";
 
     private static final String AWS_RDS_HOST = "amazonaws.com";
+    private static final String RW_TABLE_BACKFILL_ENABLE_KEY = "rw.table.backfill.enable";
 
     PostgresDbzConnectorConfig(GetEventStreamRequest request) {
         super(request);
@@ -56,9 +57,8 @@ public class PostgresDbzConnectorConfig extends DbzConnectorConfig {
         return Boolean.parseBoolean(userProps.getOrDefault(PUB_CREATE, "true"));
     }
 
-    boolean isSnapshotEnabled() {
-        // This is the table scan option, independent of Debezium's snapshot.mode.
-        return !"false".equalsIgnoreCase(userProps.get("snapshot"));
+    boolean isRwTableBackfillEnabled() {
+        return !"false".equalsIgnoreCase(userProps.get(RW_TABLE_BACKFILL_ENABLE_KEY));
     }
 
     /**

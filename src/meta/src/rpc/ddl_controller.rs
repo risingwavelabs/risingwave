@@ -37,7 +37,7 @@ use risingwave_connector::WithOptionsSecResolved;
 use risingwave_connector::connector_common::validate_connection;
 use risingwave_connector::sink::SinkParam;
 use risingwave_connector::sink::iceberg::IcebergSink;
-use risingwave_connector::source::cdc::{CDC_BACKFILL_ENABLE_KEY, CdcScanOptions};
+use risingwave_connector::source::cdc::{CdcScanOptions, RW_TABLE_BACKFILL_ENABLE_KEY};
 use risingwave_connector::source::{
     ConnectorProperties, SourceEnumeratorContext, UPSTREAM_SOURCE_KEY,
 };
@@ -1088,7 +1088,7 @@ impl DdlController {
     pub(crate) async fn validate_cdc_table_desc(
         &self,
         cdc_table_desc: &PbExternalTableDesc,
-        snapshot_enabled: bool,
+        table_backfill_enabled: bool,
     ) -> MetaResult<()> {
         let options_with_secret = WithOptionsSecResolved::new(
             cdc_table_desc.connect_properties.clone(),
@@ -1100,8 +1100,10 @@ impl DdlController {
         // PostgreSQL publication coverage depends on the table's scan options, which
         // are separate from the shared source's connection properties.
         if let ConnectorProperties::PostgresCdc(pg) = &mut props {
-            pg.properties
-                .insert(CDC_BACKFILL_ENABLE_KEY.into(), snapshot_enabled.to_string());
+            pg.properties.insert(
+                RW_TABLE_BACKFILL_ENABLE_KEY.into(),
+                table_backfill_enabled.to_string(),
+            );
         }
 
         let _enumerator = props

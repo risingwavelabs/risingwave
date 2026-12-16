@@ -53,6 +53,19 @@ public class DbzConnectorConfigTest {
     }
 
     @Test
+    public void postgresTableBackfillUsesOnlyTheRisingWaveFlag() {
+        var props = new HashMap<String, String>();
+        props.put("snapshot", "false");
+        props.put("debezium.snapshot.mode", "no_data");
+        var config = (PostgresDbzConnectorConfig) createConfig(SourceType.POSTGRES, 46, props);
+        assertTrue(config.isRwTableBackfillEnabled());
+
+        props.put("rw.table.backfill.enable", "false");
+        config = (PostgresDbzConnectorConfig) createConfig(SourceType.POSTGRES, 46, props);
+        assertFalse(config.isRwTableBackfillEnabled());
+    }
+
+    @Test
     public void postgresHeartbeatRequiresASafeResumePosition() {
         var source = new PostgresCdcSource(GetEventStreamRequest.getDefaultInstance());
         assertFalse(source.shouldForwardHeartbeat(Map.of("lsn", 250L, "ts_usec", 42L)));

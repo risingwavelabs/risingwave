@@ -395,7 +395,9 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
         }
 
         // A full snapshot needs all subsequent row changes to stay consistent.
-        if (config.isSnapshotEnabled() && isPublicationExists && !publication.publishesAllDml()) {
+        if (config.isRwTableBackfillEnabled()
+                && isPublicationExists
+                && !publication.publishesAllDml()) {
             throw ValidatorUtils.invalidArgument(
                     String.format(
                             "Publication '%s' must publish INSERT, UPDATE and DELETE for snapshots of table '%s.%s'. "
@@ -547,7 +549,7 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
                 stmt.setString(3, pubName);
                 var res = stmt.executeQuery();
                 while (res.next()) {
-                    if (config.isSnapshotEnabled() && res.getBoolean("has_row_filter")) {
+                    if (config.isRwTableBackfillEnabled() && res.getBoolean("has_row_filter")) {
                         throw ValidatorUtils.invalidArgument(
                                 String.format(
                                         "Publication '%s' has a row filter for table '%s.%s'. "
