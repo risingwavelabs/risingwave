@@ -30,6 +30,7 @@ use risingwave_common::license::LicenseManager;
 use risingwave_common::lru::init_global_sequencer_args;
 use risingwave_common::monitor::{RouterExt, TcpConfig};
 use risingwave_common::secret::LocalSecretManager;
+use risingwave_common::system_param::StateStoreUrlRef;
 use risingwave_common::system_param::local_manager::LocalSystemParamsManager;
 use risingwave_common::system_param::reader::SystemParamsRead;
 use risingwave_common::telemetry::manager::TelemetryManager;
@@ -146,7 +147,6 @@ pub async fn compute_node_serve(
     ));
 
     let state_store_url = system_params.state_store();
-    let state_store_url = state_store_url.expose();
 
     let data_directory = system_params.data_directory();
 
@@ -217,9 +217,9 @@ pub async fn compute_node_serve(
     };
     // Store the state_store_url in a static OnceLock for later use in JNI crate
     // Check the return value and if the variable is set, assert that the value is the same.
-    if let Err(existing_url) = STATE_STORE_URL.set(state_store_url.to_owned()) {
-        assert_eq!(
-            existing_url, state_store_url,
+    if let Err(existing_url) = STATE_STORE_URL.set(state_store_url.into()) {
+        assert!(
+            existing_url == state_store_url,
             "STATE_STORE_URL already set with different value"
         );
     }
@@ -587,10 +587,13 @@ fn total_storage_memory_limit_bytes(storage_memory_config: &StorageMemoryConfig)
 }
 
 /// Checks whether an embedded compactor starts with a compute node.
-fn embedded_compactor_enabled(state_store_url: &str, disable_remote_compactor: bool) -> bool {
+fn embedded_compactor_enabled(
+    state_store_url: StateStoreUrlRef<'_>,
+    disable_remote_compactor: bool,
+) -> bool {
     // Always start an embedded compactor if the state store is in-memory.
-    state_store_url.starts_with("hummock+memory")
-        || state_store_url.starts_with("hummock+disk")
+    state_store_url.expose().starts_with("hummock+memory")
+        || state_store_url.expose().starts_with("hummock+disk")
         || disable_remote_compactor
 }
 
