@@ -439,7 +439,7 @@ impl SinkParam {
         self.downstream_pk.clone().unwrap_or_default()
     }
 
-    /// BigQuery resolves key columns against its visible output schema
+    /// `BigQuery` resolves key columns against its visible output schema.
     pub fn project_primary_key(mut self, full_columns: &[ColumnCatalog]) -> Result<Self> {
         if !self.sink_type.is_append_only()
             && let Some(pk) = &mut self.downstream_pk
