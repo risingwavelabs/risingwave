@@ -19,15 +19,18 @@ use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
+use futures::stream::PollNext;
 use futures::{StreamExt, TryStreamExt};
 use futures_async_stream::try_stream;
-use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::consumer::{Consumer, ConsumerContext, StreamConsumer};
 use rdkafka::error::KafkaError;
 use rdkafka::{ClientConfig, Message, Offset, TopicPartitionList};
 use risingwave_common::metrics::{
     LabelGuardedIntCounter, LabelGuardedIntGauge, RelabeledAggregatedIntGauge,
 };
 use risingwave_pb::plan_common::additional_column::ColumnType as AdditionalColumnType;
+use thiserror_ext::AsReport;
+use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::connector_common::read_kafka_log_level;
 use crate::error::ConnectorResult as Result;
@@ -37,10 +40,98 @@ use crate::source::kafka::{
     KAFKA_ISOLATION_LEVEL, KafkaContextCommon, KafkaProperties, KafkaSplit, RwConsumerContext,
 };
 use crate::source::{
-    BackfillInfo, BoxSourceChunkStream, BoxSourceReaderEventStream, Column, SourceContextRef,
-    SourceMessageEvent, SplitId, SplitImpl, SplitMetaData, SplitReader, into_chunk_event_stream,
-    into_chunk_stream,
+    BackfillInfo, BoxSourceChunkStream, BoxSourceReaderEventStream, Column, SourceContext,
+    SourceContextRef, SourceMessageEvent, SplitId, SplitImpl, SplitMetaData, SplitReader,
+    into_chunk_event_stream, into_chunk_stream,
 };
+
+/// How long a split may go without delivering a message or reaching the end of its partition
+/// before the reader checks that its client can still reach the broker.
+const IDLE_SPLIT_CHECK_AFTER: Duration = Duration::from_secs(60);
+
+/// How often the reader looks for idle splits.
+const IDLE_SPLIT_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How many checks in a row a split may fail before the reader gives up on its client.
+const IDLE_SPLIT_MAX_FAILED_CHECKS: u32 = 2;
+
+/// Tracks when each split last made progress, to find out when the reader's client is stuck.
+///
+/// When a client can no longer authenticate to the brokers, for example because its
+/// SASL/OAUTHBEARER token expired and was not refreshed, librdkafka reports the failure as a
+/// global error: it goes to the client's error callback, which only logs it, and never reaches the
+/// message stream. The stream just stops yielding messages, so the source stalls without an error
+/// and the reader is never rebuilt.
+///
+/// To detect this, the reader fetches the watermarks of a split that made no progress for
+/// [`IDLE_SPLIT_CHECK_AFTER`], through the same client. A split can be idle because its partition
+/// receives no data, because the source is backpressured, or because the consumer waits on an open
+/// transaction, and the fetch succeeds in all these cases. If the fetch fails
+/// [`IDLE_SPLIT_MAX_FAILED_CHECKS`] times in a row, the reader returns an error, so that it is
+/// rebuilt with a new client from the latest offsets.
+struct SplitLiveness {
+    splits: HashMap<i32, SplitLivenessState>,
+}
+
+struct SplitLivenessState {
+    last_progress: Instant,
+    failed_checks: u32,
+}
+
+/// What the reader loop of [`KafkaSplitReader`] waits for.
+enum ReaderInput<T> {
+    /// A chunk of messages or errors from the consumer.
+    Messages(T),
+    /// The consumer's message stream ended.
+    EndOfMessages,
+    /// Time to check the idle splits.
+    LivenessCheck,
+}
+
+impl SplitLiveness {
+    fn new(partitions: impl IntoIterator<Item = i32>, now: Instant) -> Self {
+        let splits = partitions
+            .into_iter()
+            .map(|partition| {
+                (
+                    partition,
+                    SplitLivenessState {
+                        last_progress: now,
+                        failed_checks: 0,
+                    },
+                )
+            })
+            .collect();
+        Self { splits }
+    }
+
+    /// Records that the split delivered a message or reached the end of its partition, or that a
+    /// check showed that the client can still reach the broker.
+    fn on_progress(&mut self, partition: i32, now: Instant) {
+        if let Some(state) = self.splits.get_mut(&partition) {
+            state.last_progress = now;
+            state.failed_checks = 0;
+        }
+    }
+
+    /// Returns how long the split has made no progress, if that is long enough to check it.
+    fn idle_for(&self, partition: i32, now: Instant) -> Option<Duration> {
+        let state = self.splits.get(&partition)?;
+        let idle_for = now.saturating_duration_since(state.last_progress);
+        (idle_for >= IDLE_SPLIT_CHECK_AFTER).then_some(idle_for)
+    }
+
+    /// Records a failed check and returns the number of checks the split has failed in a row.
+    fn on_check_failed(&mut self, partition: i32) -> u32 {
+        match self.splits.get_mut(&partition) {
+            Some(state) => {
+                state.failed_checks += 1;
+                state.failed_checks
+            }
+            None => 0,
+        }
+    }
+}
 
 pub struct KafkaSplitReader {
     consumer: StreamConsumer<RwConsumerContext>,
@@ -366,6 +457,58 @@ impl KafkaSplitReader {
         Ok(eof_offsets)
     }
 
+    /// Fetches the watermarks of the splits that made no progress for [`IDLE_SPLIT_CHECK_AFTER`],
+    /// to check that the client can still reach their brokers. See [`SplitLiveness`].
+    ///
+    /// Returns an error once a split fails [`IDLE_SPLIT_MAX_FAILED_CHECKS`] checks in a row.
+    async fn check_idle_splits<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
+        splits: &[KafkaSplit],
+        sync_call_timeout: Duration,
+        source_ctx: &SourceContext,
+        liveness: &mut SplitLiveness,
+    ) -> Result<()> {
+        for split in splits {
+            let Some(idle_for) = liveness.idle_for(split.partition, Instant::now()) else {
+                continue;
+            };
+            match consumer
+                .fetch_watermarks(split.topic.as_str(), split.partition, sync_call_timeout)
+                .await
+            {
+                Ok(_) => liveness.on_progress(split.partition, Instant::now()),
+                Err(error) => {
+                    let failed_checks = liveness.on_check_failed(split.partition);
+                    if failed_checks >= IDLE_SPLIT_MAX_FAILED_CHECKS {
+                        return Err(anyhow::Error::new(error)
+                            .context(format!(
+                                "kafka split {} made no progress for {:?} and fetching its \
+                                 watermarks failed {} times in a row",
+                                split.id(),
+                                idle_for,
+                                failed_checks
+                            ))
+                            .into());
+                    }
+                    tracing::warn!(
+                        error = %error.as_report(),
+                        source_id = %source_ctx.source_id,
+                        source_name = source_ctx.source_name,
+                        actor_id = %source_ctx.actor_id,
+                        split_id = %split.id(),
+                        ?idle_for,
+                        failed_checks,
+                        "kafka split made no progress and fetching its watermarks failed"
+                    );
+                    // The other splits are read by the same client: check them at the next tick
+                    // rather than waiting for each of them to time out now.
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn apply_split_progress(
         stop_offsets: &mut HashMap<SplitId, i64>,
         split_progress: Option<HashMap<SplitId, String>>,
@@ -428,8 +571,50 @@ impl KafkaSplitReader {
             .filter_map(|split| split.start_offset.map(|offset| (split.id(), offset)))
             .collect::<HashMap<_, _>>();
 
+        let mut liveness = SplitLiveness::new(
+            self.splits.iter().map(|split| split.partition),
+            Instant::now(),
+        );
+        let mut liveness_check = tokio::time::interval_at(
+            Instant::now() + IDLE_SPLIT_CHECK_INTERVAL,
+            IDLE_SPLIT_CHECK_INTERVAL,
+        );
+        liveness_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let liveness_checks = futures::stream::unfold(liveness_check, |mut interval| async move {
+            interval.tick().await;
+            Some((ReaderInput::LivenessCheck, interval))
+        });
+        let messages = self
+            .consumer
+            .stream()
+            .ready_chunks(max_chunk_size)
+            .map(ReaderInput::Messages)
+            .chain(futures::stream::once(async { ReaderInput::EndOfMessages }));
+        // A check is ready at most once per interval, so polling the checks first doesn't delay
+        // messages, and a split that keeps delivering messages can't delay the checks.
+        let inputs =
+            futures::stream::select_with_strategy(liveness_checks, messages, |_: &mut ()| {
+                PollNext::Left
+            });
+
         #[for_await]
-        'for_outer_loop: for raw_msgs in self.consumer.stream().ready_chunks(max_chunk_size) {
+        'for_outer_loop: for input in inputs {
+            let raw_msgs = match input {
+                ReaderInput::Messages(raw_msgs) => raw_msgs,
+                ReaderInput::EndOfMessages => break 'for_outer_loop,
+                ReaderInput::LivenessCheck => {
+                    Self::check_idle_splits(
+                        &self.consumer,
+                        &self.splits,
+                        self.sync_call_timeout,
+                        &self.source_ctx,
+                        &mut liveness,
+                    )
+                    .await?;
+                    continue 'for_outer_loop;
+                }
+            };
+
             let mut eof_partitions = HashSet::new();
             let mut msgs = Vec::with_capacity(max_chunk_size);
             for msg in raw_msgs {
@@ -455,6 +640,11 @@ impl KafkaSplitReader {
                     }
                     Err(err) => return Err(err.into()),
                 }
+            }
+
+            let now = Instant::now();
+            for partition in &eof_partitions {
+                liveness.on_progress(*partition, now);
             }
 
             let eof_offsets = if eof_partitions.is_empty() {
@@ -513,6 +703,7 @@ impl KafkaSplitReader {
             }
 
             for (partition, offset) in split_msg_offsets {
+                liveness.on_progress(partition, now);
                 let split_id = partition.to_string();
                 latest_message_id_metrics
                     .entry(split_id.clone())
@@ -599,8 +790,98 @@ impl KafkaSplitReader {
 mod tests {
     use std::collections::HashMap;
 
-    use super::KafkaSplitReader;
+    use tokio::time::Instant;
+
+    use super::{IDLE_SPLIT_CHECK_AFTER, KafkaSplitReader, SplitLiveness};
     use crate::source::SplitId;
+
+    #[test]
+    fn test_split_liveness() {
+        let start = Instant::now();
+        let mut liveness = SplitLiveness::new([0, 1], start);
+
+        assert_eq!(
+            liveness.idle_for(0, start + IDLE_SPLIT_CHECK_AFTER / 2),
+            None
+        );
+        let later = start + IDLE_SPLIT_CHECK_AFTER;
+        assert_eq!(liveness.idle_for(0, later), Some(IDLE_SPLIT_CHECK_AFTER));
+
+        // Progress resets the split, and only that split.
+        liveness.on_progress(0, later);
+        assert_eq!(liveness.idle_for(0, later), None);
+        assert_eq!(liveness.idle_for(1, later), Some(IDLE_SPLIT_CHECK_AFTER));
+
+        // Failed checks add up until the split makes progress again.
+        assert_eq!(liveness.on_check_failed(1), 1);
+        assert_eq!(liveness.on_check_failed(1), 2);
+        liveness.on_progress(1, later);
+        assert_eq!(liveness.on_check_failed(1), 1);
+
+        // Splits the reader doesn't own are ignored.
+        liveness.on_progress(2, later);
+        assert_eq!(liveness.idle_for(2, later + IDLE_SPLIT_CHECK_AFTER), None);
+        assert_eq!(liveness.on_check_failed(2), 0);
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn test_check_idle_splits_fails_when_broker_is_unreachable() {
+        use std::time::Duration;
+
+        use rdkafka::ClientConfig;
+        use rdkafka::consumer::StreamConsumer;
+        use thiserror_ext::AsReport;
+
+        use super::IDLE_SPLIT_MAX_FAILED_CHECKS;
+        use crate::source::SourceContext;
+        use crate::source::kafka::KafkaSplit;
+
+        // Nothing listens on this port, so fetching watermarks fails.
+        let consumer: StreamConsumer = ClientConfig::new()
+            .set("bootstrap.servers", "127.0.0.1:1")
+            .set("group.id", "test_check_idle_splits")
+            .create()
+            .await
+            .unwrap();
+        let splits = [
+            KafkaSplit::new(0, Some(10), None, "test".to_owned()),
+            KafkaSplit::new(1, Some(10), None, "test".to_owned()),
+        ];
+        let source_ctx = SourceContext::dummy();
+        let now = Instant::now();
+        let mut liveness =
+            SplitLiveness::new([0, 1], now.checked_sub(IDLE_SPLIT_CHECK_AFTER).unwrap());
+        // Split 1 just delivered a message, so it is not checked.
+        liveness.on_progress(1, now);
+
+        for _ in 1..IDLE_SPLIT_MAX_FAILED_CHECKS {
+            KafkaSplitReader::check_idle_splits(
+                &consumer,
+                &splits,
+                Duration::from_millis(100),
+                &source_ctx,
+                &mut liveness,
+            )
+            .await
+            .unwrap();
+        }
+        let error = KafkaSplitReader::check_idle_splits(
+            &consumer,
+            &splits,
+            Duration::from_millis(100),
+            &source_ctx,
+            &mut liveness,
+        )
+        .await
+        .unwrap_err()
+        .to_report_string();
+        assert!(
+            error.contains("kafka split 0 made no progress"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(liveness.on_check_failed(1), 1);
+    }
 
     #[test]
     fn test_drain_stop_offsets_with_progress() {
