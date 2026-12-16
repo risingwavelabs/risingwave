@@ -2680,12 +2680,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_cdc_backfill_persists_buffered_offset_on_checkpoint() {
-        check_buffered_offset_on_barrier(false).await;
+        Box::pin(check_buffered_offset_on_barrier(false)).await;
     }
 
     #[tokio::test]
     async fn test_cdc_backfill_drains_buffer_before_actor_stop() {
-        check_buffered_offset_on_barrier(true).await;
+        Box::pin(check_buffered_offset_on_barrier(true)).await;
     }
 
     async fn check_buffered_offset_on_barrier(stop: bool) {
