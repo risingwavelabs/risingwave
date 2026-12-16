@@ -141,3 +141,112 @@ fn compile_pb_subject(
     )
     .map_err(|e| SchemaFetchError::SchemaCompile(e.into()))
 }
+
+// `axum` does not work with the simulated network.
+#[cfg(all(test, not(madsim)))]
+mod tests {
+    use axum::Json;
+    use axum::extract::Path;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use serde_json::{Value, json};
+    use thiserror_ext::AsReport as _;
+
+    use super::*;
+
+    const WRAPPERS: &str = "google/protobuf/wrappers.proto";
+
+    /// Loads a schema whose only import is `import_path`, from a registry that answers with
+    /// `import_resp` when asked for the imported subject.
+    async fn load(
+        import_path: &'static str,
+        import_subject: &'static str,
+        import_resp: (StatusCode, Value),
+    ) -> Result<FileDescriptor, SchemaFetchError> {
+        let subject = move |Path((subject, _version)): Path<(String, String)>| async move {
+            if subject == "order.proto" {
+                let schema = format!(
+                    r#"syntax = "proto3"; import "{import_path}";
+                       message Order {{ google.protobuf.StringValue note = 1; }}"#
+                );
+                let references =
+                    json!([{"name": import_path, "subject": import_subject, "version": 1}]);
+                let body = json!({
+                    "id": 1, "version": 1, "subject": subject,
+                    "schema": schema, "references": references,
+                });
+                (StatusCode::OK, Json(body))
+            } else {
+                assert_eq!(subject, import_subject);
+                (import_resp.0, Json(import_resp.1))
+            }
+        };
+        let app = axum::Router::new().route("/subjects/{subject}/versions/{version}", get(subject));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let options = [
+            ("schema.registry", url.as_str()),
+            ("schema.registry.name.strategy", "record_name_strategy"),
+            ("schema.registry.retries.max", "0"),
+            ("message", "order.proto"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        let loader = SchemaLoader::from_format_options("events", &options.into()).await?;
+        Ok(loader.load_val_schema().await?.1)
+    }
+
+    fn error(status: StatusCode, error_code: i32) -> (StatusCode, Value) {
+        let body = json!({"error_code": error_code, "message": "test error"});
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn test_missing_reference_to_bundled_file() {
+        for code in [40401, 40402] {
+            let resp = error(StatusCode::NOT_FOUND, code);
+            let file = load(WRAPPERS, "wrappers.proto", resp).await.unwrap();
+            let order = file.messages().next().unwrap();
+            let kind = order.get_field_by_name("note").unwrap().kind();
+            let note = kind.as_message().unwrap();
+            assert_eq!(note.full_name(), "google.protobuf.StringValue");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_missing_reference_to_other_file() {
+        let resp = error(StatusCode::NOT_FOUND, 40401);
+        let err = load("note.proto", "note.proto", resp).await.unwrap_err();
+        assert!(err.to_report_string().contains("40401"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn test_bundled_file_does_not_hide_other_errors() {
+        for (status, code) in [
+            (StatusCode::UNAUTHORIZED, 40101),
+            (StatusCode::INTERNAL_SERVER_ERROR, 50001),
+        ] {
+            let resp = error(status, code);
+            let err = load(WRAPPERS, "wrappers.proto", resp).await.unwrap_err();
+            let err = err.to_report_string();
+            assert!(err.contains(&code.to_string()), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_registry_overrides_bundled_file() {
+        // For now, this needs the subject to be named after the import path.
+        let schema = r#"syntax = "proto3"; package google.protobuf;
+            message StringValue { string value = 1; string from_registry = 2; }"#;
+        let body = json!({"id": 2, "version": 1, "subject": WRAPPERS, "schema": schema});
+        let file = load(WRAPPERS, WRAPPERS, (StatusCode::OK, body))
+            .await
+            .unwrap();
+        let note = file
+            .parent_pool()
+            .get_message_by_name("google.protobuf.StringValue")
+            .unwrap();
+        assert!(note.get_field_by_name("from_registry").is_some());
+    }
+}

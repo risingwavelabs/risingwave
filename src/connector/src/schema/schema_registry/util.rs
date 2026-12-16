@@ -152,8 +152,7 @@ pub struct Subject {
 /// (e.g., import "other.proto" in protobuf)
 #[derive(Debug, Deserialize)]
 pub struct SchemaReference {
-    /// The name of the reference.
-    #[expect(dead_code)]
+    /// The name of the reference (e.g. the import path in protobuf)
     pub name: String,
     /// The subject that the referenced schema belongs to
     pub subject: String,
@@ -183,6 +182,13 @@ pub struct GetBySubjectResp {
 pub struct ErrorResp {
     error_code: i32,
     message: String,
+}
+
+impl ErrorResp {
+    /// The subject (40401) or its version (40402) does not exist.
+    pub(crate) fn is_not_found(&self) -> bool {
+        matches!(self.error_code, 40401 | 40402)
+    }
 }
 
 #[cfg(test)]
