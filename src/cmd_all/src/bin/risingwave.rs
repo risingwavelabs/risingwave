@@ -109,11 +109,13 @@ enum Component {
 
 impl Component {
     /// Start the component from the given `args` without `argv[0]`.
-    fn start(self, matches: &ArgMatches) -> ! {
+    fn start(self, matches: ArgMatches) -> ! {
         eprintln!("launching `{}`", self);
 
-        fn parse_opts<T: FromArgMatches>(matches: &ArgMatches) -> T {
-            T::from_arg_matches(matches).map_err(|e| e.exit()).unwrap()
+        fn parse_opts<T: FromArgMatches>(mut matches: ArgMatches) -> T {
+            T::from_arg_matches_mut(&mut matches)
+                .map_err(|e| e.exit())
+                .unwrap()
         }
         match self {
             Self::Compute => compute(parse_opts(matches)),
@@ -195,23 +197,19 @@ where
                 .args(SingleNodeOpts::command().get_arguments()),
         );
 
-    let matches = command.try_get_matches_from(args)?;
-    let multicall = matches.subcommand().unwrap();
+    let (mut name, mut matches) = command
+        .try_get_matches_from(args)?
+        .remove_subcommand()
+        .unwrap();
+    if name == BINARY_NAME {
+        // `risingwave` without an explicit component uses the single-node options.
+        let Some(subcommand) = matches.remove_subcommand() else {
+            return Ok((Component::SingleNode, matches));
+        };
+        (name, matches) = subcommand;
+    }
 
-    let (component_name, matches) = if multicall.0 == BINARY_NAME {
-        // This is not a multicall. Match argv[1] as a component.
-        (multicall.1)
-            .subcommand()
-            // If there's no subcommand, it must be single node ("default subcommand").
-            .unwrap_or_else(|| (Component::SingleNode.into(), multicall.1))
-    } else {
-        multicall
-    };
-
-    let component = Component::from_str(component_name).unwrap(); // always succeeds
-    let matches = matches.clone();
-
-    Ok((component, matches))
+    Ok((Component::from_str(&name).unwrap(), matches))
 }
 
 fn main() {
@@ -219,7 +217,7 @@ fn main() {
         .map_err(|e| e.exit())
         .unwrap();
 
-    component.start(&matches);
+    component.start(matches);
 }
 
 fn standalone(opts: StandaloneOpts) -> ! {
@@ -309,8 +307,9 @@ mod tests {
 
     #[test]
     fn test_default_subcommand_single_node_with_args() {
-        let (c, _) = parse_args(["./risingwave", "--in-memory"]).unwrap();
+        let (c, matches) = parse_args(["./risingwave", "--in-memory"]).unwrap();
         assert_matches!(c, Component::SingleNode);
+        assert!(matches.get_flag("in_memory"));
     }
 
     #[test]
