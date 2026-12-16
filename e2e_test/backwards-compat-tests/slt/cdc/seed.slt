@@ -59,3 +59,29 @@ CREATE TABLE postgres_table_in_rw (
     name VARCHAR
 )
 FROM cdc_source_postgres TABLE 'public.table_in_postgres';
+
+
+# sqlserver
+
+system ok
+sqlcmd -C -d master -Q "CREATE DATABASE rwcdc;" -b
+
+system ok
+sqlcmd -C -d rwcdc -Q "EXEC sys.sp_cdc_enable_db; CREATE TABLE table_in_sqlserver (id INT PRIMARY KEY, name VARCHAR(255)); EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = 'table_in_sqlserver', @role_name = NULL; INSERT INTO table_in_sqlserver VALUES (1, '11'), (2, '22');" -b
+
+statement ok
+CREATE SOURCE cdc_source_sqlserver WITH (
+    connector = 'sqlserver-cdc',
+    hostname = 'sqlserver-server',
+    port = '1433',
+    username = 'SA',
+    password = 'SomeTestOnly@SA',
+    database.name = 'rwcdc'
+);
+
+statement ok
+CREATE TABLE sqlserver_table_in_rw (
+    id INT PRIMARY KEY,
+    name VARCHAR
+)
+FROM cdc_source_sqlserver TABLE 'rwcdc.dbo.table_in_sqlserver';

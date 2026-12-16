@@ -204,6 +204,9 @@ main() {
   git fetch --all
   get_rw_versions
 
+  install_sqlserver_client
+  export SQLCMDSERVER=sqlserver-server SQLCMDUSER=SA SQLCMDPASSWORD="SomeTestOnly@SA" SQLCMDPORT=1433
+
   setup_old_cluster
   seed_old_cluster "$OLD_VERSION"
 
