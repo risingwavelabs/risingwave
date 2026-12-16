@@ -629,6 +629,13 @@
     INNER JOIN t3 ON t3.id=t2.t3_id;
   expected_outputs:
     - stream_plan
+- name: read the primary table if the predicate covers its primary key, although an index matches more columns
+  sql: |
+    create table t (a int, b int primary key, c int);
+    create index idx on t(a);
+    select c from t where a = 1 and b = 2;
+  expected_outputs:
+    - batch_plan
 - name: stream index selection with casted group key
   sql: |
     create table t (transacttime timestamp, mark_price double precision);

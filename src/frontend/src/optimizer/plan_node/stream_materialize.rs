@@ -336,16 +336,25 @@ impl StreamMaterialize {
         // We will record the watermark group information in `TableCatalog` in the future. For now, let's flatten the watermark columns.
         let watermark_columns = input.watermark_columns().indices().collect();
 
-        let (table_pk, mut stream_key) = if let Some(pk_column_indices) = pk_column_indices {
-            let table_pk = pk_column_indices
-                .iter()
-                .map(|idx| ColumnOrder::new(*idx, OrderType::ascending()))
-                .collect();
-            // No order by for create table, so stream key is identical to table pk.
-            (table_pk, pk_column_indices)
-        } else {
-            derive_pk(input, user_distributed_by, user_order_by, &columns)
-        };
+        let (table_pk, read_prefix_len_hint, mut stream_key) =
+            if let Some(pk_column_indices) = pk_column_indices {
+                let table_pk = pk_column_indices
+                    .iter()
+                    .map(|idx| ColumnOrder::new(*idx, OrderType::ascending()))
+                    .collect();
+                // No order by for create table, so stream key is identical to table pk.
+                (table_pk, pk_column_indices.len(), pk_column_indices)
+            } else {
+                let (table_pk, order_key_len, stream_key) =
+                    derive_pk(input, user_distributed_by, user_order_by, &columns);
+                // An index is looked up by the index columns. Other tables are also read by their
+                // whole pk, e.g. to handle pk conflicts.
+                let read_prefix_len_hint = match table_type {
+                    TableType::Index => order_key_len,
+                    _ => table_pk.len(),
+                };
+                (table_pk, read_prefix_len_hint, stream_key)
+            };
 
         // Guards only this table's own pk (table pk, index keys, MV ORDER BY); internal state
         // tables are covered by `reject_variant_in_internal_storage_key` in the stream fragmenter.
@@ -369,7 +378,6 @@ impl StreamMaterialize {
             }
         }
 
-        let read_prefix_len_hint = table_pk.len();
         Ok(TableCatalog {
             id: TableId::placeholder(),
             schema_id,
