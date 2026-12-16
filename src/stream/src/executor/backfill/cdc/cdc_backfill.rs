@@ -2680,15 +2680,20 @@ mod tests {
 
     #[tokio::test]
     async fn test_cdc_backfill_persists_buffered_offset_on_checkpoint() {
-        Box::pin(check_buffered_offset_on_barrier(false)).await;
+        Box::pin(check_buffered_offset_on_barrier(false, 10)).await;
     }
 
     #[tokio::test]
     async fn test_cdc_backfill_drains_buffer_before_actor_stop() {
-        Box::pin(check_buffered_offset_on_barrier(true)).await;
+        Box::pin(check_buffered_offset_on_barrier(true, 10)).await;
     }
 
-    async fn check_buffered_offset_on_barrier(stop: bool) {
+    #[tokio::test]
+    async fn test_cdc_backfill_skips_snapshot_rebuild_on_actor_stop() {
+        Box::pin(check_buffered_offset_on_barrier(true, 1)).await;
+    }
+
+    async fn check_buffered_offset_on_barrier(stop: bool, snapshot_barrier_interval: u32) {
         let memory_state_store = MemoryStateStore::new();
         let state_table = create_cdc_state_table(memory_state_store.clone()).await;
 
@@ -2696,7 +2701,7 @@ mod tests {
             create_mock_external_table(),
             state_table,
             CdcScanOptions {
-                snapshot_barrier_interval: 10,
+                snapshot_barrier_interval,
                 ..Default::default()
             },
         );
@@ -2759,6 +2764,12 @@ mod tests {
             .await
             .unwrap();
         let state = restored_state.restore_state().await.unwrap();
+        // The mock snapshot chunk ends at PK 8. Polling it again would mark backfill finished.
+        assert_eq!(
+            state.current_pk_pos,
+            Some(OwnedRow::new(vec![Some(ScalarImpl::Int64(8))]))
+        );
+        assert!(!state.is_finished);
         assert_eq!(
             state.last_cdc_offset,
             Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 4)))
