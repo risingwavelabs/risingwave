@@ -526,7 +526,6 @@ impl BigQuerySink {
 
         let expected_columns = || {
             self.pk_indices
-                .as_slice()
                 .iter()
                 .map(|&index| &self.schema.fields()[index].name)
         };
@@ -1196,6 +1195,7 @@ mod test {
     use risingwave_common::array::stream_chunk::StreamChunkTestExt as _;
     use risingwave_common::catalog::{Field, Schema};
     use risingwave_common::types::{DataType, StructType};
+    use risingwave_common::util::iter_util::ZipEqFast;
     use tokio::sync::mpsc;
 
     use crate::allow_alter_on_fly_fields::check_sink_allow_alter_on_fly_fields;
@@ -1430,7 +1430,7 @@ mod test {
             );
             let fields = request["schema"]["fields"].as_array().unwrap();
             assert_eq!(fields.len(), column_names.len());
-            for (field, name) in fields.iter().zip(column_names) {
+            for (field, name) in fields.iter().zip_eq_fast(column_names) {
                 assert_eq!(field["name"], name);
                 assert_eq!(field["type"], "STRING");
             }
