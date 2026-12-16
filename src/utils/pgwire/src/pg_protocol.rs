@@ -1952,6 +1952,20 @@ mod tests {
     }
 
     #[test]
+    fn test_redact_schema_registry_header() {
+        let config = risingwave_common::config::BatchConfig::default();
+        let redaction = Arc::new(SqlOptionRedaction::new(
+            config.redact_sql_option_keywords,
+            config.redact_sql_option_allowlist,
+        ));
+        let sql = "CREATE SOURCE s WITH (connector = 'kafka') FORMAT PLAIN ENCODE PROTOBUF (schema.registry = 'http://registry', schema.registry.header = 'X-Api-Id=a', without_header = 'true')";
+        assert_eq!(
+            redact_sql(sql, redaction),
+            "CREATE SOURCE s WITH (connector = 'kafka') FORMAT PLAIN ENCODE PROTOBUF (schema.registry = 'http://registry', schema.registry.header = [REDACTED], without_header = 'true')"
+        );
+    }
+
+    #[test]
     fn test_redact_user_password_sql() {
         let redaction = Arc::new(SqlOptionRedaction::new(
             ["password".into()],

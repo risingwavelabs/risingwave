@@ -207,6 +207,7 @@ impl AvroParserConfig {
                 urls: schema_location,
                 client_config,
                 name_strategy,
+                subject,
                 topic,
             } => {
                 let url = handle_sr_list(schema_location.as_str())?;
@@ -216,12 +217,15 @@ impl AvroParserConfig {
                 if let Some(name) = &key_record_name {
                     bail!("unused FORMAT ENCODE option: key.message='{name}'");
                 }
-                let subject_value = get_subject_by_strategy(
-                    &name_strategy,
-                    topic.as_str(),
-                    record_name.as_deref(),
-                    false,
-                )?;
+                let subject_value = match subject {
+                    Some(subject) => subject,
+                    None => get_subject_by_strategy(
+                        &name_strategy,
+                        topic.as_str(),
+                        record_name.as_deref(),
+                        false,
+                    )?,
+                };
                 tracing::debug!("value subject {subject_value}");
 
                 Ok(Self {

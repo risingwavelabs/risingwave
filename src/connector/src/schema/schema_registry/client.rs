@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use futures::future::select_all;
 use itertools::Itertools;
-use reqwest::{Method, Url};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
+use reqwest::{Method, Url, redirect};
 use risingwave_common::util::retry::exponential_backoff;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -35,6 +36,9 @@ use crate::with_options::Get;
 pub const SCHEMA_REGISTRY_USERNAME: &str = "schema.registry.username";
 pub const SCHEMA_REGISTRY_PASSWORD: &str = "schema.registry.password";
 pub const SCHEMA_REGISTRY_CA_PEM_PATH: &str = "schema.registry.ca_pem_path";
+/// Extra HTTP headers for every registry request, as `name1=value1;name2=value2`.
+/// Prefer a `SECRET` when a value is a credential.
+pub const SCHEMA_REGISTRY_HEADER: &str = "schema.registry.header";
 
 pub const SCHEMA_REGISTRY_MAX_DELAY_KEY: &str = "schema.registry.max.delay.sec";
 pub const SCHEMA_REGISTRY_BACKOFF_DURATION_KEY: &str = "schema.registry.backoff.duration.ms";
@@ -70,8 +74,31 @@ pub struct SchemaRegistryConfig {
     username: Option<String>,
     password: Option<String>,
     ca_pem_path: Option<String>,
+    header: Option<String>,
 
     retry_config: SchemaRegistryRetryConfig,
+}
+
+/// Parses `name1=value1;name2=value2`. Only the first `=` of a pair separates name and value.
+fn parse_headers(header: &str) -> Result<HeaderMap, InvalidOptionError> {
+    let mut headers = HeaderMap::new();
+    for pair in header.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        // Do not print the pair itself, since the value may be a credential.
+        let (name, value) = pair.split_once('=').ok_or_else(|| {
+            invalid_option_error!(
+                "`{SCHEMA_REGISTRY_HEADER}` must look like `name1=value1;name2=value2`"
+            )
+        })?;
+        let name = HeaderName::try_from(name.trim()).map_err(|_| {
+            invalid_option_error!("invalid header name in `{SCHEMA_REGISTRY_HEADER}`")
+        })?;
+        let mut value = HeaderValue::try_from(value.trim()).map_err(|_| {
+            invalid_option_error!("invalid value for header `{name}` in `{SCHEMA_REGISTRY_HEADER}`")
+        })?;
+        value.set_sensitive(true);
+        headers.insert(name, value);
+    }
+    Ok(headers)
 }
 
 impl<T: Get> From<&T> for SchemaRegistryConfig {
@@ -80,6 +107,7 @@ impl<T: Get> From<&T> for SchemaRegistryConfig {
             username: props.get(SCHEMA_REGISTRY_USERNAME).cloned(),
             password: props.get(SCHEMA_REGISTRY_PASSWORD).cloned(),
             ca_pem_path: props.get(SCHEMA_REGISTRY_CA_PEM_PATH).cloned(),
+            header: props.get(SCHEMA_REGISTRY_HEADER).cloned(),
 
             retry_config: SchemaRegistryRetryConfig {
                 max_delay_sec: props
@@ -195,6 +223,32 @@ impl Client {
                     .map_err(SchemaRegistryClientError::ParsePem)?,
                 );
             }
+        }
+
+        if let Some(header) = client_config.header.as_ref() {
+            let headers = parse_headers(header)?;
+            if client_config.username.is_some() && headers.contains_key(AUTHORIZATION) {
+                return Err(SchemaRegistryClientError::InvalidOption(
+                    invalid_option_error!(
+                        "`{SCHEMA_REGISTRY_HEADER}` must not set `Authorization` together with `{SCHEMA_REGISTRY_USERNAME}`"
+                    ),
+                ));
+            }
+            // `reqwest` only drops well-known credential headers when redirected to another origin,
+            // so do not follow such a redirect with user-defined headers.
+            client_builder =
+                client_builder
+                    .default_headers(headers)
+                    .redirect(redirect::Policy::custom(|attempt| {
+                        let previous = attempt.previous().last().map(Url::origin);
+                        if previous.is_some_and(|origin| origin != attempt.url().origin()) {
+                            attempt.error(
+                                "redirect to another origin is not allowed with custom headers",
+                            )
+                        } else {
+                            redirect::Policy::default().redirect(attempt)
+                        }
+                    }));
         }
 
         let inner = client_builder
@@ -347,5 +401,42 @@ impl Client {
         let origin_subject = subjects.remove(0);
 
         Ok((origin_subject, subjects))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_headers() {
+        let headers = parse_headers("X-Registry-GroupId=orders; X-Token=a=b;").unwrap();
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers["x-registry-groupid"], "orders");
+        assert_eq!(headers["x-token"], "a=b");
+
+        assert!(parse_headers("").unwrap().is_empty());
+        for invalid in [
+            "no-separator",
+            "=value",
+            "bad name=value",
+            "name=bad\nvalue",
+        ] {
+            let err = parse_headers(invalid).unwrap_err().to_string();
+            assert!(err.contains(SCHEMA_REGISTRY_HEADER), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_authorization_header_conflicts_with_username() {
+        let config = SchemaRegistryConfig {
+            username: Some("user".to_owned()),
+            header: Some("authorization=Bearer token".to_owned()),
+            ..Default::default()
+        };
+        let url = "http://127.0.0.1:1".parse().unwrap();
+        let err = Client::new(vec![url], &config).unwrap_err().to_string();
+        assert!(err.contains("must not set `Authorization`"), "{err}");
+        assert!(!err.contains("token"), "{err}");
     }
 }

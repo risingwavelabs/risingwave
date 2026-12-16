@@ -1061,6 +1061,9 @@ fn bind_sink_format_desc(
     session: &SessionImpl,
     value: FormatEncodeOptions,
 ) -> Result<SinkFormatDesc> {
+    use risingwave_connector::schema::{
+        SCHEMA_REGISTRY_SUBJECT_KEY, SCHEMA_REGISTRY_WIRE_FORMAT_KEY,
+    };
     use risingwave_connector::sink::catalog::{SinkEncode, SinkFormat};
     use risingwave_connector::sink::encoder::TimestamptzHandlingMode;
     use risingwave_sqlparser::ast::{Encode as E, Format as F};
@@ -1110,6 +1113,14 @@ fn bind_sink_format_desc(
         &SINK_ALLOWED_CONNECTION_SCHEMA_REGISTRY,
     )?;
     let (mut options, secret_refs) = props.into_parts();
+
+    for key in [SCHEMA_REGISTRY_SUBJECT_KEY, SCHEMA_REGISTRY_WIRE_FORMAT_KEY] {
+        if options.contains_key(key) || secret_refs.contains_key(key) {
+            return Err(
+                ErrorCode::BindError(format!("`{key}` is only supported for sources")).into(),
+            );
+        }
+    }
 
     options
         .entry(TimestamptzHandlingMode::OPTION_KEY.to_owned())

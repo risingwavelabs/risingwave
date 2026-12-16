@@ -114,7 +114,10 @@ impl ProtobufParserConfig {
         let protobuf_config = try_match_expand!(encoding_properties, EncodingProperties::Protobuf)?;
         let message_name = &protobuf_config.message_name;
 
-        let wire_type = (&protobuf_config.schema_location).try_into()?;
+        let wire_type = match protobuf_config.wire_format_none {
+            true => WireType::None,
+            false => (&protobuf_config.schema_location).try_into()?,
+        };
         if protobuf_config.key_message_name.is_some() {
             // https://docs.confluent.io/platform/7.5/control-center/topics/schema.html#c3-schemas-best-practices-key-value-pairs
             bail!("protobuf key is not supported");
@@ -124,6 +127,7 @@ impl ProtobufParserConfig {
                 urls,
                 client_config,
                 name_strategy,
+                subject,
                 topic,
             } => {
                 let url = handle_sr_list(urls.as_str())?;
@@ -131,6 +135,7 @@ impl ProtobufParserConfig {
                 let loader = SchemaLoader::Confluent(ConfluentSchemaLoader {
                     client,
                     name_strategy,
+                    subject,
                     topic,
                     key_record_name: None,
                     val_record_name: Some(message_name.clone()),

@@ -134,6 +134,8 @@ pub mod default {
                 "key",
                 "password",
                 "private",
+                // May carry credentials. Other option names, like `without_header`, do not.
+                "schema.registry.header",
                 "secret",
                 "token",
             ]

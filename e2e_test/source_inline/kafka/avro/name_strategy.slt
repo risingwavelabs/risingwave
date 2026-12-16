@@ -71,6 +71,29 @@ create table t_record_format_plain () with (
   message = 'CPLM.OBJ_ATTRIBUTE_VALUE',
 );
 
+# The same subject, set explicitly instead of through the name strategy.
+statement ok
+create table t_explicit_subject () with (
+  connector = 'kafka',
+  topic = 'upsert_avro_json-record',
+  properties.bootstrap.server = '${RISEDEV_KAFKA_BOOTSTRAP_SERVERS}'
+) format plain encode avro (
+  schema.registry = '${RISEDEV_SCHEMA_REGISTRY_URL}',
+  schema.registry.subject = 'CPLM.OBJ_ATTRIBUTE_VALUE'
+);
+
+# Avro needs the writer schema ID from the header.
+statement error is not supported for FORMAT PLAIN ENCODE AVRO
+create table t_avro_wire_format () with (
+  connector = 'kafka',
+  topic = 'upsert_avro_json-record',
+  properties.bootstrap.server = '${RISEDEV_KAFKA_BOOTSTRAP_SERVERS}'
+) format plain encode avro (
+  schema.registry = '${RISEDEV_SCHEMA_REGISTRY_URL}',
+  schema.registry.subject = 'CPLM.OBJ_ATTRIBUTE_VALUE',
+  schema.registry.wire.format = 'none'
+);
+
 
 #######################
 # topic_record_name_strategy
@@ -159,6 +182,16 @@ NULL id7 NULL NULL NULL NULL NULL NULL NULL -0.01 NULL NULL 67e55044-10b1-426f-9
 
 statement ok
 DROP TABLE t_topic;
+
+query I retry 3 backoff 5s
+SELECT count(*) = (SELECT count(*) FROM t_record_format_plain) FROM t_explicit_subject;
+----
+t
+
+
+statement ok
+DROP TABLE t_explicit_subject;
+
 
 statement ok
 DROP TABLE t_record_format_plain;
