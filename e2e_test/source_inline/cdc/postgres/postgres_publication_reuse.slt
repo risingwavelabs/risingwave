@@ -92,9 +92,58 @@ psql -v ON_ERROR_STOP=1 -c "ALTER PUBLICATION rw_test_publication SET TABLE user
 statement error Publication 'rw_test_publication' has a row filter for table 'public.users'
 create table t2_filtered (*) from s2_fail table 'public.users';
 
-# Clean up failed source
+# Both streaming-only paths should receive just the new rows that match the filter.
 statement ok
-drop source s2_fail;
+create table filtered_stream (*) with (snapshot = 'false') from s2_fail table 'public.users';
+
+statement ok
+create source filtered_source (*) with (snapshot = 'false') from s2_fail table 'public.users';
+
+statement ok
+create materialized view filtered_ids as select id from filtered_source;
+
+system ok
+psql -v ON_ERROR_STOP=1 -c "INSERT INTO users (id) VALUES (0), (4)"
+
+query II retry 30 backoff 1s
+select t.id, s.id from filtered_stream t full join filtered_ids s using (id);
+----
+4 4
+
+statement ok
+drop table filtered_stream;
+
+statement ok
+drop source filtered_source cascade;
+
+# Each operation is required for snapshots, even if all rows and columns are published.
+system ok
+psql -v ON_ERROR_STOP=1 -c "
+    DELETE FROM users WHERE id IN (0, 4);
+    ALTER PUBLICATION rw_test_publication SET TABLE users;
+    ALTER PUBLICATION rw_test_publication SET (publish = 'update, delete');
+"
+
+statement error must publish INSERT, UPDATE and DELETE
+create table missing_insert (*) from s2_fail table 'public.users';
+
+system ok
+psql -v ON_ERROR_STOP=1 -c "ALTER PUBLICATION rw_test_publication SET (publish = 'insert, delete')"
+
+statement error must publish INSERT, UPDATE and DELETE
+create table missing_update (*) from s2_fail table 'public.users';
+
+system ok
+psql -v ON_ERROR_STOP=1 -c "ALTER PUBLICATION rw_test_publication SET (publish = 'insert, update')"
+
+statement error must publish INSERT, UPDATE and DELETE
+create table missing_delete (*) from s2_fail table 'public.users';
+
+statement ok
+create table changes_only (*) with (snapshot = 'false') from s2_fail table 'public.users';
+
+statement ok
+drop source s2_fail cascade;
 
 # Test 3: Create source without specifying publication.name (per-source)
 # This should SUCCEED because it creates a new publication with all columns

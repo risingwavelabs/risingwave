@@ -37,7 +37,7 @@ use risingwave_connector::WithOptionsSecResolved;
 use risingwave_connector::connector_common::validate_connection;
 use risingwave_connector::sink::SinkParam;
 use risingwave_connector::sink::iceberg::IcebergSink;
-use risingwave_connector::source::cdc::CdcScanOptions;
+use risingwave_connector::source::cdc::{CDC_BACKFILL_ENABLE_KEY, CdcScanOptions};
 use risingwave_connector::source::{
     ConnectorProperties, SourceEnumeratorContext, UPSTREAM_SOURCE_KEY,
 };
@@ -692,7 +692,8 @@ impl DdlController {
             // A CDC table source has no streaming job, so validate the declared schema against
             // the upstream table here, the same way `CREATE TABLE ... FROM <cdc source>` does
             // while creating its job.
-            self.validate_cdc_table_desc(cdc_table_desc).await?;
+            // CDC table sources require snapshot = 'false'.
+            self.validate_cdc_table_desc(cdc_table_desc, false).await?;
             let (_, version) = self
                 .metadata_manager
                 .catalog_controller
@@ -1068,7 +1069,12 @@ impl DdlController {
         if let Some(NodeBody::StreamCdcScan(stream_cdc_scan)) = node_body
             && let Some(ref cdc_table_desc) = stream_cdc_scan.cdc_table_desc
         {
-            self.validate_cdc_table_desc(cdc_table_desc).await?;
+            let disable_backfill = stream_cdc_scan
+                .options
+                .as_ref()
+                .map_or(stream_cdc_scan.disable_backfill, |o| o.disable_backfill);
+            self.validate_cdc_table_desc(cdc_table_desc, !disable_backfill)
+                .await?;
             tracing::debug!(?table_id, "validate cdc table success");
             Ok(true)
         } else {
@@ -1082,6 +1088,7 @@ impl DdlController {
     pub(crate) async fn validate_cdc_table_desc(
         &self,
         cdc_table_desc: &PbExternalTableDesc,
+        snapshot_enabled: bool,
     ) -> MetaResult<()> {
         let options_with_secret = WithOptionsSecResolved::new(
             cdc_table_desc.connect_properties.clone(),
@@ -1090,6 +1097,12 @@ impl DdlController {
 
         let mut props = ConnectorProperties::extract(options_with_secret, true)?;
         props.init_from_pb_cdc_table_desc(cdc_table_desc);
+        // PostgreSQL publication coverage depends on the table's scan options, which
+        // are separate from the shared source's connection properties.
+        if let ConnectorProperties::PostgresCdc(pg) = &mut props {
+            pg.properties
+                .insert(CDC_BACKFILL_ENABLE_KEY.into(), snapshot_enabled.to_string());
+        }
 
         let _enumerator = props
             .create_split_enumerator(SourceEnumeratorContext::dummy().into())

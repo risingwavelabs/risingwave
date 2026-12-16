@@ -354,6 +354,12 @@ CREATE SOURCE orders_pg WITH (
 CREATE TABLE orders (*) FROM orders_pg TABLE 'public.orders';
 ```
 
+On both primaries and standbys, RisingWave checks at table creation that a snapshot
+can stay consistent with the change stream. The publication must include all rows
+of the table and publish inserts, updates, and deletes. To consume only future
+changes from a publication that filters rows or omits operations, use
+`CREATE TABLE orders (*) WITH (snapshot = 'false') FROM orders_pg TABLE 'public.orders'`.
+
 Backfill uses the replay LSN because received WAL can contain changes that are
 still invisible to SQL queries. The difference between `pg_cdc_upstream_max_lsn`
 and `pg_cdc_confirmed_flush_lsn` measures local logical slot lag in bytes. Monitor

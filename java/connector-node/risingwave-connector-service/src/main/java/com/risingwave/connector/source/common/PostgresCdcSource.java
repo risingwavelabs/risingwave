@@ -56,7 +56,7 @@ public class PostgresCdcSource extends CdcSource {
                 || offset.get(SourceInfo.TXID_KEY) != null;
     }
 
-    record PublicationStatus(boolean exists, boolean standby) {}
+    record PublicationStatus(boolean exists, boolean standby, boolean publishesAllDml) {}
 
     // The reader also checks the publication on restart, when the endpoint may have changed.
     static PublicationStatus checkPublication(Connection connection, String pubName)
@@ -66,7 +66,13 @@ public class PostgresCdcSource extends CdcSource {
             stmt.setString(1, pubName);
             try (var res = stmt.executeQuery()) {
                 res.next();
-                var status = new PublicationStatus(res.getBoolean(1), res.getBoolean(2));
+                // The scalar subquery returns NULL only when the publication is absent.
+                Boolean publishesAllDml = res.getObject("publishes_all_dml", Boolean.class);
+                var status =
+                        new PublicationStatus(
+                                publishesAllDml != null,
+                                res.getBoolean("standby"),
+                                Boolean.TRUE.equals(publishesAllDml));
                 if (status.standby()) {
                     if (connection.getMetaData().getDatabaseMajorVersion() < 16) {
                         throw ValidatorUtils.failedPrecondition(

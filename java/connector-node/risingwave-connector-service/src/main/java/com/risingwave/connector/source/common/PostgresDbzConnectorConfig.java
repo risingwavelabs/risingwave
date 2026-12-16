@@ -56,6 +56,11 @@ public class PostgresDbzConnectorConfig extends DbzConnectorConfig {
         return Boolean.parseBoolean(userProps.getOrDefault(PUB_CREATE, "true"));
     }
 
+    boolean isSnapshotEnabled() {
+        // This is the table scan option, independent of Debezium's snapshot.mode.
+        return !"false".equalsIgnoreCase(userProps.get("snapshot"));
+    }
+
     /**
      * Whether the upstream database is AWS RDS, from (in priority order) the explicit {@code
      * postgres.is.aws.rds} option, the hostname, or the test-only {@code test.only.force.rds}.

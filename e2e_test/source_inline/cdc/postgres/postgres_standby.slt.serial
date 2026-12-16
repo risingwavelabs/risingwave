@@ -204,6 +204,18 @@ FROM standby_serial s FULL JOIN standby_parallel p USING (id);
 statement ok
 FLUSH;
 
+# An insert-only publication cannot keep a full snapshot up to date.
+system ok
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary \
+    -c "ALTER PUBLICATION rw_standby_pub SET (publish = 'insert')"
+
+system ok retry 30 backoff 1s
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
+    -c "SELECT pubinsert AND NOT pubupdate AND NOT pubdelete FROM pg_publication WHERE pubname = 'rw_standby_pub'" | grep -qx t
+
+statement error Publication 'rw_standby_pub' must publish INSERT, UPDATE and DELETE
+CREATE TABLE standby_incomplete (*) FROM standby_cdc TABLE 'public.standby_items';
+
 # Drop the source and resume its checkpoint in a fresh JVM with no stale JMX metrics.
 system ok
 bash e2e_test/source_inline/cdc/postgres/standby_idle_restart.sh
