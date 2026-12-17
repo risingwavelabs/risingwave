@@ -161,14 +161,12 @@ impl Component {
     }
 
     /// `clap` commands for all components.
-    fn commands() -> Vec<Command> {
-        Self::iter()
-            .map(|c| {
-                let name: &'static str = c.into();
-                let command = Command::new(name).visible_aliases(c.aliases());
-                c.augment_args(command)
-            })
-            .collect()
+    fn commands() -> impl Iterator<Item = Command> {
+        Self::iter().map(|c| {
+            let name: &'static str = c.into();
+            let command = Command::new(name).visible_aliases(c.aliases());
+            c.augment_args(command)
+        })
     }
 }
 
