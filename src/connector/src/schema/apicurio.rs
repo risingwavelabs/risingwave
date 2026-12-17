@@ -163,6 +163,16 @@ impl ApicurioConfig {
         if login.is_some() && url.scheme() != "https" {
             bail!("`{USERNAME_KEY}` requires `{URL_KEY}` to use HTTPS");
         }
+        // `ignore` turns off certificate verification in `http_client_builder`.
+        if login.is_some()
+            && options
+                .get(CA_PEM_PATH_KEY)
+                .is_some_and(|path| path.eq_ignore_ascii_case("ignore"))
+        {
+            bail!(
+                "`{USERNAME_KEY}` requires certificate verification, so `{CA_PEM_PATH_KEY}` cannot be `ignore`"
+            );
+        }
 
         Ok(Some(Self {
             url,
@@ -548,10 +558,27 @@ mod option_tests {
             (vec![URL, ARTIFACT, USERNAME, PASSWORD], "HTTPS"),
             (vec![HTTPS_URL, ARTIFACT, USERNAME], "set together"),
             (vec![HTTPS_URL, ARTIFACT, PASSWORD], "set together"),
+            (
+                vec![
+                    HTTPS_URL,
+                    ARTIFACT,
+                    USERNAME,
+                    PASSWORD,
+                    (CA_PEM_PATH_KEY, "IGNORE"),
+                ],
+                "certificate verification",
+            ),
         ] {
             let error = parse(&options).unwrap_err().to_report_string();
             assert!(error.contains(expected), "{options:?}: {error}");
             assert!(!error.contains("hunter2"), "{error}");
+        }
+
+        // Without a login, nothing is sent that verification would protect.
+        for url in [URL, HTTPS_URL] {
+            parse(&[url, ARTIFACT, (CA_PEM_PATH_KEY, "ignore")])
+                .unwrap()
+                .unwrap();
         }
     }
 
