@@ -529,6 +529,37 @@
     digraph G {
       "public.t1" -> "public.fact";
     }
+- name: fixed backfill order with nested views sharing two tables
+  sql: |
+    create table orders(id int primary key, cust int, amt int);
+    create table customers(id int primary key, name varchar);
+    create table payments(id int primary key, order_id int, paid int);
+    create view stg_orders as
+      select o.id, o.amt, c.name from orders o join customers c on o.cust = c.id;
+    create view int_paid_orders as
+      select s.id, s.name, p.paid from stg_orders s join payments p on p.order_id = s.id;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(stg_orders -> int_paid_orders))
+    as
+      select s.id, s.amt, i.paid
+      from stg_orders s left join int_paid_orders i on s.id = i.id;
+  explain_output: |
+    digraph G {
+      "public.customers" -> "public.payments";
+      "public.orders" -> "public.payments";
+    }
+- name: fixed backfill order rejects an edge without any order even if other edges are valid
+  sql: |
+    create table a(v1 int);
+    create table fact(v1 int);
+    create view v as select v1 from a;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> fact, v -> a))
+    as
+      select count(*)
+      from v join a on v.v1 = a.v1 join fact on v.v1 = fact.v1
+      group by fact.v1;
+  planner_error: backfill_order edge v -> a specifies no order, because both sides read the same tables or sources
 - name: fixed backfill order ignores unused CTEs in a view
   sql: |
     create table t1(v1 int);

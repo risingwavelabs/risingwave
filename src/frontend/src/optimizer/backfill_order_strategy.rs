@@ -317,36 +317,56 @@ mod fixed {
         for (start_name, end_name) in orders {
             let start = bind_backfill_target_by_name(session, start_name.clone())?;
             let end = bind_backfill_target_by_name(session, end_name.clone())?;
-            let ignore_self_edges = match (&start, &end) {
-                (BackfillTarget::View(start_view_id), BackfillTarget::View(end_view_id)) => {
-                    start_view_id != end_view_id
-                }
-                (BackfillTarget::View(_), _) | (_, BackfillTarget::View(_)) => true,
-                _ => false,
-            };
+            let is_view_expansion = start != end
+                && (matches!(start, BackfillTarget::View(_))
+                    || matches!(end, BackfillTarget::View(_)));
 
             let start_scanned_relation_ids =
                 resolve_scanned_relation_ids(&ctx, &scanned_relation_ids, start, &start_name)?;
             let end_scanned_relation_ids =
                 resolve_scanned_relation_ids(&ctx, &scanned_relation_ids, end, &end_name)?;
 
-            for start_scanned_relation_id in &start_scanned_relation_ids {
-                for end_scanned_relation_id in &end_scanned_relation_ids {
-                    if ignore_self_edges && start_scanned_relation_id == end_scanned_relation_id {
-                        session.notice_to_user(format!(
-                            "Ignoring a self edge produced by expanding views in backfill_order edge {} -> {}",
-                            start_name, end_name
-                        ));
+            if is_view_expansion && start_scanned_relation_ids == end_scanned_relation_ids {
+                bail!(
+                    "backfill_order edge {} -> {} specifies no order, because both sides read the same tables or sources",
+                    start_name,
+                    end_name
+                );
+            }
+
+            // The expansion contains both `x -> y` and `y -> x` if and only if both `x` and `y` are
+            // read by both sides, so the user edge gives no order between them. Drop exactly those
+            // pairs, including self edges. The remaining pairs only go from start-only to shared to
+            // end-only relations, so one user edge can't form a cycle by itself.
+            let shared_relation_ids: HashSet<RelationId> = if is_view_expansion {
+                start_scanned_relation_ids
+                    .intersection(&end_scanned_relation_ids)
+                    .copied()
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+
+            for start_id in &start_scanned_relation_ids {
+                for end_id in &end_scanned_relation_ids {
+                    if shared_relation_ids.contains(start_id)
+                        && shared_relation_ids.contains(end_id)
+                    {
                         continue;
                     }
 
-                    order
-                        .entry(*start_scanned_relation_id)
-                        .or_default()
-                        .insert(*end_scanned_relation_id);
+                    order.entry(*start_id).or_default().insert(*end_id);
                 }
             }
+
+            if !shared_relation_ids.is_empty() {
+                session.notice_to_user(format!(
+                    "Ignoring the order between relations read by both sides of backfill_order edge {} -> {}",
+                    start_name, end_name
+                ));
+            }
         }
+
         if has_cycle(&order) {
             bail!("Backfill order strategy has a cycle");
         }
@@ -443,6 +463,7 @@ mod common {
         false
     }
 
+    #[derive(PartialEq, Eq)]
     pub(super) enum BackfillTarget {
         Relation(RelationId),
         View(ViewId),
