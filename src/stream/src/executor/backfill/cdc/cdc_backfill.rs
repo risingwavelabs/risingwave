@@ -14,7 +14,6 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
-use std::time::Duration;
 
 use either::Either;
 use futures::stream;
@@ -26,7 +25,6 @@ use risingwave_common::bitmap::BitmapBuilder;
 use risingwave_common::catalog::{CdcKeyComparison, ColumnDesc};
 use risingwave_common::row::RowExt;
 use risingwave_common::util::sort_util::OrderType;
-use risingwave_common_estimate_size::EstimateSize;
 use risingwave_connector::WithPropertiesExt;
 use risingwave_connector::parser::{
     BigintUnsignedHandlingMode, ByteStreamSourceParser, DebeziumParser, DebeziumProps,
@@ -58,17 +56,11 @@ use crate::executor::prelude::*;
 use crate::executor::{Mutation, TableId};
 use crate::task::CreateMviewProgressReporter;
 
+mod postgres;
+
 /// `split_id`, `is_finished`, `row_count`, `cdc_offset` all occupy 1 column each.
 const METADATA_STATE_LEN: usize = 4;
 
-// Spill future rows instead of withholding the checkpoint PostgreSQL may
-// need to release a synchronous commit.
-const MAX_WAIT_BUFFER_ROWS: usize = 16 * 1024;
-const MAX_WAIT_BUFFER_BYTES: usize = 16 * 1024 * 1024;
-const VISIBILITY_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
-const VISIBILITY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
-
-#[derive(Clone, Copy)]
 struct PkCompareInfo<'a> {
     indices: &'a [usize],
     order: &'a [OrderType],
@@ -80,121 +72,6 @@ fn can_poll_upstream_while_creating_reader(
     pk_comparisons_are_known: bool,
 ) -> bool {
     current_pk_pos.is_none() || pk_comparisons_are_known
-}
-
-/// A decoded transaction can still be waiting for synchronous replication while
-/// later transactions are already visible. Keep the SQL snapshot independently
-/// of the inclusive Debezium lower bound until WAL proves we have passed it.
-fn filter_postgres_snapshot(
-    chunk: StreamChunk,
-    offset_parse_func: &CdcOffsetParseFunc,
-    low: &mut Option<CdcOffset>,
-) -> StreamExecutorResult<StreamChunk> {
-    let Some(CdcOffset::Postgres(pg)) = low else {
-        return Ok(chunk);
-    };
-    let Some(snapshot) = &pg.snapshot else {
-        return Ok(chunk);
-    };
-
-    let mut first_new = None;
-    let mut passed = false;
-    let mut visibility = BitmapBuilder::zeroed(chunk.capacity());
-    for (_, row) in chunk.rows() {
-        let offset = row.iter().last().flatten().expect("cdc offset must exist");
-        let CdcOffset::Postgres(event) = offset_parse_func(offset.into_utf8())? else {
-            unreachable!("expected a PostgreSQL CDC offset");
-        };
-        passed |= snapshot.passed_by(&event);
-        if passed || !snapshot.is_visible(event.txid) {
-            visibility.set(row.index(), true);
-            first_new.get_or_insert(event);
-        }
-    }
-    if passed {
-        pg.snapshot = None;
-    }
-    // Only replace the sampled WAL position. Moving a real lower bound here
-    // would skip earlier rows still waiting in the buffer for their PK.
-    if pg.lsn_proc.is_none()
-        && let Some(first_new) = first_new
-    {
-        advance_offset(low, CdcOffset::Postgres(first_new));
-    }
-    Ok(chunk.clone_with_vis(visibility.finish()))
-}
-
-fn advance_offset(low: &mut Option<CdcOffset>, mut next: CdcOffset) {
-    if let (Some(CdcOffset::Postgres(prev)), CdcOffset::Postgres(pg)) = (&mut *low, &mut next) {
-        pg.snapshot = prev.snapshot.take();
-        pg.pending_xids = std::mem::take(&mut prev.pending_xids);
-    }
-    *low = Some(next);
-}
-
-/// On restart, the next SQL scan replaces the in-memory buffer. Remember which
-/// transactions that scan has to see, including when no PK has been copied yet.
-fn remember_postgres_xids(
-    low: &mut Option<CdcOffset>,
-    chunks: &[StreamChunk],
-    parser: &CdcOffsetParseFunc,
-) -> StreamExecutorResult<()> {
-    if let Some(CdcOffset::Postgres(pg)) = low {
-        for chunk in chunks {
-            for (_, row) in chunk.rows() {
-                let offset = row.iter().last().flatten().expect("cdc offset must exist");
-                let CdcOffset::Postgres(event) = parser(offset.into_utf8())? else {
-                    unreachable!("expected a PostgreSQL CDC offset");
-                };
-                pg.pending_xids.insert(event.txid);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Changes received while PostgreSQL catches up. Keep the accounting incremental
-/// since a wait can span many small CDC chunks.
-struct PostgresWaitBuffer<'a> {
-    chunks: &'a mut Vec<StreamChunk>,
-    rows: usize,
-    bytes: usize,
-}
-
-impl<'a> PostgresWaitBuffer<'a> {
-    fn new(chunks: &'a mut Vec<StreamChunk>) -> Self {
-        Self {
-            rows: chunks.iter().map(|chunk| chunk.cardinality()).sum(),
-            bytes: chunks.iter().map(EstimateSize::estimated_heap_size).sum(),
-            chunks,
-        }
-    }
-
-    fn push(&mut self, chunk: StreamChunk) {
-        let chunk = chunk.compact_vis();
-        self.rows += chunk.cardinality();
-        self.bytes += chunk.estimated_heap_size();
-        self.chunks.push(chunk);
-    }
-
-    async fn spill_if_needed<S: StateStore>(
-        &mut self,
-        state: &mut CdcBackfillState<S>,
-    ) -> StreamExecutorResult<()> {
-        // Once we spill, preserve the entire suffix. Recovering a newer write
-        // from SQL and replaying an older spilled value would reverse their order.
-        if state.has_spill()
-            || self.rows >= MAX_WAIT_BUFFER_ROWS
-            || self.bytes >= MAX_WAIT_BUFFER_BYTES
-        {
-            for chunk in self.chunks.drain(..) {
-                state.spill(chunk).await?;
-            }
-            self.rows = 0;
-            self.bytes = 0;
-        }
-        Ok(())
-    }
 }
 
 /// Result of handling an upstream message while no snapshot is running.
@@ -228,9 +105,6 @@ struct NoSnapshotUpstreamHandler<'a, S: StateStore> {
     total_snapshot_row_count: u64,
     state_impl: &'a mut CdcBackfillState<S>,
     last_binlog_offset: &'a mut Option<CdcOffset>,
-    // When a visibility check is in flight, preserve later changes separately.
-    // Their XIDs belong in the checkpoint, but cannot extend this check.
-    wait_buffer: Option<PostgresWaitBuffer<'a>>,
     is_snapshot_paused: &'a mut bool,
     rate_limit_rps: &'a mut Option<u32>,
 }
@@ -281,14 +155,11 @@ impl<S: StateStore> NoSnapshotUpstreamHandler<'_, S> {
                     }
                 }
 
-                let mut checkpoint = self.last_binlog_offset.clone();
-                if let Some(buffer) = &self.wait_buffer {
-                    remember_postgres_xids(&mut checkpoint, buffer.chunks, self.offset_parse_func)?;
-                }
+                // Commit after all preceding upstream chunks have been emitted.
                 self.state_impl
                     .mutate_and_commit_state(
                         self.cursor.map(|cursor| cursor.pk_pos.clone()),
-                        checkpoint,
+                        self.last_binlog_offset.clone(),
                         self.total_snapshot_row_count,
                         false,
                         barrier.epoch,
@@ -300,22 +171,14 @@ impl<S: StateStore> NoSnapshotUpstreamHandler<'_, S> {
                 ))))
             }
             Message::Chunk(chunk) => {
-                let chunk = filter_postgres_snapshot(
-                    chunk,
-                    self.offset_parse_func,
-                    self.last_binlog_offset,
-                )?;
+                let Some(cursor) = self.cursor else {
+                    // The next snapshot starts from the beginning and covers these changes.
+                    return Ok(NoSnapshotUpstreamOutcome::Continue(None));
+                };
+
                 if !chunk.has_visible_rows() {
                     return Ok(NoSnapshotUpstreamOutcome::Continue(None));
                 }
-
-                let Some(cursor) = self.cursor else {
-                    if let Some(buffer) = &mut self.wait_buffer {
-                        buffer.push(chunk);
-                        buffer.spill_if_needed(self.state_impl).await?;
-                    }
-                    return Ok(NoSnapshotUpstreamOutcome::Continue(None));
-                };
 
                 let (chunk, consumed_offset) = CdcBackfillExecutor::<S>::filter_recovery_chunk(
                     self.offset_parse_func,
@@ -328,14 +191,10 @@ impl<S: StateStore> NoSnapshotUpstreamHandler<'_, S> {
                     },
                     self.last_binlog_offset,
                     self.output_indices,
-                    self.wait_buffer.as_mut(),
                 )?;
 
-                if let Some(buffer) = &mut self.wait_buffer {
-                    buffer.spill_if_needed(self.state_impl).await?;
-                }
                 if let Some(consumed_offset) = consumed_offset {
-                    advance_offset(self.last_binlog_offset, consumed_offset);
+                    *self.last_binlog_offset = Some(consumed_offset);
                 }
 
                 let chunk = chunk.map(|chunk| {
@@ -354,13 +213,11 @@ impl<S: StateStore> NoSnapshotUpstreamHandler<'_, S> {
         }
     }
 
-    async fn wait_for_reader<T>(
+    async fn wait_for_reader(
         &mut self,
         upstream: &mut (impl Stream<Item = StreamExecutorResult<Message>> + Unpin),
-        future: &mut Pin<Box<impl Future<Output = T>>>,
-    ) -> StreamExecutorResult<Either<NoSnapshotUpstreamOutcome, T>> {
-        // Always poll upstream. PostgreSQL may be waiting for this very
-        // source to acknowledge a checkpoint before the reader can progress.
+        future: &mut Pin<Box<impl Future<Output = ExternalTableReaderImpl>>>,
+    ) -> StreamExecutorResult<Either<NoSnapshotUpstreamOutcome, ExternalTableReaderImpl>> {
         match build_reader_and_poll_upstream(upstream, future).await? {
             Either::Left(msg) => Ok(Either::Left(self.handle_upstream(msg).await?)),
             Either::Right(table_reader) => Ok(Either::Right(table_reader)),
@@ -597,28 +454,6 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
         ))
     }
 
-    fn consume_postgres_spill<'a>(
-        state: &'a mut CdcBackfillState<S>,
-        parser: &'a mut CdcOffsetParseFunc,
-        current_pos: Option<&'a OwnedRow>,
-        pk: PkCompareInfo<'a>,
-        low: &'a Option<CdcOffset>,
-        output_indices: &'a [usize],
-    ) -> impl Stream<Item = StreamExecutorResult<StreamChunk>> + 'a {
-        state.partition_spill(move |chunk| {
-            let mut retained = vec![chunk];
-            let (mut emitted, _, _) = Self::consume_upstream_chunk_buffer(
-                parser,
-                &mut retained,
-                current_pos,
-                pk,
-                low,
-                output_indices,
-            )?;
-            Ok((emitted.pop(), retained.pop()))
-        })
-    }
-
     /// Returned chunk has rows safe to send downstream marked as visible, unsafe rows marked invisible.
     ///
     /// Rows are safe to send downstream if in binlog range and `PK <= current_pk_pos`.
@@ -629,27 +464,7 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
         pk_compare: PkCompareInfo<'_>,
         last_binlog_offset: &Option<CdcOffset>,
         output_indices: &[usize],
-        wait_buffer: Option<&mut PostgresWaitBuffer<'_>>,
     ) -> StreamExecutorResult<(Option<StreamChunk>, Option<CdcOffset>)> {
-        if let Some(wait_buffer) = wait_buffer {
-            // Only unscanned keys depend on a future SELECT. Do not stall the
-            // reader for an update we have already sent to the scanned prefix.
-            let mut buffer = vec![chunk];
-            let (mut emitted, _, _) = Self::consume_upstream_chunk_buffer(
-                offset_parse_func,
-                &mut buffer,
-                Some(current_pos),
-                pk_compare,
-                last_binlog_offset,
-                output_indices,
-            )?;
-            for retained in buffer {
-                wait_buffer.push(retained);
-            }
-            // A previous chunk may still contain an unscanned key. Advancing
-            // the lower bound here could skip it when the scan resumes.
-            return Ok((emitted.pop(), None));
-        }
         let chunk_offset = get_cdc_chunk_last_offset(offset_parse_func, &chunk)?;
         let chunk = mapping_chunk(
             mark_cdc_chunk(
@@ -674,6 +489,14 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
 
     #[try_stream(ok = Message, error = StreamExecutorError)]
     async fn execute_inner(mut self) {
+        if self.external_table.table_type() == &ExternalCdcTableType::Postgres {
+            #[for_await]
+            for msg in self.execute_postgres() {
+                yield msg?;
+            }
+            return Ok(());
+        }
+
         // The indices to primary key columns
         let pk_indices = self.external_table.pk_indices().to_vec();
         let pk_order = self.external_table.pk_order_types().to_vec();
@@ -724,15 +547,12 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
         // Keep track of rows from the snapshot.
         let mut total_snapshot_row_count = state.row_count as u64;
 
-        // Only postgres-cdc connector may trigger TOAST.
-        let handle_postgres_toast_columns: bool =
-            self.external_table.table_type() == &ExternalCdcTableType::Postgres;
         // Make sure to use mapping_message after transform_upstream.
         let mut upstream = transform_upstream(
             upstream,
             self.output_columns.clone(),
             self.properties.clone(),
-            handle_postgres_toast_columns,
+            false,
         )
         .boxed()
         .peekable();
@@ -762,49 +582,17 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
             // After init the state table and forward the initial barrier to downstream,
             // we now try to create the table reader with retry.
             //
-            // On recovery, preserve events for the scanned prefix while reader creation
-            // is retried. PostgreSQL must also track writes the next scan needs to see.
-            // Legacy MySQL graphs with Int64 PK columns must first recover
+            // A fresh backfill can ignore CDC events here because its snapshot starts from the
+            // beginning. Recovery preserves events for the already-scanned prefix while reader
+            // creation is retried. Legacy MySQL graphs with Int64 PK columns must first recover
             // comparison metadata from the reader so events use unsigned-aware ordering if needed.
             let mut offset_parse_func = self.external_table.table_type().get_cdc_offset_parser()?;
-            let is_postgres = self.external_table.table_type() == &ExternalCdcTableType::Postgres;
-            if is_postgres && last_binlog_offset.is_none() {
-                // Reader creation can span checkpoints before the initial SQL snapshot.
-                last_binlog_offset = Some(CdcOffset::Postgres(Default::default()));
-            }
-            // Sample the initial PostgreSQL snapshot as part of reader setup so
-            // a busy server or the connection limit cannot hold up a barrier.
-            static CDC_CONN_SEMAPHORE: tokio::sync::Semaphore =
-                tokio::sync::Semaphore::const_new(10);
-            let mut upstream_chunk_buffer = vec![];
-            let sample_postgres = is_postgres && current_pk_pos.is_none();
-            let mut future = Box::pin(async {
-                loop {
-                    let reader = create_table_reader_with_retry(
-                        self.external_table.clone(),
-                        self.actor_ctx.id,
-                        self.actor_ctx.fragment_id,
-                    )
-                    .await;
-                    if sample_postgres && let ExternalTableReaderImpl::Postgres(pg) = &reader {
-                        let _permit = CDC_CONN_SEMAPHORE.acquire().await.unwrap();
-                        match tokio::time::timeout(
-                            VISIBILITY_QUERY_TIMEOUT,
-                            pg.serial_backfill_offset(),
-                        )
-                        .await
-                        {
-                            Ok(initial) => break (reader, Some(initial)),
-                            Err(_) => {
-                                tracing::warn!(%table_id, "initial PostgreSQL visibility query timed out; rebuilding reader");
-                                continue;
-                            }
-                        }
-                    }
-                    break (reader, None);
-                }
-            });
-            let (table_reader, initial_postgres) = if can_poll_upstream_while_creating_reader(
+            let mut future = Box::pin(create_table_reader_with_retry(
+                self.external_table.clone(),
+                self.actor_ctx.id,
+                self.actor_ctx.fragment_id,
+            ));
+            let table_reader = if can_poll_upstream_while_creating_reader(
                 current_pk_pos.as_ref(),
                 pk_needs_unsigned_i64_compare.is_some(),
             ) {
@@ -826,8 +614,6 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                     total_snapshot_row_count,
                     state_impl: &mut state_impl,
                     last_binlog_offset: &mut last_binlog_offset,
-                    wait_buffer: is_postgres
-                        .then(|| PostgresWaitBuffer::new(&mut upstream_chunk_buffer)),
                     is_snapshot_paused: &mut is_snapshot_paused,
                     rate_limit_rps: &mut self.rate_limit_rps,
                 };
@@ -875,34 +661,11 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
             let mut upstream_table_reader =
                 UpstreamTableReader::new(self.external_table.clone(), table_reader);
 
-            if let Some(initial) = initial_postgres {
-                let mut initial = initial?;
-                if let Some(CdcOffset::Postgres(previous)) = &mut last_binlog_offset {
-                    initial.pending_xids = std::mem::take(&mut previous.pending_xids);
-                }
-                last_binlog_offset = Some(CdcOffset::Postgres(initial));
-                // Events received during reader creation predate our visibility
-                // sample. Apply it in CDC order, including any recovered spill.
-                let parser = &mut offset_parse_func;
-                let low = &mut last_binlog_offset;
-                #[for_await]
-                for result in state_impl.partition_spill(move |chunk| {
-                    let filtered = filter_postgres_snapshot(chunk, parser, low)?;
-                    Ok((None, filtered.has_visible_rows().then_some(filtered)))
-                }) {
-                    result?;
-                    unreachable!("initial filtering does not emit changes");
-                }
-                for chunk in &mut upstream_chunk_buffer {
-                    *chunk = filter_postgres_snapshot(
-                        chunk.clone(),
-                        &offset_parse_func,
-                        &mut last_binlog_offset,
-                    )?
-                    .compact_vis();
-                }
-                upstream_chunk_buffer.retain(|c| c.has_visible_rows());
-            } else if last_binlog_offset.is_none() {
+            if last_binlog_offset.is_none() {
+                // Limit concurrent CDC connections globally to 10 using a semaphore.
+                static CDC_CONN_SEMAPHORE: tokio::sync::Semaphore =
+                    tokio::sync::Semaphore::const_new(10);
+
                 let _permit = CDC_CONN_SEMAPHORE.acquire().await.unwrap();
                 last_binlog_offset = upstream_table_reader.current_cdc_offset().await?;
             }
@@ -943,15 +706,15 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                 total_snapshot_row_count,
                 state_impl: &mut state_impl,
                 last_binlog_offset: &mut last_binlog_offset,
-                wait_buffer: is_postgres
-                    .then(|| PostgresWaitBuffer::new(&mut upstream_chunk_buffer)),
                 is_snapshot_paused: &mut is_snapshot_paused,
                 rate_limit_rps: &mut self.rate_limit_rps,
             };
             #[for_await]
             for msg in upstream.by_ref() {
                 match msg? {
-                    Message::Chunk(chunk) if !is_postgres && handler.cursor.is_none() => {
+                    Message::Chunk(chunk) if handler.cursor.is_none() => {
+                        // Without a snapshot cursor, the snapshot covers these changes, but the
+                        // binlog offset still advances past them.
                         if chunk.has_visible_rows()
                             && let Some(chunk_offset) =
                                 get_cdc_chunk_last_offset(handler.offset_parse_func, &chunk)?
@@ -990,22 +753,34 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                 is_snapshot_paused,
                 "start cdc backfill loop");
 
+            // the buffer will be drained when a barrier comes
+            let mut upstream_chunk_buffer: Vec<StreamChunk> = vec![];
             let mut needs_reader_rebuild = false;
-            let mut last_drain_row_count = total_snapshot_row_count;
-            let pk_compare = PkCompareInfo {
-                indices: &pk_indices,
-                order: &pk_order,
-                needs_unsigned_i64_compare: &pk_needs_unsigned_i64_compare,
-            };
 
             'backfill_loop: loop {
-                let pending = match &last_binlog_offset {
-                    Some(CdcOffset::Postgres(pg)) if !pg.pending_xids.is_empty() => {
-                        Some(pg.pending_xids.clone())
+                if needs_reader_rebuild {
+                    needs_reader_rebuild = false;
+                    tracing::info!(
+                        %table_id,
+                        upstream_table_name,
+                        "rebuilding CDC table reader after snapshot read failure"
+                    );
+
+                    if let Err(error) = upstream_table_reader.disconnect().await {
+                        tracing::warn!(
+                            error = %error.as_report(),
+                            %table_id,
+                            upstream_table_name,
+                            "failed to disconnect CDC snapshot reader; continuing with rebuild"
+                        );
                     }
-                    _ => None,
-                };
-                if needs_reader_rebuild || pending.is_some() {
+
+                    let mut future = Box::pin(create_table_reader_with_retry(
+                        self.external_table.clone(),
+                        self.actor_ctx.id,
+                        self.actor_ctx.fragment_id,
+                    ));
+
                     let mut handler = NoSnapshotUpstreamHandler {
                         actor_ctx: &self.actor_ctx,
                         metrics: &self.metrics,
@@ -1022,108 +797,34 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                         total_snapshot_row_count,
                         state_impl: &mut state_impl,
                         last_binlog_offset: &mut last_binlog_offset,
-                        wait_buffer: is_postgres
-                            .then(|| PostgresWaitBuffer::new(&mut upstream_chunk_buffer)),
                         is_snapshot_paused: &mut is_snapshot_paused,
                         rate_limit_rps: &mut self.rate_limit_rps,
                     };
-                    if needs_reader_rebuild {
-                        needs_reader_rebuild = false;
-                        tracing::info!(
-                            %table_id,
-                            upstream_table_name,
-                            "rebuilding CDC table reader after snapshot read failure"
-                        );
+                    let table_reader = loop {
+                        match handler.wait_for_reader(&mut upstream, &mut future).await? {
+                            Either::Left(NoSnapshotUpstreamOutcome::Continue(msg)) => {
+                                if let Some(msg) = msg {
+                                    yield msg;
+                                }
+                            }
+                            Either::Left(NoSnapshotUpstreamOutcome::Stop(barrier)) => {
+                                yield Message::Barrier(barrier);
 
-                        if let Err(error) = upstream_table_reader.disconnect().await {
-                            tracing::warn!(
-                                error = %error.as_report(),
-                                %table_id,
-                                upstream_table_name,
-                                "failed to disconnect CDC snapshot reader; continuing with rebuild"
-                            );
+                                return Ok(());
+                            }
+                            Either::Right(table_reader) => break table_reader,
                         }
+                    };
 
-                        let mut future = Box::pin(create_table_reader_with_retry(
-                            self.external_table.clone(),
-                            self.actor_ctx.id,
-                            self.actor_ctx.fragment_id,
-                        ));
-
-                        let table_reader = loop {
-                            match handler.wait_for_reader(&mut upstream, &mut future).await? {
-                                Either::Left(NoSnapshotUpstreamOutcome::Continue(msg)) => {
-                                    if let Some(msg) = msg {
-                                        yield msg;
-                                    }
-                                }
-                                Either::Left(NoSnapshotUpstreamOutcome::Stop(barrier)) => {
-                                    yield Message::Barrier(barrier);
-
-                                    return Ok(());
-                                }
-                                Either::Right(table_reader) => break table_reader,
-                            }
-                        };
-
-                        upstream_table_reader =
-                            UpstreamTableReader::new(self.external_table.clone(), table_reader);
-                        tracing::info!(
-                            %table_id,
-                            upstream_table_name,
-                            "CDC table reader rebuilt successfully"
-                        );
-                    }
-
-                    if let (ExternalTableReaderImpl::Postgres(reader), Some(mut pending)) =
-                        (&upstream_table_reader.reader, pending)
-                    {
-                        // Freeze the transactions the next SELECT must see. New
-                        // changes stay buffered for replay as their keys are scanned.
-                        let mut check = Box::pin(async {
-                            loop {
-                                tokio::time::timeout(
-                                    VISIBILITY_QUERY_TIMEOUT,
-                                    reader.retain_invisible_xids(&mut pending),
-                                )
-                                .await
-                                .map_err(|_| {
-                                    anyhow::anyhow!("PostgreSQL visibility query timed out")
-                                })??;
-                                if pending.is_empty() {
-                                    return Ok::<_, StreamExecutorError>(());
-                                }
-                                tokio::time::sleep(VISIBILITY_RETRY_INTERVAL).await;
-                            }
-                        });
-                        loop {
-                            match handler.wait_for_reader(&mut upstream, &mut check).await? {
-                                Either::Left(NoSnapshotUpstreamOutcome::Continue(msg)) => {
-                                    if let Some(msg) = msg {
-                                        yield msg;
-                                    }
-                                }
-                                Either::Left(NoSnapshotUpstreamOutcome::Stop(barrier)) => {
-                                    yield Message::Barrier(barrier);
-                                    return Ok(());
-                                }
-                                Either::Right(Ok(())) => {
-                                    let Some(CdcOffset::Postgres(pg)) = &mut last_binlog_offset
-                                    else {
-                                        unreachable!();
-                                    };
-                                    pg.pending_xids.clear();
-                                    break;
-                                }
-                                Either::Right(Err(error)) => {
-                                    tracing::warn!(error = %error.as_report(), %table_id, "failed to check PostgreSQL transaction visibility; rebuilding reader");
-                                    needs_reader_rebuild = true;
-                                    continue 'backfill_loop;
-                                }
-                            }
-                        }
-                    }
+                    upstream_table_reader =
+                        UpstreamTableReader::new(self.external_table.clone(), table_reader);
+                    tracing::info!(
+                        %table_id,
+                        upstream_table_name,
+                        "CDC table reader rebuilt successfully"
+                    );
                 }
+
                 let mut should_bypass_snapshot_stream_patch =
                     self.rate_limit_rps.is_some_and(|val| val == 0);
                 let left_upstream = upstream.by_ref().map(Either::Left);
@@ -1211,8 +912,8 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                         }
                                     }
 
-                                    // Buffer pressure alone must not force a blocking snapshot
-                                    // read. Drain the scanned prefix and spill only future rows.
+                                    // when processing a barrier, check whether can start a new snapshot
+                                    // if the number of barriers reaches the snapshot interval
                                     if needs_rebuild_snapshot || needs_reader_rebuild {
                                         // staging the barrier
                                         pending_barrier = Some(barrier);
@@ -1225,27 +926,6 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                         // Break the loop for consuming snapshot and prepare to start a new snapshot
                                         break;
                                     } else {
-                                        // Only rows ahead of the cursor can spill. Revisit them when
-                                        // it moves, before emitting any newer in-memory changes.
-                                        if state_impl.has_spill()
-                                            && total_snapshot_row_count != last_drain_row_count
-                                        {
-                                            #[for_await]
-                                            for chunk in Self::consume_postgres_spill(
-                                                &mut state_impl,
-                                                &mut offset_parse_func,
-                                                current_pk_pos.as_ref(),
-                                                pk_compare,
-                                                &last_binlog_offset,
-                                                &self.output_indices,
-                                            ) {
-                                                let chunk = chunk?;
-                                                cur_barrier_upstream_processed_rows +=
-                                                    chunk.cardinality() as u64;
-                                                yield Message::Chunk(chunk);
-                                            }
-                                        }
-                                        last_drain_row_count = total_snapshot_row_count;
                                         // Drain the in-memory buffer to ensure no data is lost during the recovery process.
                                         let (
                                             emitted_upstream_chunks,
@@ -1255,20 +935,20 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                             &offset_parse_func,
                                             &mut upstream_chunk_buffer,
                                             current_pk_pos.as_ref(),
-                                            pk_compare,
+                                            PkCompareInfo {
+                                                indices: &pk_indices,
+                                                order: &pk_order,
+                                                needs_unsigned_i64_compare:
+                                                    &pk_needs_unsigned_i64_compare,
+                                            },
                                             &last_binlog_offset,
                                             &self.output_indices,
                                         )?;
                                         cur_barrier_upstream_processed_rows +=
                                             consumed_upstream_row_count;
-                                        if !state_impl.has_spill()
-                                            && let Some(consumed_binlog_offset) =
-                                                consumed_binlog_offset
+                                        if let Some(consumed_binlog_offset) = consumed_binlog_offset
                                         {
-                                            advance_offset(
-                                                &mut last_binlog_offset,
-                                                consumed_binlog_offset,
-                                            );
+                                            last_binlog_offset = Some(consumed_binlog_offset);
                                         }
                                         for chunk in emitted_upstream_chunks {
                                             yield Message::Chunk(chunk);
@@ -1280,21 +960,11 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                             cur_barrier_upstream_processed_rows,
                                         );
 
-                                        if is_postgres {
-                                            let mut buffer =
-                                                PostgresWaitBuffer::new(&mut upstream_chunk_buffer);
-                                            buffer.spill_if_needed(&mut state_impl).await?;
-                                        }
-                                        let mut checkpoint = last_binlog_offset.clone();
-                                        remember_postgres_xids(
-                                            &mut checkpoint,
-                                            &upstream_chunk_buffer,
-                                            &offset_parse_func,
-                                        )?;
+                                        // update and persist current backfill progress
                                         state_impl
                                             .mutate_and_commit_state(
                                                 current_pk_pos.clone(),
-                                                checkpoint,
+                                                last_binlog_offset.clone(),
                                                 total_snapshot_row_count,
                                                 false,
                                                 barrier.epoch,
@@ -1306,11 +976,6 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                     }
                                 }
                                 Message::Chunk(chunk) => {
-                                    let chunk = filter_postgres_snapshot(
-                                        chunk,
-                                        &offset_parse_func,
-                                        &mut last_binlog_offset,
-                                    )?;
                                     // skip empty upstream chunk
                                     if chunk.cardinality() == 0 {
                                         continue;
@@ -1362,15 +1027,6 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                     // data has been loaded.
                                     // We should not mark the chunk anymore,
                                     // otherwise, we will ignore some rows in the buffer.
-                                    #[for_await]
-                                    for chunk in
-                                        state_impl.partition_spill(|chunk| Ok((Some(chunk), None)))
-                                    {
-                                        yield Message::Chunk(mapping_chunk(
-                                            chunk?,
-                                            &self.output_indices,
-                                        ));
-                                    }
                                     for chunk in upstream_chunk_buffer.drain(..) {
                                         yield Message::Chunk(mapping_chunk(
                                             chunk,
@@ -1446,11 +1102,6 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                             );
                             // End of the snapshot read stream.
                             // Consume the buffered upstream chunk without filtering by `binlog_low`.
-                            #[for_await]
-                            for chunk in state_impl.partition_spill(|chunk| Ok((Some(chunk), None)))
-                            {
-                                yield Message::Chunk(mapping_chunk(chunk?, &self.output_indices));
-                            }
                             for chunk in upstream_chunk_buffer.drain(..) {
                                 yield Message::Chunk(mapping_chunk(chunk, &self.output_indices));
                             }
@@ -1506,49 +1157,7 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                 // consume the buffered upstream chunks.
                 let mut consumed_binlog_offset = None;
 
-                if is_postgres {
-                    // Only rows ahead of the cursor can spill. Revisit them when
-                    // it moves, before emitting any newer in-memory changes.
-                    if state_impl.has_spill() && total_snapshot_row_count != last_drain_row_count {
-                        #[for_await]
-                        for chunk in Self::consume_postgres_spill(
-                            &mut state_impl,
-                            &mut offset_parse_func,
-                            current_pk_pos.as_ref(),
-                            pk_compare,
-                            &last_binlog_offset,
-                            &self.output_indices,
-                        ) {
-                            let chunk = chunk?;
-                            cur_barrier_upstream_processed_rows += chunk.cardinality() as u64;
-                            yield Message::Chunk(chunk);
-                        }
-                    }
-                    last_drain_row_count = total_snapshot_row_count;
-                    let (emitted, count, consumed) = Self::consume_upstream_chunk_buffer(
-                        &offset_parse_func,
-                        &mut upstream_chunk_buffer,
-                        current_pk_pos.as_ref(),
-                        pk_compare,
-                        &last_binlog_offset,
-                        &self.output_indices,
-                    )?;
-                    cur_barrier_upstream_processed_rows += count;
-                    if !state_impl.has_spill() {
-                        consumed_binlog_offset = consumed;
-                    }
-                    for chunk in emitted {
-                        yield Message::Chunk(chunk);
-                    }
-                    let mut buffer = PostgresWaitBuffer::new(&mut upstream_chunk_buffer);
-                    buffer.spill_if_needed(&mut state_impl).await?;
-                    remember_postgres_xids(
-                        &mut last_binlog_offset,
-                        &upstream_chunk_buffer,
-                        &offset_parse_func,
-                    )?;
-                    upstream_chunk_buffer.clear();
-                } else if let Some(current_pos) = &current_pk_pos {
+                if let Some(current_pos) = &current_pk_pos {
                     for chunk in upstream_chunk_buffer.drain(..) {
                         cur_barrier_upstream_processed_rows += chunk.cardinality() as u64;
 
@@ -1577,8 +1186,8 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                 }
 
                 // Update last seen binlog offset
-                if let Some(offset) = consumed_binlog_offset {
-                    advance_offset(&mut last_binlog_offset, offset);
+                if consumed_binlog_offset.is_some() {
+                    last_binlog_offset.clone_from(&consumed_binlog_offset);
                 }
 
                 Self::report_metrics(
@@ -1624,54 +1233,46 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
             "CdcBackfill has already finished and will forward messages directly to the downstream"
         );
 
-        // The scan can finish before a lagging source has passed the initial
-        // snapshot. Keep the visibility filter across barriers and recovery.
-        let mut snapshot_parser = if matches!(&last_binlog_offset, Some(CdcOffset::Postgres(pg)) if pg.snapshot.is_some())
-        {
-            Some(self.external_table.table_type().get_cdc_offset_parser()?)
-        } else {
-            None
-        };
-        let mut first_barrier = true;
-        let mut offset_changed = false;
-        #[for_await]
-        for msg in upstream {
-            let msg = match (msg?, &snapshot_parser) {
-                (Message::Chunk(chunk), Some(parser)) => {
-                    let filtered =
-                        filter_postgres_snapshot(chunk, parser, &mut last_binlog_offset)?;
-                    if matches!(&last_binlog_offset, Some(CdcOffset::Postgres(pg)) if pg.snapshot.is_none())
-                    {
-                        snapshot_parser = None;
-                        offset_changed = true;
-                    }
-                    if !filtered.has_visible_rows() {
-                        continue;
-                    }
-                    Message::Chunk(filtered)
-                }
-                (msg, _) => msg,
-            };
+        // Wait for first barrier to come after backfill is finished.
+        // So we can update our progress + persist the status.
+        while let Some(Ok(msg)) = upstream.next().await {
             if let Some(msg) = mapping_message(msg, &self.output_indices) {
+                // If not finished then we need to update state, otherwise no need.
                 if let Message::Barrier(barrier) = &msg {
-                    if first_barrier || offset_changed {
-                        state_impl
-                            .mutate_and_commit_state(
-                                current_pk_pos.clone(),
-                                last_binlog_offset.clone(),
-                                total_snapshot_row_count,
-                                true,
-                                barrier.epoch,
-                            )
-                            .await?;
-                        offset_changed = false;
-                    } else {
-                        state_impl.commit_state(barrier.epoch).await?;
-                    }
-                    if first_barrier && let Some(progress) = self.progress.as_mut() {
+                    // finalized the backfill state
+                    state_impl
+                        .mutate_and_commit_state(
+                            current_pk_pos.clone(),
+                            last_binlog_offset.clone(),
+                            total_snapshot_row_count,
+                            true,
+                            barrier.epoch,
+                        )
+                        .await?;
+
+                    // mark progress as finished
+                    if let Some(progress) = self.progress.as_mut() {
                         progress.finish(barrier.epoch, total_snapshot_row_count);
                     }
-                    first_barrier = false;
+                    yield msg;
+                    // break after the state have been saved
+                    break;
+                }
+                yield msg;
+            }
+        }
+
+        // After backfill progress finished
+        // we can forward messages directly to the downstream,
+        // as backfill is finished.
+        #[for_await]
+        for msg in upstream {
+            // upstream offsets will be removed from the message before forwarding to
+            // downstream
+            if let Some(msg) = mapping_message(msg?, &self.output_indices) {
+                if let Message::Barrier(barrier) = &msg {
+                    // commit state just to bump the epoch of state table
+                    state_impl.commit_state(barrier.epoch).await?;
                 }
                 yield msg;
             }
@@ -1686,8 +1287,28 @@ pub async fn transform_upstream(
     properties: BTreeMap<String, String>,
     handle_postgres_toast_columns: bool,
 ) {
+    let mut parser =
+        debezium_parser(&output_columns, &properties, handle_postgres_toast_columns).await?;
+
+    pin_mut!(upstream);
+    #[for_await]
+    for msg in upstream {
+        let mut msg = msg?;
+        if let Message::Chunk(chunk) = &mut msg {
+            let parsed_chunk = parse_debezium_chunk(&mut parser, chunk).await?;
+            let _ = std::mem::replace(chunk, parsed_chunk);
+        }
+        yield msg;
+    }
+}
+
+async fn debezium_parser(
+    output_columns: &[ColumnDesc],
+    properties: &BTreeMap<String, String>,
+    handle_postgres_toast_columns: bool,
+) -> StreamExecutorResult<DebeziumParser> {
     let (timestamp_handling, timestamptz_handling, time_handling, bigint_unsigned_handling) =
-        get_cdc_json_parse_handling_from_properties(&properties);
+        get_cdc_json_parse_handling_from_properties(properties);
     let props = SpecificParserConfig {
         encoding_config: EncodingProperties::Json(JsonProperties {
             use_schema_registry: false,
@@ -1706,25 +1327,14 @@ pub async fn transform_upstream(
         .iter()
         .map(SourceColumnDesc::from)
         .collect_vec();
-    let mut parser = DebeziumParser::new(
+    DebeziumParser::new(
         props,
-        columns_with_meta.clone(),
+        columns_with_meta,
         Arc::new(SourceContext::dummy()),
         properties.cdc_source_type().debezium_numeric_handling(),
     )
     .await
-    .map_err(StreamExecutorError::connector_error)?;
-
-    pin_mut!(upstream);
-    #[for_await]
-    for msg in upstream {
-        let mut msg = msg?;
-        if let Message::Chunk(chunk) = &mut msg {
-            let parsed_chunk = parse_debezium_chunk(&mut parser, chunk).await?;
-            let _ = std::mem::replace(chunk, parsed_chunk);
-        }
-        yield msg;
-    }
+    .map_err(StreamExecutorError::connector_error)
 }
 
 async fn parse_debezium_chunk(
@@ -1736,20 +1346,28 @@ async fn parse_debezium_chunk(
     // table job with `_rw_offset` in the end
     // see `gen_create_table_plan_for_cdc_source` for details
 
-    // use `SourceStreamChunkBuilder` for convenience
+    let payloads = chunk.data_chunk().project(&[0]).compact_vis();
+    let offsets = chunk.data_chunk().project(&[1]).compact_vis();
+    let parsed_chunk = parse_payloads(parser, payloads).await?;
+    let (ops, mut columns, vis) = parsed_chunk.into_inner();
+    columns.extend(offsets.into_parts().0);
+    Ok(StreamChunk::from_parts(
+        ops,
+        DataChunk::from_parts(columns.into(), vis),
+    ))
+}
+
+async fn parse_payloads(
+    parser: &mut DebeziumParser,
+    payloads: DataChunk,
+) -> StreamExecutorResult<StreamChunk> {
     let mut builder = SourceStreamChunkBuilder::new(
         parser.columns().to_vec(),
         SourceCtrlOpts {
-            chunk_size: chunk.capacity(),
+            chunk_size: payloads.capacity(),
             split_txn: false,
         },
     );
-
-    // The schema of input chunk `(payload varchar, _rw_offset varchar, _rw_table_name varchar, _row_id)`
-    // We should use the debezium parser to parse the first column,
-    // then chain the parsed row with `_rw_offset` row to get a new row.
-    let payloads = chunk.data_chunk().project(&[0]);
-    let offsets = chunk.data_chunk().project(&[1]).compact_vis();
 
     // TODO: preserve the transaction semantics
     for payload in payloads.rows() {
@@ -1765,7 +1383,7 @@ async fn parse_debezium_chunk(
                 builder.row_writer(),
             )
             .await
-            .unwrap();
+            .map_err(StreamExecutorError::connector_error)?;
     }
     builder.finish_current_chunk();
 
@@ -1774,17 +1392,8 @@ async fn parse_debezium_chunk(
         assert_eq!(1, iter.len());
         iter.next().unwrap()
     };
-    assert_eq!(parsed_chunk.capacity(), chunk.capacity()); // each payload is expected to generate one row
-    let (ops, mut columns, vis) = parsed_chunk.into_inner();
-    // note that `vis` is not necessarily the same as the original chunk's visibilities
-
-    // concat the rows in the parsed chunk with the `_rw_offset` column
-    columns.extend(offsets.into_parts().0);
-
-    Ok(StreamChunk::from_parts(
-        ops,
-        DataChunk::from_parts(columns.into(), vis),
-    ))
+    assert_eq!(parsed_chunk.capacity(), payloads.capacity()); // one row per payload
+    Ok(parsed_chunk)
 }
 
 impl<S: StateStore> Execute for CdcBackfillExecutor<S> {
@@ -2284,7 +1893,7 @@ mod tests {
         assert!(restored_state.restore_state().await.is_err());
     }
 
-    fn create_raw_cdc_chunk(rows: &[(&str, &str)]) -> StreamChunk {
+    pub(super) fn create_raw_cdc_chunk(rows: &[(&str, &str)]) -> StreamChunk {
         let schema = Schema::new(vec![
             Field::unnamed(DataType::Jsonb),
             Field::unnamed(DataType::Varchar),
@@ -2310,7 +1919,7 @@ mod tests {
         test_external_table(ExternalCdcTableType::Mock)
     }
 
-    fn test_external_table(table_type: ExternalCdcTableType) -> ExternalStorageTable {
+    pub(super) fn test_external_table(table_type: ExternalCdcTableType) -> ExternalStorageTable {
         ExternalStorageTable::new(
             TableId::new(1234),
             SchemaTableName {
@@ -2332,7 +1941,7 @@ mod tests {
 
     /// Creates a CDC backfill executor over the `id`/`price` mock table, along with the sender
     /// for its upstream.
-    fn create_mock_cdc_backfill(
+    pub(super) fn create_mock_cdc_backfill(
         external_table: ExternalStorageTable,
         state_table: StateTable<MemoryStateStore>,
         scan_options: CdcScanOptions,
@@ -2364,7 +1973,9 @@ mod tests {
         (tx, executor)
     }
 
-    async fn create_cdc_state_table(store: MemoryStateStore) -> StateTable<MemoryStateStore> {
+    pub(super) async fn create_cdc_state_table(
+        store: MemoryStateStore,
+    ) -> StateTable<MemoryStateStore> {
         let state_schema = Schema::new(vec![
             Field::with_name(DataType::Varchar, "split_id"),
             Field::with_name(DataType::Int64, "id"),
@@ -2508,7 +2119,6 @@ mod tests {
                 },
                 &Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 2))),
                 &[0, 1],
-                None,
             )
             .unwrap();
         let chunk = chunk.expect("the scanned row should be emitted");
@@ -2684,563 +2294,6 @@ mod tests {
             .await
             .unwrap();
         assert!(restored_state.restore_state().await.unwrap().is_finished);
-    }
-
-    fn postgres_boundary() -> Option<CdcOffset> {
-        use risingwave_connector::source::cdc::external::postgres::{
-            PostgresOffset, PostgresSnapshot,
-        };
-        Some(CdcOffset::Postgres(PostgresOffset {
-            lsn: 200,
-            snapshot: Some(PostgresSnapshot {
-                wal_upper: Some(200),
-                xmax: 45,
-                in_progress: [42].into(),
-            }),
-            ..Default::default()
-        }))
-    }
-
-    fn postgres_chunk(events: &[(i64, u64, u64)]) -> StreamChunk {
-        postgres_chunk_at(1, events)
-    }
-
-    fn postgres_chunk_at(pk: i64, events: &[(i64, u64, u64)]) -> StreamChunk {
-        let mut rows = vec![];
-        for &(txid, lsn, commit) in events {
-            let offset = serde_json::json!({
-                "sourcePartition": {},
-                "sourceOffset": {"txId": txid, "lsn": lsn, "lsn_proc": lsn, "lsn_commit": commit},
-                "isHeartbeat": false,
-            });
-            let row = OwnedRow::new(vec![Some(pk.into()), Some(offset.to_string().into())]);
-            rows.push((Op::Insert, row));
-        }
-        StreamChunk::from_rows(&rows, &[DataType::Int64, DataType::Varchar])
-    }
-
-    fn postgres_wait_handler<'a>(
-        executor: &'a mut CdcBackfillExecutor<MemoryStateStore>,
-        parser: &'a mut super::CdcOffsetParseFunc,
-        low: &'a mut Option<CdcOffset>,
-        paused: &'a mut bool,
-    ) -> super::NoSnapshotUpstreamHandler<'a, MemoryStateStore> {
-        super::NoSnapshotUpstreamHandler {
-            actor_ctx: &executor.actor_ctx,
-            metrics: &executor.metrics,
-            table_id: TableId::new(1234),
-            upstream_table_name: "public.events",
-            offset_parse_func: parser,
-            output_indices: &[0],
-            pk_indices: &[0],
-            pk_order: executor.external_table.pk_order_types(),
-            cursor: None,
-            total_snapshot_row_count: 0,
-            state_impl: &mut executor.state_impl,
-            last_binlog_offset: low,
-            wait_buffer: None,
-            is_snapshot_paused: paused,
-            rate_limit_rps: &mut executor.rate_limit_rps,
-        }
-    }
-
-    #[tokio::test]
-    async fn test_postgres_startup_buffers_and_checkpoints_invisible_writes() {
-        let mut parser = ExternalCdcTableType::Postgres
-            .get_cdc_offset_parser()
-            .unwrap();
-        let mut low = postgres_boundary();
-        let store = MemoryStateStore::new();
-        let (_, mut executor) = create_mock_cdc_backfill(
-            create_mock_external_table(),
-            create_cdc_state_table(store.clone()).await,
-            CdcScanOptions::default(),
-        );
-        executor
-            .state_impl
-            .init_epoch(Barrier::new_test_barrier(test_epoch(1)).epoch)
-            .await
-            .unwrap();
-        let mut buffer = vec![];
-        let mut paused = false;
-        let mut handler = postgres_wait_handler(&mut executor, &mut parser, &mut low, &mut paused);
-        handler.wait_buffer = Some(super::PostgresWaitBuffer::new(&mut buffer));
-        // 43 was visible. 42 wrote earlier but is still waiting for synchronous
-        // replication when its change arrives before the first scan barrier.
-        handler
-            .handle_upstream(Message::Chunk(postgres_chunk(&[
-                (43, 150, 110),
-                (42, 100, 180),
-            ])))
-            .await
-            .unwrap();
-        handler
-            .handle_upstream(Message::Barrier(Barrier::new_test_barrier(test_epoch(2))))
-            .await
-            .unwrap();
-
-        let mut restored =
-            CdcBackfillState::new(TableId::new(1234), create_cdc_state_table(store).await, 5);
-        restored
-            .init_epoch(Barrier::new_test_barrier(test_epoch(3)).epoch)
-            .await
-            .unwrap();
-        let state = restored.restore_state().await.unwrap();
-        assert!(state.current_pk_pos.is_none());
-        let Some(CdcOffset::Postgres(pg)) = state.last_cdc_offset else {
-            panic!("missing pending transaction")
-        };
-        assert_eq!(pg.pending_xids, [42].into());
-        assert!(pg.snapshot.is_some());
-
-        // Without a restart, emit the buffered event when its PK is reached.
-        let pos = OwnedRow::new(vec![Some(1_i64.into())]);
-        let (_, count, consumed) =
-            CdcBackfillExecutor::<MemoryStateStore>::consume_upstream_chunk_buffer(
-                &parser,
-                &mut buffer,
-                Some(&pos),
-                PkCompareInfo {
-                    indices: &[0],
-                    order: &[OrderType::ascending()],
-                    needs_unsigned_i64_compare: &[false],
-                },
-                &low,
-                &[0],
-            )
-            .unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(consumed, low);
-        assert!(buffer.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_postgres_visibility_wait_forwards_barriers_and_freezes_pending_xids() {
-        use super::NoSnapshotUpstreamOutcome::Continue;
-
-        let store = MemoryStateStore::new();
-        let (_, mut executor) = create_mock_cdc_backfill(
-            create_mock_external_table(),
-            create_cdc_state_table(store.clone()).await,
-            CdcScanOptions::default(),
-        );
-        let barrier = |n| Barrier::new_test_barrier(test_epoch(n));
-        executor
-            .state_impl
-            .init_epoch(barrier(1).epoch)
-            .await
-            .unwrap();
-        let mut parser = ExternalCdcTableType::Postgres
-            .get_cdc_offset_parser()
-            .unwrap();
-        let mut low = postgres_boundary();
-        let Some(CdcOffset::Postgres(pg)) = &mut low else {
-            unreachable!()
-        };
-        pg.pending_xids.insert(42);
-        let pos = OwnedRow::new(vec![Some(1_i64.into())]);
-        let mut buffer = vec![];
-        let mut paused = false;
-        let mut handler = postgres_wait_handler(&mut executor, &mut parser, &mut low, &mut paused);
-        handler.cursor = Some(super::SnapshotCursor {
-            pk_pos: &pos,
-            pk_needs_unsigned_i64_compare: &[false],
-        });
-        handler.wait_buffer = Some(super::PostgresWaitBuffer::new(&mut buffer));
-
-        // While 42 waits on a standby, 46 writes ahead of the cursor and 47
-        // writes behind it. Only the latter should be sent before the barrier.
-        let mut upstream = stream::iter([
-            Ok(Message::Chunk(postgres_chunk_at(2, &[(46, 210, 201)]))),
-            Ok(Message::Chunk(postgres_chunk(&[(47, 230, 220)]))),
-            Ok(Message::Barrier(barrier(2))),
-        ]);
-        let mut check = Box::pin(std::future::pending::<()>());
-        assert!(matches!(
-            handler
-                .wait_for_reader(&mut upstream, &mut check)
-                .await
-                .unwrap(),
-            Either::Left(Continue(None))
-        ));
-        assert!(
-            matches!(handler.wait_for_reader(&mut upstream, &mut check).await.unwrap(),
-            Either::Left(Continue(Some(Message::Chunk(chunk)))) if chunk.cardinality() == 1)
-        );
-        assert!(matches!(
-            handler
-                .wait_for_reader(&mut upstream, &mut check)
-                .await
-                .unwrap(),
-            Either::Left(Continue(Some(Message::Barrier(_))))
-        ));
-
-        // Only recovery loses the live buffer and must wait for both XIDs.
-        let mut restored =
-            CdcBackfillState::new(TableId::new(1234), create_cdc_state_table(store).await, 5);
-        restored.init_epoch(barrier(3).epoch).await.unwrap();
-        let state = restored.restore_state().await.unwrap();
-        assert_eq!(state.current_pk_pos, Some(pos));
-        assert!(
-            matches!(state.last_cdc_offset, Some(CdcOffset::Postgres(pg)) if pg.pending_xids == [42, 46].into())
-        );
-        assert!(matches!(&low, Some(CdcOffset::Postgres(pg)) if pg.pending_xids == [42].into()));
-
-        let (_, count, _) = CdcBackfillExecutor::<MemoryStateStore>::consume_upstream_chunk_buffer(
-            &parser,
-            &mut buffer,
-            Some(&OwnedRow::new(vec![Some(2_i64.into())])),
-            PkCompareInfo {
-                indices: &[0],
-                order: &[OrderType::ascending()],
-                needs_unsigned_i64_compare: &[false],
-            },
-            &low,
-            &[0],
-        )
-        .unwrap();
-        assert_eq!(count, 1);
-        assert!(buffer.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_postgres_scanned_burst_does_not_force_snapshot_read() {
-        let store = MemoryStateStore::new();
-        let mut state = CdcBackfillState::new(
-            TableId::new(1234),
-            create_cdc_state_table(store.clone()).await,
-            5,
-        );
-        let barrier = |n| Barrier::new_test_barrier(test_epoch(n));
-        state.init_epoch(barrier(1).epoch).await.unwrap();
-        let pos = OwnedRow::new(vec![Some(5_i64.into())]);
-        state
-            .mutate_and_commit_state(
-                Some(pos.clone()),
-                postgres_boundary(),
-                5,
-                false,
-                barrier(2).epoch,
-            )
-            .await
-            .unwrap();
-        let (mut tx, executor) = create_mock_cdc_backfill(
-            test_external_table(ExternalCdcTableType::Postgres).with_mock_snapshot_errors([]),
-            create_cdc_state_table(store.clone()).await,
-            CdcScanOptions::default(),
-        );
-        let executor = executor.execute_inner();
-        pin_mut!(executor);
-        tx.send_barrier(barrier(3));
-        tx.send_barrier(barrier(4));
-        let payload = r#"{"payload":{"after":{"id":1,"price":2},"op":"c","source":{"connector":"postgres"}}}"#;
-        let offset = r#"{"sourcePartition":{},"sourceOffset":{"txId":46,"lsn":210,"lsn_proc":210},"isHeartbeat":false}"#;
-        tx.push_chunk(create_raw_cdc_chunk(&vec![
-            (payload, offset);
-            super::MAX_WAIT_BUFFER_ROWS
-        ]));
-        tx.send_barrier(barrier(5));
-
-        for n in [3, 4] {
-            assert!(
-                matches!(executor.next().await.unwrap().unwrap(), Message::Barrier(b) if b.epoch == barrier(n).epoch)
-            );
-        }
-        // A forced read would emit a mock snapshot chunk before these changes.
-        let Message::Chunk(chunk) = executor.next().await.unwrap().unwrap() else {
-            panic!("expected scanned changes before the barrier")
-        };
-        assert_eq!(chunk.cardinality(), super::MAX_WAIT_BUFFER_ROWS);
-        assert!(
-            matches!(executor.next().await.unwrap().unwrap(), Message::Barrier(b) if b.epoch == barrier(5).epoch)
-        );
-        let mut restored =
-            CdcBackfillState::new(TableId::new(1234), create_cdc_state_table(store).await, 5);
-        restored.init_epoch(barrier(6).epoch).await.unwrap();
-        assert_eq!(
-            restored.restore_state().await.unwrap().current_pk_pos,
-            Some(pos)
-        );
-        assert!(!restored.has_spill());
-    }
-
-    #[tokio::test]
-    async fn test_postgres_spill_forwards_checkpoint_and_recovers_in_order() {
-        use futures::TryStreamExt;
-
-        use super::NoSnapshotUpstreamOutcome::Continue;
-
-        let store = MemoryStateStore::new();
-        let (_, mut executor) = create_mock_cdc_backfill(
-            create_mock_external_table(),
-            create_cdc_state_table(store.clone()).await,
-            CdcScanOptions::default(),
-        );
-        let epoch = |n| Barrier::new_test_barrier(test_epoch(n)).epoch;
-        executor.state_impl.init_epoch(epoch(1)).await.unwrap();
-        let mut parser = ExternalCdcTableType::Postgres
-            .get_cdc_offset_parser()
-            .unwrap();
-        let mut low = postgres_boundary();
-        let Some(CdcOffset::Postgres(pg)) = &mut low else {
-            unreachable!()
-        };
-        pg.pending_xids.insert(42);
-        let mut paused = false;
-        let mut handler = postgres_wait_handler(&mut executor, &mut parser, &mut low, &mut paused);
-        let mut chunks = vec![];
-        let mut buffer = super::PostgresWaitBuffer::new(&mut chunks);
-        buffer.rows = super::MAX_WAIT_BUFFER_ROWS - 1;
-        handler.wait_buffer = Some(buffer);
-        // The reader cannot see 42 until the source acknowledges this very
-        // checkpoint. Newer changes must neither block it nor extend the wait.
-        let delete = StreamChunk::from_parts(
-            vec![Op::Delete],
-            postgres_chunk_at(2, &[(48, 240, 230)]).into_parts().0,
-        );
-        let mut upstream = stream::iter([
-            Ok(Message::Chunk(postgres_chunk(&[(46, 210, 201)]))),
-            Ok(Message::Chunk(postgres_chunk_at(2, &[(47, 220, 211)]))),
-            Ok(Message::Chunk(delete)),
-            Ok(Message::Barrier(Barrier::new_test_barrier(test_epoch(2)))),
-        ]);
-        let mut check = Box::pin(std::future::pending::<()>());
-        tokio::time::timeout(Duration::from_secs(5), async {
-            for _ in 0..3 {
-                assert!(matches!(
-                    handler
-                        .wait_for_reader(&mut upstream, &mut check)
-                        .await
-                        .unwrap(),
-                    Either::Left(Continue(None))
-                ));
-            }
-            assert!(matches!(
-                handler
-                    .wait_for_reader(&mut upstream, &mut check)
-                    .await
-                    .unwrap(),
-                Either::Left(Continue(Some(Message::Barrier(_))))
-            ));
-        })
-        .await
-        .unwrap();
-        assert!(chunks.is_empty());
-
-        let mut restored = CdcBackfillState::new(
-            TableId::new(1234),
-            create_cdc_state_table(store.clone()).await,
-            5,
-        );
-        restored.init_epoch(epoch(3)).await.unwrap();
-        let state = restored.restore_state().await.unwrap();
-        assert!(state.current_pk_pos.is_none());
-        assert!(restored.has_spill());
-        let mut low = state.last_cdc_offset;
-        let Some(CdcOffset::Postgres(pg)) = &mut low else {
-            unreachable!()
-        };
-        assert_eq!(pg.pending_xids, [42].into());
-        pg.pending_xids.clear();
-
-        let pos = OwnedRow::new(vec![Some(1_i64.into())]);
-        let emitted: Vec<_> = CdcBackfillExecutor::consume_postgres_spill(
-            &mut restored,
-            &mut parser,
-            Some(&pos),
-            PkCompareInfo {
-                indices: &[0],
-                order: &[OrderType::ascending()],
-                needs_unsigned_i64_compare: &[false],
-            },
-            &low,
-            &[0],
-        )
-        .try_collect()
-        .await
-        .unwrap();
-        assert_eq!(emitted.len(), 1);
-        assert_eq!(emitted[0].row_at(0).1.datum_at(0).unwrap().into_int64(), 1);
-        restored
-            .mutate_and_commit_state(Some(pos.clone()), low.clone(), 1, false, epoch(4))
-            .await
-            .unwrap();
-
-        // Recover again after compacting the queue. Both changes to key 2
-        // must survive in source order, including the final delete.
-        let mut resumed = CdcBackfillState::new(
-            TableId::new(1234),
-            create_cdc_state_table(store.clone()).await,
-            5,
-        );
-        resumed.init_epoch(epoch(5)).await.unwrap();
-        assert_eq!(
-            resumed.restore_state().await.unwrap().current_pk_pos,
-            Some(pos)
-        );
-        let tail: Vec<_> = resumed
-            .partition_spill(|c| Ok((Some(c), None)))
-            .try_collect()
-            .await
-            .unwrap();
-        assert_eq!(tail.len(), 2);
-        assert_eq!(tail[0].ops(), &[Op::Insert]);
-        assert_eq!(tail[1].ops(), &[Op::Delete]);
-        assert!(
-            tail.iter()
-                .all(|c| c.row_at(0).1.datum_at(0).unwrap().into_int64() == 2)
-        );
-        assert!(!resumed.has_spill());
-        resumed
-            .mutate_and_commit_state(None, low, 2, true, epoch(6))
-            .await
-            .unwrap();
-        let mut finished =
-            CdcBackfillState::new(TableId::new(1234), create_cdc_state_table(store).await, 5);
-        finished.init_epoch(epoch(7)).await.unwrap();
-        assert!(finished.restore_state().await.unwrap().is_finished);
-        assert!(!finished.has_spill());
-    }
-
-    #[tokio::test]
-    async fn test_postgres_spill_cleared_before_first_cursor() {
-        use futures::TryStreamExt;
-        let store = MemoryStateStore::new();
-        let mut state = CdcBackfillState::new(
-            TableId::new(1234),
-            create_cdc_state_table(store.clone()).await,
-            5,
-        );
-        let epoch = |n| Barrier::new_test_barrier(test_epoch(n)).epoch;
-        state.init_epoch(epoch(1)).await.unwrap();
-        let mut chunks = vec![postgres_chunk(&[(43, 150, 110), (44, 160, 120)])];
-        let mut buffer = super::PostgresWaitBuffer::new(&mut chunks);
-        buffer.bytes = super::MAX_WAIT_BUFFER_BYTES;
-        buffer.spill_if_needed(&mut state).await.unwrap();
-        state
-            .mutate_and_commit_state(None, postgres_boundary(), 0, false, epoch(2))
-            .await
-            .unwrap();
-        let parser = ExternalCdcTableType::Postgres
-            .get_cdc_offset_parser()
-            .unwrap();
-        let mut low = postgres_boundary();
-        // A new SQL sample covers every event received during reader setup.
-        state
-            .partition_spill(|chunk| {
-                let filtered = super::filter_postgres_snapshot(chunk, &parser, &mut low)?;
-                Ok((None, filtered.has_visible_rows().then_some(filtered)))
-            })
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        assert!(!state.has_spill());
-        state
-            .mutate_and_commit_state(None, low, 0, false, epoch(3))
-            .await
-            .unwrap();
-        let mut restored =
-            CdcBackfillState::new(TableId::new(1234), create_cdc_state_table(store).await, 5);
-        restored.init_epoch(epoch(4)).await.unwrap();
-        assert!(
-            restored
-                .restore_state()
-                .await
-                .unwrap()
-                .current_pk_pos
-                .is_none()
-        );
-        assert!(!restored.has_spill());
-    }
-
-    #[test]
-    fn test_postgres_snapshot_visibility_across_chunks() {
-        let parser = ExternalCdcTableType::Postgres
-            .get_cdc_offset_parser()
-            .unwrap();
-        let mut low = postgres_boundary();
-        let first =
-            super::filter_postgres_snapshot(postgres_chunk(&[(42, 100, 110)]), &parser, &mut low)
-                .unwrap();
-        assert_eq!(first.cardinality(), 1);
-        let consumed = super::get_cdc_chunk_last_offset(&parser, &first)
-            .unwrap()
-            .unwrap();
-        super::advance_offset(&mut low, consumed);
-        let mut low = serde_json::from_value(serde_json::to_value(low).unwrap()).unwrap();
-        // Commit order need not be visibility order. Both later commits were
-        // visible to the scan, even if a checkpoint separates these chunks.
-        for row in [(43, 140, 130), (44, 170, 160)] {
-            let old =
-                super::filter_postgres_snapshot(postgres_chunk(&[row]), &parser, &mut low).unwrap();
-            assert_eq!(old.cardinality(), 0);
-        }
-        let next =
-            super::filter_postgres_snapshot(postgres_chunk(&[(46, 90, 190)]), &parser, &mut low)
-                .unwrap();
-        assert_eq!(next.cardinality(), 1);
-        assert!(
-            matches!(low, Some(CdcOffset::Postgres(ref pg)) if pg.txid == 42 && pg.snapshot.is_some())
-        );
-    }
-
-    #[tokio::test]
-    async fn test_finished_postgres_scan_filters_lagging_source_after_recovery() {
-        let store = MemoryStateStore::new();
-        let mut state = CdcBackfillState::new(
-            TableId::new(1234),
-            create_cdc_state_table(store.clone()).await,
-            5,
-        );
-        let barrier = |n| Barrier::new_test_barrier(test_epoch(n));
-        state.init_epoch(barrier(1).epoch).await.unwrap();
-        state
-            .mutate_and_commit_state(None, postgres_boundary(), 0, true, barrier(2).epoch)
-            .await
-            .unwrap();
-        let (mut tx, executor) = create_mock_cdc_backfill(
-            test_external_table(ExternalCdcTableType::Postgres),
-            create_cdc_state_table(store.clone()).await,
-            CdcScanOptions::default(),
-        );
-        let executor = executor.execute_inner();
-        pin_mut!(executor);
-        tx.send_barrier(barrier(3));
-        let payload = r#"{"payload":{"after":{"id":1,"price":2},"op":"c","source":{"connector":"postgres"}}}"#;
-        let old = r#"{"sourcePartition":{},"sourceOffset":{"txId":43,"lsn":150,"lsn_proc":150},"isHeartbeat":false}"#;
-        let new = r#"{"sourcePartition":{},"sourceOffset":{"txId":46,"lsn":205,"lsn_proc":205},"isHeartbeat":false}"#;
-        tx.push_chunk(create_raw_cdc_chunk(&[(payload, old)]));
-        tx.send_barrier(barrier(4));
-        tx.push_chunk(create_raw_cdc_chunk(&[(payload, new)]));
-        tx.send_barrier(barrier(5));
-        for is_chunk in [false, false, true, false] {
-            let msg = executor.next().await.unwrap().unwrap();
-            assert_eq!(matches!(msg, Message::Chunk(_)), is_chunk);
-        }
-        let mut restored =
-            CdcBackfillState::new(TableId::new(1234), create_cdc_state_table(store).await, 5);
-        restored.init_epoch(barrier(6).epoch).await.unwrap();
-        let offset = restored.restore_state().await.unwrap().last_cdc_offset;
-        assert!(matches!(offset, Some(CdcOffset::Postgres(pg)) if pg.snapshot.is_none()));
-    }
-
-    #[test]
-    fn test_postgres_wal_proves_visibility_after_half_an_xid_cycle() {
-        let parser = ExternalCdcTableType::Postgres
-            .get_cdc_offset_parser()
-            .unwrap();
-        let xid = 45 + (1_i64 << 31);
-        for event in [(xid, 201, 180), (xid, 100, 200)] {
-            let mut low = postgres_boundary();
-            let chunk = super::filter_postgres_snapshot(
-                postgres_chunk(&[event, (43, 110, 205)]),
-                &parser,
-                &mut low,
-            )
-            .unwrap();
-            assert_eq!(chunk.cardinality(), 2);
-            assert!(matches!(low, Some(CdcOffset::Postgres(pg)) if pg.snapshot.is_none()));
-        }
     }
 
     #[test]

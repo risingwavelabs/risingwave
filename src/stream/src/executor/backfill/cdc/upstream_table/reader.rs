@@ -26,10 +26,10 @@ use crate::executor::prelude::{Message, StreamExecutorResult};
 use crate::executor::source::get_infinite_backoff_strategy;
 use crate::task::{ActorId, FragmentId};
 
-pub(crate) async fn build_reader_and_poll_upstream<T>(
+pub(crate) async fn build_reader_and_poll_upstream(
     upstream: &mut (impl Stream<Item = StreamExecutorResult<Message>> + Unpin),
-    future: &mut Pin<Box<impl Future<Output = T>>>,
-) -> StreamExecutorResult<Either<Message, T>> {
+    future: &mut Pin<Box<impl Future<Output = ExternalTableReaderImpl>>>,
+) -> StreamExecutorResult<Either<Message, ExternalTableReaderImpl>> {
     tokio::select! {
         biased;
         reader = &mut *future => Ok(Either::Right(reader)),
