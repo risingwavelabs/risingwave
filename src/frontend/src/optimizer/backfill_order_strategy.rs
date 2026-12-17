@@ -391,9 +391,14 @@ mod fixed {
                 Ok(ids.clone())
             }
             BackfillTarget::View(view_id) => {
-                let ids: HashSet<RelationId> = ctx
-                    .view_scanned_relations(view_id)
-                    .unwrap_or_default()
+                let Some(view_relation_ids) = ctx.view_scanned_relations(view_id) else {
+                    bail!(
+                        "View '{}' specified in backfill_order is not used in the query",
+                        name
+                    );
+                };
+
+                let ids: HashSet<RelationId> = view_relation_ids
                     .into_iter()
                     .filter_map(|relation_id| scanned_relation_ids.get(&relation_id))
                     .flatten()
@@ -402,7 +407,7 @@ mod fixed {
 
                 if ids.is_empty() {
                     bail!(
-                        "View '{}' specified in backfill_order is not used in the query",
+                        "View '{}' specified in backfill_order reads no table or shared source in the query",
                         name
                     );
                 }

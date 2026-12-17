@@ -296,6 +296,31 @@
       group by fact.v1;
   expected_outputs:
     - planner_error
+- name: fixed backfill order rejects a view not used in the query
+  sql: |
+    create table t1(v1 int);
+    create table fact(v1 int);
+    create view v as select v1 from t1;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> fact))
+    as
+      select count(*)
+      from t1 join fact on t1.v1 = fact.v1
+      group by fact.v1;
+  expected_outputs:
+    - planner_error
+- name: fixed backfill order rejects a used view that reads only constants
+  sql: |
+    create table fact(v1 int);
+    create view v as select * from (values (1), (2)) as c(v1);
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> fact))
+    as
+      select count(*)
+      from v join fact on v.v1 = fact.v1
+      group by fact.v1;
+  expected_outputs:
+    - planner_error
 - name: fixed backfill order ignores unused CTEs in a view
   sql: |
     create table t1(v1 int);

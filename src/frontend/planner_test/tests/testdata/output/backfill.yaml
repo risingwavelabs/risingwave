@@ -560,6 +560,29 @@
       from v join a on v.v1 = a.v1 join fact on v.v1 = fact.v1
       group by fact.v1;
   planner_error: backfill_order edge v -> a specifies no order, because both sides read the same tables or sources
+- name: fixed backfill order rejects a view not used in the query
+  sql: |
+    create table t1(v1 int);
+    create table fact(v1 int);
+    create view v as select v1 from t1;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> fact))
+    as
+      select count(*)
+      from t1 join fact on t1.v1 = fact.v1
+      group by fact.v1;
+  planner_error: View 'v' specified in backfill_order is not used in the query
+- name: fixed backfill order rejects a used view that reads only constants
+  sql: |
+    create table fact(v1 int);
+    create view v as select * from (values (1), (2)) as c(v1);
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> fact))
+    as
+      select count(*)
+      from v join fact on v.v1 = fact.v1
+      group by fact.v1;
+  planner_error: View 'v' specified in backfill_order reads no table or shared source in the query
 - name: fixed backfill order ignores unused CTEs in a view
   sql: |
     create table t1(v1 int);
