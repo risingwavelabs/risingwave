@@ -120,16 +120,10 @@ pub fn validate_row_lineage_column_names(
     format_version: FormatVersion,
     columns: &[ColumnDesc],
 ) -> Result<()> {
-    if format_version < FormatVersion::V3 {
-        return Ok(());
-    }
-    if let Some(column) = columns.iter().find(|column| {
-        [
-            RESERVED_COL_NAME_ROW_ID,
-            RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
-        ]
-        .contains(&column.name.as_str())
-    }) {
+    if let Some(column) = columns
+        .iter()
+        .find(|column| is_row_lineage_column_name(format_version, &column.name))
+    {
         return Err(SinkError::Config(anyhow!(
             "cannot create an Iceberg V3 table with column `{}` because the name is reserved \
              for row lineage metadata; please rename the column",
@@ -137,6 +131,31 @@ pub fn validate_row_lineage_column_names(
         )));
     }
     Ok(())
+}
+
+/// Reject adding a column named `name` to an Iceberg table of `format_version`, for the same reason
+/// as [`validate_row_lineage_column_names`].
+pub fn validate_added_row_lineage_column_name(
+    format_version: FormatVersion,
+    name: &str,
+) -> Result<()> {
+    if is_row_lineage_column_name(format_version, name) {
+        return Err(SinkError::Config(anyhow!(
+            "cannot add column `{}` to an Iceberg V3 table because the name is reserved for row \
+             lineage metadata; please use another name",
+            name
+        )));
+    }
+    Ok(())
+}
+
+fn is_row_lineage_column_name(format_version: FormatVersion, name: &str) -> bool {
+    format_version >= FormatVersion::V3
+        && [
+            RESERVED_COL_NAME_ROW_ID,
+            RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
+        ]
+        .contains(&name)
 }
 
 /// Returns `true` if this call created the table, `false` if it already existed.

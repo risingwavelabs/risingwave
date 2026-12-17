@@ -44,7 +44,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::warn;
 
 use super::commit_retry::{self, CommitError, CommitRetryLogContext};
-use super::create_table::{try_matches_arrow_schema, validate_order_key_columns};
+use super::create_table::{
+    try_matches_arrow_schema, validate_added_row_lineage_column_name, validate_order_key_columns,
+};
 use super::{GLOBAL_SINK_METRICS, IcebergConfig, SinkError, commit_branch, resolve_partition_type};
 use crate::connector_common::{IcebergCommittedSnapshot, IcebergSinkCompactionUpdate};
 use crate::sink::catalog::SinkId;
@@ -340,6 +342,7 @@ fn schema_update_txn(table: &Table, add: &[Field], drop: &[String]) -> Result<Tr
     let txn = Transaction::new(table);
     let mut action = txn.update_schema();
     for field in add {
+        validate_added_row_lineage_column_name(table.metadata().format_version(), &field.name)?;
         action = action.add_column(AddColumn::optional(&field.name, iceberg_type_of(field)?));
         tracing::info!("Prepared field '{}' for schema change", field.name);
     }
@@ -1267,6 +1270,42 @@ mod precheck_catalog_tests {
             op: Some(Op::AddColumns(PbSinkAddColumnsOp {
                 fields: vec![Field::new("extra", DataType::Int32).to_prost()],
             })),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_add_row_lineage_column_names_rejected_on_v3() {
+        use iceberg::Runtime;
+        use iceberg::spec::FormatVersion;
+        use risingwave_common::types::DataType;
+        use risingwave_pb::stream_plan::PbSinkAddColumnsOp;
+        use risingwave_pb::stream_plan::sink_schema_change::Op;
+
+        let (_, v2) = precheck_table().await;
+        let v3 = Table::builder()
+            .identifier(v2.identifier().clone())
+            .file_io(v2.file_io().clone())
+            .runtime(Runtime::try_current().unwrap())
+            .metadata(
+                v2.metadata()
+                    .clone()
+                    .into_builder(None)
+                    .upgrade_format_version(FormatVersion::V3)
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .metadata,
+            )
+            .build()
+            .unwrap();
+        for reserved in ["_row_id", "_last_updated_sequence_number"] {
+            let mut change = precheck_change();
+            change.op = Some(Op::AddColumns(PbSinkAddColumnsOp {
+                fields: vec![Field::new(reserved, DataType::Int64).to_prost()],
+            }));
+            let err = prepare_schema_change_on_table(&v3, &change).err().unwrap();
+            assert!(err.to_string().contains("reserved"), "{err}");
+            prepare_schema_change_on_table(&v2, &change).unwrap();
         }
     }
 
