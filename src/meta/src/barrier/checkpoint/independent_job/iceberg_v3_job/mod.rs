@@ -19,6 +19,7 @@ use std::cmp::max;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map};
 use std::mem::replace;
 use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
 use risingwave_common::catalog::TableId;
@@ -32,16 +33,16 @@ use risingwave_pb::common::WorkerNode;
 use risingwave_pb::ddl_service::PbBackfillType;
 use risingwave_pb::hummock::HummockVersionStats;
 use risingwave_pb::id::{ActorId, FragmentId, IcebergCompactionTaskId};
-use risingwave_pb::stream_plan::IcebergPkIndexCompactionContext;
 use risingwave_pb::stream_plan::barrier_mutation::Mutation;
 use risingwave_pb::stream_plan::iceberg_pk_index_compaction_context::{Phase, ResolverTaskInput};
+use risingwave_pb::stream_plan::{IcebergPkIndexCompactionContext, PbSinkSchemaChange};
 use risingwave_pb::stream_service::BarrierCompleteResponse;
 use tracing::info;
 
 use self::checkpoint::CommitCheckpointInterval;
 use self::render::{
     CompactionTransition, IcebergV3FragmentPartition, RenderedResolver,
-    build_compaction_transitions, partition_resolver,
+    build_compaction_transitions, build_schema_switch_transition, partition_resolver,
 };
 use super::{
     BatchRefreshRenderResult, CreatingStreamingJobControl, IndependentCheckpointJob,
@@ -65,11 +66,13 @@ use crate::barrier::rpc::{ControlStreamManager, to_partial_graph_id};
 use crate::barrier::{BackfillProgress, BarrierKind, FragmentBackfillProgress, TracedEpoch};
 use crate::controller::fragment::InflightFragmentInfo;
 use crate::controller::scale::LoadedFragment;
-use crate::manager::iceberg_pk_index_sink::CompactionOverwrite;
+use crate::manager::iceberg_pk_index_sink::{CompactionOverwrite, IcebergPkIndexPreCommitMetadata};
 use crate::model::{FragmentDownstreamRelation, StreamActor};
 use crate::notification::{CollectionNotifier, NotifierStarter};
 use crate::rpc::metrics::GLOBAL_META_METRICS;
-use crate::stream::ExtendedFragmentBackfillOrder;
+use crate::stream::{
+    ExtendedFragmentBackfillOrder, PkIndexSinkSchemaChange, copy_stream_scan_rate_limit,
+};
 
 struct IcebergV3BarrierStats {
     consuming_snapshot_barrier_latency: LabelGuardedHistogram,
@@ -254,6 +257,76 @@ enum CompactionApplyPhase {
     EndAck { end_epoch: u64 },
 }
 
+/// A schema change bound to the upstream barrier E that replaced the upstream table. The job lags
+/// behind the upstream, so the change log before E is still read with the old plan. When the job
+/// injects E, its actors switch to the new plan.
+#[derive(Debug)]
+struct SchemaSwitch {
+    /// `E.prev`, the last epoch written by the old actors. The job injects upstream epochs
+    /// unchanged, so this is also the epoch that E closes in the job's partial graph, and the
+    /// epoch with which the old actors report their last data.
+    prev_epoch: u64,
+    change: Arc<PkIndexSinkSchemaChange>,
+}
+
+impl SchemaSwitch {
+    /// Restore the switch of a recovered job, which has not committed the switch epoch. The epoch is
+    /// committed in the table, so the job must replay it from the change log.
+    fn restore(
+        job_id: JobId,
+        prev_epoch: u64,
+        change: Arc<PkIndexSinkSchemaChange>,
+        pending_upstream_barriers: &VecDeque<BarrierInfo>,
+    ) -> MetaResult<Self> {
+        if !pending_upstream_barriers
+            .iter()
+            .any(|barrier| barrier.prev_epoch() == prev_epoch)
+        {
+            return Err(anyhow::anyhow!(
+                "recovered Iceberg V3 job {} does not replay its schema switch epoch {}",
+                job_id,
+                prev_epoch
+            )
+            .into());
+        }
+        Ok(Self { prev_epoch, change })
+    }
+
+    /// Take the schema change of an injected switch when its barrier E is collected as
+    /// `collected_epoch`, so that it is pre-committed with the data of `E.prev`. E is a
+    /// checkpoint, so no collected checkpoint passes it.
+    fn take_schema_change(
+        switch: &mut Option<Self>,
+        collected_epoch: u64,
+    ) -> Option<PbSinkSchemaChange> {
+        let switch_epoch = switch.as_ref()?.prev_epoch;
+        assert!(
+            collected_epoch <= switch_epoch,
+            "collected epoch {collected_epoch} passed schema switch epoch {switch_epoch}"
+        );
+        (collected_epoch == switch_epoch)
+            .then(|| switch.take().unwrap().change.schema_change.clone())
+    }
+}
+
+/// The pre-commit metadata that the job adds to the reports of its actors for the collected
+/// checkpoint `epoch`. A schema change is emitted even if the actors report no data.
+fn job_pre_commit_metadata(
+    sink_id: SinkId,
+    epoch: u64,
+    compaction: Option<CompactionOverwrite>,
+    injected_schema_switch: &mut Option<SchemaSwitch>,
+) -> Option<IcebergPkIndexPreCommitMetadata> {
+    let schema_change = SchemaSwitch::take_schema_change(injected_schema_switch, epoch);
+    (compaction.is_some() || schema_change.is_some()).then(|| IcebergPkIndexPreCommitMetadata {
+        sink_id,
+        prev_epoch: epoch,
+        reports: vec![],
+        compaction,
+        schema_change,
+    })
+}
+
 #[derive(Debug)]
 pub(crate) struct IcebergV3RenderResult {
     active: BatchRefreshRenderResult,
@@ -261,6 +334,9 @@ pub(crate) struct IcebergV3RenderResult {
     active_downstreams: FragmentDownstreamRelation,
     resolver: RenderedResolver,
     partition: IcebergV3FragmentPartition,
+    /// The switch epoch and the schema change that a recovered job has not reached yet. The rest is
+    /// rendered from the old plan.
+    pub(crate) pending_schema_change: Option<(u64, Arc<PkIndexSinkSchemaChange>)>,
 }
 
 impl IcebergV3RenderResult {
@@ -298,6 +374,15 @@ pub(crate) struct IcebergV3JobCheckpointControl {
     active_downstreams: FragmentDownstreamRelation,
     resolver: RenderedResolver,
     partition: IcebergV3FragmentPartition,
+    /// The schema switch bound to an upstream barrier that is not injected yet. The DDL starts a
+    /// schema change only after the previous one is finished.
+    pending_schema_switch: Option<SchemaSwitch>,
+    /// The schema switch whose barrier is injected but whose switch epoch has not started
+    /// completing yet.
+    injected_schema_switch: Option<SchemaSwitch>,
+    /// Whether a schema switch replaced the active actors since the last
+    /// [`Self::take_applied_schema_switch`].
+    applied_schema_switch: bool,
 }
 
 impl IcebergV3JobCheckpointControl {
@@ -335,6 +420,7 @@ impl IcebergV3JobCheckpointControl {
             active_downstreams,
             resolver,
             partition,
+            pending_schema_change: None,
         })
     }
 
@@ -365,6 +451,7 @@ impl IcebergV3JobCheckpointControl {
             active_downstreams,
             resolver,
             partition,
+            pending_schema_change: _,
         } = render_result;
         let (snapshot, initial_barrier_info) =
             SnapshotPhaseControl::for_new_job(snapshot_epoch, &fragment_infos, &info, version_stat);
@@ -412,6 +499,9 @@ impl IcebergV3JobCheckpointControl {
             active_downstreams,
             resolver,
             partition,
+            pending_schema_switch: None,
+            injected_schema_switch: None,
+            applied_schema_switch: false,
         };
 
         let mut graph_adder = partial_graph_manager.add_partial_graph(
@@ -558,6 +648,7 @@ impl IcebergV3JobCheckpointControl {
             active_downstreams,
             resolver,
             partition,
+            pending_schema_change,
         } = render_result;
 
         let (status, first_barrier_info) = if committed_epoch < snapshot_epoch {
@@ -581,6 +672,17 @@ impl IcebergV3JobCheckpointControl {
                 upstream_barrier_info,
             )?
         };
+
+        let pending_schema_switch = pending_schema_change
+            .map(|(switch_epoch, change)| {
+                SchemaSwitch::restore(
+                    job_id,
+                    switch_epoch,
+                    change,
+                    &status.pending_upstream_barriers,
+                )
+            })
+            .transpose()?;
 
         let commit_checkpoint_interval = CommitCheckpointInterval::from_fragment_nodes(
             fragment_infos.values().map(|fragment| &fragment.nodes),
@@ -614,6 +716,9 @@ impl IcebergV3JobCheckpointControl {
             active_downstreams,
             resolver,
             partition,
+            pending_schema_switch,
+            injected_schema_switch: None,
+            applied_schema_switch: false,
         })
     }
 
@@ -713,6 +818,131 @@ impl IcebergV3JobCheckpointControl {
         )
     }
 
+    /// Whether a schema switch is bound to a barrier that is not collected yet.
+    pub(crate) fn has_pending_schema_switch(&self) -> bool {
+        self.pending_schema_switch.is_some() || self.injected_schema_switch.is_some()
+    }
+
+    /// Bind a schema switch to `barrier_info`, which must be passed to
+    /// [`Self::on_new_upstream_barrier`] next.
+    pub(crate) fn queue_schema_switch(
+        &mut self,
+        barrier_info: &BarrierInfo,
+        change: Arc<PkIndexSinkSchemaChange>,
+    ) {
+        assert!(
+            !self.has_pending_schema_switch(),
+            "Iceberg V3 job {} already has a pending schema switch",
+            self.control.info.job_id
+        );
+        self.pending_schema_switch = Some(SchemaSwitch {
+            prev_epoch: barrier_info.prev_epoch(),
+            change,
+        });
+    }
+
+    /// Return whether the active actors were replaced since the last call, so that the caller
+    /// can publish the new actors.
+    pub(crate) fn take_applied_schema_switch(&mut self) -> bool {
+        std::mem::take(&mut self.applied_schema_switch)
+    }
+
+    /// Inject one barrier of the running job: a fake barrier in the snapshot phase, or an upstream
+    /// barrier in the log store phase. When a schema switch is bound to it, which is only the case
+    /// for an upstream barrier, replace all active actors with actors of the new plan.
+    fn inject_running_barrier(
+        &mut self,
+        partial_graph_manager: &mut PartialGraphManager,
+        barrier: BarrierInfo,
+        mutation: Option<Mutation>,
+        notifier: Option<&mut NotifierStarter>,
+        force_checkpoint: bool,
+    ) -> MetaResult<()> {
+        let switch = self
+            .pending_schema_switch
+            .take_if(|switch| switch.prev_epoch == barrier.prev_epoch());
+        let Some(switch) = switch else {
+            let barrier = self
+                .commit_checkpoint_interval
+                .transform(barrier, force_checkpoint);
+            return partial_graph_manager.inject_barrier(
+                self.control.info.partial_graph_id,
+                mutation,
+                &self.node_actors,
+                self.control.info.state_table_ids.iter().copied(),
+                self.node_actors.keys().copied(),
+                None,
+                PartialGraphBarrierInfo::new(
+                    PostCollectCommand::barrier(),
+                    barrier,
+                    notifier,
+                    self.control.info.state_table_ids.clone(),
+                ),
+            );
+        };
+
+        let transition = build_schema_switch_transition(
+            &self.fragment_infos,
+            &self.active_stream_actors,
+            &self.active_downstreams,
+            &switch.change.rewrite,
+            partial_graph_manager
+                .control_stream_manager()
+                .env
+                .actor_id_generator(),
+            self.control.info.partial_graph_id,
+            partial_graph_manager.control_stream_manager(),
+        )?;
+        // A throttle on the same barrier is already applied to `fragment_infos`, and the new
+        // actors inherit it.
+        if let Some(mutation) = &mutation
+            && !matches!(mutation, Mutation::Throttle(_))
+        {
+            return Err(anyhow::anyhow!(
+                "unexpected mutation on the schema switch barrier of Iceberg V3 job {}: {:?}",
+                self.control.info.job_id,
+                mutation
+            )
+            .into());
+        }
+        // New actors recover state left by the old actors at this barrier, which requires the
+        // barrier to be a checkpoint. Collecting it pre-commits the schema change with the last
+        // data of the old actors, see `job_pre_commit_metadata`.
+        let barrier = self.commit_checkpoint_interval.transform(barrier, true);
+        let node_actors_to_collect = InflightFragmentInfo::actor_ids_to_collect(
+            self.fragment_infos
+                .values()
+                .chain(transition.fragment_infos.values()),
+        );
+        info!(
+            job_id = %self.control.info.job_id,
+            epoch = barrier.prev_epoch(),
+            "switching Iceberg V3 job to the new schema"
+        );
+        partial_graph_manager.inject_barrier(
+            self.control.info.partial_graph_id,
+            Some(Mutation::Update(transition.mutation)),
+            &node_actors_to_collect,
+            self.control.info.state_table_ids.iter().copied(),
+            node_actors_to_collect.keys().copied(),
+            Some(transition.actors_to_create),
+            PartialGraphBarrierInfo::new(
+                PostCollectCommand::barrier(),
+                barrier,
+                notifier,
+                self.control.info.state_table_ids.clone(),
+            ),
+        )?;
+        self.node_actors =
+            InflightFragmentInfo::actor_ids_to_collect(transition.fragment_infos.values());
+        self.fragment_infos = transition.fragment_infos;
+        self.active_stream_actors = transition.stream_actors;
+        self.active_downstreams = transition.downstreams;
+        self.injected_schema_switch = Some(switch);
+        self.applied_schema_switch = true;
+        Ok(())
+    }
+
     pub(crate) fn on_new_upstream_barrier(
         &mut self,
         partial_graph_manager: &mut PartialGraphManager,
@@ -774,22 +1004,12 @@ impl IcebergV3JobCheckpointControl {
                         || barrier_to_inject.prev_epoch() == self.control.info.snapshot_epoch
                         || barrier_to_inject.curr_epoch.value().0
                             == self.control.info.snapshot_epoch;
-                    let barrier_to_inject = self
-                        .commit_checkpoint_interval
-                        .transform(barrier_to_inject, force_checkpoint);
-                    partial_graph_manager.inject_barrier(
-                        self.control.info.partial_graph_id,
+                    self.inject_running_barrier(
+                        partial_graph_manager,
+                        barrier_to_inject,
                         barrier_mutation,
-                        &self.node_actors,
-                        self.control.info.state_table_ids.iter().copied(),
-                        self.node_actors.keys().copied(),
-                        None,
-                        PartialGraphBarrierInfo::new(
-                            PostCollectCommand::barrier(),
-                            barrier_to_inject,
-                            barrier_notifier,
-                            self.control.info.state_table_ids.clone(),
-                        ),
+                        barrier_notifier,
+                        force_checkpoint,
                     )?;
                 }
             }
@@ -812,7 +1032,10 @@ impl IcebergV3JobCheckpointControl {
     ) -> Option<risingwave_pb::stream_plan::barrier_mutation::Mutation> {
         let mutation = extract_throttle_config(throttle_config, |fragment_id, stream_node| {
             if let Some(fragment_info) = self.fragment_infos.get_mut(&fragment_id) {
-                fragment_info.nodes = stream_node.clone();
+                // The catalog keeps the old plan until a schema change is finished, while the job
+                // may already run the new one. Only take the rate limit, the one throttled field
+                // in an Iceberg V3 graph.
+                copy_stream_scan_rate_limit(stream_node, &mut fragment_info.nodes);
                 true
             } else {
                 false
@@ -989,17 +1212,15 @@ impl IcebergV3JobCheckpointControl {
     pub(crate) fn start_completing(
         &mut self,
         partial_graph_manager: &mut PartialGraphManager,
-        min_upstream_inflight_barrier: Option<u64>,
+        min_upstream_uncompleted_barrier: Option<u64>,
     ) -> Option<(
         u64,
         HashMap<WorkerId, BarrierCompleteResponse>,
         PartialGraphBarrierInfo,
         Option<TrackingJob>,
-        Option<CompactionOverwrite>,
+        Option<IcebergPkIndexPreCommitMetadata>,
     )> {
-        let epoch_end_bound = min_upstream_inflight_barrier
-            .map(Excluded)
-            .unwrap_or(Unbounded);
+        let epoch_end_bound = min_upstream_uncompleted_barrier.map_or(Unbounded, Excluded);
         let (epoch, responses, info) = partial_graph_manager.start_completing(
             self.control.info.partial_graph_id,
             epoch_end_bound,
@@ -1062,7 +1283,13 @@ impl IcebergV3JobCheckpointControl {
                 ),
             },
         };
-        Some((epoch, responses, info, tracking_job, overwrite))
+        let metadata = job_pre_commit_metadata(
+            SinkId::new(self.control.info.job_id.as_raw_id()),
+            epoch,
+            overwrite,
+            &mut self.injected_schema_switch,
+        );
+        Some((epoch, responses, info, tracking_job, metadata))
     }
 
     pub(crate) fn ack_completed(
@@ -1394,5 +1621,151 @@ mod tests {
         assert_eq!(pending.len(), 2);
         assert_epoch(&pending[0], 14, 16);
         assert_epoch(&pending[1], 16, 18);
+    }
+
+    /// A schema switch whose barrier E has `prev_epoch`.
+    fn schema_switch(prev_epoch: u64, schema_change: PbSinkSchemaChange) -> SchemaSwitch {
+        use risingwave_meta_model::DispatcherType;
+
+        use crate::model::DownstreamFragmentRelation;
+        use crate::stream::PkIndexSinkFragmentRewrite;
+
+        SchemaSwitch {
+            prev_epoch,
+            change: Arc::new(PkIndexSinkSchemaChange {
+                sink_id: SinkId::new(7),
+                rewrite: PkIndexSinkFragmentRewrite {
+                    fragment_nodes: HashMap::new(),
+                    scan_downstream: (
+                        FragmentId::new(1),
+                        DownstreamFragmentRelation {
+                            downstream_fragment_id: FragmentId::new(2),
+                            dispatcher_type: DispatcherType::Hash,
+                            dist_key_indices: vec![],
+                            output_mapping: Default::default(),
+                        },
+                    ),
+                    sink: Default::default(),
+                },
+                schema_change,
+            }),
+        }
+    }
+
+    #[test]
+    fn test_schema_change_rides_with_last_old_plan_epoch() {
+        use risingwave_pb::stream_plan::PbSinkDropColumnsOp;
+        use risingwave_pb::stream_plan::sink_schema_change::Op;
+        use risingwave_pb::stream_service::barrier_complete_response::PbIcebergPkIndexSinkMetadata;
+
+        use crate::manager::iceberg_pk_index_sink::group_pre_commit_metadata;
+
+        let sink_id = SinkId::new(7);
+        let epoch = |physical| Epoch::from_physical_time(physical).0;
+        let schema_change = PbSinkSchemaChange {
+            original_schema: vec![],
+            op: Some(Op::DropColumns(PbSinkDropColumnsOp {
+                column_names: vec!["v".to_owned()],
+            })),
+        };
+        // The switch barrier E is injected with the upstream epochs (20, 22).
+        let mut switch = Some(schema_switch(epoch(20), schema_change.clone()));
+
+        // Earlier checkpoints carry no schema change, including one with a compaction overwrite.
+        let overwrite = CompactionOverwrite {
+            sink_id,
+            epoch: epoch(18),
+            schema_id: 0,
+            partition_spec_id: 0,
+            output_files: vec![],
+            input_file_paths: vec![],
+            read_snapshot_id: 1,
+        };
+        let metadata =
+            job_pre_commit_metadata(sink_id, epoch(18), Some(overwrite), &mut switch).unwrap();
+        assert!(metadata.compaction.is_some());
+        assert!(metadata.schema_change.is_none());
+        assert!(job_pre_commit_metadata(sink_id, epoch(19), None, &mut switch).is_none());
+
+        // Collecting E emits the schema change for E.prev, also when the old actors report no
+        // data.
+        let metadata = job_pre_commit_metadata(sink_id, epoch(20), None, &mut switch).unwrap();
+        assert!(metadata.reports.is_empty());
+        assert!(metadata.compaction.is_none());
+        let inputs = group_pre_commit_metadata(vec![metadata]).unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].prev_epoch, epoch(20));
+        assert_eq!(inputs[0].schema_change.as_ref(), Some(&schema_change));
+
+        // E and later epochs, written by the new actors, carry no schema change.
+        assert!(switch.is_none());
+        assert!(job_pre_commit_metadata(sink_id, epoch(22), None, &mut switch).is_none());
+
+        // The schema change is grouped with the last reports of the old actors, which carry
+        // E.prev.
+        let mut switch = Some(schema_switch(epoch(20), schema_change.clone()));
+        let metadata = job_pre_commit_metadata(sink_id, epoch(20), None, &mut switch).unwrap();
+        let report = PbIcebergPkIndexSinkMetadata {
+            sink_id,
+            prev_epoch: epoch(20),
+            ..Default::default()
+        };
+        let inputs = group_pre_commit_metadata(vec![report.into(), metadata]).unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].reports.len(), 1);
+        assert_eq!(inputs[0].schema_change.as_ref(), Some(&schema_change));
+    }
+
+    #[test]
+    fn test_restore_schema_switch_of_recovered_job() {
+        let job_id = JobId::new(1);
+        let table_id = TableId::new(1);
+        let epoch = |physical| Epoch::from_physical_time(physical).0;
+        // The table was replaced at the barrier (14, 16), and the job has committed epoch 12.
+        let upstream_log_epochs = HashMap::from([(
+            table_id,
+            [12, 14, 16]
+                .into_iter()
+                .map(|physical| (vec![], epoch(physical)))
+                .collect(),
+        )]);
+        let (input, _) = IcebergV3JobCheckpointControl::recover_log_store_phase(
+            job_id,
+            &HashSet::from([table_id]),
+            &upstream_log_epochs,
+            epoch(12),
+            &barrier_info(16, 18, BarrierKind::Checkpoint(vec![])),
+        )
+        .unwrap();
+        let restore = |switch_epoch| {
+            let SchemaSwitch { prev_epoch, change } =
+                schema_switch(switch_epoch, PbSinkSchemaChange::default());
+            SchemaSwitch::restore(job_id, prev_epoch, change, &input.pending_upstream_barriers)
+        };
+
+        // The switch is bound to the replayed barrier (14, 16) again.
+        let mut switch = Some(restore(epoch(14)).unwrap());
+        let bound: Vec<_> = input
+            .pending_upstream_barriers
+            .iter()
+            .filter(|barrier| {
+                switch
+                    .take_if(|switch| switch.prev_epoch == barrier.prev_epoch())
+                    .is_some()
+            })
+            .collect();
+        assert_eq!(bound.len(), 1);
+        assert_epoch(bound[0], 14, 16);
+
+        // A committed switch epoch is not replayed. Such a change is finished before the job is
+        // loaded, not restored.
+        assert!(restore(epoch(12)).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "passed schema switch epoch")]
+    fn test_schema_switch_barrier_is_not_skipped() {
+        let mut switch = Some(schema_switch(20, PbSinkSchemaChange::default()));
+        SchemaSwitch::take_schema_change(&mut switch, 21);
     }
 }

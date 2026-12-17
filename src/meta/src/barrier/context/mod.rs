@@ -178,6 +178,12 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
         sink_ids: Vec<SinkId>,
     ) -> impl Future<Output = MetaResult<()>> + Send + '_;
 
+    /// Finish the schema changes of the sinks, which have been committed to Iceberg.
+    fn finish_iceberg_pk_index_sink_schema_changes(
+        &self,
+        sink_ids: Vec<SinkId>,
+    ) -> impl Future<Output = MetaResult<()>> + Send + '_;
+
     /// Advance per-database pk-index committed epochs after a checkpoint completion.
     fn advance_iceberg_pk_index_sink_committed_epochs(
         &self,

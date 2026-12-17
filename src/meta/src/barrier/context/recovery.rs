@@ -15,6 +15,7 @@
 use std::cmp::{Ordering, max, min};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
 use anyhow::{Context, anyhow};
@@ -28,9 +29,9 @@ use risingwave_common::util::stream_graph_visitor::visit_stream_node_cont;
 use risingwave_connector::source::SplitImpl;
 use risingwave_hummock_sdk::change_log::TableChangeLogs;
 use risingwave_hummock_sdk::version::HummockVersion;
-use risingwave_meta_model::SinkId;
+use risingwave_meta_model::{SinkId, pending_sink_schema_change};
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
-use sea_orm::TransactionTrait;
+use sea_orm::{EntityTrait, TransactionTrait};
 use thiserror_ext::AsReport;
 use tracing::{info, warn};
 
@@ -55,7 +56,8 @@ use crate::model::{ActorId, FragmentDownstreamRelation, FragmentId, StreamActor}
 use crate::rpc::ddl_controller::refill_upstream_sink_union_in_table;
 use crate::stream::cdc::reload_cdc_table_snapshot_splits;
 use crate::stream::{
-    SourceChange, StreamFragmentGraph, UpstreamSinkInfo, cleanup_dropped_streaming_jobs,
+    PkIndexSinkSchemaChange, SourceChange, StreamFragmentGraph, UpstreamSinkInfo,
+    cleanup_dropped_streaming_jobs,
 };
 
 #[derive(Debug)]
@@ -70,6 +72,8 @@ pub struct LoadedRecoveryContext {
     pub job_extra_info: HashMap<JobId, StreamingJobExtraInfo>,
     pub upstream_sink_recovery: HashMap<JobId, UpstreamSinkRecoveryInfo>,
     pub fragment_relations: FragmentDownstreamRelation,
+    /// Schema changes that Iceberg V3 jobs have not reached yet, with their switch epochs.
+    pub pending_sink_schema_changes: HashMap<JobId, (u64, Arc<PkIndexSinkSchemaChange>)>,
 }
 
 impl LoadedRecoveryContext {
@@ -79,6 +83,7 @@ impl LoadedRecoveryContext {
             job_extra_info: HashMap::new(),
             upstream_sink_recovery: HashMap::new(),
             fragment_relations: FragmentDownstreamRelation::default(),
+            pending_sink_schema_changes: HashMap::new(),
         }
     }
 }
@@ -231,7 +236,7 @@ pub(in crate::barrier) fn render_runtime_info(
             .get(&job_id)
             .expect("should have streaming job model");
         let database_model = &per_database_context.database_map[&database_id];
-        let render_result = IcebergV3JobCheckpointControl::render_actors_and_build_job_info(
+        let mut render_result = IcebergV3JobCheckpointControl::render_actors_and_build_job_info(
             &fragments,
             &downstreams,
             &extra.job_definition,
@@ -242,6 +247,10 @@ pub(in crate::barrier) fn render_runtime_info(
             streaming_job_model,
             to_partial_graph_id(database_id, Some(job_id)),
         )?;
+        render_result.pending_schema_change = recovery_context
+            .pending_sink_schema_changes
+            .get(&job_id)
+            .cloned();
         iceberg_v3.insert(job_id, render_result);
     }
 
@@ -604,10 +613,54 @@ impl GlobalBarrierWorkerContextImpl {
             return Ok(());
         }
 
+        let sink_committed_epoch = self.sink_committed_epochs(pending_sinks).await?;
+        self.metadata_manager
+            .catalog_controller
+            .abort_pending_sink_epochs(sink_committed_epoch)
+            .await?;
+
+        Ok(())
+    }
+
+    /// Finish the pending schema changes whose switch epoch the sink has committed to Hummock. Must
+    /// run after the sinks are re-registered, which commits the schema change to Iceberg, and
+    /// before the fragments are loaded. The other pending changes are restored with the jobs.
+    pub(in crate::barrier) async fn finish_committed_sink_schema_changes(
+        &self,
+        database_id: Option<DatabaseId>,
+    ) -> MetaResult<()> {
+        let catalog_controller = &self.metadata_manager.catalog_controller;
+        let pending = catalog_controller
+            .list_pending_sink_schema_changes(database_id)
+            .await?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let committed_epochs = self
+            .sink_committed_epochs(pending.iter().map(|change| change.sink_id).collect())
+            .await?;
+        for change in pending {
+            // The sink may have been dropped meanwhile.
+            if let Some(committed_epoch) = committed_epochs.get(&change.sink_id)
+                && *committed_epoch >= change.switch_epoch as u64
+            {
+                catalog_controller
+                    .finish_pending_sink_schema_change(change.sink_id)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The epochs that the sinks have committed to Hummock.
+    async fn sink_committed_epochs(
+        &self,
+        sink_ids: HashSet<SinkId>,
+    ) -> MetaResult<HashMap<SinkId, u64>> {
         let sink_with_state_tables: HashMap<SinkId, Vec<TableId>> = self
             .metadata_manager
             .catalog_controller
-            .fetch_sink_with_state_table_ids(pending_sinks)
+            .fetch_sink_with_state_table_ids(sink_ids)
             .await?;
 
         let mut sink_committed_epoch: HashMap<SinkId, u64> = HashMap::new();
@@ -633,12 +686,7 @@ impl GlobalBarrierWorkerContextImpl {
                 .await?;
         }
 
-        self.metadata_manager
-            .catalog_controller
-            .abort_pending_sink_epochs(sink_committed_epoch)
-            .await?;
-
-        Ok(())
+        Ok(sink_committed_epoch)
     }
 
     async fn purge_state_table_from_hummock(
@@ -771,11 +819,25 @@ impl GlobalBarrierWorkerContextImpl {
             )
             .await?;
 
+        let pending_sink_schema_changes = pending_sink_schema_change::Entity::find()
+            .all(&txn)
+            .await?
+            .into_iter()
+            .map(|pending| {
+                let change = PkIndexSinkSchemaChange::from_pending(&pending)?;
+                Ok((
+                    pending.sink_id.as_job_id(),
+                    (pending.switch_epoch as u64, Arc::new(change)),
+                ))
+            })
+            .collect::<MetaResult<_>>()?;
+
         Ok(LoadedRecoveryContext {
             fragment_context,
             job_extra_info,
             upstream_sink_recovery,
             fragment_relations,
+            pending_sink_schema_changes,
         })
     }
 
@@ -930,6 +992,9 @@ impl GlobalBarrierWorkerContextImpl {
                     self.reregister_iceberg_pk_index_sinks(None)
                         .await
                         .context("re-register iceberg v3 sinks after recovery")?;
+                    self.finish_committed_sink_schema_changes(None)
+                        .await
+                        .context("finish committed schema changes of iceberg v3 sinks")?;
 
                     // Creating job progress needs to be recovered.
                     tracing::info!("recovering creating job progress");
@@ -1102,6 +1167,9 @@ impl GlobalBarrierWorkerContextImpl {
         self.reregister_iceberg_pk_index_sinks(Some(database_id))
             .await
             .context("re-register iceberg v3 sinks after recovery")?;
+        self.finish_committed_sink_schema_changes(Some(database_id))
+            .await
+            .context("finish committed schema changes of iceberg v3 sinks")?;
 
         // Creating job progress needs to be recovered.
         tracing::info!(?database_id, "recovering creating job progress of database");

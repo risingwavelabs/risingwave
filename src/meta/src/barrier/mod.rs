@@ -58,8 +58,9 @@ use risingwave_pb::ddl_service::PbBackfillType;
 pub use self::checkpoint::snapshot_backfill_max_pending_barrier_num;
 pub use self::command::{
     BarrierKind, Command, CreateStreamingJobCommandInfo, CreateStreamingJobType,
-    IcebergPkIndexCompactionOverwrite, IndependentStreamingJobType, ReplaceStreamJobPlan,
-    Reschedule, ReschedulePlan, ResumeBackfillTarget, SinceEpochInfo, SnapshotBackfillInfo,
+    IcebergPkIndexCompactionOverwrite, IcebergPkIndexCompactionRejected,
+    IndependentStreamingJobType, ReplaceStreamJobPlan, Reschedule, ReschedulePlan,
+    ResumeBackfillTarget, SinceEpochInfo, SnapshotBackfillInfo,
 };
 pub(crate) use self::info::{SharedActorInfos, SharedFragmentInfo};
 pub use self::manager::{BarrierManagerRef, GlobalBarrierManager};

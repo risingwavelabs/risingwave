@@ -13,4 +13,5 @@
 // limitations under the License.
 
 mod sink_cleanup;
+mod sink_schema_change;
 mod worker_crash_no_early_commit;
