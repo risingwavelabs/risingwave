@@ -54,7 +54,7 @@ const CA_PEM_PATH_KEY: &str = "schema.apicurio.ca_pem_path";
 const DEFAULT_GROUP: &str = "default";
 const LATEST_VERSION: &str = "branch=latest";
 /// The name of the main file when compiling. An artifact ID is not an import path, and could be the
-/// same as the path of an import.
+/// same as the path of an import. If an import uses this name, a numbered one is used instead.
 const MAIN_FILE: &str = "__apicurio_main.proto";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -313,7 +313,7 @@ impl ApicurioSchemaLoader {
         };
         let (primary, references) = self.fetch_with_references(main.clone()).await?;
         let out = Out::compile(primary, references).map_err(|error| {
-            // Errors of the compiler contain `MAIN_FILE` instead of the artifact.
+            // Errors of the compiler contain the main file's name instead of the artifact.
             SchemaFetchError::SchemaCompile(
                 anyhow::Error::new(error)
                     .context(format!("failed to compile {main}"))
@@ -329,9 +329,10 @@ impl ApicurioSchemaLoader {
         main: Coordinates,
     ) -> Result<(Subject, Vec<Subject>), SchemaFetchError> {
         let mut files = vec![];
-        // Reserve the main file's name, so that no import can replace the main schema.
-        let mut seen = HashMap::from([(MAIN_FILE.to_owned(), main.clone())]);
-        let mut queue = VecDeque::from([(MAIN_FILE.to_owned(), main)]);
+        // Imports by name. The main schema is not one of them: it is named after the walk, so that
+        // no import is confused with it.
+        let mut seen = HashMap::new();
+        let mut queue = VecDeque::from([(String::new(), main)]);
         while let Some((name, coordinates)) = queue.pop_front() {
             let (content, references) = tokio::try_join!(
                 self.client.get(&coordinates, &["content"]),
@@ -357,18 +358,17 @@ impl ApicurioSchemaLoader {
                         queue.push_back((reference.name, target));
                     }
                     Some(used) if *used == target => {}
-                    // Files can be registered against different versions of a common import, but
-                    // only one file can be compiled per path. Use the first one found, which is the
-                    // one closest to the main schema.
+                    // Only one file can be compiled per path, so a schema would be decoded against
+                    // a version of the import that it did not declare.
                     Some(used)
                         if (&used.group, &used.artifact) == (&target.group, &target.artifact) =>
                     {
-                        tracing::warn!(
-                            import = reference.name,
-                            used = used.version,
-                            ignored = target.version,
-                            "import references several versions in Apicurio Registry"
-                        );
+                        return Err(malformed_response_error!(
+                            "import `{}` references two versions of the same artifact: {used} and \
+                             {target}",
+                            reference.name
+                        )
+                        .into());
                     }
                     Some(used) => {
                         return Err(malformed_response_error!(
@@ -380,7 +380,14 @@ impl ApicurioSchemaLoader {
                 }
             }
         }
-        let main_file = files.remove(0);
+        let mut main_file = files.remove(0);
+        main_file.name = (0..)
+            .map(|i| match i {
+                0 => MAIN_FILE.to_owned(),
+                i => format!("__apicurio_main_{i}.proto"),
+            })
+            .find(|name| !seen.contains_key(name))
+            .unwrap();
         Ok((main_file, files))
     }
 }
@@ -776,7 +783,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_same_import_with_other_version() {
-        // `order.proto` uses version 1 and `address.proto` uses version 0, which is not fetched.
+        // `order.proto` uses version 1 and `address.proto` uses version 0. Only one file can be
+        // compiled per path, so one of them would be decoded against a version it did not declare.
         let order = r#"import "customer.proto"; import "address.proto";
             message Order { Customer customer = 1; Address address = 2; }"#;
         let address = r#"import "customer.proto"; message Address { Customer owner = 1; }"#;
@@ -798,8 +806,11 @@ mod tests {
             )
             .file("common", "customer.proto", CUSTOMER, &[]);
 
-        let order = registry.load().await.unwrap();
-        assert_eq!(field_names(&order), ["customer", "address"]);
+        let error = registry.load_err().await;
+        let expected = "import `customer.proto` references two versions of the same artifact: \
+            artifact `customer.proto` version `1` in group `common` and \
+            artifact `customer.proto` version `0` in group `common`";
+        assert!(error.contains(expected), "{error}");
     }
 
     #[tokio::test]
@@ -824,7 +835,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_import_named_like_main_file() {
-        // The import must not replace the main schema, which is compiled under `MAIN_FILE`.
+        // The import keeps its name, and the main schema is compiled under another one.
         let order = format!(r#"import "{MAIN_FILE}"; message Order {{ Other other = 1; }}"#);
         let registry = Registry::default()
             .file(
@@ -833,11 +844,20 @@ mod tests {
                 &order,
                 &[(MAIN_FILE, "x", "other.proto", "1")],
             )
-            .file("x", "other.proto", "message Other {}", &[]);
+            .file(
+                "x",
+                "other.proto",
+                "message Other { string name = 1; }",
+                &[],
+            );
 
-        let error = registry.load_err().await;
-        let expected = format!("import `{MAIN_FILE}` is ambiguous");
-        assert!(error.contains(&expected), "{error}");
+        let order = registry.load().await.unwrap();
+        assert_eq!(order.full_name(), "Order");
+        let Kind::Message(other) = order.get_field_by_name("other").unwrap().kind() else {
+            panic!("not a message");
+        };
+        assert_eq!(other.full_name(), "Other");
+        assert_eq!(field_names(&other), ["name"]);
     }
 
     #[tokio::test]
