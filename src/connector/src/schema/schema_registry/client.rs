@@ -19,7 +19,9 @@ use std::time::Duration;
 
 use futures::future::select_all;
 use itertools::Itertools;
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{
+    AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, PROXY_AUTHORIZATION,
+};
 use reqwest::{Method, Url, redirect};
 use risingwave_common::util::retry::exponential_backoff;
 use serde::Deserialize;
@@ -37,7 +39,7 @@ pub const SCHEMA_REGISTRY_USERNAME: &str = "schema.registry.username";
 pub const SCHEMA_REGISTRY_PASSWORD: &str = "schema.registry.password";
 pub const SCHEMA_REGISTRY_CA_PEM_PATH: &str = "schema.registry.ca_pem_path";
 /// Extra HTTP headers for every registry request, as `name1=value1;name2=value2`.
-/// Prefer a `SECRET` when a value is a credential.
+/// Prefer a `SECRET` when a value is a credential. Credential headers require HTTPS URLs.
 pub const SCHEMA_REGISTRY_HEADER: &str = "schema.registry.header";
 
 pub const SCHEMA_REGISTRY_MAX_DELAY_KEY: &str = "schema.registry.max.delay.sec";
@@ -231,6 +233,17 @@ impl Client {
                 return Err(SchemaRegistryClientError::InvalidOption(
                     invalid_option_error!(
                         "`{SCHEMA_REGISTRY_HEADER}` must not set `Authorization` together with `{SCHEMA_REGISTRY_USERNAME}`"
+                    ),
+                ));
+            }
+            if [AUTHORIZATION, PROXY_AUTHORIZATION, COOKIE]
+                .iter()
+                .any(|name| headers.contains_key(name))
+                && valid_urls.iter().any(|url| url.scheme() != "https")
+            {
+                return Err(SchemaRegistryClientError::InvalidOption(
+                    invalid_option_error!(
+                        "`{SCHEMA_REGISTRY_HEADER}` must not set a credential header (`Authorization`, `Proxy-Authorization` or `Cookie`) unless every schema registry URL uses HTTPS"
                     ),
                 ));
             }
@@ -438,5 +451,47 @@ mod tests {
         let err = Client::new(vec![url], &config).unwrap_err().to_string();
         assert!(err.contains("must not set `Authorization`"), "{err}");
         assert!(!err.contains("token"), "{err}");
+    }
+
+    #[test]
+    fn test_credential_header_requires_https() {
+        let new_client = |urls: &[&str], header: &str| {
+            let config = SchemaRegistryConfig {
+                header: Some(header.to_owned()),
+                ..Default::default()
+            };
+            let urls = urls.iter().map(|u| u.parse().unwrap()).collect();
+            Client::new(urls, &config)
+        };
+
+        for header in [
+            "Authorization=Bearer token",
+            "Proxy-Authorization=Basic token",
+            "Cookie=session=token",
+        ] {
+            for urls in [
+                &["http://registry.example.com:8081"][..],
+                &[
+                    "https://registry.example.com:8081",
+                    "http://registry.example.com:8082",
+                ][..],
+            ] {
+                let err = new_client(urls, header).unwrap_err().to_string();
+                assert!(err.contains(SCHEMA_REGISTRY_HEADER), "{err}");
+                assert!(err.contains("HTTPS"), "{err}");
+                assert!(!err.contains("token"), "{err}");
+            }
+        }
+
+        new_client(
+            &["http://registry.example.com:8081"],
+            "X-Test-A=1;X-Test-B=2",
+        )
+        .unwrap();
+        new_client(
+            &["https://registry.example.com:8081"],
+            "Authorization=Bearer token",
+        )
+        .unwrap();
     }
 }
