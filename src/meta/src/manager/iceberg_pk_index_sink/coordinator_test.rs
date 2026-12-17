@@ -281,6 +281,7 @@ fn test_coordinator(
         table,
         target_branch: "main".to_owned(),
         retry_num: 0,
+        order_key: None,
         waiting_commit: None,
         prev_committed_epoch: None,
         committed_data_file_partitions: None,
@@ -298,7 +299,7 @@ async fn reload_table_for_pre_commit_observes_v2_to_v3_upgrade() -> Result<()> {
         test_coordinator(stale_v2, catalog.clone(), DatabaseConnection::Disconnected);
 
     catalog.set_table(current_v3);
-    coordinator.reload_table_for_pre_commit().await?;
+    coordinator.reload_table().await?;
 
     assert_eq!(
         coordinator.table.metadata().format_version(),
@@ -328,6 +329,7 @@ async fn compactor_output_ids_are_validated_before_physical_rewrite() -> Result<
                 input_file_paths: vec![],
                 read_snapshot_id: 1,
             }),
+            None,
         )
         .await
         .expect_err("compactor schema mismatch should fail");
@@ -364,6 +366,7 @@ async fn compaction_pre_commit_rejects_writer_or_merger_files() -> Result<()> {
                 input_file_paths: vec![],
                 read_snapshot_id: 1,
             }),
+            None,
         )
         .await
         .expect_err("compaction epoch with writer files should fail");
@@ -799,6 +802,7 @@ fn staged_add_files(coordinator: &IcebergPkIndexSinkCoordinator) -> Vec<DataFile
     coordinator
         .waiting_commit
         .as_ref()
+        .and_then(|pending| pending.data.as_ref())
         .and_then(|commit| commit.materialized_add_files.clone())
         .expect("pre-commit stages materialized files for a partitioned table")
 }
@@ -830,6 +834,7 @@ async fn committed_data_file_partitions_follow_own_commits() -> Result<()> {
                 vec![],
             )?],
             None,
+            None,
         )
         .await?;
     let first_dv = staged_add_files(&coordinator)
@@ -858,6 +863,7 @@ async fn committed_data_file_partitions_follow_own_commits() -> Result<()> {
                 )?,
             ],
             None,
+            None,
         )
         .await?;
     coordinator.commit().await?;
@@ -885,6 +891,7 @@ async fn committed_data_file_partitions_follow_own_commits() -> Result<()> {
                 ],
                 vec![],
             )?],
+            None,
             None,
         )
         .await?;
@@ -961,15 +968,15 @@ async fn commits_standard_operations_and_recovers_pending_epochs() -> Result<()>
             }
             let mut coordinator = test_coordinator(table.clone(), catalog.clone(), db.clone());
             coordinator
-                .stage_pre_commit(snapshot_id as u64, aggregate, !has_new_data)
+                .stage_pre_commit(snapshot_id as u64, Some((aggregate, !has_new_data)), None)
                 .await?;
-            let mut epoch = coordinator.waiting_commit.take().unwrap();
+            let mut epoch = coordinator.waiting_commit.take().unwrap().data.unwrap();
             let snapshot_id = epoch.snapshot_id;
             assert_eq!(epoch.merged.is_compaction, !has_new_data);
             assert_eq!(epoch.has_new_data, has_new_data);
             if recover_before_commit {
                 let (_, mut recovered) = recovery(&db, SinkId::new(42)).await?;
-                epoch = recovered.pop().unwrap();
+                epoch = recovered.pop().unwrap().data.unwrap();
                 assert_eq!(epoch.merged.is_compaction, !has_new_data);
             }
             catalog
@@ -1012,7 +1019,7 @@ async fn commits_standard_operations_and_recovers_pending_epochs() -> Result<()>
             let snapshot_count = table.metadata().snapshots().len();
             let (prev_committed_epoch, mut recovered) = recovery(&db, SinkId::new(42)).await?;
             assert_eq!(prev_committed_epoch, None);
-            let recovered = recovered.pop().unwrap();
+            let recovered = recovered.pop().unwrap().data.unwrap();
             assert_eq!(recovered.snapshot_id, snapshot_id);
             assert_eq!(recovered.merged.is_compaction, !has_new_data);
             // Recovery preserves Replace even when the first commit response was lost.
@@ -1036,5 +1043,250 @@ async fn commits_standard_operations_and_recovers_pending_epochs() -> Result<()>
             );
         }
     }
+    Ok(())
+}
+
+fn schema_change(
+    original: &[(&str, risingwave_common::types::DataType)],
+    op: risingwave_pb::stream_plan::sink_schema_change::Op,
+) -> PbSinkSchemaChange {
+    PbSinkSchemaChange {
+        original_schema: original
+            .iter()
+            .map(|(name, data_type)| Field::new(*name, data_type.clone()).to_prost())
+            .collect(),
+        op: Some(op),
+    }
+}
+
+fn add_column(
+    original: &[(&str, risingwave_common::types::DataType)],
+    name: &str,
+) -> PbSinkSchemaChange {
+    use risingwave_common::types::DataType;
+    use risingwave_pb::stream_plan::PbSinkAddColumnsOp;
+    use risingwave_pb::stream_plan::sink_schema_change::Op;
+    schema_change(
+        original,
+        Op::AddColumns(PbSinkAddColumnsOp {
+            fields: vec![Field::new(name, DataType::Int32).to_prost()],
+        }),
+    )
+}
+
+fn drop_column(
+    original: &[(&str, risingwave_common::types::DataType)],
+    name: &str,
+) -> PbSinkSchemaChange {
+    use risingwave_pb::stream_plan::PbSinkDropColumnsOp;
+    use risingwave_pb::stream_plan::sink_schema_change::Op;
+    schema_change(
+        original,
+        Op::DropColumns(PbSinkDropColumnsOp {
+            column_names: vec![name.to_owned()],
+        }),
+    )
+}
+
+fn column_names(table: &Table) -> Vec<String> {
+    table
+        .metadata()
+        .current_schema()
+        .as_struct()
+        .fields()
+        .iter()
+        .map(|field| field.name.clone())
+        .collect()
+}
+
+/// A writer report of one new data file written with the first schema of the table.
+fn new_data_report(table: &Table, name: &str) -> Result<PbIcebergPkIndexSinkMetadata> {
+    let file = output_data_file_with_partition(table, name, Struct::empty())?;
+    writer_report(table, vec![file])
+}
+
+#[tokio::test]
+async fn commit_applies_the_schema_change_after_the_data_of_its_epoch() -> Result<()> {
+    use risingwave_common::types::DataType::{Int32, Int64};
+
+    let db = pending_sink_state_db().await?;
+    let temp_dir = tempfile::tempdir()?;
+    let table = committable_table(test_table(&temp_dir, FormatVersion::V3)?)?;
+    let catalog = Arc::new(ReloadingTestCatalog::new(table.clone()));
+    let mut coordinator = test_coordinator(table.clone(), catalog.clone(), db.clone());
+    let sink_id = SinkId::new(42);
+
+    // ADD: pre-commit only persists the change with the data of its epoch.
+    let add = add_column(&[("id", Int64)], "v");
+    coordinator
+        .pre_commit(
+            1,
+            vec![new_data_report(&table, "1")?],
+            None,
+            Some(add.clone()),
+        )
+        .await?;
+    assert_eq!(column_names(&catalog.table()), ["id"]);
+    let (_, pending) = recovery(&db, sink_id).await?;
+    assert!(pending[0].data.is_some());
+    assert_eq!(pending[0].schema_change.as_ref(), Some(&add));
+
+    coordinator.commit().await?;
+    let added = catalog.table();
+    assert_eq!(column_names(&added), ["id", "v"]);
+    // The data was committed with the schema before the change.
+    let snapshot = added.metadata().current_snapshot().unwrap();
+    assert_eq!(snapshot.schema_id(), Some(0));
+    assert_ne!(added.metadata().current_schema_id(), 0);
+    let (prev_committed_epoch, pending) = recovery(&db, sink_id).await?;
+    assert_eq!(prev_committed_epoch, Some(1));
+    assert!(pending.is_empty());
+
+    // DROP: same order.
+    let drop = drop_column(&[("id", Int64), ("v", Int32)], "v");
+    coordinator
+        .pre_commit(2, vec![new_data_report(&table, "2")?], None, Some(drop))
+        .await?;
+    assert_eq!(column_names(&catalog.table()), ["id", "v"]);
+    coordinator.commit().await?;
+    let dropped = catalog.table();
+    assert_eq!(column_names(&dropped), ["id"]);
+    let snapshot = dropped.metadata().current_snapshot().unwrap();
+    assert_eq!(
+        snapshot.schema_id(),
+        Some(added.metadata().current_schema_id())
+    );
+    assert_eq!(recovery(&db, sink_id).await?.0, Some(2));
+    Ok(())
+}
+
+/// A coordinator as `init` leaves it before committing the recovered pending epoch.
+async fn recover_coordinator(
+    catalog: &Arc<ReloadingTestCatalog>,
+    db: &DatabaseConnection,
+) -> Result<IcebergPkIndexSinkCoordinator> {
+    let mut coordinator = test_coordinator(catalog.table(), catalog.clone(), db.clone());
+    let (prev_committed_epoch, mut pending) = recovery(db, SinkId::new(42)).await?;
+    coordinator.prev_committed_epoch = prev_committed_epoch;
+    coordinator.waiting_commit = pending.pop();
+    assert!(pending.is_empty());
+    Ok(coordinator)
+}
+
+#[tokio::test]
+async fn replaying_a_pending_epoch_skips_what_is_already_applied() -> Result<()> {
+    use risingwave_common::types::DataType::{Int32, Int64};
+
+    let db = pending_sink_state_db().await?;
+    let temp_dir = tempfile::tempdir()?;
+    let table = committable_table(test_table(&temp_dir, FormatVersion::V3)?)?;
+    let catalog = Arc::new(ReloadingTestCatalog::new(table.clone()));
+    let sink_id = SinkId::new(42);
+
+    // A crash after committing the data of epoch 1, before its schema change.
+    let mut coordinator = test_coordinator(table.clone(), catalog.clone(), db.clone());
+    coordinator
+        .pre_commit(
+            1,
+            vec![new_data_report(&table, "1")?],
+            None,
+            Some(add_column(&[("id", Int64)], "v")),
+        )
+        .await?;
+    let pending = coordinator.waiting_commit.take().unwrap();
+    coordinator
+        .commit_data(pending.data.as_ref().unwrap())
+        .await?;
+    let snapshots = catalog.table().metadata().snapshots().len();
+    let updates = catalog.update_count.load(Ordering::SeqCst);
+    let mut coordinator = recover_coordinator(&catalog, &db).await?;
+    coordinator.commit().await?;
+    // Only the schema change is committed again.
+    assert_eq!(catalog.update_count.load(Ordering::SeqCst), updates + 1);
+    assert_eq!(catalog.table().metadata().snapshots().len(), snapshots);
+    assert_eq!(column_names(&catalog.table()), ["id", "v"]);
+
+    // A crash after committing both the data and the schema change of epoch 2.
+    coordinator
+        .pre_commit(
+            2,
+            vec![new_data_report(&table, "2")?],
+            None,
+            Some(drop_column(&[("id", Int64), ("v", Int32)], "v")),
+        )
+        .await?;
+    let pending = coordinator.waiting_commit.take().unwrap();
+    coordinator
+        .commit_data(pending.data.as_ref().unwrap())
+        .await?;
+    coordinator
+        .commit_schema_change(2, pending.schema_change.as_ref().unwrap())
+        .await?;
+    let updates = catalog.update_count.load(Ordering::SeqCst);
+    let mut coordinator = recover_coordinator(&catalog, &db).await?;
+    coordinator.commit().await?;
+    assert_eq!(catalog.update_count.load(Ordering::SeqCst), updates);
+    assert_eq!(column_names(&catalog.table()), ["id"]);
+    let (prev_committed_epoch, pending) = recovery(&db, sink_id).await?;
+    assert_eq!(prev_committed_epoch, Some(2));
+    assert!(pending.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_epoch_with_only_a_schema_change_is_persisted_and_committed() -> Result<()> {
+    use risingwave_common::types::DataType::Int64;
+
+    let db = pending_sink_state_db().await?;
+    let temp_dir = tempfile::tempdir()?;
+    let table = committable_table(test_table(&temp_dir, FormatVersion::V3)?)?;
+    let catalog = Arc::new(ReloadingTestCatalog::new(table.clone()));
+    let mut coordinator = test_coordinator(table, catalog.clone(), db.clone());
+    let sink_id = SinkId::new(42);
+
+    // An epoch with neither data nor a schema change persists nothing.
+    coordinator.pre_commit(1, vec![], None, None).await?;
+    assert!(coordinator.waiting_commit.is_none());
+    assert!(recovery(&db, sink_id).await?.1.is_empty());
+
+    let add = add_column(&[("id", Int64)], "v");
+    coordinator
+        .pre_commit(2, vec![], None, Some(add.clone()))
+        .await?;
+    let (_, pending) = recovery(&db, sink_id).await?;
+    assert!(pending[0].data.is_none());
+    assert_eq!(pending[0].schema_change.as_ref(), Some(&add));
+
+    assert!(coordinator.commit().await?.is_none());
+    let table = catalog.table();
+    assert_eq!(column_names(&table), ["id", "v"]);
+    assert!(table.metadata().current_snapshot().is_none());
+    let (prev_committed_epoch, pending) = recovery(&db, sink_id).await?;
+    assert_eq!(prev_committed_epoch, Some(2));
+    assert!(pending.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn check_schema_change_rejects_a_mismatched_original_schema() -> Result<()> {
+    use risingwave_common::types::DataType::{Int32, Int64};
+
+    let temp_dir = tempfile::tempdir()?;
+    let table = test_table(&temp_dir, FormatVersion::V3)?;
+    let catalog = Arc::new(ReloadingTestCatalog::new(table.clone()));
+    let mut coordinator =
+        test_coordinator(table, catalog.clone(), DatabaseConnection::Disconnected);
+
+    coordinator
+        .check_schema_change(&add_column(&[("id", Int64)], "v"))
+        .await?;
+    for original in [&[("id", Int32)][..], &[("id", Int64), ("v", Int32)]] {
+        coordinator
+            .check_schema_change(&add_column(original, "w"))
+            .await
+            .expect_err("the Iceberg schema does not match the original schema");
+    }
+    // The check never changes the table.
+    assert_eq!(catalog.update_count.load(Ordering::SeqCst), 0);
     Ok(())
 }

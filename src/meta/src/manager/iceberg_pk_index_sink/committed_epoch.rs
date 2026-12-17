@@ -114,6 +114,14 @@ impl PartialGraphCommittedEpochs {
         }
     }
 
+    /// The committed epoch of `partial_graph_id`, if it is tracked.
+    pub fn get(&self, partial_graph_id: PartialGraphId) -> Option<u64> {
+        self.inner
+            .lock()
+            .get(&partial_graph_id)
+            .map(|sender| *sender.borrow())
+    }
+
     /// Stop tracking one partial graph (unregister of its last sink).
     pub fn remove(&self, partial_graph_id: PartialGraphId) {
         self.inner.lock().remove(&partial_graph_id);

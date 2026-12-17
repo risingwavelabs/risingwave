@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use anyhow::anyhow;
 use indexmap::IndexMap;
@@ -101,7 +102,10 @@ use crate::model::{
     FragmentDownstreamRelation, FragmentReplaceUpstream, StreamContext, StreamJobFragments,
     StreamJobFragmentsToCreate,
 };
-use crate::stream::SplitAssignment;
+use crate::stream::{
+    PkIndexSinkSchemaChange, SplitAssignment, copy_pk_index_sink_properties,
+    copy_stream_scan_rate_limit,
+};
 use crate::{MetaError, MetaResult};
 
 /// Result of [`CatalogController::try_abort_creating_streaming_job`].
@@ -2069,11 +2073,12 @@ impl CatalogController {
         sink_into_table_context: SinkIntoTableContext,
         drop_table_connector_ctx: Option<&DropTableConnectorContext>,
         auto_refresh_schema_sinks: Option<Vec<FinishAutoRefreshSchemaSinkContext>>,
+        pk_index_sink_schema_changes: &[Arc<PkIndexSinkSchemaChange>],
     ) -> MetaResult<NotificationVersion> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
 
-        let (objects, delete_notification_objs, old_fragment_ids, new_fragment_ids) =
+        let (mut objects, delete_notification_objs, old_fragment_ids, new_fragment_ids) =
             Self::finish_replace_streaming_job_inner(
                 tmp_id,
                 replace_upstream,
@@ -2084,6 +2089,9 @@ impl CatalogController {
                 auto_refresh_schema_sinks,
             )
             .await?;
+        for change in pk_index_sink_schema_changes {
+            objects.push(Self::finish_pk_index_sink_schema_change(&txn, change).await?);
+        }
 
         txn.commit().await?;
 
@@ -2118,6 +2126,72 @@ impl CatalogController {
             .expect("the replacement notification batch contains the updated object");
 
         Ok(version)
+    }
+
+    /// Persist the schema change of an Iceberg pk-index sink in the transaction that replaces its
+    /// upstream table: the sink catalog, the rewritten fragments, and the scan -> writer relation.
+    async fn finish_pk_index_sink_schema_change(
+        txn: &DatabaseTransaction,
+        change: &PkIndexSinkSchemaChange,
+    ) -> MetaResult<PbObject> {
+        let new_sink = &change.rewrite.sink;
+        Sink::update(sink::ActiveModel {
+            sink_id: Set(change.sink_id),
+            columns: Set(new_sink.columns.clone().into()),
+            plan_pk: Set(new_sink.plan_pk.clone().into()),
+            distribution_key: Set(new_sink.distribution_key.clone().into()),
+            downstream_pk: Set(new_sink.downstream_pk.clone().into()),
+            ..Default::default()
+        })
+        .exec(txn)
+        .await?;
+
+        let (scan_fragment_id, relation) = &change.rewrite.scan_downstream;
+        for (fragment_id, stream_node) in &change.rewrite.fragment_nodes {
+            // A rate limit or connector properties may have been changed since the rewrite was
+            // built, without the reschedule lock. The catalog lock serializes them with this.
+            let current = Fragment::find_by_id(*fragment_id)
+                .one(txn)
+                .await?
+                .ok_or_else(|| MetaError::catalog_id_not_found("fragment", *fragment_id))?
+                .stream_node
+                .to_protobuf();
+            let mut stream_node = stream_node.clone();
+            copy_stream_scan_rate_limit(&current, &mut stream_node);
+            copy_pk_index_sink_properties(&current, &mut stream_node);
+            Fragment::update(fragment::ActiveModel {
+                fragment_id: Set(*fragment_id),
+                stream_node: Set(StreamNode::from(&stream_node)),
+                ..Default::default()
+            })
+            .exec(txn)
+            .await?;
+        }
+
+        FragmentRelation::update(fragment_relation::ActiveModel {
+            source_fragment_id: Set(*scan_fragment_id),
+            target_fragment_id: Set(relation.downstream_fragment_id),
+            dispatcher_type: Set(relation.dispatcher_type),
+            dist_key_indices: Set(relation.dist_key_indices.clone().into()),
+            output_indices: Set(relation.output_mapping.indices.clone().into()),
+            output_type_mapping: Set(Some(relation.output_mapping.types.clone().into())),
+        })
+        .exec(txn)
+        .await?;
+
+        let (sink, sink_obj) = Sink::find_by_id(change.sink_id)
+            .find_also_related(Object)
+            .one(txn)
+            .await?
+            .ok_or_else(|| MetaError::catalog_id_not_found("sink", change.sink_id))?;
+        let sink_streaming_job = streaming_job::Entity::find_by_id(sink.sink_id.as_job_id())
+            .one(txn)
+            .await?;
+        Ok(PbObject {
+            object_info: Some(PbObjectInfo::Sink(
+                ObjectModel(sink, sink_obj.unwrap(), sink_streaming_job).into(),
+            )),
+        })
     }
 
     fn update_iceberg_source_columns(

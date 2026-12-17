@@ -15,16 +15,19 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
 use arc_swap::ArcSwap;
 use parking_lot::RwLock;
+use risingwave_common::catalog::Field;
 use risingwave_common::id::{JobId, PartialGraphId};
 use risingwave_connector::connector_common::{
     IcebergCommittedSnapshot, IcebergSinkCompactionUpdate,
 };
 use risingwave_connector::sink::catalog::SinkId;
 use risingwave_connector::sink::iceberg::IcebergConfig;
+use risingwave_pb::stream_plan::PbSinkSchemaChange;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::warn;
@@ -32,8 +35,16 @@ use tracing::warn;
 use super::committed_epoch::PartialGraphCommittedEpochs;
 use super::coordinator::IcebergPkIndexSinkCoordinator;
 use super::{IcebergPkIndexPreCommitMetadata, build_iceberg_config, is_iceberg_pk_index_sink};
+use crate::barrier::sink_original_schema_fields;
 use crate::controller::catalog::CatalogControllerRef;
 use crate::manager::iceberg_compaction::IcebergCompactionManagerRef;
+
+/// How long a schema change waits for a lagging sink to commit the previous schema change.
+pub const SCHEMA_CHANGE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long the check of a schema change against the Iceberg table may take. The DDL runs it
+/// under the reschedule lock, which blocks every other DDL.
+const SCHEMA_CHANGE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 type CoordinatorRef = Arc<Mutex<IcebergPkIndexSinkCoordinator>>;
 
@@ -78,6 +89,10 @@ struct RegisteredSink {
     partial_graph_id: PartialGraphId,
     registration: Arc<IcebergPkIndexSinkRegistration>,
     coordinator: Option<CoordinatorRef>,
+    /// The epoch at which the sink switches to the plan of its latest schema change. The change
+    /// is finished once the sink has committed this epoch. Recovery rebuilds the sink with its
+    /// latest plan and registers it again without one.
+    schema_switch_epoch: Option<u64>,
 }
 
 /// Manager for the Iceberg pk-index sink path, cheap to clone.
@@ -142,10 +157,10 @@ impl IcebergPkIndexSinkManager {
         initialize: F,
     ) -> anyhow::Result<()>
     where
-        F: FnOnce(SinkId, IcebergConfig, sea_orm::DatabaseConnection) -> Fut + Send,
+        F: FnOnce(SinkId, IcebergConfig, Vec<Field>, sea_orm::DatabaseConnection) -> Fut + Send,
         Fut: Future<Output = anyhow::Result<IcebergPkIndexSinkCoordinator>> + Send,
     {
-        let (registration, config, db) = {
+        let (registration, config, columns, db) = {
             // Deletion cannot pass the reservation. Do not reacquire the catalog read lock via
             // CatalogController's wrapper while holding this guard.
             let catalog = self.inner.catalog_controller.get_inner_read_guard().await;
@@ -159,6 +174,11 @@ impl IcebergPkIndexSinkManager {
                 sink_id
             );
             let config = build_iceberg_config(&sink)?;
+            // The columns the writers of the sink write, which the Iceberg table must match.
+            let columns = sink_original_schema_fields(&sink.columns)
+                .iter()
+                .map(Field::from)
+                .collect();
             let registration = Arc::new(IcebergPkIndexSinkRegistration {
                 ready: AtomicBool::new(false),
                 config: ArcSwap::from_pointee(config.clone()),
@@ -171,13 +191,14 @@ impl IcebergPkIndexSinkManager {
                     partial_graph_id,
                     registration: registration.clone(),
                     coordinator: None,
+                    schema_switch_epoch: None,
                 },
             );
             self.inner
                 .compaction_manager
                 .on_recovery_start(Some(&[sink_id]));
             self.inner.committed_epochs.ensure(partial_graph_id);
-            (registration, config, catalog.db.clone())
+            (registration, config, columns, catalog.db.clone())
         };
         let cleanup = scopeguard::guard(registration, |registration| {
             let mut coordinators = self.inner.coordinators.write();
@@ -188,7 +209,7 @@ impl IcebergPkIndexSinkManager {
                 Self::remove_sink(&mut coordinators, sink_id, &self.inner.committed_epochs);
             }
         });
-        let coordinator = initialize(sink_id, config, db).await?;
+        let coordinator = initialize(sink_id, config, columns, db).await?;
         {
             let mut coordinators = self.inner.coordinators.write();
             let sink = coordinators
@@ -262,7 +283,12 @@ impl IcebergPkIndexSinkManager {
         coordinator
             .lock()
             .await
-            .pre_commit(input.prev_epoch, input.reports, input.compaction)
+            .pre_commit(
+                input.prev_epoch,
+                input.reports,
+                input.compaction,
+                input.schema_change,
+            )
             .await
     }
 
@@ -311,6 +337,85 @@ impl IcebergPkIndexSinkManager {
         {
             warn!(%sink_id, "failed to notify iceberg compaction scheduler");
         }
+    }
+
+    /// Wait until `sink_id` has finished its previous schema change, so that a new one can start.
+    /// Fails if that does not happen before `deadline`, for example while the sink is paused or
+    /// lags far behind.
+    pub async fn wait_for_schema_change(
+        &self,
+        sink_id: SinkId,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<()> {
+        let Some((partial_graph_id, switch_epoch)) = self.unfinished_schema_change(sink_id) else {
+            return Ok(());
+        };
+        // Resolves early if the sink is unregistered, for example by recovery.
+        let wait = self
+            .inner
+            .committed_epochs
+            .wait(partial_graph_id, switch_epoch);
+        if tokio::time::timeout_at(deadline, wait).await.is_err() {
+            bail!(schema_change_unfinished_error(sink_id));
+        }
+        Ok(())
+    }
+
+    /// Whether `sink_id` has a schema change that it has not committed yet.
+    pub fn has_unfinished_schema_change(&self, sink_id: SinkId) -> bool {
+        self.unfinished_schema_change(sink_id).is_some()
+    }
+
+    /// Check a schema change of `sink_id` against its Iceberg table before the sink's catalog
+    /// changes, without changing the table. The sink commits the change to Iceberg when it switches
+    /// to its new plan. A sink has at most one unfinished schema change, so this fails if the
+    /// previous one is not finished, see [`Self::wait_for_schema_change`]. Serialized with the
+    /// sink's commits. Fails if the sink's coordinator is not ready, for example while it recovers.
+    pub async fn start_schema_change(
+        &self,
+        sink_id: SinkId,
+        schema_change: &PbSinkSchemaChange,
+    ) -> anyhow::Result<()> {
+        if self.has_unfinished_schema_change(sink_id) {
+            bail!(schema_change_unfinished_error(sink_id));
+        }
+        let coordinator = self.coordinator(sink_id)?;
+        let check = async {
+            coordinator
+                .lock()
+                .await
+                .check_schema_change(schema_change)
+                .await
+        };
+        tokio::time::timeout(SCHEMA_CHANGE_CHECK_TIMEOUT, check)
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "checking the schema change of sink {} against its Iceberg table timed out after {}s; retry later",
+                    sink_id,
+                    SCHEMA_CHANGE_CHECK_TIMEOUT.as_secs()
+                )
+            })?
+    }
+
+    /// Record that the latest schema change of `sink_id` switches the sink to its new plan at
+    /// `switch_epoch`.
+    pub fn record_schema_switch(&self, sink_id: SinkId, switch_epoch: u64) {
+        if let Some(sink) = self.inner.coordinators.write().get_mut(&sink_id) {
+            sink.schema_switch_epoch = Some(switch_epoch);
+        }
+    }
+
+    /// The partial graph of `sink_id` and the switch epoch of its schema change, if the sink has
+    /// not committed that epoch yet.
+    fn unfinished_schema_change(&self, sink_id: SinkId) -> Option<(PartialGraphId, u64)> {
+        let switch_epoch = {
+            let coordinators = self.inner.coordinators.read();
+            let sink = coordinators.get(&sink_id)?;
+            (sink.partial_graph_id, sink.schema_switch_epoch?)
+        };
+        let committed_epoch = self.inner.committed_epochs.get(switch_epoch.0).unwrap_or(0);
+        (committed_epoch < switch_epoch.1).then_some(switch_epoch)
     }
 
     /// Advance the per-partial-graph committed epoch after a checkpoint completion.
@@ -422,3 +527,10 @@ impl IcebergPkIndexSinkManager {
 #[cfg(test)]
 #[path = "manager_test.rs"]
 mod tests;
+
+fn schema_change_unfinished_error(sink_id: SinkId) -> String {
+    format!(
+        "sink {} has not caught up with its previous schema change yet; retry later",
+        sink_id
+    )
+}

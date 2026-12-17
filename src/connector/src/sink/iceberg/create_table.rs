@@ -380,7 +380,7 @@ async fn create_namespace_if_not_exists(
 const MAP_KEY: &str = "key";
 const MAP_VALUE: &str = "value";
 
-fn field_is_compatible(
+pub(super) fn field_is_compatible(
     rw_type: &risingwave_common::types::DataType,
     arrow_field: &ArrowField,
 ) -> anyhow::Result<bool> {

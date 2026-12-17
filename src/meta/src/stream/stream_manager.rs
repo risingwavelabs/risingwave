@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Context;
 use await_tree::span;
@@ -33,6 +33,7 @@ use risingwave_pb::plan_common::{PbColumnCatalog, PbField};
 use risingwave_pb::serverless_backfill_controller::{
     ProvisionRequest, node_group_controller_service_client,
 };
+use risingwave_pb::stream_plan::PbSinkSchemaChange;
 use risingwave_rpc_client::error::TonicStatusWrapper;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use thiserror_ext::AsReport;
@@ -64,7 +65,7 @@ use crate::model::{
     StreamJobFragmentsToCreate, SubscriptionId,
 };
 use crate::stream::cdc::is_parallelized_backfill_enabled_cdc_scan_fragment;
-use crate::stream::{ReplaceJobSplitPlan, SourceManagerRef};
+use crate::stream::{PkIndexSinkFragmentRewrite, ReplaceJobSplitPlan, SourceManagerRef};
 use crate::{MetaError, MetaResult};
 
 pub type GlobalStreamManagerRef = Arc<GlobalStreamManager>;
@@ -314,6 +315,38 @@ impl AutoRefreshSchemaSinkContext {
     }
 }
 
+/// Schema change of an Iceberg pk-index sink that follows the schema of the replaced table.
+///
+/// The sink job runs in its own partial graph and lags behind the table. It switches to the new
+/// plan exactly at the barrier that replaces the table, so that it reads the change log written
+/// before that barrier with the old plan and the rest with the new plan. It keeps its fragments,
+/// actor distribution and internal tables.
+#[derive(Debug)]
+pub struct PkIndexSinkSchemaChange {
+    pub sink_id: SinkId,
+    pub rewrite: PkIndexSinkFragmentRewrite,
+    /// The change of the sink's columns. The sink commits it to the Iceberg table together with
+    /// the last epoch of the old plan, before any data of the new plan.
+    pub schema_change: PbSinkSchemaChange,
+    /// The upstream epoch at which the sink switches to the new plan. Set when the barrier that
+    /// replaces the table is injected.
+    pub switch_epoch: OnceLock<u64>,
+    /// Set by the DDL after the barrier: `true` once the catalog of the replaced table and of the
+    /// sink is committed, `false` if committing it failed. The sink does not commit the schema
+    /// change to Iceberg before its catalog has it, see [`Self::is_catalog_committed`].
+    pub catalog_committed: OnceLock<bool>,
+}
+
+impl PkIndexSinkSchemaChange {
+    /// Whether the new catalog of the sink is committed. Until then, the sink job does not
+    /// complete the switch epoch, whose commit applies the schema change to Iceberg. If the
+    /// catalog is never committed, the job keeps holding the epoch until recovery rebuilds it from
+    /// the old catalog.
+    pub fn is_catalog_committed(&self) -> bool {
+        self.catalog_committed.get().copied().unwrap_or(false)
+    }
+}
+
 /// [`ReplaceStreamJobContext`] carries one-time infos for replacing the plan of an existing stream job.
 ///
 /// Note: for better readability, keep this struct complete and immutable once created.
@@ -338,6 +371,13 @@ pub struct ReplaceStreamJobContext {
     pub drop_table_connector_ctx: Option<DropTableConnectorContext>,
 
     pub auto_refresh_schema_sinks: Option<Vec<AutoRefreshSchemaSinkContext>>,
+
+    /// Iceberg pk-index sinks following the schema of the replaced table.
+    pub pk_index_sink_schema_changes: Vec<Arc<PkIndexSinkSchemaChange>>,
+
+    /// Merge re-pointing of downstream Iceberg pk-index sink fragments. They are outside the
+    /// database graph, so only the catalog is updated, after the replacement commits.
+    pub pk_index_sink_replace_upstream: FragmentReplaceUpstream,
 
     /// The `streaming_job::Model` for this job, loaded from meta store.
     pub streaming_job_model: streaming_job::Model,
@@ -822,6 +862,8 @@ impl GlobalStreamManager {
             streaming_job,
             drop_table_connector_ctx,
             auto_refresh_schema_sinks,
+            pk_index_sink_schema_changes,
+            pk_index_sink_replace_upstream: _,
             streaming_job_model,
             database_resource_group,
         }: ReplaceStreamJobContext,
@@ -866,6 +908,7 @@ impl GlobalStreamManager {
                         }
                     },
                     auto_refresh_schema_sinks,
+                    pk_index_sink_schema_changes,
                 }),
             )
             .await?;

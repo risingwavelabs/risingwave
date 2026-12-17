@@ -115,7 +115,7 @@ async fn cancelled_initialization_removes_its_registration_and_cursor() {
         let manager = manager.clone();
         async move {
             manager
-                .register_sink_with(sink_id, graph(sink_id), |_, _, _| async move {
+                .register_sink_with(sink_id, graph(sink_id), |_, _, _, _| async move {
                     started_tx.send(()).unwrap();
                     std::future::pending().await
                 })
@@ -145,7 +145,7 @@ async fn failed_old_initialization_does_not_remove_replacement() {
         let manager = manager.clone();
         async move {
             manager
-                .register_sink_with(sink_id, graph(sink_id), |_, _, _| async move {
+                .register_sink_with(sink_id, graph(sink_id), |_, _, _, _| async move {
                     old_tx.send(()).unwrap();
                     release_rx.await.unwrap();
                     Err(anyhow!("injected initialization failure"))
@@ -159,7 +159,7 @@ async fn failed_old_initialization_does_not_remove_replacement() {
         let manager = manager.clone();
         async move {
             manager
-                .register_sink_with(sink_id, graph(sink_id), |_, _, _| async move {
+                .register_sink_with(sink_id, graph(sink_id), |_, _, _, _| async move {
                     new_tx.send(()).unwrap();
                     std::future::pending().await
                 })
@@ -196,7 +196,7 @@ async fn deleted_catalog_cannot_start_a_fresh_registration() {
     assert_eq!(abort.aborted_sink_ids, vec![sink_id]);
     manager.retire_sinks(abort.aborted_sink_ids);
     let result = manager
-        .register_sink_with(sink_id, graph(sink_id), |_, _, _| async {
+        .register_sink_with(sink_id, graph(sink_id), |_, _, _, _| async {
             panic!("a deleted catalog must not reach coordinator initialization")
         })
         .await;
@@ -212,6 +212,7 @@ async fn deleted_catalog_cannot_start_a_fresh_registration() {
 async fn initialized_coordinator(
     sink_id: SinkId,
     _config: IcebergConfig,
+    _columns: Vec<Field>,
     db: sea_orm::DatabaseConnection,
 ) -> anyhow::Result<IcebergPkIndexSinkCoordinator> {
     Box::pin(coordinator_with_snapshot(sink_id, db, None)).await
@@ -288,11 +289,15 @@ async fn retirement_rejects_late_successful_initialization() {
         let manager = manager.clone();
         async move {
             manager
-                .register_sink_with(sink_id, graph(sink_id), |id, config, db| async move {
-                    started_tx.send(()).unwrap();
-                    release_rx.await.unwrap();
-                    Box::pin(initialized_coordinator(id, config, db)).await
-                })
+                .register_sink_with(
+                    sink_id,
+                    graph(sink_id),
+                    |id, config, columns, db| async move {
+                        started_tx.send(()).unwrap();
+                        release_rx.await.unwrap();
+                        Box::pin(initialized_coordinator(id, config, columns, db)).await
+                    },
+                )
                 .await
         }
     });
@@ -497,4 +502,96 @@ async fn retirement_or_replacement_while_readiness_waits_cannot_publish_the_old_
             assert_eq!(compaction.list_compaction_statuses().len(), 1);
         }
     }
+}
+
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_schema_change_starts_once_the_sink_commits_the_previous_switch() {
+    use risingwave_common::types::DataType;
+    use risingwave_pb::stream_plan::sink_schema_change::Op;
+    use risingwave_pb::stream_plan::{PbSinkAddColumnsOp, PbSinkSchemaChange};
+
+    let (_, manager) = test_managers().await;
+    let sink_id = insert_sink(&manager, JobStatus::Created).await;
+    // The schema of the mock table of `initialized_coordinator`.
+    let original_schema = [
+        ("v1", DataType::Date),
+        ("v2", DataType::Timestamp),
+        ("v3", DataType::Timestamptz),
+        ("v4", DataType::Timestamptz),
+    ]
+    .into_iter()
+    .map(|(name, data_type)| Field::new(name, data_type).to_prost())
+    .collect();
+    let change = PbSinkSchemaChange {
+        original_schema,
+        op: Some(Op::AddColumns(PbSinkAddColumnsOp {
+            fields: vec![Field::new("v5", DataType::Int32).to_prost()],
+        })),
+    };
+    let start_schema_change = || manager.start_schema_change(sink_id, &change);
+
+    // The check needs a coordinator that has finished its initialization.
+    let (started_tx, started_rx) = oneshot::channel();
+    let init = tokio::spawn({
+        let manager = manager.clone();
+        async move {
+            manager
+                .register_sink_with(sink_id, graph(sink_id), |_, _, _, _| async move {
+                    started_tx.send(()).unwrap();
+                    std::future::pending().await
+                })
+                .await
+        }
+    });
+    started_rx.await.unwrap();
+    assert!(start_schema_change().await.is_err());
+    init.abort();
+    assert!(init.await.unwrap_err().is_cancelled());
+
+    manager
+        .register_sink_with(sink_id, graph(sink_id), initialized_coordinator)
+        .await
+        .unwrap();
+    start_schema_change().await.unwrap();
+
+    manager.record_schema_switch(sink_id, 100);
+    manager.advance_committed_epochs([(graph(sink_id), 99)]);
+    let error = start_schema_change().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("has not caught up with its previous schema change"),
+        "{error}"
+    );
+    assert!(manager.has_unfinished_schema_change(sink_id));
+    // The wait fails at its deadline.
+    manager
+        .wait_for_schema_change(sink_id, tokio::time::Instant::now())
+        .await
+        .unwrap_err();
+    let wait = tokio::spawn({
+        let manager = manager.clone();
+        async move {
+            manager
+                .wait_for_schema_change(
+                    sink_id,
+                    tokio::time::Instant::now() + SCHEMA_CHANGE_WAIT_TIMEOUT,
+                )
+                .await
+        }
+    });
+    manager.advance_committed_epochs([(graph(sink_id), 100)]);
+    wait.await.unwrap().unwrap();
+    assert!(!manager.has_unfinished_schema_change(sink_id));
+    start_schema_change().await.unwrap();
+
+    // Recovery rebuilds the sink with its latest plan, which finishes the change.
+    manager.record_schema_switch(sink_id, 200);
+    manager.start_recovery(None);
+    manager
+        .register_sink_with(sink_id, graph(sink_id), initialized_coordinator)
+        .await
+        .unwrap();
+    start_schema_change().await.unwrap();
 }
