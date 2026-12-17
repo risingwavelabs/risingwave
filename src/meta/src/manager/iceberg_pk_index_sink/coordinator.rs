@@ -42,7 +42,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use iceberg::Catalog;
 use iceberg::spec::{
     DataContentType, DataFile, FormatVersion, ManifestContentType, SerializedDataFile, SnapshotRef,
-    Struct,
+    Struct, TableMetadata,
 };
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, FastAppendAction, Transaction};
@@ -191,20 +191,13 @@ impl IcebergPkIndexSinkCoordinator {
         compaction: Option<CompactionOverwrite>,
     ) -> Result<()> {
         self.reload_table_for_pre_commit().await?;
-        let current_schema_id = self.table.metadata().current_schema_id();
-        let current_partition_spec_id = self.table.metadata().default_partition_spec_id();
-        let current_format_version = self.table.metadata().format_version();
+        let table_metadata = self.table.metadata_ref();
         let (ordinary_reports, resolver_reports): (Vec<_>, Vec<_>) =
             reports.into_iter().partition(|report| {
                 PbIcebergPkIndexSinkRole::try_from(report.role)
                     != Ok(PbIcebergPkIndexSinkRole::CompactionResolver)
             });
-        let ordinary_aggregate = aggregate_ordinary_reports(
-            &ordinary_reports,
-            current_schema_id,
-            current_partition_spec_id,
-            current_format_version,
-        )?;
+        let ordinary_aggregate = aggregate_ordinary_reports(&ordinary_reports, &table_metadata)?;
         // Compaction epochs are isolated from ordinary writes, so a compaction commit
         // is always a pure rewrite rather than a logical data change.
         let is_compaction = compaction.is_some();
@@ -262,11 +255,10 @@ impl IcebergPkIndexSinkCoordinator {
             "compactor output",
             output_schema_id,
             output_partition_spec_id,
-            current_schema_id,
-            current_partition_spec_id,
+            &table_metadata,
         )?;
-        let resolver_delete_aggregate =
-            decode_compaction_resolver_delete_reports(resolver_reports)?;
+        let resolver_delete_files =
+            decode_compaction_resolver_delete_reports(resolver_reports, &table_metadata)?;
         let overwrite_files = self
             .resolve_compaction_overwrite_files(&input_file_paths)
             .await
@@ -277,13 +269,11 @@ impl IcebergPkIndexSinkCoordinator {
                 )
             })?;
         let merged = combine_compaction_aggregate(
-            current_schema_id,
-            current_partition_spec_id,
-            current_format_version,
+            &table_metadata,
             output_files,
-            resolver_delete_aggregate,
+            resolver_delete_files,
             overwrite_files,
-        )?;
+        );
         self.stage_pre_commit(prev_epoch, merged, is_compaction)
             .await
     }
@@ -758,7 +748,9 @@ async fn commit_one_epoch(
         initial_table,
         catalog.clone(),
         table_ident.clone(),
-        merged.schema_id,
+        // Files of a pk-index sink may have been written with any schema of the table: its
+        // upstream table's schema changes evolve the Iceberg schema while files are in flight.
+        commit_retry::SchemaIdCheck::Known(merged.schema_id),
         merged.partition_spec_id,
         // Recovered legacy rows predate format persistence. Their files were authored before this
         // invariant existed, so retain the previous schema/spec-only commit validation for them.
@@ -911,24 +903,25 @@ impl std::fmt::Debug for IcebergPkIndexSinkAggResult {
     }
 }
 
-struct CompactionResolverDeleteAggregate {
-    schema_id: i32,
-    partition_spec_id: i32,
-    delete_files: Vec<SerializedDataFile>,
-}
-
+/// Checks the ids that files were written with against the table.
+///
+/// The schema may be any schema of the table, not only the current one: an upstream table's schema
+/// change evolves the Iceberg schema while files written with the previous schema are still in
+/// flight, and Iceberg reads every data file by field id. Reports of one epoch may therefore carry
+/// different schema ids. The partition spec must be the default one, since the commit binds
+/// partition values with it.
 fn validate_aggregate_ids(
     source: &str,
     schema_id: i32,
     partition_spec_id: i32,
-    current_schema_id: i32,
-    current_partition_spec_id: i32,
+    table_metadata: &TableMetadata,
 ) -> Result<()> {
-    if schema_id != current_schema_id {
+    if table_metadata.schema_by_id(schema_id).is_none() {
         bail!(
-            "pk-index sink {source} use schema_id {schema_id}, but table current schema_id is {current_schema_id}"
+            "pk-index sink {source} use schema_id {schema_id}, which is not a schema of the table"
         );
     }
+    let current_partition_spec_id = table_metadata.default_partition_spec_id();
     if partition_spec_id != current_partition_spec_id {
         bail!(
             "pk-index sink {source} use partition_spec_id {partition_spec_id}, but table default partition_spec_id is {current_partition_spec_id}"
@@ -937,64 +930,14 @@ fn validate_aggregate_ids(
     Ok(())
 }
 
+/// Aggregates the writer and merger reports of an epoch. The aggregate records the table's current
+/// schema and default partition spec, which every report is validated against. Returns `None` if no
+/// report carries metadata.
 fn aggregate_ordinary_reports(
     reports: &[PbIcebergPkIndexSinkMetadata],
-    current_schema_id: i32,
-    current_partition_spec_id: i32,
-    format_version: FormatVersion,
+    table_metadata: &TableMetadata,
 ) -> Result<Option<IcebergPkIndexSinkAggResult>> {
-    let mut aggregate = aggregate_reports(reports)?;
-    if let Some(aggregate) = &mut aggregate {
-        validate_aggregate_ids(
-            "ordinary reports",
-            aggregate.schema_id,
-            aggregate.partition_spec_id,
-            current_schema_id,
-            current_partition_spec_id,
-        )?;
-        aggregate.format_version = Some(format_version);
-    }
-    Ok(aggregate)
-}
-
-fn combine_compaction_aggregate(
-    current_schema_id: i32,
-    current_partition_spec_id: i32,
-    current_format_version: FormatVersion,
-    output_files: Vec<SerializedDataFile>,
-    resolver: Option<CompactionResolverDeleteAggregate>,
-    overwrite_files: Vec<SerializedDataFile>,
-) -> Result<IcebergPkIndexSinkAggResult> {
-    let delete_files = match resolver {
-        Some(resolver) => {
-            validate_aggregate_ids(
-                "compaction resolver reports",
-                resolver.schema_id,
-                resolver.partition_spec_id,
-                current_schema_id,
-                current_partition_spec_id,
-            )?;
-            resolver.delete_files
-        }
-        None => vec![],
-    };
-    Ok(IcebergPkIndexSinkAggResult {
-        schema_id: current_schema_id,
-        partition_spec_id: current_partition_spec_id,
-        format_version: Some(current_format_version),
-        is_compaction: false,
-        data_files: output_files,
-        delete_files,
-        overwrite_files,
-    })
-}
-
-fn aggregate_reports(
-    reports: &[PbIcebergPkIndexSinkMetadata],
-) -> Result<Option<IcebergPkIndexSinkAggResult>> {
-    let mut shared_schema_id: Option<i32> = None;
-    let mut shared_partition_spec_id: Option<i32> = None;
-
+    let mut has_report = false;
     let mut data_files: Vec<SerializedDataFile> = Vec::new();
     let mut delete_files: Vec<SerializedDataFile> = Vec::new();
     let mut overwrite_files: Vec<SerializedDataFile> = Vec::new();
@@ -1018,21 +961,21 @@ fn aggregate_reports(
         match role {
             PbIcebergPkIndexSinkRole::Writer => {
                 let commit_result = IcebergCommitResult::try_from(meta)?;
-                align_report_id(
+                validate_aggregate_ids(
+                    "writer report",
                     commit_result.schema_id,
                     commit_result.partition_spec_id,
-                    &mut shared_schema_id,
-                    &mut shared_partition_spec_id,
+                    table_metadata,
                 )?;
                 data_files.extend(commit_result.data_files);
             }
             PbIcebergPkIndexSinkRole::PositionDeleteMerger => {
                 let commit_result = IcebergPositionDeleteCommitResult::try_from(meta)?;
-                align_report_id(
+                validate_aggregate_ids(
+                    "position delete merger report",
                     commit_result.schema_id,
                     commit_result.partition_spec_id,
-                    &mut shared_schema_id,
-                    &mut shared_partition_spec_id,
+                    table_metadata,
                 )?;
                 delete_files.extend(commit_result.delete_files);
                 overwrite_files.extend(commit_result.overwrite_files);
@@ -1044,17 +987,16 @@ fn aggregate_reports(
                 bail!("iceberg pk-index sink report has unspecified role");
             }
         }
+        has_report = true;
     }
 
-    let (Some(schema_id), Some(partition_spec_id)) = (shared_schema_id, shared_partition_spec_id)
-    else {
+    if !has_report {
         return Ok(None);
-    };
+    }
     Ok(Some(IcebergPkIndexSinkAggResult {
-        schema_id,
-        partition_spec_id,
-        // Filled from the coordinator's current table after report ID validation.
-        format_version: None,
+        schema_id: table_metadata.current_schema_id(),
+        partition_spec_id: table_metadata.default_partition_spec_id(),
+        format_version: Some(table_metadata.format_version()),
         is_compaction: false,
         data_files,
         delete_files,
@@ -1062,13 +1004,30 @@ fn aggregate_reports(
     }))
 }
 
+fn combine_compaction_aggregate(
+    table_metadata: &TableMetadata,
+    output_files: Vec<SerializedDataFile>,
+    resolver_delete_files: Vec<SerializedDataFile>,
+    overwrite_files: Vec<SerializedDataFile>,
+) -> IcebergPkIndexSinkAggResult {
+    IcebergPkIndexSinkAggResult {
+        schema_id: table_metadata.current_schema_id(),
+        partition_spec_id: table_metadata.default_partition_spec_id(),
+        format_version: Some(table_metadata.format_version()),
+        is_compaction: false,
+        data_files: output_files,
+        delete_files: resolver_delete_files,
+        overwrite_files,
+    }
+}
+
+/// Decodes the compaction resolver reports of a compaction epoch into the delete files they
+/// produced, validating each report against the table.
 fn decode_compaction_resolver_delete_reports(
     reports: impl IntoIterator<Item = PbIcebergPkIndexSinkMetadata>,
-) -> Result<Option<CompactionResolverDeleteAggregate>> {
-    let mut shared_schema_id = None;
-    let mut shared_partition_spec_id = None;
+    table_metadata: &TableMetadata,
+) -> Result<Vec<SerializedDataFile>> {
     let mut delete_files = Vec::new();
-    let mut has_report = false;
     for report in reports {
         if PbIcebergPkIndexSinkRole::try_from(report.role)
             != Ok(PbIcebergPkIndexSinkRole::CompactionResolver)
@@ -1087,55 +1046,15 @@ fn decode_compaction_resolver_delete_reports(
         if !result.overwrite_files.is_empty() {
             bail!("compaction resolver delete report should not contain overwrite_files");
         }
-        has_report = true;
-        align_report_id(
+        validate_aggregate_ids(
+            "compaction resolver report",
             result.schema_id,
             result.partition_spec_id,
-            &mut shared_schema_id,
-            &mut shared_partition_spec_id,
+            table_metadata,
         )?;
         delete_files.extend(result.delete_files);
     }
-    if !has_report {
-        return Ok(None);
-    }
-    Ok(Some(CompactionResolverDeleteAggregate {
-        schema_id: shared_schema_id.expect("resolver report aligned schema id"),
-        partition_spec_id: shared_partition_spec_id
-            .expect("resolver report aligned partition spec id"),
-        delete_files,
-    }))
-}
-
-fn align_report_id(
-    schema_id: i32,
-    partition_spec_id: i32,
-    shared_schema_id: &mut Option<i32>,
-    shared_partition_spec_id: &mut Option<i32>,
-) -> Result<()> {
-    match shared_schema_id {
-        Some(prev) if *prev != schema_id => {
-            bail!(
-                "iceberg pk-index sink reports disagree on schema_id: {} vs {}",
-                prev,
-                schema_id
-            );
-        }
-        None => *shared_schema_id = Some(schema_id),
-        _ => {}
-    }
-    match shared_partition_spec_id {
-        Some(prev) if *prev != partition_spec_id => {
-            bail!(
-                "iceberg pk-index sink reports disagree on partition_spec_id: {} vs {}",
-                prev,
-                partition_spec_id
-            );
-        }
-        None => *shared_partition_spec_id = Some(partition_spec_id),
-        _ => {}
-    }
-    Ok(())
+    Ok(delete_files)
 }
 
 fn encode_pre_commit_state(
