@@ -181,9 +181,8 @@ impl<K: HashKey, S: StateStore, SD: ValueRowSerde> TemporalSide<K, S, SD> {
                 let Some((op, row)) = r else {
                     continue;
                 };
-                if self.cache.contains(&key) {
+                if let Some(mut entry) = self.cache.get_mut(&key) {
                     // Update cache
-                    let mut entry = self.cache.get_mut(&key).unwrap();
                     let stream_key = row.project(right_stream_key_indices).into_owned_row();
                     match op {
                         Op::Insert | Op::UpdateInsert => {

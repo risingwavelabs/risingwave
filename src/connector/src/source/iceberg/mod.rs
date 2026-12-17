@@ -20,6 +20,7 @@ pub mod update_state;
 
 pub mod metrics;
 use std::collections::{HashMap, HashSet};
+use std::mem::DropGuard;
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -504,7 +505,7 @@ pub async fn scan_task_to_chunk_with_deletes(
     let file_start = std::time::Instant::now();
 
     let read_metrics = metrics.clone();
-    let mut read_bytes = scopeguard::guard(0u64, move |read_bytes| {
+    let mut read_bytes = DropGuard::new(0u64, move |read_bytes| {
         if let Some(metrics) = read_metrics {
             metrics.record_read_bytes(read_bytes);
         }

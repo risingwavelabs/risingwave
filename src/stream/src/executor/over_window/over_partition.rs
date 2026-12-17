@@ -503,11 +503,7 @@ impl<'a, S: StateStore> OverPartition<'a, S> {
             // any side of boundary is reached, the sentinel key will be removed, so finally
             // `Self::find_affected_ranges_readonly` will return `Ok`.
 
-            // SAFETY: Here we shortly borrow the range cache and turn the reference into a
-            // `'delta` one to bypass the borrow checker. This is safe because we only return
-            // the reference once we don't need to do any further mutation.
-            let cache_inner = unsafe { &*(self.range_cache.inner() as *const _) };
-            let part_with_delta = DeltaBTreeMap::new(cache_inner, delta);
+            let part_with_delta = DeltaBTreeMap::new(self.range_cache.inner(), delta);
 
             self.stats.lookup_count += 1;
             let res = self
