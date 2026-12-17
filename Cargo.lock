@@ -16599,7 +16599,7 @@ dependencies = [
 [[package]]
 name = "sqlx"
 version = "0.8.2"
-source = "git+https://github.com/madsim-rs/sqlx.git?rev=d43f1f28c0a2ec28144d81fdf78706ce30002b59#d43f1f28c0a2ec28144d81fdf78706ce30002b59"
+source = "git+https://github.com/madsim-rs/sqlx.git?rev=a504e5c8112e3e88e865a43888d4e551eae9ee71#a504e5c8112e3e88e865a43888d4e551eae9ee71"
 dependencies = [
  "sqlx-core",
  "sqlx-macros",
@@ -16611,7 +16611,7 @@ dependencies = [
 [[package]]
 name = "sqlx-core"
 version = "0.8.2"
-source = "git+https://github.com/madsim-rs/sqlx.git?rev=d43f1f28c0a2ec28144d81fdf78706ce30002b59#d43f1f28c0a2ec28144d81fdf78706ce30002b59"
+source = "git+https://github.com/madsim-rs/sqlx.git?rev=a504e5c8112e3e88e865a43888d4e551eae9ee71#a504e5c8112e3e88e865a43888d4e551eae9ee71"
 dependencies = [
  "atoi",
  "bigdecimal",
@@ -16655,7 +16655,7 @@ dependencies = [
 [[package]]
 name = "sqlx-macros"
 version = "0.8.2"
-source = "git+https://github.com/madsim-rs/sqlx.git?rev=d43f1f28c0a2ec28144d81fdf78706ce30002b59#d43f1f28c0a2ec28144d81fdf78706ce30002b59"
+source = "git+https://github.com/madsim-rs/sqlx.git?rev=a504e5c8112e3e88e865a43888d4e551eae9ee71#a504e5c8112e3e88e865a43888d4e551eae9ee71"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -16667,7 +16667,7 @@ dependencies = [
 [[package]]
 name = "sqlx-macros-core"
 version = "0.8.2"
-source = "git+https://github.com/madsim-rs/sqlx.git?rev=d43f1f28c0a2ec28144d81fdf78706ce30002b59#d43f1f28c0a2ec28144d81fdf78706ce30002b59"
+source = "git+https://github.com/madsim-rs/sqlx.git?rev=a504e5c8112e3e88e865a43888d4e551eae9ee71#a504e5c8112e3e88e865a43888d4e551eae9ee71"
 dependencies = [
  "dotenvy",
  "either",
@@ -16692,7 +16692,7 @@ dependencies = [
 [[package]]
 name = "sqlx-mysql"
 version = "0.8.2"
-source = "git+https://github.com/madsim-rs/sqlx.git?rev=d43f1f28c0a2ec28144d81fdf78706ce30002b59#d43f1f28c0a2ec28144d81fdf78706ce30002b59"
+source = "git+https://github.com/madsim-rs/sqlx.git?rev=a504e5c8112e3e88e865a43888d4e551eae9ee71#a504e5c8112e3e88e865a43888d4e551eae9ee71"
 dependencies = [
  "atoi",
  "base64 0.22.1",
@@ -16738,7 +16738,7 @@ dependencies = [
 [[package]]
 name = "sqlx-postgres"
 version = "0.8.2"
-source = "git+https://github.com/madsim-rs/sqlx.git?rev=d43f1f28c0a2ec28144d81fdf78706ce30002b59#d43f1f28c0a2ec28144d81fdf78706ce30002b59"
+source = "git+https://github.com/madsim-rs/sqlx.git?rev=a504e5c8112e3e88e865a43888d4e551eae9ee71#a504e5c8112e3e88e865a43888d4e551eae9ee71"
 dependencies = [
  "atoi",
  "base64 0.22.1",
@@ -16781,7 +16781,7 @@ dependencies = [
 [[package]]
 name = "sqlx-sqlite"
 version = "0.8.2"
-source = "git+https://github.com/madsim-rs/sqlx.git?rev=d43f1f28c0a2ec28144d81fdf78706ce30002b59#d43f1f28c0a2ec28144d81fdf78706ce30002b59"
+source = "git+https://github.com/madsim-rs/sqlx.git?rev=a504e5c8112e3e88e865a43888d4e551eae9ee71#a504e5c8112e3e88e865a43888d4e551eae9ee71"
 dependencies = [
  "atoi",
  "chrono",
