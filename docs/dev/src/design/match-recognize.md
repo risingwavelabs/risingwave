@@ -367,10 +367,20 @@ retained set, each failed visit makes the next one likelier to fail. That state 
 does not recover on its own, and the practical remedy is to drop and recreate the view.
 
 So the two remedies the runtime report names are not interchangeable. Simplifying nested
-optional/alternation quantifiers addresses the cause. Adding or tightening `WITHIN` is what makes the
-degradation bounded rather than absorbing, and is the one that matters if a partition is already
-stuck. A `scan_budget_exhausted` count that is nonzero and rising on a query without `WITHIN` should
-be read as a stuck partition, not as slow progress.
+optional/alternation quantifiers addresses the cause. Adding or tightening `WITHIN` is what can make
+the degradation bounded rather than absorbing — only for a scan that reaches matches, since window
+closure drains those and nothing else (next paragraph) — and within that limit it is the one that
+matters if a partition is already stuck. `scan_budget_exhausted_count` alone cannot tell the two apart — it rises in both — so the
+executor also counts the visits that spent the budget and moved nothing (`stuck_visit_count`: no
+scan or freeze cursor advanced, no match emitted, no row evicted, no gate verdict newly cached,
+the matcher's whole resumable state equal before and after). A visit like that repeats the same
+work next time, deterministically, until new rows change the partition. So on a query without
+`WITHIN`, sustained increments are the absorbing state unless rows or the query change; with
+`WITHIN`, the paragraph above applies — window closure drains only the matches the truncated scan
+reached, at closure rate, and a scan starved before finding any sheds nothing, so sustained
+increments there are the same absorbing state. The accompanying report, once per pass, says how
+many rows the partition holds. That counter is the alert; `scan_budget_exhausted_count` is the
+warning.
 
 `e2e_test/streaming/match_recognize_preference_supersession.slt` pins both shapes end to end, with
 both endings each (the superseding row arrives; a killing row decides the held match), plus an
@@ -526,20 +536,44 @@ tracks the same bound. Wiring this into RisingWave's memory accounting is a plan
 
 ### Observability
 
-Four counters and one gauge are labelled `(table_id, actor_id, fragment_id)`, like the neighbouring
+Five counters and two gauges are labelled `(table_id, actor_id, fragment_id)`, like the neighbouring
 over-window set:
 
 - `stream_match_recognize_matches_emitted_count`: matches emitted.
 - `stream_match_recognize_evicted_rows_count`: rows leaving the matcher buffer, whether consumed by
   an emitted match or pruned as a dead prefix.
-- `stream_match_recognize_scan_budget_exhausted_count`: the alerting hook for
-  catastrophic-backtracking degradation. The log line is deduplicated per pass; the counter counts
-  every affected partition visit.
+- `stream_match_recognize_scan_budget_exhausted_count`: the warning for catastrophic-backtracking
+  degradation — every spent budget, converging or not. The unit is one budget, and a budget's
+  scope differs by path: the input path shares one budget across a whole chunk and counts once
+  per exhausted chunk, however many of its arrivals were affected; the watermark path counts once
+  per exhausted partition visit; recovery and rescaling count once per exhausted partition
+  rebuild. So its rate is not directly comparable with `stuck_visit_count`, which counts
+  watermark visits only: a chunk that starves many partitions adds one here, and a rebuild adds
+  here without ever being a stuck visit. Alert on `stuck_visit_count` below, not on this.
 - `stream_match_recognize_within_deadline_overflow_count`: buffered rows for which adding the
   `WITHIN` bound exceeds the `ORDER BY` type's range. Their deadline becomes unbounded, so the
   window never closes through watermark progress.
 - `stream_match_recognize_retained_rows` (gauge): rows currently resident in matcher memory, summed
   across the actor's partitions.
+- `stream_match_recognize_retained_partitions` (gauge): partition entries the actor holds in
+  memory. Unlike `retained_rows` it also counts emptied entries, which are kept for reuse until
+  the next watermark sweep removes them, so it can exceed the number of partitions with retained
+  rows.
+- `stream_match_recognize_stuck_visit_count`: watermark visits that exhausted the scan budget and
+  made no progress at all — the alert. Exhaustion with progress is degraded latency; a stuck visit
+  repeats the same work until new rows change the partition, and sustained increments mean the
+  partition will not decide unless rows or the query change. With `WITHIN`, window closure drains
+  only the matches the truncated scan reached; a scan starved before finding any sheds nothing.
+  See [Degradation under a spent budget](#degradation-under-a-spent-budget).
+
+All seven are on the dev Grafana dashboard under the collapsed row "Streaming MATCH_RECOGNIZE"
+(`grafana/dashboard/dev/streaming_match_recognize.py`), per table and fragment, with actor-level
+series hidden behind the metrics level. The reports that accompany the two budget counters go
+through the actor's compute-error channel: the `user_compute_error` counter and a rate-limited
+log line naming the actor. Each is sent at most once per message; a watermark pass holds the
+generic exhaustion report back to its end and sends it only if no visit of the pass was stuck, so
+the stuck report — the one carrying the retained-row count — is not crowded out of the shared
+rate limit by the generic one.
 
 ## Semantic edges for CEP use
 
