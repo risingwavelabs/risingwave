@@ -2,11 +2,7 @@
 
 set -euo pipefail
 
-# Cargo tracks this path as an input. Each Docker build has its own filesystem.
-sync_dir=${RW_DASHBOARD_BUILD_SYNC_DIR:-$(mktemp -d)}
-if [[ -n "${RW_DASHBOARD_BUILD_SYNC_DIR:-}" ]]; then
-  mkdir "$sync_dir"
-fi
+sync_dir=$(mktemp -d)
 dashboard_pid=
 cleanup() {
   if [[ -n "$dashboard_pid" ]]; then
@@ -31,7 +27,7 @@ dashboard_pid=$!
 exec 9>&-
 
 export RW_DASHBOARD_BUILD_SYNC_DIR="$sync_dir"
-cargo fetch --locked
-cargo build --locked "$@"
+cargo fetch
+cargo build "$@"
 wait "$dashboard_pid"
 dashboard_pid=

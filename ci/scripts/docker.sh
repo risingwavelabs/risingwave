@@ -33,7 +33,6 @@ docker buildx create \
   --driver=docker-container
 
 cache_ref="ghcr.io/risingwavelabs/risingwave-build-cache:${arch}"
-deps_cache_ref="${cache_ref}-rust-deps-${CARGO_PROFILE}"
 build_args=(
   -f docker/Dockerfile
   --build-arg "GIT_SHA=${BUILDKITE_COMMIT}"
@@ -41,7 +40,6 @@ build_args=(
   --progress plain
   --builder=container
   --cache-from "type=registry,ref=${cache_ref}"
-  --cache-from "type=registry,ref=${deps_cache_ref}"
 )
 pull_args=()
 if [[ "${ALWAYS_PULL:-false}" = "true" ]]; then
@@ -76,13 +74,6 @@ fi
 
 # Check the revision used inside the services as well as the CLI version.
 docker logs "$container_id" 2>&1 | grep -F "> version:" | grep -F "(${BUILDKITE_COMMIT})"
-
-echo "--- cache Rust libraries for subsequent builds"
-# The library stage includes rust-deps. Its bind-mounted sources are discarded.
-docker buildx build "${build_args[@]}" \
-  --target rust-libs --output type=cacheonly \
-  --cache-to "type=registry,ref=${deps_cache_ref},mode=min,compression=zstd,ignore-error=true" \
-  .
 
 echo "--- export and push the image with debug symbols"
 # Publish single-architecture manifests for multi-arch-docker.sh.
