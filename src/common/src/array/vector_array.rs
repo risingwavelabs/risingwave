@@ -481,9 +481,10 @@ impl<'a> VectorWriter<'a> {
             .last()
             .cloned()
             .expect("non-empty with an initial 0");
-        let written: u32 = (self.builder.inner.len() - self.start)
-            .try_into()
-            .expect("offset overflow");
+        let written = self.builder.inner.len() - self.start;
+        // Same invariant as `append_n`: every vector must have exactly `elem_size` items.
+        assert_eq!(self.builder.elem_size, written);
+        let written: u32 = written.try_into().expect("offset overflow");
         self.builder
             .offsets
             .push(last.checked_add(written).expect("offset overflow"));

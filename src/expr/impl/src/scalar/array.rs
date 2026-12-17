@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
+
 use risingwave_common::array::StructValue;
 use risingwave_common::row::Row;
 use risingwave_common::types::{
-    DataType, ListRef, MapRef, MapType, ScalarImpl, ScalarRefImpl, ToOwnedDatum,
+    DataType, DatumRef, ListRef, MapRef, MapType, ScalarImpl, ScalarRefImpl, ToOwnedDatum,
 };
+use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_expr::{ExprError, function};
 
 use super::array_positions::array_position;
@@ -68,25 +71,24 @@ fn map_from_key_values(
     values: ListRef<'_>,
     writer: &mut impl risingwave_common::array::MapWrite,
 ) -> Result<(), ExprError> {
+    // Keep the same checks and error messages as `MapValue::try_from_kv`.
     if keys.len() != values.len() {
         return Err(ExprError::Custom(
-            "map key and value arrays must have the same length".into(),
+            "map keys and values have different length".into(),
         ));
     }
-
-    let mut seen: Vec<ScalarRefImpl<'_>> = Vec::with_capacity(keys.len());
-
-    for (k, v) in keys.iter().zip(values.iter()) {
-        let key = k.ok_or_else(|| ExprError::Custom("map keys must not be NULL".into()))?;
-
-        if seen.contains(&key) {
+    let mut unique_keys: HashSet<DatumRef<'_>> = HashSet::with_capacity(keys.len());
+    for k in keys.iter() {
+        if !unique_keys.insert(k) {
             return Err(ExprError::Custom("map keys must be unique".into()));
         }
+    }
+    if unique_keys.contains(&None) {
+        return Err(ExprError::Custom("map keys must not be NULL".into()));
+    }
 
-        seen.push(key);
-
-        let entry = StructValue::new(vec![Some(key.into()), v.map(|vv| vv.into())]);
-
+    for (k, v) in keys.iter().zip_eq_fast(values.iter()) {
+        let entry = StructValue::new(vec![k.to_owned_datum(), v.to_owned_datum()]);
         writer.write(Some(ScalarImpl::Struct(entry)));
     }
 
@@ -101,27 +103,22 @@ fn map_from_entries(
     entries: ListRef<'_>,
     writer: &mut impl risingwave_common::array::MapWrite,
 ) -> Result<(), ExprError> {
-    let mut seen: Vec<ScalarRefImpl<'_>> = Vec::with_capacity(entries.len());
+    // Keep the same checks and error messages as `MapValue::try_from_entries`.
+    let mut seen: HashSet<ScalarRefImpl<'_>> = HashSet::with_capacity(entries.len());
 
     for entry in entries.iter() {
-        let struct_val = match entry {
-            Some(ScalarRefImpl::Struct(s)) => s,
-            _ => {
-                return Err(ExprError::Custom("map entry must be struct".into()));
-            }
+        // A NULL entry yields a NULL key, as in `MapValue::try_from_entries`.
+        let Some(entry) = entry else {
+            return Err(ExprError::Custom("map keys must not be NULL".into()));
         };
-
-        let key = struct_val
-            .field_at(0)
-            .ok_or_else(|| ExprError::Custom("map keys must not be NULL".into()))?;
-
-        if seen.contains(&key) {
+        let entry = entry.into_struct();
+        let Some(key) = entry.field_at(0) else {
+            return Err(ExprError::Custom("map keys must not be NULL".into()));
+        };
+        if !seen.insert(key) {
             return Err(ExprError::Custom("map keys must be unique".into()));
         }
-
-        seen.push(key);
-
-        writer.write(entry);
+        writer.write(Some(ScalarRefImpl::Struct(entry)));
     }
 
     Ok(())
@@ -267,9 +264,7 @@ fn map_cat(
             // builder via the writer — no intermediate MapValue allocation.
             debug_assert_eq!(m1.inner().elem_type(), m2.inner().elem_type());
 
-            // Vec is used because ScalarRefImpl doesn't implement Hash or Ord,
-            // so neither HashSet nor BTreeSet is available here.
-            let m2_keys: Vec<ScalarRefImpl<'_>> = m2.iter().map(|(k, _)| k).collect();
+            let m2_keys = m2.keys();
 
             // Write m1 entries whose key is NOT overridden by m2
             for s in m1.iter_struct() {
@@ -310,37 +305,20 @@ fn map_insert(
     value: Option<ScalarRefImpl<'_>>,
     writer: &mut impl risingwave_common::array::MapWrite,
 ) {
-    if key.is_none() {
+    let Some(key) = key else {
         writer.write_iter(map.into_inner().iter());
         return;
-    }
+    };
 
-    let key = key.unwrap();
-    let mut replaced = false;
-
-    for entry in map.into_inner().iter() {
-        match entry {
-            Some(ScalarRefImpl::Struct(struct_val)) => {
-                let existing_key = struct_val.field_at(0).unwrap();
-
-                if existing_key == key {
-                    let new_entry =
-                        StructValue::new(vec![Some(key.into()), value.map(|v| v.into())]);
-
-                    writer.write(Some(ScalarImpl::Struct(new_entry)));
-                    replaced = true;
-                } else {
-                    writer.write(entry);
-                }
-            }
-            _ => unreachable!("map entry must be struct"),
+    // Same as `MapValue::insert`: drop the existing entry (if any) and append the
+    // new entry at the end.
+    for s in map.iter_struct() {
+        if s.field_at(0).expect("map key is not null") != key {
+            writer.write(Some(ScalarRefImpl::Struct(s)));
         }
     }
-
-    if !replaced {
-        let new_entry = StructValue::new(vec![Some(key.into()), value.map(|v| v.into())]);
-        writer.write(Some(ScalarImpl::Struct(new_entry)));
-    }
+    let new_entry = StructValue::new(vec![Some(key.into_scalar_impl()), value.to_owned_datum()]);
+    writer.write(Some(ScalarImpl::Struct(new_entry)));
 }
 
 /// Deletes a key-value pair from the map.
@@ -366,23 +344,14 @@ fn map_delete(
     key: Option<ScalarRefImpl<'_>>,
     writer: &mut impl risingwave_common::array::MapWrite,
 ) {
-    if key.is_none() {
+    let Some(key) = key else {
         writer.write_iter(map.into_inner().iter());
         return;
-    }
+    };
 
-    let key = key.unwrap();
-
-    for entry in map.into_inner().iter() {
-        match entry {
-            Some(ScalarRefImpl::Struct(struct_val)) => {
-                let existing_key = struct_val.field_at(0).unwrap();
-
-                if existing_key != key {
-                    writer.write(entry);
-                }
-            }
-            _ => unreachable!("map entry must be struct"),
+    for s in map.iter_struct() {
+        if s.field_at(0).expect("map key is not null") != key {
+            writer.write(Some(ScalarRefImpl::Struct(s)));
         }
     }
 }
