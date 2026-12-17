@@ -296,6 +296,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_root_version_wins_over_later_edge() {
+        // `order.proto` uses a message that only version 1 of the subject defines.
+        let requested = Arc::new(Mutex::new(vec![]));
+        let log = requested.clone();
+        let subject = move |Path((subject, version)): Path<(String, String)>| async move {
+            log.lock().unwrap().push((subject.clone(), version.clone()));
+            let wrappers = |v| json!({"name": WRAPPERS, "subject": WRAPPERS, "version": v});
+            let child = json!({"name": "child.proto", "subject": "child.proto", "version": 1});
+            let (schema, references) = match (subject.as_str(), version.as_str()) {
+                ("order.proto", _) => (
+                    format!(
+                        r#"syntax = "proto3"; import "{WRAPPERS}"; import "child.proto";
+                           message Order {{ google.protobuf.StringValue note = 1; }}"#
+                    ),
+                    // Listed in this order so that the queue pops `wrappers(1)` first.
+                    json!([child, wrappers(1)]),
+                ),
+                ("child.proto", _) => (
+                    format!(r#"syntax = "proto3"; import "{WRAPPERS}"; message Child {{}}"#),
+                    json!([wrappers(2)]),
+                ),
+                (_, "1") => (
+                    r#"syntax = "proto3"; package google.protobuf;
+                       message StringValue { string value = 1; }"#
+                        .to_owned(),
+                    json!([]),
+                ),
+                _ => (
+                    r#"syntax = "proto3"; package google.protobuf;"#.to_owned(),
+                    json!([]),
+                ),
+            };
+            let body = json!({
+                "id": 1, "version": version.parse::<i32>().unwrap_or(1), "subject": subject,
+                "schema": schema, "references": references,
+            });
+            (StatusCode::OK, Json(body))
+        };
+        let app = axum::Router::new().route("/subjects/{subject}/versions/{version}", get(subject));
+        let result = load_from(app).await;
+
+        let requested = requested.lock().unwrap();
+        let v2 = (WRAPPERS.to_owned(), "2".to_owned());
+        assert!(!requested.contains(&v2), "{requested:?}");
+        result.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_registry_overrides_bundled_file() {
         // For now, this needs the subject to be named after the import path.
         let schema = r#"syntax = "proto3"; package google.protobuf;

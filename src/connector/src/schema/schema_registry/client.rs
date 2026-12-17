@@ -333,16 +333,11 @@ impl Client {
         subject: &str,
     ) -> SrResult<(Subject, Vec<Subject>)> {
         let mut subjects = vec![];
-        // (subject, version): one subject can be referenced at several versions.
         let mut visited = HashSet::new();
         // (reference name, subject, version)
         let mut queue = vec![(String::new(), subject.to_owned(), "latest".to_owned())];
         // use bfs to get all references
         while let Some((name, subject, version)) = queue.pop() {
-            // It may have been queued more than once before it was visited.
-            if visited.contains(&(subject.clone(), version.clone())) {
-                continue;
-            }
             let res: GetBySubjectResp = match self
                 .concurrent_req(Method::GET, &["subjects", &subject, "versions", &version])
                 .await
@@ -357,7 +352,7 @@ impl Client {
                         version,
                         "referenced subject not found in schema registry, using the bundled file"
                     );
-                    visited.insert((subject, version));
+                    // Not marked visited, so another version can still come from the registry.
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -371,13 +366,11 @@ impl Client {
                 name: res.subject.clone(),
             };
             subjects.push(ref_subject);
-            // Also mark the queued key, so a "latest" root is not fetched again.
-            visited.insert((res.subject, res.version.to_string()));
-            visited.insert((subject, version));
+            visited.insert(res.subject);
             queue.extend(
                 res.references
                     .into_iter()
-                    .filter(|r| !visited.contains(&(r.subject.clone(), r.version.to_string())))
+                    .filter(|r| !visited.contains(&r.subject))
                     .map(|r| (r.name, r.subject, r.version.to_string())),
             );
         }
