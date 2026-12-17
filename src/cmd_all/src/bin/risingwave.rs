@@ -36,17 +36,19 @@ use tracing::Level;
 risingwave_common::enable_jemalloc!();
 
 const BINARY_NAME: &str = "risingwave";
+// Docker supplies the revision only when linking the final executable.
+const IMAGE_GIT_SHA: Option<&str> = option_env!("RW_IMAGE_GIT_SHA");
+
 const VERSION: &str = {
     const GIT_SHA: &str = {
         /// `VERGEN_GIT_SHA` is provided by the build script. It will trigger rebuild
         /// for each commit, so we only use it for the final binary (`risingwave -V`).
         const VERGEN_GIT_SHA: &str = git_sha!("VERGEN_GIT_SHA");
-        /// `GIT_SHA` is a normal environment variable provided by ourselves. It's
-        /// [`risingwave_common::GIT_SHA`] and is used in logs/version queries.
-        ///
-        /// Usually it's only provided by docker/binary releases (including nightly builds).
-        /// We check it is the same as `VERGEN_GIT_SHA` when it's present.
-        const GIT_SHA: &str = risingwave_common::GIT_SHA;
+        // Other release builds still set GIT_SHA for all components.
+        const GIT_SHA: &str = match IMAGE_GIT_SHA {
+            Some(sha) if !sha.is_empty() => sha,
+            _ => risingwave_common::GIT_SHA,
+        };
 
         match (
             const_str::equal!(VERGEN_GIT_SHA, risingwave_common::UNKNOWN_GIT_SHA),
@@ -213,6 +215,9 @@ where
 }
 
 fn main() {
+    if let Some(sha) = IMAGE_GIT_SHA.filter(|sha| !sha.is_empty()) {
+        risingwave_common::init_image_git_sha(sha);
+    }
     let (component, matches) = parse_args(std::env::args_os())
         .map_err(|e| e.exit())
         .unwrap();

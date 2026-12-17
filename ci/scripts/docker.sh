@@ -63,6 +63,7 @@ docker buildx build "${build_args[@]}" "${pull_args[@]}" \
   .
 
 echo "--- check the image can start correctly"
+docker run --rm "$test_image" --version | grep -F "(${BUILDKITE_COMMIT})"
 container_id=$(docker run -d "$test_image" playground)
 sleep 10
 container_status=$(docker inspect --format='{{.State.Status}}' "$container_id")
@@ -73,11 +74,13 @@ if [ "$container_status" != "running" ]; then
   exit 1
 fi
 
-echo "--- cache Rust dependencies for subsequent builds"
-# Export the dependency stage alone. The runtime image omits these layers,
-# while mode=max on the full build would also upload the application source.
+# Check the revision used inside the services as well as the CLI version.
+docker logs "$container_id" 2>&1 | grep -F "> version:" | grep -F "(${BUILDKITE_COMMIT})"
+
+echo "--- cache Rust libraries for subsequent builds"
+# The library stage includes rust-deps. Its bind-mounted sources are discarded.
 docker buildx build "${build_args[@]}" \
-  --target rust-deps --output type=cacheonly \
+  --target rust-libs --output type=cacheonly \
   --cache-to "type=registry,ref=${deps_cache_ref},mode=min,compression=zstd,ignore-error=true" \
   .
 

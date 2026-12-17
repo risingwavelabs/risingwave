@@ -72,29 +72,43 @@ RUN --mount=type=bind,from=rust-plan,source=/recipe,target=/recipe \
   cargo build --locked --target-dir /risingwave/target ${RW_CARGO_ARGS} && \
   cargo clean --workspace --profile "${CARGO_PROFILE}" --target-dir /risingwave/target
 
-FROM rust-deps AS rust-builder
+# BuildKit keys the library build on the contents of this tree. Keep all
+# inputs except the executable's entry point, even files outside src/ that
+# build scripts and include! can read. Stable mtimes let Cargo reuse the same
+# tree after a fresh checkout. A content change still invalidates the layer.
+FROM rust-node AS rust-library-inputs
+RUN --mount=type=bind,target=/src \
+  mkdir /inputs && cp -a /src/. /inputs/ && \
+  : > /inputs/src/cmd_all/src/bin/risingwave.rs && \
+  find /inputs -exec touch -h -d @1 {} +
 
-# Build application
-ARG GIT_SHA
-ENV GIT_SHA=$GIT_SHA
-
-ENV CARGO_PROFILE=$CARGO_PROFILE
-
-COPY ./ /risingwave
-WORKDIR /risingwave
-
+FROM rust-deps AS rust-libs
+ENV CARGO_TARGET_DIR=/risingwave/target
 ENV ENABLE_BUILD_DASHBOARD=1
+ENV RW_DASHBOARD_BUILD_SYNC_DIR=/tmp/rw-dashboard-sync
+WORKDIR /workspace
+# The writable mount lets build scripts generate files without exporting the
+# source tree or node_modules in the registry cache.
+RUN --mount=type=bind,from=rust-library-inputs,source=/inputs,target=/workspace,rw \
+  bash docker/build-with-dashboard.sh ${RW_CARGO_ARGS} --lib
 
-RUN bash docker/build-with-dashboard.sh ${RW_CARGO_ARGS} && \
+FROM rust-libs AS rust-builder
+ARG GIT_SHA
+# Restore the generated modules from the same OUT_DIR that prost/build.rs
+# copies into the source tree. Only the binary sees the image revision.
+RUN --mount=type=bind,from=rust-library-inputs,source=/inputs,target=/workspace,rw \
+  --mount=type=bind,source=src/cmd_all/src/bin/risingwave.rs,target=/entry.rs \
+  cp /entry.rs src/cmd_all/src/bin/risingwave.rs && \
+  for descriptor in "$CARGO_TARGET_DIR/$CARGO_PROFILE"/build/risingwave_pb/*/out/file_descriptor_set.bin; do \
+    cp -a "${descriptor%/*}/." src/prost/src/ || exit 1; \
+  done && \
+  env -u GIT_SHA RW_IMAGE_GIT_SHA="$GIT_SHA" cargo build --locked ${RW_CARGO_ARGS} && \
   mkdir -p /risingwave/bin && \
-  mv /risingwave/target/${CARGO_PROFILE}/risingwave /risingwave/bin/ && \
-  mv /risingwave/target/${CARGO_PROFILE}/risingwave.dwp /risingwave/bin/ && \
-  cp ./target/${CARGO_PROFILE}/build/tikv-jemalloc-sys/*/out/build/bin/jeprof /risingwave/bin/ && \
+  mv "$CARGO_TARGET_DIR/$CARGO_PROFILE"/risingwave{,.dwp} /risingwave/bin/ && \
+  cp "$CARGO_TARGET_DIR/$CARGO_PROFILE"/build/tikv-jemalloc-sys/*/out/build/bin/jeprof /risingwave/bin/ && \
   chmod +x /risingwave/bin/jeprof && \
   mkdir -p /risingwave/lib/adbc && \
-  # Download ADBC Snowflake driver shared library for runtime (avoid invoking risedev/cargo-make here).
-  DEST_DIR="/risingwave/lib/adbc" TMP_DIR="/tmp" bash ./src/risedevtool/scripts/download_adbc_snowflake_driver.sh && \
-  cargo clean
+  DEST_DIR="/risingwave/lib/adbc" TMP_DIR="/tmp" bash ./src/risedevtool/scripts/download_adbc_snowflake_driver.sh
 
 FROM base AS java-planner
 

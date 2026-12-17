@@ -21,7 +21,7 @@ use risingwave_common::telemetry::{
     SystemData, TelemetryNodeType, TelemetryReportBase, TelemetryResult, current_timestamp,
     report_event_common, telemetry_cluster_type_from_env_var,
 };
-use risingwave_common::{GIT_SHA, RW_VERSION};
+use risingwave_common::{RW_VERSION, git_sha};
 use risingwave_license::LicenseManager;
 use risingwave_pb::common::WorkerType;
 use risingwave_pb::telemetry::{
@@ -228,7 +228,7 @@ impl TelemetryReportCreator for MetaReportCreator {
         Ok(MetaTelemetryReport {
             rw_version: RwVersion {
                 version: RW_VERSION.to_owned(),
-                git_sha: GIT_SHA.to_owned(),
+                git_sha: git_sha().to_owned(),
             },
             base: TelemetryReportBase {
                 tracking_id,
