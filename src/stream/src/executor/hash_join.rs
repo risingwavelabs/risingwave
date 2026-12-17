@@ -35,6 +35,7 @@ use tokio::time::Instant;
 use self::builder::JoinChunkBuilder;
 use super::barrier_align::*;
 use super::join::hash_join::*;
+use super::join::output_watermarks::OutputWatermarks;
 use super::join::row::{JoinEncoding, JoinRow};
 use super::join::*;
 use super::watermark::*;
@@ -182,6 +183,7 @@ pub struct HashJoinExecutor<K: HashKey, S: StateStore, const T: JoinTypePrimitiv
     /// Join-key positions and cleaning flags for watermark handling.
     /// Each entry: (join-key position, `do_state_cleaning`).
     watermark_indices_in_jk: Vec<(usize, bool)>,
+    output_watermarks: OutputWatermarks,
 
     /// Whether the logic can be optimized for append-only stream
     append_only_optimize: bool,
@@ -275,6 +277,7 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
         chunk_size: usize,
         high_join_amplification_threshold: usize,
         watermark_indices_in_jk: Vec<(usize, bool)>,
+        output_watermark_columns: Option<HashSet<usize>>,
     ) -> Self {
         Self::new_with_cache_size(
             ctx,
@@ -298,6 +301,7 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
             high_join_amplification_threshold,
             None,
             watermark_indices_in_jk,
+            output_watermark_columns,
         )
     }
 
@@ -324,6 +328,7 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
         high_join_amplification_threshold: usize,
         entry_state_max_rows: Option<usize>,
         watermark_indices_in_jk: Vec<(usize, bool)>,
+        output_watermark_columns: Option<HashSet<usize>>,
     ) -> Self {
         let entry_state_max_rows = match entry_state_max_rows {
             None => ctx.config.developer.hash_join_entry_state_max_rows,
@@ -567,6 +572,7 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
             inequality_pairs,
             inequality_watermarks,
             watermark_indices_in_jk,
+            output_watermarks: OutputWatermarks::new(output_watermark_columns),
             append_only_optimize,
             metrics,
             chunk_size,
@@ -909,6 +915,7 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
                 self.side_r.ht.update_watermark(val);
             }
         }
+        self.output_watermarks.retain(&mut watermarks_to_emit);
         Ok(watermarks_to_emit)
     }
 
@@ -1539,6 +1546,7 @@ mod tests {
         null_safe: bool,
         condition_text: Option<String>,
         inequality_pairs: Vec<InequalityPairInfo>,
+        output_watermark_columns: Option<HashSet<usize>>,
     ) -> (MessageSender, MessageSender, BoxedMessageStream) {
         let schema = Schema {
             fields: vec![
@@ -1641,6 +1649,7 @@ mod tests {
             1024,
             2048,
             vec![(0, true)],
+            output_watermark_columns,
         );
         (tx_l, tx_r, executor.boxed().execute())
     }
@@ -1650,7 +1659,7 @@ mod tests {
         null_safe: bool,
         condition_text: Option<String>,
     ) -> (MessageSender, MessageSender, BoxedMessageStream) {
-        create_executor::<T>(with_condition, null_safe, condition_text, vec![]).await
+        create_executor::<T>(with_condition, null_safe, condition_text, vec![], None).await
     }
 
     async fn create_append_only_executor<const T: JoinTypePrimitive>(
@@ -1753,6 +1762,7 @@ mod tests {
             1024,
             2048,
             vec![(0, true)],
+            None,
         );
         (tx_l, tx_r, executor.boxed().execute())
     }
@@ -1790,6 +1800,7 @@ mod tests {
                 clean_right_state: false,
                 op: InequalityType::GreaterThanOrEqual,
             }],
+            None,
         )
         .await;
 
@@ -3771,6 +3782,23 @@ mod tests {
             }
         );
 
+        // With a list in the plan, only the listed columns get watermarks.
+        let (mut tx_l, mut tx_r, mut hash_join) = create_executor::<{ JoinType::Inner }>(
+            true,
+            false,
+            None,
+            vec![],
+            Some(HashSet::from([0])),
+        )
+        .await;
+        tx_l.push_barrier(test_epoch(1), false);
+        tx_r.push_barrier(test_epoch(1), false);
+        hash_join.next_unwrap_ready_barrier()?;
+        tx_l.push_int64_watermark(0, 100);
+        tx_r.push_int64_watermark(0, 50);
+        assert_eq!(hash_join.next_unwrap_ready_watermark()?.col_idx, 0);
+        hash_join.next_unwrap_pending();
+
         Ok(())
     }
 
@@ -3845,6 +3873,7 @@ mod tests {
             1024,
             2048,
             vec![(0, true)],
+            None,
         );
         (tx_l, tx_r, executor.boxed().execute())
     }
