@@ -329,7 +329,8 @@ impl ApicurioSchemaLoader {
         main: Coordinates,
     ) -> Result<(Subject, Vec<Subject>), SchemaFetchError> {
         let mut files = vec![];
-        let mut seen: HashMap<String, Coordinates> = HashMap::new();
+        // Reserve the main file's name, so that no import can replace the main schema.
+        let mut seen = HashMap::from([(MAIN_FILE.to_owned(), main.clone())]);
         let mut queue = VecDeque::from([(MAIN_FILE.to_owned(), main)]);
         while let Some((name, coordinates)) = queue.pop_front() {
             let (content, references) = tokio::try_join!(
@@ -819,6 +820,24 @@ mod tests {
 
         let error = registry.load_err().await;
         assert!(error.contains("import `b.proto` is ambiguous"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn test_import_named_like_main_file() {
+        // The import must not replace the main schema, which is compiled under `MAIN_FILE`.
+        let order = format!(r#"import "{MAIN_FILE}"; message Order {{ Other other = 1; }}"#);
+        let registry = Registry::default()
+            .file(
+                "sales",
+                "order.proto",
+                &order,
+                &[(MAIN_FILE, "x", "other.proto", "1")],
+            )
+            .file("x", "other.proto", "message Other {}", &[]);
+
+        let error = registry.load_err().await;
+        let expected = format!("import `{MAIN_FILE}` is ambiguous");
+        assert!(error.contains(&expected), "{error}");
     }
 
     #[tokio::test]
