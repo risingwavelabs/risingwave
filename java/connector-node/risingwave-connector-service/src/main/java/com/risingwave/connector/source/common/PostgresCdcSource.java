@@ -18,8 +18,11 @@ package com.risingwave.connector.source.common;
 
 import com.risingwave.connector.api.source.SourceTypeE;
 import com.risingwave.proto.ConnectorServiceProto.GetEventStreamRequest;
+import io.debezium.connector.postgresql.PostgresOffsetContext;
+import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.Map;
 import java.util.Optional;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
@@ -42,6 +45,48 @@ public class PostgresCdcSource extends CdcSource {
         return new PostgresDbzConnectorConfig(request);
     }
 
+    @Override
+    public boolean shouldForwardHeartbeat(Map<String, ?> offset) {
+        // Before decoding any changes, Debezium can already have a transaction ID on a
+        // primary or the receive LSN on a standby. Wait for a processed LSN before checkpointing.
+        return offset.get(PostgresOffsetContext.LAST_COMPLETELY_PROCESSED_LSN_KEY) != null;
+    }
+
+    record PublicationStatus(boolean exists, boolean standby, boolean publishesAllDml) {}
+
+    // The reader also checks the publication on restart, when the endpoint may have changed.
+    static PublicationStatus checkPublication(Connection connection, String pubName)
+            throws SQLException {
+        try (var stmt =
+                connection.prepareStatement(ValidatorUtils.getSql("postgres.publication_status"))) {
+            stmt.setString(1, pubName);
+            try (var res = stmt.executeQuery()) {
+                res.next();
+                // The scalar subquery returns NULL only when the publication is absent.
+                Boolean publishesAllDml = res.getObject("publishes_all_dml", Boolean.class);
+                var status =
+                        new PublicationStatus(
+                                publishesAllDml != null,
+                                res.getBoolean("standby"),
+                                Boolean.TRUE.equals(publishesAllDml));
+                if (status.standby()) {
+                    if (connection.getMetaData().getDatabaseMajorVersion() < 16) {
+                        throw ValidatorUtils.failedPrecondition(
+                                "Postgres CDC on a physical standby requires PostgreSQL 16 or later.");
+                    }
+                    if (!status.exists()) {
+                        throw ValidatorUtils.invalidArgument(
+                                "Publication '"
+                                        + pubName
+                                        + "' does not exist on the standby. "
+                                        + "Create the publication on the primary, set publication.name to its name, and wait for replication.");
+                    }
+                }
+                return status;
+            }
+        }
+    }
+
     /**
      * Creates the publication named in the WITH options if it does not exist, unless the options
      * disable automatic creation. Validation of a shared source and the reader, before the Debezium
@@ -59,18 +104,7 @@ public class PostgresCdcSource extends CdcSource {
         try (var jdbcConnection =
                 DriverManager.getConnection(
                         config.getJdbcUrl(), config.getUser(), config.getPassword())) {
-            boolean isPubExist = false;
-            try (var stmt =
-                    jdbcConnection.prepareStatement(
-                            ValidatorUtils.getSql("postgres.publication_exist"))) {
-                stmt.setString(1, pubName);
-                var res = stmt.executeQuery();
-                if (res.next()) {
-                    isPubExist = res.getBoolean(1);
-                }
-            }
-
-            if (!isPubExist) {
+            if (!checkPublication(jdbcConnection, pubName).exists()) {
                 var schemaName = config.getSchemaName();
                 var tableName = config.getTableName();
                 Optional<String> schemaTableName;

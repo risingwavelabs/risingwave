@@ -97,7 +97,7 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
             LOG.info("Detected upstream Postgres major version: {}", pgVersion);
             if (pgVersion > 18) {
                 throw ValidatorUtils.failedPrecondition(
-                        "Postgres major version should be less than or equal to 17.");
+                        "Postgres major version should be less than or equal to 18.");
             }
 
             try (var stmt = jdbcConnection.createStatement()) {
@@ -371,19 +371,9 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
     /* Check required privilege to create/alter a publication */
     private void validatePublicationConfig(boolean isSuperUser) throws SQLException {
         boolean isPublicationCoversTable = false;
-        boolean isPublicationExists = false;
         boolean isPartialPublicationEnabled = false;
-
-        // Check whether publication exists
-        try (var stmt =
-                jdbcConnection.prepareStatement(
-                        ValidatorUtils.getSql("postgres.publication_exist"))) {
-            stmt.setString(1, pubName);
-            var res = stmt.executeQuery();
-            while (res.next()) {
-                isPublicationExists = res.getBoolean(1);
-            }
-        }
+        var publication = PostgresCdcSource.checkPublication(jdbcConnection, pubName);
+        boolean isPublicationExists = publication.exists();
 
         if (!isPublicationExists && !pubAutoCreate) {
             // We require a publication on upstream to publish table cdc events
@@ -402,6 +392,17 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
                 LOG.info("creating cdc source job: publication '{}' created successfully", pubName);
             }
             return;
+        }
+
+        // A full snapshot needs all subsequent row changes to stay consistent.
+        if (config.isRwTableBackfillEnabled()
+                && isPublicationExists
+                && !publication.publishesAllDml()) {
+            throw ValidatorUtils.invalidArgument(
+                    String.format(
+                            "Publication '%s' must publish INSERT, UPDATE and DELETE for snapshots of table '%s.%s'. "
+                                    + "Enable all three operations on the primary or set snapshot = 'false' to stream changes only.",
+                            pubName, schemaName, tableName));
         }
 
         // When publication exists, we should check whether it covers the table
@@ -538,17 +539,23 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
             // For PostgreSQL < 12 that doesn't support generated columns, ignore the error
             LOG.debug("Failed to query generated columns (likely PG < 12): {}", e.getMessage());
         }
-        // PG 15 and up supports partial publication of table
-        // check whether publication covers all columns of the table schema
+        // PostgreSQL 15 added both column lists and row filters to pg_publication_tables.
         if (isPartialPublicationEnabled) {
             try (var stmt =
                     jdbcConnection.prepareStatement(
-                            ValidatorUtils.getSql("postgres.publication_attnames"))) {
+                            ValidatorUtils.getSql("postgres.publication_table_info"))) {
                 stmt.setString(1, schemaName);
                 stmt.setString(2, tableName);
                 stmt.setString(3, pubName);
                 var res = stmt.executeQuery();
                 while (res.next()) {
+                    if (config.isRwTableBackfillEnabled() && res.getBoolean("has_row_filter")) {
+                        throw ValidatorUtils.invalidArgument(
+                                String.format(
+                                        "Publication '%s' has a row filter for table '%s.%s'. "
+                                                + "Use an unfiltered publication or set snapshot = 'false' to stream changes only.",
+                                        pubName, schemaName, tableName));
+                    }
                     String[] columnsPub = (String[]) res.getArray("attnames").getArray();
                     List<String> attNames = Arrays.asList(columnsPub);
                     for (int i = 0; i < tableSchema.getNumColumns(); i++) {
@@ -598,6 +605,13 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
         // If auto create is enabled and the publication doesn't exist or doesn't cover the table,
         // we need to create or alter the publication. And we need to check the required privileges.
         if (!isPublicationCoversTable) {
+            if (publication.standby()) {
+                throw ValidatorUtils.invalidArgument(
+                        String.format(
+                                "Publication '%s' does not cover table '%s.%s' on the standby. "
+                                        + "Add the table to the publication on the primary and wait for replication.",
+                                pubName, schemaName, tableName));
+            }
             // check whether the user has the CREATE privilege on database
             if (!isSuperUser) {
                 validatePublicationPrivileges();

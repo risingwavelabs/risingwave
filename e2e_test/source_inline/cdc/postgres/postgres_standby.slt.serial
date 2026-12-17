@@ -1,0 +1,231 @@
+# Uses the dedicated PostgreSQL 16 pair in ci/docker-compose.yml. Pausing WAL replay
+# affects the entire standby, so never run this against the shared PostgreSQL fixture.
+control substitution on
+
+statement ok
+DROP SOURCE IF EXISTS standby_cdc CASCADE;
+
+system ok retry 20 backoff 1s
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
+    -c "SELECT pg_wal_replay_resume()" \
+    -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = 'rw_standby_slot'"
+
+system ok
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary -c "
+    DROP PUBLICATION IF EXISTS rw_standby_pub;
+    DROP TABLE IF EXISTS standby_items, standby_excluded, standby_filtered;
+    CREATE TABLE standby_items (id int PRIMARY KEY, v int);
+    CREATE TABLE standby_excluded (id int PRIMARY KEY);
+    CREATE TABLE standby_filtered (id int PRIMARY KEY);
+    INSERT INTO standby_items VALUES (1, 10), (2, 20), (3, 30);
+    INSERT INTO standby_items SELECT i, 10 * i FROM generate_series(6, 1002) i;
+    CREATE PUBLICATION rw_standby_pub FOR TABLE standby_items, standby_filtered WHERE (id > 1);
+"
+
+system ok retry 30 backoff 1s
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
+    -c "SELECT pg_is_in_recovery() AND count(*) = 1000 FROM standby_items" | grep -qx t
+
+statement error Create the publication on the primary
+CREATE SOURCE standby_missing WITH (
+    connector = 'postgres-cdc',
+    hostname = '${PG_CDC_STANDBY_HOST:pg-cdc-standby}', port = '${PG_CDC_STANDBY_PORT:5432}',
+    username = 'postgres', password = 'postgres', database.name = 'postgres',
+    publication.name = 'rw_missing_pub'
+);
+
+# A new standby slot waits for running-transaction information from the primary.
+# Generate it explicitly so this test also works on an idle server.
+system ok
+PGOPTIONS='-c statement_timeout=30000' bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
+    -c "SELECT pg_create_logical_replication_slot('rw_standby_slot', 'pgoutput')" &
+slot_pid=$!
+while kill -0 "$slot_pid" 2>/dev/null; do
+    bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary -c "SELECT pg_log_standby_snapshot()"
+    sleep 0.5
+done
+wait "$slot_pid"
+
+# Make the receive LSN advance past changes invisible to the snapshot.
+system ok
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby -c "SELECT pg_wal_replay_pause()"
+
+system ok retry 30 backoff 1s
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
+    -c "SELECT pg_get_wal_replay_pause_state()" | grep -qx paused
+
+system ok
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary -c "
+    UPDATE standby_items SET v = 11 WHERE id = 1;
+    DELETE FROM standby_items WHERE id = 2;
+    INSERT INTO standby_items VALUES (4, 40);
+"
+
+# Require the standby to have received the whole transaction before either snapshot starts.
+system ok retry 30 backoff 1s
+target=$(bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary -c "SELECT pg_current_wal_lsn()")
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
+    -c "SELECT pg_last_wal_receive_lsn() >= '$target' AND pg_last_wal_replay_lsn() < '$target'" | grep -qx t
+
+statement ok
+SET cdc_source_wait_streaming_start_timeout = 8;
+
+statement ok
+CREATE SOURCE standby_cdc WITH (
+    connector = 'postgres-cdc',
+    hostname = '${PG_CDC_STANDBY_HOST:pg-cdc-standby}', port = '${PG_CDC_STANDBY_PORT:5432}',
+    username = 'postgres', password = 'postgres', database.name = 'postgres',
+    publication.name = 'rw_standby_pub', publication.create.enable = 'false',
+    slot.name = 'rw_standby_slot', debezium.heartbeat.interval.ms = '1000'
+);
+
+statement ok
+SET cdc_source_wait_streaming_start_timeout = DEFAULT;
+
+# The local slot lag gauge must exclude WAL received but not yet replayed.
+system ok retry 40 backoff 1s
+replay=$(bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
+    -c "SELECT pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0')::bigint")
+curl -fsS "${RW_META_METRICS_URL:-http://127.0.0.1:1250/metrics}" | \
+    awk -v replay="$replay" '/^pg_cdc_upstream_max_lsn\{.*slot_name="rw_standby_slot"/ && $2 == replay {found=1} END {exit !found}'
+
+statement error Add the table to the publication on the primary
+CREATE TABLE excluded (*) FROM standby_cdc TABLE 'public.standby_excluded';
+
+# Only the filtered table should be rejected in this shared publication.
+statement error Publication 'rw_standby_pub' has a row filter for table 'public.standby_filtered'
+CREATE TABLE filtered (*) FROM standby_cdc TABLE 'public.standby_filtered';
+
+# Keep the serial scan in progress until the changes to already scanned keys arrive.
+statement ok
+SET backfill_rate_limit = 5;
+
+statement ok
+CREATE TABLE standby_serial (*) WITH (snapshot.batch_size = '10')
+FROM standby_cdc TABLE 'public.standby_items';
+
+statement ok
+SET backfill_rate_limit = DEFAULT;
+
+statement ok
+CREATE TABLE standby_parallel (*) WITH (backfill.parallelism = '2', backfill.num_rows_per_split = '500')
+FROM standby_cdc TABLE 'public.standby_items';
+
+# Every parallel split must have recorded its high watermark while replay is paused.
+query II retry 30 backoff 1s
+SELECT split_backfilled_count = split_total_count, split_completed_count
+FROM rw_catalog.rw_cdc_progress
+WHERE job_id = (SELECT id FROM rw_catalog.rw_tables WHERE name = 'standby_parallel');
+----
+t 0
+
+query III retry 30 backoff 1s
+SELECT id, s.v, p.v FROM standby_serial s FULL JOIN standby_parallel p USING (id) WHERE id <= 5 ORDER BY id;
+----
+1 10 10
+2 20 20
+3 30 30
+
+# Restart before the first decoded transaction. An initial heartbeat can carry
+# the receive LSN, which is ahead of replay and is unsafe as a restart point.
+system ok
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
+    -c "SELECT pg_terminate_backend(active_pid, 5000) FROM pg_replication_slots WHERE slot_name = 'rw_standby_slot' AND active" | grep -qx t
+
+system ok retry 60 backoff 1s
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
+    -c "SELECT active FROM pg_replication_slots WHERE slot_name = 'rw_standby_slot'" | grep -qx t
+
+system ok
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby -c "SELECT pg_wal_replay_resume()"
+
+# A receive-LSN boundary would filter out the update and delete in the serial scan.
+# Check the changed rows before allowing the scan to finish.
+query III retry 30 backoff 1s
+SELECT id, s.v, p.v FROM standby_serial s FULL JOIN standby_parallel p USING (id) WHERE id <= 5 ORDER BY id;
+----
+1 11 11
+3 30 30
+4 40 40
+
+query I
+SELECT count(*) FROM standby_serial WHERE id = 1002;
+----
+0
+
+# Only the paused transaction can advance the parallel scan past its high watermark.
+query I retry 30 backoff 1s
+SELECT split_completed_count = split_total_count FROM rw_catalog.rw_cdc_progress
+WHERE job_id = (SELECT id FROM rw_catalog.rw_tables WHERE name = 'standby_parallel');
+----
+t
+
+statement ok
+ALTER TABLE standby_serial SET backfill_rate_limit = 10000;
+
+query I retry 30 backoff 1s
+SELECT count(*) FROM standby_serial;
+----
+1000
+
+# Check that both tables keep streaming after a second disconnect and recovery.
+statement ok
+FLUSH;
+
+system ok
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
+    -c "SELECT pg_terminate_backend(active_pid, 5000) FROM pg_replication_slots WHERE slot_name = 'rw_standby_slot' AND active" | grep -qx t
+
+onlyif can-use-recover
+statement ok
+RECOVER;
+
+system ok retry 60 backoff 1s
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
+    -c "SELECT active FROM pg_replication_slots WHERE slot_name = 'rw_standby_slot'" | grep -qx t
+
+system ok
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary -c "INSERT INTO standby_items VALUES (5, 50)"
+
+query III retry 60 backoff 1s
+SELECT id, s.v, p.v FROM standby_serial s FULL JOIN standby_parallel p USING (id) WHERE id <= 5 ORDER BY id;
+----
+1 11 11
+3 30 30
+4 40 40
+5 50 50
+
+query II retry 30 backoff 1s
+SELECT count(*), count(*) FILTER (WHERE s.v IS DISTINCT FROM p.v)
+FROM standby_serial s FULL JOIN standby_parallel p USING (id);
+----
+1001 0
+
+statement ok
+FLUSH;
+
+# An insert-only publication cannot keep a full snapshot up to date.
+system ok
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary \
+    -c "ALTER PUBLICATION rw_standby_pub SET (publish = 'insert')"
+
+system ok retry 30 backoff 1s
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
+    -c "SELECT pubinsert AND NOT pubupdate AND NOT pubdelete FROM pg_publication WHERE pubname = 'rw_standby_pub'" | grep -qx t
+
+statement error Publication 'rw_standby_pub' must publish INSERT, UPDATE and DELETE
+CREATE TABLE standby_incomplete (*) FROM standby_cdc TABLE 'public.standby_items';
+
+# Drop the source and resume its checkpoint in a fresh JVM with no stale JMX metrics.
+system ok
+bash e2e_test/source_inline/cdc/postgres/standby_idle_restart.sh
+
+system ok retry 20 backoff 1s
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
+    -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = 'rw_standby_slot'"
+
+system ok
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary -c "
+    DROP PUBLICATION rw_standby_pub;
+    DROP TABLE standby_items, standby_excluded, standby_filtered;
+"
