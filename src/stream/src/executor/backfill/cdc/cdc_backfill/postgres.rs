@@ -21,7 +21,6 @@ use std::ops::Bound;
 use std::time::Duration;
 
 use futures::{FutureExt, TryStreamExt};
-use risingwave_common::bitmap::Bitmap;
 use risingwave_common::hash::VirtualNode;
 use risingwave_common::row;
 use risingwave_common::types::ToOwnedDatum;
@@ -33,7 +32,7 @@ use super::*;
 
 /// The progress row has a decimal table ID. Other keys in this singleton table
 /// sort by primary key, then by source order within that key. Multiple updates
-/// can have the same Debezium offset, so use the barrier epoch and row ordinal.
+/// can have the same Debezium offset, so order them by epoch, source chunk and row.
 struct PendingChanges {
     serde: OrderedRowSerde,
     // Exclusive lower bound, possibly inside the changes for one key.
@@ -42,7 +41,9 @@ struct PendingChanges {
     // the entire range has been replayed.
     end: Option<String>,
     epoch: u64,
-    ordinal: u64,
+    chunk_id: u64,
+    // Transient only. The executor finishes a split group before polling a barrier.
+    inside_chunk: bool,
 }
 
 const REPLAY_ROWS: usize = 256;
@@ -66,7 +67,8 @@ impl PendingChanges {
             start,
             end: None,
             epoch,
-            ordinal: 0,
+            chunk_id: 0,
+            inside_chunk: false,
         }
     }
 
@@ -76,13 +78,11 @@ impl PendingChanges {
     }
 
     fn insert<S: StateStore>(
-        &mut self,
         table: &mut StateTable<S>,
         id: String,
         payload: DatumRef<'_>,
         early_xid: Option<i64>,
     ) {
-        self.ordinal += 1;
         // Store the source JSON, never a positional row decoded under a possibly
         // obsolete schema. Only changes received before sampling need an XID.
         let mut row = vec![None; table.get_data_types().len()];
@@ -99,41 +99,59 @@ impl PendingChanges {
         &mut self,
         table: &mut StateTable<S>,
         pk_indices: &[usize],
-        (raw, base): (&StreamChunk, usize),
-        chunk: &StreamChunk,
+        raw: &StreamChunk,
+        chunks: Vec<StreamChunk>,
         low: &mut Option<PostgresOffset>,
         finished: bool,
-    ) -> StreamExecutorResult<Bitmap> {
-        let mut emit = BitmapBuilder::zeroed(chunk.capacity());
-        let before = self.ordinal;
-        for (_, row) in chunk.rows() {
-            let source = raw.row_at(base + row.index()).1;
-            let event =
-                PostgresOffset::parse_debezium_offset(source.datum_at(1).unwrap().into_utf8())?;
-            let early_xid = low.is_none().then_some(event.txid);
-            if let Some(low) = low.as_mut()
-                && !accept_event(low, event)
-            {
-                continue;
-            }
-            if finished {
+    ) -> StreamExecutorResult<Vec<StreamChunk>> {
+        if finished && low.as_ref().is_none_or(|pg| pg.snapshot.is_none()) {
+            return Ok(chunks);
+        }
+
+        self.chunk_id += 1;
+        let mut live = Vec::new();
+        let mut inserted = false;
+        let mut base = 0;
+        for chunk in chunks {
+            let mut emit = BitmapBuilder::zeroed(chunk.capacity());
+            for (_, row) in chunk.rows() {
+                let index = base + row.index();
+                let source = raw.row_at(index).1;
+                let event =
+                    PostgresOffset::parse_debezium_offset(source.datum_at(1).unwrap().into_utf8())?;
+                let early_xid = low.is_none().then_some(event.txid);
+                if let Some(low) = low.as_mut()
+                    && !accept_event(low, event)
+                {
+                    continue;
+                }
+                if !finished {
+                    let key = Self::key(&self.serde, row.project(pk_indices));
+                    // The complete ID orders a new write after any partially replayed key.
+                    let id = format!(
+                        "{key}/{:016x}{:016x}/{index:08x}",
+                        self.epoch, self.chunk_id
+                    );
+                    if id >= self.start {
+                        Self::insert(table, id, source.datum_at(0), early_xid);
+                        inserted = true;
+                        continue;
+                    }
+                }
                 emit.set(row.index(), true);
-                continue;
             }
-            let key = Self::key(&self.serde, row.project(pk_indices));
-            // Compare the complete ID. A newly arrived write for a partially
-            // replayed key must queue behind its earlier writes.
-            let id = format!("{key}/{:016x}{:016x}", self.epoch, self.ordinal);
-            if id < self.start {
-                emit.set(row.index(), true);
-            } else {
-                self.insert(table, id, source.datum_at(0), early_xid);
+            // The JSONB limit may split one input into several parsed chunks.
+            // Invisible rows still consume a position in the compacted input.
+            base += chunk.capacity();
+            let emit = emit.finish();
+            if emit.count_ones() > 0 {
+                live.push(chunk.clone_with_vis(emit));
             }
         }
-        if before != self.ordinal {
+        if inserted {
             table.try_flush().await?;
         }
-        Ok(emit.finish())
+        Ok(live)
     }
 
     fn begin_replay(&mut self, through: Option<&OwnedRow>) {
@@ -147,6 +165,7 @@ impl PendingChanges {
     }
 
     fn checkpoint(&self, mut offset: PostgresOffset) -> CdcOffset {
+        debug_assert!(!self.inside_chunk);
         offset.replay = self.end.as_ref().map(|end| PostgresReplay {
             after: self.start.clone(),
             at_eof: end == END_OF_TABLE,
@@ -164,7 +183,8 @@ impl PendingChanges {
         self.start = replay.after;
     }
 
-    /// Perform one bounded step, then give upstream a chance to send a barrier.
+    /// Bound memory independently of checkpoint granularity. A source chunk can
+    /// span multiple reads, but a barrier must never split its changes for one key.
     /// Do not cancel this future partway through applying the batch.
     async fn replay_batch<S: StateStore>(
         &mut self,
@@ -177,8 +197,9 @@ impl PendingChanges {
             Bound::Excluded(row::once(Some(ScalarImpl::from(self.start.clone())))),
             Bound::Excluded(row::once(Some(ScalarImpl::from(end.clone())))),
         );
-        let mut rows = Vec::with_capacity(REPLAY_ROWS);
+        let mut rows: Vec<OwnedRow> = Vec::with_capacity(REPLAY_ROWS);
         let mut bytes = 0;
+        let finishing_chunk = std::mem::take(&mut self.inside_chunk);
         let exhausted = {
             let stream = table
                 .iter_with_vnode(
@@ -193,15 +214,22 @@ impl PendingChanges {
                     break true;
                 };
                 let size = row.datum_at(row.len() - 1).unwrap().into_jsonb().capacity();
-                // Always make progress on a single large event.
-                if !rows.is_empty() && bytes + size > REPLAY_BYTES {
-                    break false;
+                // Look ahead by one row to distinguish a batch boundary from a
+                // safe checkpoint. Always make progress on a single large event.
+                let full = rows.len() == REPLAY_ROWS || bytes + size > REPLAY_BYTES;
+                if (full || finishing_chunk)
+                    && let Some(last) = rows.last()
+                {
+                    let same_chunk = source_chunk(last) == source_chunk(&row);
+                    // Stop at the end of a continuation so a series of large
+                    // source chunks cannot postpone a barrier indefinitely.
+                    if full || !same_chunk {
+                        self.inside_chunk = same_chunk;
+                        break false;
+                    }
                 }
                 bytes += size;
                 rows.push(row);
-                if rows.len() == REPLAY_ROWS || bytes >= REPLAY_BYTES {
-                    break false;
-                }
             }
         };
         if exhausted {
@@ -214,9 +242,6 @@ impl PendingChanges {
                 .unwrap()
                 .into_utf8()
                 .to_owned();
-        }
-        if rows.is_empty() {
-            return Ok(vec![]);
         }
         let payloads = rows
             .iter()
@@ -243,6 +268,12 @@ impl PendingChanges {
         table.try_flush().await?;
         Ok(chunks)
     }
+}
+
+/// Pending IDs have the form `pg/<key>/<epoch + source chunk>/<row>`.
+fn source_chunk(row: &OwnedRow) -> &str {
+    let id = row.datum_at(0).unwrap().into_utf8();
+    id.split('/').nth(2).expect("pending row ID")
 }
 
 enum Scan {
@@ -370,19 +401,22 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                 // Keep polling barriers during reader creation, retry, and slow
                 // SELECTs. A synchronous primary may be waiting for our checkpoint.
                 let next = if pending.end.is_some() && !paused {
-                    for chunk in pending
+                    let chunks = pending
                         .replay_batch(
                             &mut state.state_table,
                             low.as_ref().expect("snapshot precedes replay"),
                             &mut parser,
                         )
-                        .await?
-                    {
+                        .await?;
+                    for chunk in chunks {
                         Self::report_metrics(&self.metrics, 0, chunk.cardinality() as u64);
                         yield Message::Chunk(mapping_chunk(chunk, &self.output_indices));
                     }
+                    if pending.inside_chunk {
+                        continue;
+                    }
                     finished = pending.start == END_OF_TABLE;
-                    // Poll once per batch. Idle sources must not stall replay, and
+                    // Poll once per safe boundary. Idle sources must not stall replay, and
                     // busy sources must not starve it or overtake queued changes.
                     let Some(msg) = upstream.next().now_or_never() else {
                         continue;
@@ -454,7 +488,7 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                 report_finish = false;
                             }
                             pending.epoch = barrier.epoch.curr;
-                            pending.ordinal = 0;
+                            pending.chunk_id = 0;
                             yield Message::Barrier(barrier);
                             if stop {
                                 return Ok(());
@@ -478,35 +512,27 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                 continue;
                             }
                             let raw = raw.compact_vis();
-                            for (start, chunk) in parse_debezium_chunk(&mut parser, &raw).await? {
-                                if finished && low.as_ref().is_none_or(|pg| pg.snapshot.is_none()) {
-                                    yield Message::Chunk(mapping_chunk(
-                                        chunk,
-                                        &self.output_indices,
-                                    ));
-                                    continue;
-                                }
-                                let emit = pending
-                                    .partition(
-                                        &mut state.state_table,
-                                        table.pk_indices(),
-                                        (&raw, start),
-                                        &chunk,
-                                        &mut low,
-                                        finished,
-                                    )
-                                    .await?;
-                                if emit.count_ones() > 0 {
+                            let chunks =
+                                parse_payloads(&mut parser, raw.column_at(0).iter()).await?;
+                            let live = pending
+                                .partition(
+                                    &mut state.state_table,
+                                    table.pk_indices(),
+                                    &raw,
+                                    chunks,
+                                    &mut low,
+                                    finished,
+                                )
+                                .await?;
+                            for chunk in live {
+                                if !finished {
                                     Self::report_metrics(
                                         &self.metrics,
                                         0,
-                                        emit.count_ones() as u64,
+                                        chunk.cardinality() as u64,
                                     );
-                                    yield Message::Chunk(mapping_chunk(
-                                        chunk.clone_with_vis(emit),
-                                        &self.output_indices,
-                                    ));
                                 }
+                                yield Message::Chunk(mapping_chunk(chunk, &self.output_indices));
                             }
                         }
                     },
@@ -891,8 +917,8 @@ mod tests {
                     ),
                     "",
                 )]);
-                let id = format!("{key}/{:016x}{i:016x}", pending.epoch);
-                pending.insert(
+                let id = format!("{key}/{:016x}{i:016x}/00000000", pending.epoch);
+                PendingChanges::insert(
                     &mut state.state_table,
                     id,
                     raw.row_at(0).1.datum_at(0),
@@ -990,6 +1016,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn barrier_waits_for_same_key_changes_in_one_source_chunk() {
+        // PostgreSQL committed no row for key 5. Force each replay limit to
+        // fall between the insert and delete, with a barrier already waiting.
+        for (copies, bytes) in [(REPLAY_ROWS, 0), (1, REPLAY_BYTES + 1)] {
+            let store = MemoryStateStore::new();
+            let barrier = |n| Barrier::new_test_barrier(test_epoch(n));
+            let table = test_external_table(ExternalCdcTableType::Postgres);
+            let mut state = CdcBackfillState::new(
+                table.table_id(),
+                create_cdc_state_table(store.clone()).await,
+                5,
+            );
+            state.init_epoch(barrier(1).epoch).await.unwrap();
+            let mut pending = PendingChanges::new(&table, barrier(1).epoch.curr, None);
+            let Some(CdcOffset::Postgres(low)) = postgres_boundary() else {
+                unreachable!()
+            };
+            let mut low = Some(low);
+            let (tx, executor) = create_mock_cdc_backfill(
+                table.clone(),
+                create_cdc_state_table(store).await,
+                CdcScanOptions::default(),
+            );
+            let mut parser = debezium_parser(&executor.output_columns, &executor.properties, true)
+                .await
+                .unwrap();
+            let insert = format!(
+                r#"{{"payload":{{"after":{{"id":5,"price":1,"body":"{}"}},"op":"c","source":{{"connector":"postgres"}}}}}}"#,
+                "x".repeat(bytes)
+            );
+            let delete =
+                r#"{"payload":{"before":{"id":5},"op":"d","source":{"connector":"postgres"}}}"#;
+            let offset = r#"{"sourcePartition":{},"sourceOffset":{"txId":46,"lsn":210,"lsn_proc":210},"isHeartbeat":false}"#;
+            let update = r#"{"payload":{"after":{"id":5,"price":2},"op":"u","source":{"connector":"postgres"}}}"#;
+            let mut rows = vec![(update, offset); copies];
+            rows[0] = (insert.as_str(), offset);
+            rows.push((delete, offset));
+            // A second chunk with the same key and offset must not delay the barrier.
+            for raw in [
+                create_raw_cdc_chunk(&rows),
+                create_raw_cdc_chunk(&[(delete, offset)]),
+            ] {
+                // Simulate the parser splitting one raw chunk at its JSONB limit.
+                let chunks = parse_payloads(&mut parser, raw.column_at(0).iter())
+                    .await
+                    .unwrap()[0]
+                    .split(copies);
+                let live = pending
+                    .partition(
+                        &mut state.state_table,
+                        table.pk_indices(),
+                        &raw,
+                        chunks,
+                        &mut low,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                assert!(live.is_empty());
+            }
+            pending.begin_replay(None);
+            state
+                .mutate_and_commit_state(
+                    None,
+                    Some(pending.checkpoint(low.unwrap())),
+                    0,
+                    false,
+                    barrier(2).epoch,
+                )
+                .await
+                .unwrap();
+            drop(state);
+            let mut stream = Box::pin(executor.execute_inner());
+            tx.send_barrier(barrier(3));
+            tx.send_barrier(barrier(4));
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap(),
+                Message::Barrier(_)
+            ));
+            let mut ops = vec![];
+            loop {
+                match stream.next().await.unwrap().unwrap() {
+                    Message::Chunk(chunk) => ops.extend(chunk.rows().map(|(op, _)| op)),
+                    Message::Barrier(b) if b.epoch == barrier(4).epoch => break,
+                    other => panic!("unexpected message {other:?}"),
+                }
+            }
+            assert_eq!(ops.len(), copies + 1);
+            assert_eq!(ops.first(), Some(&Op::Insert));
+            assert_eq!(ops.last(), Some(&Op::Delete));
+        }
+    }
+
+    #[tokio::test]
+    async fn interleaved_chunks_replay_in_full_batches() {
+        let table = test_external_table(ExternalCdcTableType::Postgres);
+        let mut state = create_cdc_state_table(MemoryStateStore::new()).await;
+        let epoch = Barrier::new_test_barrier(test_epoch(1)).epoch;
+        state.init_epoch(epoch).await.unwrap();
+        let mut pending = PendingChanges::new(&table, epoch.curr, None);
+        let Some(CdcOffset::Postgres(low)) = postgres_boundary() else {
+            unreachable!()
+        };
+        let mut parser = debezium_parser(
+            &[ColumnDesc::named("id", ColumnId::new(1), DataType::Int64)],
+            &BTreeMap::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Two source chunks touched every key. In PK order the chunks alternate.
+        for i in 0..REPLAY_ROWS {
+            let payload = format!(
+                r#"{{"payload":{{"after":{{"id":{i}}},"op":"c","source":{{"connector":"postgres"}}}}}}"#
+            );
+            let raw = create_raw_cdc_chunk(&[(&payload, "")]);
+            for chunk in 0..2 {
+                PendingChanges::insert(
+                    &mut state,
+                    format!("pg/{i:08x}/{chunk}/{i:08x}"),
+                    raw.row_at(0).1.datum_at(0),
+                    None,
+                );
+            }
+        }
+        pending.begin_replay(None);
+        for _ in 0..2 {
+            let chunks = pending
+                .replay_batch(&mut state, &low, &mut parser)
+                .await
+                .unwrap();
+            assert_eq!(chunks[0].cardinality(), REPLAY_ROWS);
+            assert!(!pending.inside_chunk);
+        }
+        assert!(pending.end.is_none());
+    }
+
+    #[tokio::test]
     async fn replay_limits_bytes_and_makes_progress_on_oversized_rows() {
         let table = test_external_table(ExternalCdcTableType::Postgres);
         let mut state = create_cdc_state_table(MemoryStateStore::new()).await;
@@ -1015,9 +1180,9 @@ mod tests {
                 "x".repeat(bytes)
             );
             let raw = create_raw_cdc_chunk(&[(&payload, "")]);
-            pending.insert(
+            PendingChanges::insert(
                 &mut state,
-                format!("pg/{i}"),
+                format!("pg/{i}/{i}/00000000"),
                 raw.row_at(0).1.datum_at(0),
                 None,
             );
@@ -1032,13 +1197,7 @@ mod tests {
             assert_eq!(chunks[0].cardinality(), 1);
             assert_eq!(chunks[0].row_at(0).1.datum_at(0).unwrap().into_int64(), i);
         }
-        assert!(
-            pending
-                .replay_batch(&mut state, &low, &mut parser)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(pending.start, END_OF_TABLE);
         assert!(pending.end.is_none());
     }
 }

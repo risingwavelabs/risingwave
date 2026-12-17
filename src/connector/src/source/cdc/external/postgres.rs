@@ -2446,6 +2446,7 @@ mod tests {
         };
 
         let props: HashMap<String, String> = convert_args!(hashmap!(
+                "connector" => "postgres-cdc",
                 "hostname" => "localhost",
                 "port" => "8432",
                 "username" => "myuser",
@@ -2473,6 +2474,11 @@ mod tests {
 
         let offset = reader.current_cdc_offset().await.unwrap();
         println!("CdcOffset: {:?}", offset);
+
+        let boundary = reader.serial_backfill_offset().await.unwrap();
+        let snapshot = boundary.snapshot.unwrap();
+        assert_eq!(snapshot.wal_upper, boundary.lsn);
+        assert!(!snapshot.is_visible(snapshot.xmax));
 
         let start_pk = OwnedRow::new(vec![Some(ScalarImpl::from(3)), Some(ScalarImpl::from("c"))]);
         let stream = reader.snapshot_read(
