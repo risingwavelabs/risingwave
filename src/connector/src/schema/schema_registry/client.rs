@@ -494,4 +494,49 @@ mod tests {
         )
         .unwrap();
     }
+
+    #[cfg(not(madsim))]
+    #[test]
+    fn test_credential_header_over_http_sends_no_request() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = SchemaRegistryConfig {
+            header: Some("Authorization=Bearer disposable-test-token".to_owned()),
+            ..Default::default()
+        };
+
+        let err = Client::new(vec![format!("http://{addr}").parse().unwrap()], &config)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("disposable-test-token"), "{err}");
+        let accepted = listener.accept().map(|_| ());
+        assert_eq!(accepted.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn test_credential_header_over_http_fetch_sends_no_request() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let format_options = [
+            (crate::schema::SCHEMA_REGISTRY_KEY, format!("http://{addr}")),
+            (
+                SCHEMA_REGISTRY_HEADER,
+                "Authorization=Bearer disposable-test-token".to_owned(),
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+
+        // The timeout only matters if a request is sent: nothing answers it.
+        let fetch =
+            crate::schema::protobuf::fetch_from_registry("test.Order", &format_options, "order");
+        let result = tokio::time::timeout(Duration::from_secs(5), fetch).await;
+        assert!(matches!(result, Ok(Err(_))), "{result:?}");
+        let accepted = listener.accept().map(|_| ());
+        assert_eq!(accepted.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
 }
