@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use futures_async_stream::try_stream;
 use prometheus::core::GenericCounter;
-use risingwave_common::array::arrow::arrow_array_iceberg::{ArrayRef, RecordBatch};
-use risingwave_common::array::arrow::arrow_schema_iceberg::FieldRef;
+use risingwave_common::array::arrow::arrow_array_iceberg::RecordBatch;
+use risingwave_common::array::arrow::arrow_schema_iceberg::{FieldRef, Fields};
 use risingwave_common::array::arrow::{IcebergArrowConvert, is_parquet_field_match_source_schema};
 use risingwave_common::array::{ArrayBuilderImpl, DataChunk, StreamChunk};
 use risingwave_common::metrics::LabelGuardedMetric;
@@ -26,6 +26,67 @@ use thiserror_ext::AsReport;
 
 use crate::parser::ConnectorResult;
 use crate::source::SourceColumnDesc;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ParquetMatchOutcome<'a> {
+    Matched(usize),
+    Missing,
+    TypeMismatch(&'a FieldRef),
+    Ambiguous,
+}
+
+#[derive(Debug)]
+pub(crate) struct ParquetColumnMatch<'a> {
+    pub column: &'a SourceColumnDesc,
+    pub outcome: ParquetMatchOutcome<'a>,
+}
+
+pub(crate) fn match_parquet_columns<'a>(
+    columns: &'a [SourceColumnDesc],
+    file_columns: &'a Fields,
+    case_insensitive: bool,
+) -> Vec<ParquetColumnMatch<'a>> {
+    columns
+        .iter()
+        .map(|column| ParquetColumnMatch {
+            column,
+            outcome: match_parquet_column(column, file_columns, case_insensitive),
+        })
+        .collect()
+}
+
+fn match_parquet_column<'a>(
+    column: &SourceColumnDesc,
+    file_columns: &'a Fields,
+    case_insensitive: bool,
+) -> ParquetMatchOutcome<'a> {
+    let index = match file_columns
+        .iter()
+        .position(|file_column| file_column.name() == &column.name)
+    {
+        Some(index) => index,
+        None if !case_insensitive => return ParquetMatchOutcome::Missing,
+        None => {
+            let mut candidates = file_columns
+                .iter()
+                .enumerate()
+                .filter(|(_, file_column)| file_column.name().eq_ignore_ascii_case(&column.name))
+                .map(|(index, _)| index);
+            match (candidates.next(), candidates.next()) {
+                (None, _) => return ParquetMatchOutcome::Missing,
+                (Some(index), None) => index,
+                (Some(_), Some(_)) => return ParquetMatchOutcome::Ambiguous,
+            }
+        }
+    };
+    let file_column = &file_columns[index];
+    if is_parquet_field_match_source_schema(file_column, &column.data_type) {
+        ParquetMatchOutcome::Matched(index)
+    } else {
+        ParquetMatchOutcome::TypeMismatch(file_column)
+    }
+}
+
 /// `ParquetParser` is responsible for converting the incoming `record_batch_stream`
 /// into a `streamChunk`.
 #[derive(Debug)]
@@ -60,7 +121,7 @@ impl ParquetParser {
         file_source_input_row_count_metrics: Option<
             LabelGuardedMetric<GenericCounter<prometheus::core::AtomicU64>>,
         >,
-        parquet_source_skip_row_count_metrics: Option<
+        null_filled_value_count_metrics: Option<
             LabelGuardedMetric<GenericCounter<prometheus::core::AtomicU64>>,
         >,
     ) {
@@ -71,7 +132,7 @@ impl ParquetParser {
             let chunk: StreamChunk = self.convert_record_batch_to_stream_chunk(
                 record_batch,
                 file_source_input_row_count_metrics.clone(),
-                parquet_source_skip_row_count_metrics.clone(),
+                null_filled_value_count_metrics.clone(),
             )?;
 
             yield chunk;
@@ -108,7 +169,7 @@ impl ParquetParser {
         file_source_input_row_count_metrics: Option<
             LabelGuardedMetric<GenericCounter<prometheus::core::AtomicU64>>,
         >,
-        parquet_source_skip_row_count_metrics: Option<
+        null_filled_value_count_metrics: Option<
             LabelGuardedMetric<GenericCounter<prometheus::core::AtomicU64>>,
         >,
     ) -> Result<StreamChunk, crate::error::ConnectorError> {
@@ -116,16 +177,24 @@ impl ParquetParser {
         let column_size = self.rw_columns.len();
         let mut chunk_columns = Vec::with_capacity(self.rw_columns.len() + MAX_HIDDEN_COLUMN_NUMS);
 
-        for source_column in self.rw_columns.clone() {
+        let rw_columns = self.rw_columns.clone();
+        let column_matches = match_parquet_columns(
+            &rw_columns,
+            record_batch.schema_ref().fields(),
+            self.case_insensitive,
+        );
+        for ParquetColumnMatch {
+            column: source_column,
+            outcome,
+        } in column_matches
+        {
             match source_column.column_type {
                 crate::source::SourceColumnType::Normal => {
                     let rw_data_type: &risingwave_common::types::DataType =
                         &source_column.data_type;
                     let rw_column_name = &source_column.name;
-                    if let Some((parquet_field, parquet_column)) =
-                        self.find_parquet_column(&record_batch, rw_column_name)
-                        && is_parquet_field_match_source_schema(parquet_field, rw_data_type)
-                    {
+                    if let ParquetMatchOutcome::Matched(index) = outcome {
+                        let parquet_column = record_batch.column(index);
                         // The match guard above verified this column converts to the
                         // declared type; decode by the declared-side field, which for
                         // variant carries the extension name that `from_array` routes on.
@@ -197,10 +266,12 @@ impl ParquetParser {
                             }
                         } else {
                             // For columns defined in the source schema but not present in the Parquet file, null values are filled in.
+                            // The affected column and the reason are logged once per file in
+                            // `read_parquet_file`, not per batch here, to keep the log volume down.
                             let mut array_builder =
                                 ArrayBuilderImpl::with_type(column_size, rw_data_type.clone());
                             array_builder.append_n_null(record_batch.num_rows());
-                            if let Some(metrics) = parquet_source_skip_row_count_metrics.clone() {
+                            if let Some(metrics) = null_filled_value_count_metrics.clone() {
                                 metrics.inc_by(record_batch.num_rows() as u64);
                             }
                             Arc::new(array_builder.finish())
@@ -229,29 +300,5 @@ impl ParquetParser {
 
         let data_chunk = DataChunk::new(chunk_columns.clone(), record_batch.num_rows());
         Ok(data_chunk.into())
-    }
-
-    fn find_parquet_column<'a>(
-        &self,
-        record_batch: &'a RecordBatch,
-        column_name: &str,
-    ) -> Option<(&'a FieldRef, &'a ArrayRef)> {
-        let fields = record_batch.schema_ref().fields();
-        if let Some(index) = fields.iter().position(|field| field.name() == column_name) {
-            return Some((&fields[index], record_batch.column(index)));
-        }
-        if !self.case_insensitive {
-            return None;
-        }
-        let mut matched_index: Option<usize> = None;
-        for (index, field) in fields.iter().enumerate() {
-            if field.name().eq_ignore_ascii_case(column_name) {
-                if matched_index.is_some() {
-                    return None;
-                }
-                matched_index = Some(index);
-            }
-        }
-        matched_index.map(|index| (&fields[index], record_batch.column(index)))
     }
 }

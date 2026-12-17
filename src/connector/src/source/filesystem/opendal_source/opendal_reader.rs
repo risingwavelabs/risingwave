@@ -47,7 +47,6 @@ pub struct OpendalReader<Src: OpendalSource> {
     splits: Vec<OpendalFsSplit<Src>>,
     parser_config: ParserConfig,
     source_ctx: SourceContextRef,
-    columns: Option<Vec<Column>>,
 }
 
 #[async_trait]
@@ -60,7 +59,7 @@ impl<Src: OpendalSource> SplitReader for OpendalReader<Src> {
         splits: Vec<OpendalFsSplit<Src>>,
         parser_config: ParserConfig,
         source_ctx: SourceContextRef,
-        columns: Option<Vec<Column>>,
+        _columns: Option<Vec<Column>>,
     ) -> ConnectorResult<Self> {
         let connector = Src::new_enumerator(properties)?;
         let opendal_reader = OpendalReader {
@@ -68,7 +67,6 @@ impl<Src: OpendalSource> SplitReader for OpendalReader<Src> {
             splits,
             parser_config,
             source_ctx,
-            columns,
         };
         Ok(opendal_reader)
     }
@@ -98,32 +96,26 @@ impl<Src: OpendalSource> OpendalReader<Src> {
             if let EncodingProperties::Parquet(parquet_props) =
                 &self.parser_config.specific.encoding_config
             {
-                let actor_id = source_ctx.actor_id.to_string();
-                let source_id = source_ctx.source_id.to_string();
-                let split_id = split.id();
-                let source_name = source_ctx.source_name.clone();
-                let parquet_source_skip_row_count_metrics: LabelGuardedMetric<
-                    GenericCounter<prometheus::core::AtomicU64>,
-                > = self
+                let null_filled_value_count_metrics = self
                     .source_ctx
                     .metrics
-                    .parquet_source_skip_row_count
+                    .parquet_source_null_filled_value_count
                     .with_guarded_label_values(&[
-                        actor_id.as_str(),
-                        source_id.as_str(),
-                        &split_id,
-                        source_name.as_str(),
+                        &actor_id,
+                        &source_id,
+                        &source_name,
+                        &fragment_id,
                     ]);
                 chunk_stream = read_parquet_file(
                     self.connector.op.clone(),
                     object_name.clone(),
-                    self.columns.clone(),
                     Some(self.parser_config.common.rw_columns.clone()),
                     parquet_props.case_insensitive,
                     self.source_ctx.source_ctrl_opts.chunk_size,
                     split.offset,
                     Some(file_source_input_row_count.clone()),
-                    Some(parquet_source_skip_row_count_metrics),
+                    Some(null_filled_value_count_metrics),
+                    Some(source_ctx.as_ref()),
                 )
                 .await?;
             } else {

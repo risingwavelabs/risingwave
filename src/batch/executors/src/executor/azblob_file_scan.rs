@@ -95,10 +95,10 @@ impl AzblobFileScanExecutor {
                 op,
                 file_name,
                 None,
-                None,
                 false,
                 self.batch_size,
                 0,
+                None,
                 None,
                 None,
             )
