@@ -25,14 +25,18 @@ use risingwave_common::hash::VnodeCountCompat;
 use risingwave_common::id::{JobId, SinkId};
 use risingwave_connector::source::CdcTableSnapshotSplitRaw;
 use risingwave_meta_model::prelude::Fragment as FragmentModel;
-use risingwave_meta_model::{StreamingParallelism, WorkerId, fragment, streaming_job};
+use risingwave_meta_model::{
+    StreamingParallelism, WorkerId, fragment, pending_sink_schema_change, streaming_job,
+};
 use risingwave_pb::catalog::{CreateType, PbSink, PbTable, Subscription};
 use risingwave_pb::ddl_service::streaming_job_resource_type;
 use risingwave_pb::expr::PbExprNode;
+use risingwave_pb::meta::PbPkIndexSinkPlan;
 use risingwave_pb::plan_common::{PbColumnCatalog, PbField};
 use risingwave_pb::serverless_backfill_controller::{
     ProvisionRequest, node_group_controller_service_client,
 };
+use risingwave_pb::stream_plan::{PbDispatchStrategy, PbDispatcherType, PbSinkSchemaChange};
 use risingwave_rpc_client::error::TonicStatusWrapper;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use thiserror_ext::AsReport;
@@ -64,7 +68,7 @@ use crate::model::{
     StreamJobFragmentsToCreate, SubscriptionId,
 };
 use crate::stream::cdc::is_parallelized_backfill_enabled_cdc_scan_fragment;
-use crate::stream::{ReplaceJobSplitPlan, SourceManagerRef};
+use crate::stream::{PkIndexSinkFragmentRewrite, ReplaceJobSplitPlan, SourceManagerRef};
 use crate::{MetaError, MetaResult};
 
 pub type GlobalStreamManagerRef = Arc<GlobalStreamManager>;
@@ -314,6 +318,70 @@ impl AutoRefreshSchemaSinkContext {
     }
 }
 
+/// Schema change of an Iceberg pk-index sink that follows the schema of the replaced table.
+///
+/// The sink job runs in its own partial graph and lags behind the table. It switches to the new
+/// plan exactly at the barrier that replaces the table, so that it reads the change log written
+/// before that barrier with the old plan and the rest with the new plan. It keeps its fragments,
+/// actor distribution and internal tables.
+#[derive(Debug)]
+pub struct PkIndexSinkSchemaChange {
+    pub sink_id: SinkId,
+    pub rewrite: PkIndexSinkFragmentRewrite,
+    /// The change of the sink's columns. The sink commits it to the Iceberg table together with
+    /// the last epoch of the old plan, before any data of the new plan.
+    pub schema_change: PbSinkSchemaChange,
+}
+
+impl PkIndexSinkSchemaChange {
+    /// The row that keeps the change in the meta store until the sink commits `switch_epoch`, the
+    /// last epoch of the old plan.
+    pub fn to_pending(&self, switch_epoch: u64) -> pending_sink_schema_change::Model {
+        let (scan_fragment_id, relation) = &self.rewrite.scan_downstream;
+        let new_plan = PbPkIndexSinkPlan {
+            sink: Some(self.rewrite.sink.clone()),
+            fragment_nodes: self.rewrite.fragment_nodes.clone(),
+            scan_fragment_id: *scan_fragment_id,
+            writer_fragment_id: relation.downstream_fragment_id,
+            scan_dispatch: Some(PbDispatchStrategy {
+                r#type: PbDispatcherType::from(relation.dispatcher_type) as i32,
+                dist_key_indices: relation.dist_key_indices.clone(),
+                output_mapping: Some(relation.output_mapping.clone()),
+            }),
+            schema_change: Some(self.schema_change.clone()),
+        };
+        pending_sink_schema_change::Model {
+            sink_id: self.sink_id,
+            switch_epoch: switch_epoch as _,
+            new_plan: (&new_plan).into(),
+        }
+    }
+
+    /// Restore a change from the meta store.
+    pub fn from_pending(pending: &pending_sink_schema_change::Model) -> MetaResult<Self> {
+        let PbPkIndexSinkPlan {
+            sink: Some(sink),
+            fragment_nodes,
+            scan_fragment_id,
+            writer_fragment_id,
+            scan_dispatch: Some(scan_dispatch),
+            schema_change: Some(schema_change),
+        } = pending.new_plan.to_protobuf()
+        else {
+            bail!("incomplete pending plan of sink {}", pending.sink_id);
+        };
+        Ok(Self {
+            sink_id: pending.sink_id,
+            rewrite: PkIndexSinkFragmentRewrite {
+                fragment_nodes,
+                scan_downstream: (scan_fragment_id, (writer_fragment_id, scan_dispatch).into()),
+                sink,
+            },
+            schema_change,
+        })
+    }
+}
+
 /// [`ReplaceStreamJobContext`] carries one-time infos for replacing the plan of an existing stream job.
 ///
 /// Note: for better readability, keep this struct complete and immutable once created.
@@ -342,6 +410,13 @@ pub struct ReplaceStreamJobContext {
     pub drop_table_connector_ctx: Option<DropTableConnectorContext>,
 
     pub auto_refresh_schema_sinks: Option<Vec<AutoRefreshSchemaSinkContext>>,
+
+    /// Iceberg pk-index sinks following the schema of the replaced table.
+    pub pk_index_sink_schema_changes: Vec<Arc<PkIndexSinkSchemaChange>>,
+
+    /// The part of `replace_upstream` for fragments of downstream Iceberg pk-index sinks. They are
+    /// outside the database graph, so only the catalog is updated.
+    pub pk_index_sink_replace_upstream: FragmentReplaceUpstream,
 
     /// The `streaming_job::Model` for this job, loaded from meta store.
     pub streaming_job_model: streaming_job::Model,
@@ -828,6 +903,8 @@ impl GlobalStreamManager {
             updated_sink_catalogs,
             drop_table_connector_ctx,
             auto_refresh_schema_sinks,
+            pk_index_sink_schema_changes,
+            pk_index_sink_replace_upstream,
             streaming_job_model,
             database_resource_group,
         }: ReplaceStreamJobContext,
@@ -867,6 +944,8 @@ impl GlobalStreamManager {
                     updated_sink_catalogs,
                     drop_table_connector_ctx,
                     auto_refresh_schema_sinks,
+                    pk_index_sink_schema_changes,
+                    pk_index_sink_replace_upstream,
                 }),
             )
             .await?;

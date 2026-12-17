@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem::DropGuard;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::anyhow;
 use arc_swap::ArcSwap;
@@ -26,6 +27,7 @@ use risingwave_connector::connector_common::{
 };
 use risingwave_connector::sink::catalog::SinkId;
 use risingwave_connector::sink::iceberg::IcebergConfig;
+use risingwave_pb::stream_plan::PbSinkSchemaChange;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::warn;
@@ -35,6 +37,10 @@ use super::coordinator::IcebergPkIndexSinkCoordinator;
 use super::{IcebergPkIndexPreCommitMetadata, build_iceberg_config, is_iceberg_pk_index_sink};
 use crate::controller::catalog::CatalogControllerRef;
 use crate::manager::iceberg_compaction::IcebergCompactionManagerRef;
+
+/// How long the check of a schema change against the Iceberg table may take. The DDL runs it
+/// under the reschedule lock, which blocks every other DDL.
+const SCHEMA_CHANGE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 type CoordinatorRef = Arc<Mutex<IcebergPkIndexSinkCoordinator>>;
 
@@ -263,7 +269,12 @@ impl IcebergPkIndexSinkManager {
         coordinator
             .lock()
             .await
-            .pre_commit(input.prev_epoch, input.reports, input.compaction)
+            .pre_commit(
+                input.prev_epoch,
+                input.reports,
+                input.compaction,
+                input.schema_change,
+            )
             .await
     }
 
@@ -312,6 +323,33 @@ impl IcebergPkIndexSinkManager {
         {
             warn!(%sink_id, "failed to notify iceberg compaction scheduler");
         }
+    }
+
+    /// Check a schema change of `sink_id` against its Iceberg table, without changing the table.
+    /// The sink commits the change to Iceberg when it switches to its new plan. Serialized with the
+    /// sink's commits. Fails if the sink's coordinator is not ready, for example while it recovers.
+    pub async fn check_schema_change(
+        &self,
+        sink_id: SinkId,
+        schema_change: &PbSinkSchemaChange,
+    ) -> anyhow::Result<()> {
+        let coordinator = self.coordinator(sink_id)?;
+        let check = async {
+            coordinator
+                .lock()
+                .await
+                .check_schema_change(schema_change)
+                .await
+        };
+        tokio::time::timeout(SCHEMA_CHANGE_CHECK_TIMEOUT, check)
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "checking the schema change of sink {} against its Iceberg table timed out after {}s; retry later",
+                    sink_id,
+                    SCHEMA_CHANGE_CHECK_TIMEOUT.as_secs()
+                )
+            })?
     }
 
     /// Advance the per-partial-graph committed epoch after a checkpoint completion.
