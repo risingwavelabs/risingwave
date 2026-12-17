@@ -126,6 +126,7 @@ pub async fn prepare_start_parameters(
 
     let object_store = build_remote_object_store(
         state_store_url
+            .expose()
             .strip_prefix("hummock+")
             .expect("object store must be hummock for compactor server"),
         object_metrics,

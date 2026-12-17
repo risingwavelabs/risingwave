@@ -12,7 +12,7 @@ execute_sql "FLUSH;"
 
 execute_sql_and_expect \
 "SHOW parameters;" \
-"state_store                            | hummock+minio://hummockadmin:hummockadmin@127.0.0.1:9301/hummock001"
+"state_store                            | hummock+minio://****:****@127.0.0.1:9301/hummock001"
 
 execute_sql_and_expect \
 "SHOW parameters;" \
@@ -20,7 +20,7 @@ execute_sql_and_expect \
 
 execute_sql_and_expect \
 "SHOW parameters;" \
-"backup_storage_url                     | minio://hummockadmin:hummockadmin@127.0.0.1:9301/hummock001"
+"backup_storage_url                     | minio://****:****@127.0.0.1:9301/hummock001"
 
 execute_sql_and_expect \
 "SHOW parameters;" \
@@ -40,7 +40,7 @@ start_cluster
 
 execute_sql_and_expect \
 "SHOW parameters;" \
-"state_store                            | hummock+${overwrite_hummock_storage_url}"
+"state_store                            | hummock+minio://****:****@127.0.0.1:9301/hummock002"
 
 execute_sql_and_expect \
 "SHOW parameters;" \
@@ -48,7 +48,7 @@ execute_sql_and_expect \
 
 execute_sql_and_expect \
 "SHOW parameters;" \
-"backup_storage_url                     | ${overwrite_backup_storage_url}"
+"backup_storage_url                     | minio://****:****@127.0.0.1:9301/hummock002"
 
 execute_sql_and_expect \
 "SHOW parameters;" \
