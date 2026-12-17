@@ -1,0 +1,57 @@
+# Check the achieved rate of a rate-limited backfill.
+#
+# Arrangement backfill waits on the rate limiter for each row. With a rate above 1000 rows/s the
+# wait per row is below 1 ms, which tokio rounds up to 1 ms, so the rate used to be capped at
+# ~1000 rows/s regardless of the configured limit: the 30000 rows below would take ~30 s instead
+# of ~3 s.
+
+statement ok
+set streaming_use_snapshot_backfill = false;
+
+# The rate limit applies per actor.
+statement ok
+set streaming_parallelism = 1;
+
+statement ok
+create table rate_limit_throughput_t (v int);
+
+statement ok
+insert into rate_limit_throughput_t select * from generate_series(1, 30000);
+
+statement ok
+flush;
+
+statement ok
+set backfill_rate_limit = 10000;
+
+statement ok
+create materialized view rate_limit_throughput_mv as select * from rate_limit_throughput_t;
+
+statement ok
+set backfill_rate_limit = default;
+
+query I
+select count(*) from rate_limit_throughput_mv;
+----
+30000
+
+# The backfill should take about 3 s plus the processing time (the timestamps have a 1 s
+# resolution): at least 2 s to check the limit is applied, and at most 15 s (loose, for slow CI
+# machines) to check the achieved rate is not capped at ~1000 rows/s.
+# Skipped in simulation: the recovery tests kill nodes during creation and the outage would be
+# included in the measured duration.
+skipif madsim
+query B
+select created_at - initialized_at between interval '2 s' and interval '15 s'
+from rw_materialized_views where name = 'rate_limit_throughput_mv';
+----
+t
+
+statement ok
+drop table rate_limit_throughput_t cascade;
+
+statement ok
+set streaming_use_snapshot_backfill = default;
+
+statement ok
+set streaming_parallelism = default;
