@@ -19,7 +19,7 @@ use either::Either;
 use futures::stream;
 use futures::stream::select_with_strategy;
 use itertools::Itertools;
-use risingwave_common::array::{DataChunk, Op};
+use risingwave_common::array::{ArrayRef, DataChunk, Op};
 use risingwave_common::bail;
 use risingwave_common::bitmap::BitmapBuilder;
 use risingwave_common::catalog::{CdcKeyComparison, ColumnDesc};
@@ -1298,7 +1298,7 @@ pub async fn transform_upstream(
             yield msg;
             continue;
         };
-        for parsed_chunk in parse_debezium_chunk(&mut parser, &chunk).await? {
+        for (_, parsed_chunk) in parse_debezium_chunk(&mut parser, &chunk).await? {
             yield Message::Chunk(parsed_chunk);
         }
     }
@@ -1342,19 +1342,30 @@ async fn debezium_parser(
 async fn parse_debezium_chunk(
     parser: &mut DebeziumParser,
     chunk: &StreamChunk,
-) -> StreamExecutorResult<Vec<StreamChunk>> {
+) -> StreamExecutorResult<Vec<(usize, StreamChunk)>> {
     let payloads = chunk.data_chunk().project(&[0]).compact_vis();
     let offsets = chunk.data_chunk().project(&[1]).compact_vis();
     let parsed_chunks = parse_payloads(parser, payloads.column_at(0).iter()).await?;
 
-    // concat the rows in each parsed chunk with the `_rw_offset` column
-    let offsets = offsets.column_at(0);
+    Ok(attach_offsets(parsed_chunks, offsets.column_at(0)))
+}
+
+/// Keep each chunk's position in the compacted input so that PostgreSQL can
+/// recover the original JSON for pending changes. Invisible rows still occupy
+/// a slot in both the payload and offset arrays.
+fn attach_offsets(
+    parsed_chunks: Vec<StreamChunk>,
+    offsets: &ArrayRef,
+) -> Vec<(usize, StreamChunk)> {
+    let mut base = 0;
     let single = parsed_chunks.len() == 1;
     let mut offset_iter = offsets.iter();
-    let chunks = parsed_chunks
+    parsed_chunks
         .into_iter()
         .map(|parsed_chunk| {
             let (ops, mut columns, vis) = parsed_chunk.into_inner();
+            let start = base;
+            base += ops.len();
             let chunk_offsets = if single {
                 offsets.clone()
             } else {
@@ -1365,10 +1376,12 @@ async fn parse_debezium_chunk(
                 offset_builder.finish().into()
             };
             columns.push(chunk_offsets);
-            StreamChunk::from_parts(ops, DataChunk::from_parts(columns.into(), vis))
+            (
+                start,
+                StreamChunk::from_parts(ops, DataChunk::from_parts(columns.into(), vis)),
+            )
         })
-        .collect();
-    Ok(chunks)
+        .collect()
 }
 
 /// Decode each payload separately. Replayed events can span many original
@@ -1423,7 +1436,7 @@ mod tests {
 
     use either::Either;
     use futures::{StreamExt, pin_mut, stream};
-    use risingwave_common::array::{Array, DataChunk, Op, StreamChunk};
+    use risingwave_common::array::{Array, DataChunk, Op, StreamChunk, StreamChunkTestExt};
     use risingwave_common::catalog::{
         CdcKeyComparison, ColumnDesc, ColumnId, Field, Schema, TableId,
     };
@@ -1453,6 +1466,29 @@ mod tests {
     use crate::executor::{
         ActorContext, Barrier, CdcBackfillExecutor, ExternalStorageTable, Message,
     };
+
+    #[test]
+    fn split_chunks_keep_raw_positions_and_offsets() {
+        let raw = create_raw_cdc_chunk(&[("{}", "a"), ("{}", "b"), ("{}", "c")]);
+        let chunks = super::attach_offsets(
+            vec![
+                StreamChunk::from_pretty("I\n+ 10\n+ 20 D"),
+                StreamChunk::from_pretty("I\n+ 30"),
+            ],
+            raw.column_at(1),
+        );
+        assert_eq!(chunks[0].0, 0);
+        assert_eq!(chunks[0].1.cardinality(), 1);
+        assert_eq!(
+            chunks[0].1.row_at(1).1.datum_at(1).unwrap().into_utf8(),
+            "b"
+        );
+        assert_eq!(chunks[1].0, 2);
+        assert_eq!(
+            chunks[1].1.row_at(0).1.datum_at(1).unwrap().into_utf8(),
+            "c"
+        );
+    }
 
     #[tokio::test]
     async fn test_transform_upstream_chunk() {

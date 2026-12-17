@@ -20,13 +20,13 @@
 use std::ops::Bound;
 use std::time::Duration;
 
-use futures::TryStreamExt;
+use futures::{FutureExt, TryStreamExt};
 use risingwave_common::bitmap::Bitmap;
 use risingwave_common::hash::VirtualNode;
 use risingwave_common::row;
 use risingwave_common::types::ToOwnedDatum;
 use risingwave_common::util::row_serde::OrderedRowSerde;
-use risingwave_connector::source::cdc::external::postgres::PostgresOffset;
+use risingwave_connector::source::cdc::external::postgres::{PostgresOffset, PostgresReplay};
 use risingwave_storage::store::PrefetchOptions;
 
 use super::*;
@@ -36,11 +36,18 @@ use super::*;
 /// can have the same Debezium offset, so use the barrier epoch and row ordinal.
 struct PendingChanges {
     serde: OrderedRowSerde,
-    // Exclusive end of the scanned prefix in state-table order.
+    // Exclusive lower bound, possibly inside the changes for one key.
     start: String,
+    // The SQL cursor can be ahead of replay. Never advance it again until
+    // the entire range has been replayed.
+    end: Option<String>,
     epoch: u64,
     ordinal: u64,
 }
+
+const REPLAY_ROWS: usize = 256;
+const REPLAY_BYTES: usize = 4 << 20;
+const END_OF_TABLE: &str = "pg0";
 
 impl PendingChanges {
     fn new(table: &ExternalStorageTable, epoch: u64, pos: Option<&OwnedRow>) -> Self {
@@ -57,6 +64,7 @@ impl PendingChanges {
         Self {
             serde,
             start,
+            end: None,
             epoch,
             ordinal: 0,
         }
@@ -70,11 +78,10 @@ impl PendingChanges {
     fn insert<S: StateStore>(
         &mut self,
         table: &mut StateTable<S>,
-        key: &str,
+        id: String,
         payload: DatumRef<'_>,
         early_xid: Option<i64>,
     ) {
-        let id = format!("{key}/{:016x}{:016x}", self.epoch, self.ordinal);
         self.ordinal += 1;
         // Store the source JSON, never a positional row decoded under a possibly
         // obsolete schema. Only changes received before sampling need an XID.
@@ -114,10 +121,13 @@ impl PendingChanges {
                 continue;
             }
             let key = Self::key(&self.serde, row.project(pk_indices));
-            if key < self.start {
+            // Compare the complete ID. A newly arrived write for a partially
+            // replayed key must queue behind its earlier writes.
+            let id = format!("{key}/{:016x}{:016x}", self.epoch, self.ordinal);
+            if id < self.start {
                 emit.set(row.index(), true);
             } else {
-                self.insert(table, &key, source.datum_at(0), early_xid);
+                self.insert(table, id, source.datum_at(0), early_xid);
             }
         }
         if before != self.ordinal {
@@ -126,45 +136,91 @@ impl PendingChanges {
         Ok(emit.finish())
     }
 
-    #[try_stream(ok = StreamChunk, error = StreamExecutorError)]
-    async fn drain<'a, S: StateStore>(
-        &'a mut self,
-        table: &'a mut StateTable<S>,
-        through: Option<&'a OwnedRow>,
-        boundary: &'a PostgresOffset,
-        parser: &'a mut DebeziumParser,
-    ) {
+    fn begin_replay(&mut self, through: Option<&OwnedRow>) {
         // '/' precedes '0', so the exclusive end includes every event for the
         // cursor itself. At EOF include deletes past the final snapshot row.
         let end = through.map_or_else(
-            || "pg0".to_owned(),
+            || END_OF_TABLE.to_owned(),
             |pk| format!("{}0", Self::key(&self.serde, pk)),
         );
-        let mut start = std::mem::replace(&mut self.start, end.clone());
-        if start == end {
-            return Ok(());
-        }
-        const BATCH: usize = 256;
-        loop {
-            let range = (
-                Bound::Excluded(row::once(Some(ScalarImpl::from(start)))),
-                Bound::Excluded(row::once(Some(ScalarImpl::from(end.clone())))),
-            );
-            let rows: Vec<_> = table
+        self.end = (end != self.start).then_some(end);
+    }
+
+    fn checkpoint(&self, mut offset: PostgresOffset) -> CdcOffset {
+        offset.replay = self.end.as_ref().map(|end| PostgresReplay {
+            after: self.start.clone(),
+            at_eof: end == END_OF_TABLE,
+        });
+        CdcOffset::Postgres(offset)
+    }
+
+    fn restore(&mut self, replay: PostgresReplay) {
+        // Initially start is the upper bound derived from the SQL cursor.
+        self.end = Some(if replay.at_eof {
+            END_OF_TABLE.to_owned()
+        } else {
+            self.start.clone()
+        });
+        self.start = replay.after;
+    }
+
+    /// Perform one bounded step, then give upstream a chance to send a barrier.
+    /// Do not cancel this future partway through applying the batch.
+    async fn replay_batch<S: StateStore>(
+        &mut self,
+        table: &mut StateTable<S>,
+        boundary: &PostgresOffset,
+        parser: &mut DebeziumParser,
+    ) -> StreamExecutorResult<Vec<StreamChunk>> {
+        let end = self.end.as_ref().expect("replay range must be set");
+        let range = (
+            Bound::Excluded(row::once(Some(ScalarImpl::from(self.start.clone())))),
+            Bound::Excluded(row::once(Some(ScalarImpl::from(end.clone())))),
+        );
+        let mut rows = Vec::with_capacity(REPLAY_ROWS);
+        let mut bytes = 0;
+        let exhausted = {
+            let stream = table
                 .iter_with_vnode(
                     VirtualNode::ZERO,
                     &range,
                     PrefetchOptions::prefetch_for_small_range_scan(),
                 )
-                .await?
-                .take(BATCH)
-                .try_collect()
                 .await?;
-            let more = rows.len() == BATCH;
-            let Some(last) = rows.last() else { break };
-            start = last.datum_at(0).unwrap().into_utf8().to_owned();
-            let mut payloads = Vec::with_capacity(rows.len());
-            for row in rows {
+            pin_mut!(stream);
+            loop {
+                let Some(row) = stream.try_next().await? else {
+                    break true;
+                };
+                let size = row.datum_at(row.len() - 1).unwrap().into_jsonb().capacity();
+                // Always make progress on a single large event.
+                if !rows.is_empty() && bytes + size > REPLAY_BYTES {
+                    break false;
+                }
+                bytes += size;
+                rows.push(row);
+                if rows.len() == REPLAY_ROWS || bytes >= REPLAY_BYTES {
+                    break false;
+                }
+            }
+        };
+        if exhausted {
+            self.start = self.end.take().unwrap();
+        } else {
+            self.start = rows
+                .last()
+                .unwrap()
+                .datum_at(0)
+                .unwrap()
+                .into_utf8()
+                .to_owned();
+        }
+        if rows.is_empty() {
+            return Ok(vec![]);
+        }
+        let payloads = rows
+            .iter()
+            .filter_map(|row| {
                 let len = row.len();
                 let visible = row.datum_at(len - 2).is_some_and(|xid| {
                     boundary
@@ -173,23 +229,19 @@ impl PendingChanges {
                         .expect("early changes require a snapshot")
                         .is_visible(xid.into_int64())
                 });
-                if !visible {
-                    payloads.push(row::once(row.datum_at(len - 1).to_owned_datum()));
-                }
-                table.delete(row);
-            }
-            table.try_flush().await?;
-            if !payloads.is_empty() {
-                for chunk in
-                    parse_payloads(parser, payloads.iter().map(|row| row.datum_at(0))).await?
-                {
-                    yield chunk;
-                }
-            }
-            if !more {
-                break;
-            }
+                (!visible).then(|| row.datum_at(len - 1))
+            })
+            .collect_vec();
+        let chunks = if payloads.is_empty() {
+            vec![]
+        } else {
+            parse_payloads(parser, payloads.into_iter()).await?
+        };
+        for row in rows {
+            table.delete(row);
         }
+        table.try_flush().await?;
+        Ok(chunks)
     }
 }
 
@@ -280,6 +332,9 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
         });
         let mut parser = debezium_parser(&self.output_columns, &self.properties, true).await?;
         let mut pending = PendingChanges::new(table, epoch.curr, pos.as_ref());
+        if let Some(replay) = low.as_mut().and_then(|pg| pg.replay.take()) {
+            pending.restore(replay);
+        }
         let mut reader = None;
         let mut retry = false;
         let mut report_finish = true;
@@ -314,13 +369,34 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
             loop {
                 // Keep polling barriers during reader creation, retry, and slow
                 // SELECTs. A synchronous primary may be waiting for our checkpoint.
-                let next = async {
-                    tokio::select! {
-                        msg = upstream.next() => Either::Left(msg),
-                        row = scan.next(), if !finished && !paused => Either::Right(row),
+                let next = if pending.end.is_some() && !paused {
+                    for chunk in pending
+                        .replay_batch(
+                            &mut state.state_table,
+                            low.as_ref().expect("snapshot precedes replay"),
+                            &mut parser,
+                        )
+                        .await?
+                    {
+                        Self::report_metrics(&self.metrics, 0, chunk.cardinality() as u64);
+                        yield Message::Chunk(mapping_chunk(chunk, &self.output_indices));
                     }
-                }
-                .await;
+                    finished = pending.start == END_OF_TABLE;
+                    // Poll once per batch. Idle sources must not stall replay, and
+                    // busy sources must not starve it or overtake queued changes.
+                    let Some(msg) = upstream.next().now_or_never() else {
+                        continue;
+                    };
+                    Either::Left(msg)
+                } else {
+                    async {
+                        tokio::select! {
+                            msg = upstream.next() => Either::Left(msg),
+                            row = scan.next(), if !finished && !paused => Either::Right(row),
+                        }
+                    }
+                    .await
+                };
                 match next {
                     Either::Left(None) => return Ok(()),
                     Either::Left(Some(msg)) => match msg? {
@@ -364,7 +440,7 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                 state
                                     .mutate_state(
                                         pos.clone(),
-                                        low.clone().map(CdcOffset::Postgres),
+                                        low.clone().map(|pg| pending.checkpoint(pg)),
                                         count,
                                         finished,
                                     )
@@ -402,11 +478,7 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                 continue;
                             }
                             let raw = raw.compact_vis();
-                            let mut base = 0;
-                            for chunk in parse_debezium_chunk(&mut parser, &raw).await? {
-                                // Builder splits reset row.index(). Count invisible rows too.
-                                let start = base;
-                                base += chunk.capacity();
+                            for (start, chunk) in parse_debezium_chunk(&mut parser, &raw).await? {
                                 if finished && low.as_ref().is_none_or(|pg| pg.snapshot.is_none()) {
                                     yield Message::Chunk(mapping_chunk(
                                         chunk,
@@ -449,36 +521,20 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                         low = Some(boundary);
                         tracing::info!(%table_id, initial_binlog_offset = ?low, current_pk_pos = ?pos, "start cdc backfill loop");
                     }
-                    Either::Right(result) => {
-                        let through = if let Some(Ok(Scan::Rows(chunk))) = result {
-                            let pk = get_new_pos(&chunk, table.pk_indices());
-                            pos = Some(pk);
-                            advanced = true;
-                            let rows = chunk.cardinality() as u64;
-                            count += rows;
-                            Self::report_metrics(&self.metrics, rows, 0);
-                            yield Message::Chunk(mapping_chunk(chunk, &self.output_indices));
-                            pos.as_ref()
-                        } else {
-                            finished = true;
-                            None
-                        };
-                        #[for_await]
-                        for chunk in pending.drain(
-                            &mut state.state_table,
-                            through,
-                            low.as_ref().unwrap(),
-                            &mut parser,
-                        ) {
-                            let chunk = chunk?;
-                            Self::report_metrics(&self.metrics, 0, chunk.cardinality() as u64);
-                            yield Message::Chunk(mapping_chunk(chunk, &self.output_indices));
-                        }
-                        if finished {
-                            drop(scan);
-                            reader = None;
-                            continue 'restart;
-                        }
+                    Either::Right(Some(Ok(Scan::Rows(chunk)))) => {
+                        pos = Some(get_new_pos(&chunk, table.pk_indices()));
+                        advanced = true;
+                        let rows = chunk.cardinality() as u64;
+                        count += rows;
+                        Self::report_metrics(&self.metrics, rows, 0);
+                        pending.begin_replay(pos.as_ref());
+                        yield Message::Chunk(mapping_chunk(chunk, &self.output_indices));
+                    }
+                    Either::Right(None) => {
+                        pending.begin_replay(None);
+                        drop(scan);
+                        reader = None;
+                        continue 'restart;
                     }
                 }
             }
@@ -774,9 +830,9 @@ mod tests {
             .unwrap();
             let mut pending = PendingChanges::new(&table, barrier(6).epoch.curr, None);
             let pos = OwnedRow::new(vec![Some(2_i64.into())]);
-            let chunks: Vec<_> = pending
-                .drain(&mut state.state_table, Some(&pos), &low, &mut parser)
-                .try_collect()
+            pending.begin_replay(Some(&pos));
+            let chunks = pending
+                .replay_batch(&mut state.state_table, &low, &mut parser)
                 .await
                 .unwrap();
             assert_eq!(chunks.len(), 1);
@@ -785,9 +841,9 @@ mod tests {
                 .map(|(_, row)| row.datum_at(1).unwrap().into_utf8().to_owned())
                 .collect_vec();
             assert_eq!(labels, ["first", "second"]);
-            let rest: Vec<_> = pending
-                .drain(&mut state.state_table, None, &low, &mut parser)
-                .try_collect()
+            pending.begin_replay(None);
+            let rest = pending
+                .replay_batch(&mut state.state_table, &low, &mut parser)
                 .await
                 .unwrap();
             assert_eq!(rest.len(), 1);
@@ -796,14 +852,193 @@ mod tests {
             assert_eq!(rest[0].row_at(0).1.datum_at(0).unwrap().into_int64(), 300);
             // Reopen the full range so the in-memory cursor cannot hide stale entries.
             let mut pending = PendingChanges::new(&table, barrier(6).epoch.curr, None);
+            pending.begin_replay(None);
             assert!(
                 pending
-                    .drain(&mut state.state_table, None, &low, &mut parser)
-                    .boxed()
-                    .next()
+                    .replay_batch(&mut state.state_table, &low, &mut parser)
                     .await
-                    .is_none()
+                    .unwrap()
+                    .is_empty()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_during_replay_preserves_same_key_order() {
+        for at_eof in [false, true] {
+            let store = MemoryStateStore::new();
+            let barrier = |n| Barrier::new_test_barrier(test_epoch(n));
+            let table =
+                test_external_table(ExternalCdcTableType::Postgres).with_mock_snapshot_errors([]);
+            let mut state = CdcBackfillState::new(
+                table.table_id(),
+                create_cdc_state_table(store.clone()).await,
+                5,
+            );
+            state.init_epoch(barrier(1).epoch).await.unwrap();
+            let mut pending = PendingChanges::new(&table, barrier(1).epoch.curr, None);
+            let pos = OwnedRow::new(vec![Some(5_i64.into())]);
+            let key = PendingChanges::key(&pending.serde, &pos);
+            let Some(CdcOffset::Postgres(low)) = postgres_boundary() else {
+                unreachable!()
+            };
+            // Simulate a checkpoint after the SQL scan emitted its rows. More
+            // than two replay batches are pending for the very same key.
+            for i in 0..2 * REPLAY_ROWS + 1 {
+                let raw = create_raw_cdc_chunk(&[(
+                    &format!(
+                        r#"{{"payload":{{"after":{{"id":5,"price":{i}}},"op":"c","source":{{"connector":"postgres"}}}}}}"#
+                    ),
+                    "",
+                )]);
+                let id = format!("{key}/{:016x}{i:016x}", pending.epoch);
+                pending.insert(
+                    &mut state.state_table,
+                    id,
+                    raw.row_at(0).1.datum_at(0),
+                    None,
+                );
+            }
+            pending.begin_replay((!at_eof).then_some(&pos));
+            state
+                .mutate_and_commit_state(
+                    Some(pos.clone()),
+                    Some(pending.checkpoint(low)),
+                    5,
+                    false,
+                    barrier(2).epoch,
+                )
+                .await
+                .unwrap();
+            drop(state);
+
+            let (mut tx, mut executor) = create_mock_cdc_backfill(
+                table.clone(),
+                create_cdc_state_table(store.clone()).await,
+                CdcScanOptions::default(),
+            );
+            executor.rate_limit_rps = Some(0);
+            let actor = executor.actor_ctx.id;
+            let mut stream = Box::pin(executor.execute_inner());
+            tx.send_barrier(barrier(3));
+            let payload = r#"{"payload":{"after":{"id":5,"price":-1},"op":"c","source":{"connector":"postgres"}}}"#;
+            let offset = r#"{"sourcePartition":{},"sourceOffset":{"txId":46,"lsn":210,"lsn_proc":210},"isHeartbeat":false}"#;
+            tx.push_chunk(create_raw_cdc_chunk(&[(payload, offset)]));
+            tx.send_barrier(barrier(4).with_mutation(Mutation::Stop(StopMutation {
+                dropped_actors: [actor].into(),
+                ..Default::default()
+            })));
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap(),
+                Message::Barrier(_)
+            ));
+            for batch in 0..2 {
+                let Message::Chunk(chunk) = stream.next().await.unwrap().unwrap() else {
+                    panic!("expected replay batch")
+                };
+                assert_eq!(chunk.cardinality(), REPLAY_ROWS);
+                for (i, (_, row)) in chunk.rows().enumerate() {
+                    assert_eq!(
+                        row.datum_at(1).unwrap().into_float64().into_inner(),
+                        (batch * REPLAY_ROWS + i) as f64
+                    );
+                }
+            }
+            assert!(
+                matches!(stream.next().await.unwrap().unwrap(), Message::Barrier(b) if b.epoch == barrier(4).epoch)
+            );
+            assert!(stream.next().await.is_none());
+            drop(stream);
+            // Only the remaining old change and the live write should replay.
+            let (tx, mut executor) = create_mock_cdc_backfill(
+                table.clone(),
+                create_cdc_state_table(store.clone()).await,
+                CdcScanOptions::default(),
+            );
+            executor.rate_limit_rps = Some(0);
+            let mut stream = Box::pin(executor.execute_inner());
+            tx.send_barrier(barrier(5));
+            tx.send_barrier(barrier(6));
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap(),
+                Message::Barrier(_)
+            ));
+            let Message::Chunk(tail) = stream.next().await.unwrap().unwrap() else {
+                panic!("expected replay tail")
+            };
+            assert_eq!(
+                tail.rows()
+                    .map(|(_, row)| row.datum_at(1).unwrap().into_float64().into_inner())
+                    .collect_vec(),
+                [(2 * REPLAY_ROWS) as f64, -1.0]
+            );
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap(),
+                Message::Barrier(_)
+            ));
+            drop(stream);
+            let mut state =
+                CdcBackfillState::new(table.table_id(), create_cdc_state_table(store).await, 5);
+            state.init_epoch(barrier(7).epoch).await.unwrap();
+            let restored = state.restore_state().await.unwrap();
+            assert_eq!(restored.current_pk_pos, Some(pos));
+            assert_eq!(restored.is_finished, at_eof);
+            assert!(
+                matches!(restored.last_cdc_offset, Some(CdcOffset::Postgres(pg)) if pg.replay.is_none())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_limits_bytes_and_makes_progress_on_oversized_rows() {
+        let table = test_external_table(ExternalCdcTableType::Postgres);
+        let mut state = create_cdc_state_table(MemoryStateStore::new()).await;
+        let epoch = Barrier::new_test_barrier(test_epoch(1)).epoch;
+        state.init_epoch(epoch).await.unwrap();
+        let mut pending = PendingChanges::new(&table, epoch.curr, None);
+        let Some(CdcOffset::Postgres(low)) = postgres_boundary() else {
+            unreachable!()
+        };
+        let mut parser = debezium_parser(
+            &[ColumnDesc::named("id", ColumnId::new(1), DataType::Int64)],
+            &BTreeMap::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        for (i, bytes) in [REPLAY_BYTES / 2, REPLAY_BYTES / 2, REPLAY_BYTES + 1]
+            .into_iter()
+            .enumerate()
+        {
+            let payload = format!(
+                r#"{{"payload":{{"after":{{"id":{i},"body":"{}"}},"op":"c","source":{{"connector":"postgres"}}}}}}"#,
+                "x".repeat(bytes)
+            );
+            let raw = create_raw_cdc_chunk(&[(&payload, "")]);
+            pending.insert(
+                &mut state,
+                format!("pg/{i}"),
+                raw.row_at(0).1.datum_at(0),
+                None,
+            );
+        }
+        pending.begin_replay(None);
+        for i in 0..3 {
+            let chunks = pending
+                .replay_batch(&mut state, &low, &mut parser)
+                .await
+                .unwrap();
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(chunks[0].cardinality(), 1);
+            assert_eq!(chunks[0].row_at(0).1.datum_at(0).unwrap().into_int64(), i);
+        }
+        assert!(
+            pending
+                .replay_batch(&mut state, &low, &mut parser)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(pending.end.is_none());
     }
 }

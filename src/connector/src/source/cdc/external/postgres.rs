@@ -57,6 +57,17 @@ pub struct PostgresOffset {
     /// Serial backfill keeps filtering until logical decoding passes the snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<PostgresSnapshot>,
+    /// Present only when a serial backfill checkpoint interrupts replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<PostgresReplay>,
+}
+
+/// The SQL cursor is already checkpointed with the snapshot rows. Independently
+/// track how far we replayed changes for those rows, including a partial key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostgresReplay {
+    pub after: String,
+    pub at_eof: bool,
 }
 
 /// Transactions below `xmax` were visible unless they were still in progress.
