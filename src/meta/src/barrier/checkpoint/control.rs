@@ -23,7 +23,7 @@ use anyhow::anyhow;
 use fail::fail_point;
 use itertools::Itertools;
 use risingwave_common::catalog::{DatabaseId, TableId};
-use risingwave_common::id::JobId;
+use risingwave_common::id::{JobId, SinkId};
 use risingwave_common::metrics::{LabelGuardedHistogram, LabelGuardedIntGauge};
 use risingwave_common::util::epoch::{Epoch, EpochPair};
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_cont;
@@ -56,7 +56,8 @@ use crate::barrier::rpc::{from_partial_graph_id, to_partial_graph_id};
 use crate::barrier::schedule::{NewBarrier, PeriodicBarriers};
 use crate::barrier::utils::{BarrierItemCollector, collect_independent_job_commit_epoch_info};
 use crate::barrier::{
-    BackfillProgress, Command, CreateStreamingJobType, FragmentBackfillProgress, Reschedule,
+    BackfillProgress, Command, CreateStreamingJobType, FragmentBackfillProgress,
+    IcebergPkIndexCompactionDeferred, Reschedule,
 };
 use crate::controller::fragment::InflightFragmentInfo;
 use crate::controller::scale::{build_no_shuffle_fragment_graph_edges, find_no_shuffle_graphs};
@@ -103,6 +104,64 @@ pub(crate) struct CheckpointControl {
 }
 
 impl CheckpointControl {
+    fn check_iceberg_v3_command(
+        &self,
+        database_id: DatabaseId,
+        command: &Command,
+    ) -> MetaResult<()> {
+        let iceberg_v3_job = |sink_id: SinkId| {
+            self.databases
+                .get(&database_id)
+                .and_then(|database| database.running_state())
+                .and_then(|database| {
+                    database
+                        .independent_checkpoint_job_controls
+                        .get(&sink_id.as_job_id())
+                })
+                .and_then(IndependentCheckpointJobControl::running)
+                .and_then(|job| match job {
+                    IndependentCheckpointJob::IcebergV3(job) => Some(job),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    MetaError::from(anyhow!(
+                        "Iceberg V3 independent job for sink {} is not running in database {}",
+                        sink_id,
+                        database_id
+                    ))
+                })
+        };
+        match command {
+            // DROP can overtake an asynchronous compaction result.
+            Command::ApplyIcebergPkIndexCompaction { sink_id, .. } => {
+                if iceberg_v3_job(*sink_id)?.has_pending_schema_switch() {
+                    return Err(anyhow::Error::new(IcebergPkIndexCompactionDeferred {
+                        sink_id: *sink_id,
+                    })
+                    .into());
+                }
+            }
+            // A job still in its snapshot phase buffers upstream barriers and injects them from
+            // its log store once the snapshot finishes, so the switch always applies after the
+            // snapshot.
+            Command::ReplaceStreamJob(plan) => {
+                for change in &plan.pk_index_sink_schema_changes {
+                    // The DDL waits for the previous schema change to finish, so this only
+                    // happens if that wait was bypassed.
+                    if iceberg_v3_job(change.sink_id)?.has_pending_schema_switch() {
+                        return Err(anyhow!(
+                            "Iceberg V3 job for sink {} has not finished the schema switch of its previous schema change yet",
+                            change.sink_id
+                        )
+                        .into());
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn new(env: MetaSrvEnv) -> Self {
         Self {
             in_flight_barrier_nums: env.opts.in_flight_barrier_nums,
@@ -283,41 +342,9 @@ impl CheckpointControl {
                 }
             }
 
-            if let Command::ApplyIcebergPkIndexCompaction { sink_id, .. } = &*command
-                && self
-                    .databases
-                    .get(&database_id)
-                    .and_then(|database| database.running_state())
-                    .and_then(|database| {
-                        database
-                            .independent_checkpoint_job_controls
-                            .get(&sink_id.as_job_id())
-                    })
-                    .and_then(IndependentCheckpointJobControl::running)
-                    .is_none()
-            {
-                // DROP can overtake an asynchronous compaction result. Reject it before
-                // advancing epochs or injecting barriers, without recovering other jobs.
-                let err = anyhow!(
-                    "Iceberg V3 independent job for sink {} is not running in database {}",
-                    sink_id,
-                    database_id
-                )
-                .into();
-                let (_, notifier) = new_barrier
-                    .command
-                    .expect("matched command should still exist");
-                notifier.notify_start_failed(err);
-                return Ok(());
-            }
-
-            if let Command::ReplaceStreamJob(plan) = &*command
-                && !plan.pk_index_sink_schema_changes.is_empty()
-            {
-                let err = anyhow!(
-                    "schema change of Iceberg sinks with `enable_pk_index = 'true'` is not supported yet"
-                )
-                .into();
+            // Reject Iceberg V3 commands the jobs cannot apply before advancing epochs or
+            // injecting barriers, so that the failure does not recover other jobs.
+            if let Err(err) = self.check_iceberg_v3_command(database_id, command) {
                 let (_, notifier) = new_barrier
                     .command
                     .expect("matched command should still exist");
@@ -1081,7 +1108,7 @@ impl DatabaseCheckpointControl {
                     }
                 }
                 IndependentCheckpointJob::IcebergV3(iceberg_job) => {
-                    if let Some((epoch, resps, info, tracking_job, compaction)) = iceberg_job
+                    if let Some((epoch, resps, info, tracking_job, metadata)) = iceberg_job
                         .start_completing(partial_graph_manager, min_upstream_inflight_barrier)
                     {
                         if let Some(tracking_job) = tracking_job {
@@ -1093,7 +1120,7 @@ impl DatabaseCheckpointControl {
                             epoch,
                             resps.into_values().collect_vec(),
                             info,
-                            compaction,
+                            metadata,
                         ));
                     }
                 }
@@ -1193,12 +1220,9 @@ impl DatabaseCheckpointControl {
         }
         if !independent_jobs_task.is_empty() {
             let task = task.get_or_insert_default();
-            for (job_id, epoch, resps, info, compaction) in independent_jobs_task {
+            for (job_id, epoch, resps, info, metadata) in independent_jobs_task {
                 collect_independent_job_commit_epoch_info(task, epoch, resps, &info);
-                if let Some(compaction) = compaction {
-                    task.iceberg_pk_index_pre_commit_metadata
-                        .push(compaction.into());
-                }
+                task.iceberg_pk_index_pre_commit_metadata.extend(metadata);
                 task.epoch_infos
                     .try_insert(to_partial_graph_id(self.database_id, Some(job_id)), info)
                     .expect("non duplicate");

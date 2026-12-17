@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_cont;
 use risingwave_meta_model::WorkerId;
@@ -28,6 +29,7 @@ use crate::controller::fragment::InflightFragmentInfo;
 use crate::model::{
     DownstreamFragmentRelation, FragmentDownstreamRelation, StreamActor, StreamJobActorsToCreate,
 };
+use crate::stream::{PkIndexSinkFragmentRewrite, copy_stream_scan_rate_limit};
 
 #[derive(Debug)]
 pub(super) struct CompactionTransition {
@@ -213,6 +215,168 @@ fn build_transition(
     })
 }
 
+/// Actor-level plan that moves every active actor to a new plan at one barrier.
+#[derive(Debug)]
+pub(super) struct SchemaSwitchTransition {
+    pub fragment_infos: HashMap<FragmentId, InflightFragmentInfo>,
+    pub stream_actors: HashMap<FragmentId, Vec<StreamActor>>,
+    pub downstreams: FragmentDownstreamRelation,
+    pub actors_to_create: StreamJobActorsToCreate,
+    pub mutation: UpdateMutation,
+}
+
+/// Replace every active actor with an actor of the rewritten plan. The new actors keep the
+/// fragments, workers, vnode bitmaps and state tables of the old ones, so they resume from the
+/// state the old actors leave at the switch barrier. Actor ids cannot be reused within one barrier,
+/// so the new actors get new ids.
+///
+/// The dormant resolver is left untouched: each compaction round derives its edges from the active
+/// actors at that time.
+pub(super) fn build_schema_switch_transition(
+    active_fragment_infos: &HashMap<FragmentId, InflightFragmentInfo>,
+    active_stream_actors: &HashMap<FragmentId, Vec<StreamActor>>,
+    active_downstreams: &FragmentDownstreamRelation,
+    rewrite: &PkIndexSinkFragmentRewrite,
+    actor_id_generator: &AtomicU32,
+    partial_graph_id: PartialGraphId,
+    control_stream_manager: &ControlStreamManager,
+) -> MetaResult<SchemaSwitchTransition> {
+    let (fragment_infos, stream_actors, downstreams) = rewrite_active_fragments(
+        active_fragment_infos,
+        active_stream_actors,
+        active_downstreams,
+        rewrite,
+        actor_id_generator,
+    )?;
+    let (mut edges, _) = FragmentEdgeBuilder::new()
+        .add_new_fragments(
+            fragment_infos.values(),
+            partial_graph_id,
+            control_stream_manager,
+        )
+        .finish_fragments()
+        .add_relations(&downstreams)?
+        .build();
+    let actors_to_create =
+        edges.collect_actors_to_create(fragment_infos.values().map(|fragment| {
+            (
+                fragment.fragment_id,
+                &fragment.nodes,
+                stream_actors[&fragment.fragment_id]
+                    .iter()
+                    .map(|actor: &StreamActor| (actor, fragment.actors[&actor.actor_id].worker_id)),
+                vec![],
+            )
+        }));
+    let mut mutation = UpdateMutation {
+        dropped_actors: active_fragment_infos
+            .values()
+            .flat_map(|fragment| fragment.actors.keys().copied())
+            .collect(),
+        ..Default::default()
+    };
+    edges.apply_to_update_mutation(&mut mutation);
+    Ok(SchemaSwitchTransition {
+        fragment_infos,
+        stream_actors,
+        downstreams,
+        actors_to_create,
+        mutation,
+    })
+}
+
+/// Fragment infos, actors and relations of the active graph after the switch.
+#[expect(clippy::type_complexity)]
+fn rewrite_active_fragments(
+    active_fragment_infos: &HashMap<FragmentId, InflightFragmentInfo>,
+    active_stream_actors: &HashMap<FragmentId, Vec<StreamActor>>,
+    active_downstreams: &FragmentDownstreamRelation,
+    rewrite: &PkIndexSinkFragmentRewrite,
+    actor_id_generator: &AtomicU32,
+) -> MetaResult<(
+    HashMap<FragmentId, InflightFragmentInfo>,
+    HashMap<FragmentId, Vec<StreamActor>>,
+    FragmentDownstreamRelation,
+)> {
+    if let Some(fragment_id) = rewrite
+        .fragment_nodes
+        .keys()
+        .find(|fragment_id| !active_fragment_infos.contains_key(*fragment_id))
+    {
+        return Err(anyhow::anyhow!(
+            "rewritten fragment {} is not an active fragment of the Iceberg graph",
+            fragment_id
+        )
+        .into());
+    }
+
+    let mut fragment_infos = HashMap::with_capacity(active_fragment_infos.len());
+    let mut stream_actors = HashMap::with_capacity(active_fragment_infos.len());
+    for (&fragment_id, info) in active_fragment_infos {
+        let mut nodes = info.nodes.clone();
+        if let Some(new_nodes) = rewrite.fragment_nodes.get(&fragment_id) {
+            // The rewritten plan is derived from the catalog when the DDL starts, while throttling
+            // changes the rate limit of the running plan.
+            let mut new_nodes = new_nodes.clone();
+            copy_stream_scan_rate_limit(&info.nodes, &mut new_nodes);
+            nodes = new_nodes;
+        }
+
+        let old_actors = active_stream_actors.get(&fragment_id).ok_or_else(|| {
+            anyhow::anyhow!("active fragment {} has no actor definitions", fragment_id)
+        })?;
+        let actor_id_base =
+            actor_id_generator.fetch_add(old_actors.len() as u32, Ordering::Relaxed);
+        let mut actors = HashMap::with_capacity(old_actors.len());
+        let mut new_stream_actors = Vec::with_capacity(old_actors.len());
+        for (offset, old_actor) in old_actors.iter().enumerate() {
+            let actor_info = info.actors.get(&old_actor.actor_id).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "actor {} of fragment {} is not placed",
+                    old_actor.actor_id,
+                    fragment_id
+                )
+            })?;
+            let actor_id = ActorId::from(actor_id_base + offset as u32);
+            actors.insert(actor_id, actor_info.clone());
+            new_stream_actors.push(StreamActor {
+                actor_id,
+                ..old_actor.clone()
+            });
+        }
+        fragment_infos.insert(
+            fragment_id,
+            InflightFragmentInfo {
+                fragment_id,
+                distribution_type: info.distribution_type,
+                fragment_type_mask: info.fragment_type_mask,
+                vnode_count: info.vnode_count,
+                nodes,
+                actors,
+                state_table_ids: info.state_table_ids.clone(),
+            },
+        );
+        stream_actors.insert(fragment_id, new_stream_actors);
+    }
+
+    let mut downstreams = active_downstreams.clone();
+    let (scan_fragment_id, scan_relation) = &rewrite.scan_downstream;
+    let relation = downstreams
+        .get_mut(scan_fragment_id)
+        .into_iter()
+        .flatten()
+        .find(|relation| relation.downstream_fragment_id == scan_relation.downstream_fragment_id)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "scan fragment {} has no edge to fragment {}",
+                scan_fragment_id,
+                scan_relation.downstream_fragment_id
+            )
+        })?;
+    *relation = scan_relation.clone();
+    Ok((fragment_infos, stream_actors, downstreams))
+}
+
 /// Split the dormant resolver from an Iceberg graph after actor placement and before edge
 /// construction. The complete relation map must be used during rendering so a no-shuffle
 /// resolver edge participates in actor alignment.
@@ -383,4 +547,184 @@ fn contains_resolver(node: &PbStreamNode) -> bool {
         !found
     });
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use itertools::Itertools;
+    use risingwave_common::bitmap::Bitmap;
+    use risingwave_common::catalog::FragmentTypeMask;
+    use risingwave_meta_model::DispatcherType;
+    use risingwave_meta_model::fragment::DistributionType;
+    use risingwave_pb::stream_plan::{DispatchOutputMapping, StreamScanNode};
+
+    use super::*;
+    use crate::controller::fragment::InflightActorInfo;
+
+    fn scan_node(column_ids: Vec<i32>, rate_limit: Option<u32>) -> PbStreamNode {
+        PbStreamNode {
+            node_body: Some(NodeBody::StreamScan(Box::new(StreamScanNode {
+                upstream_column_ids: column_ids,
+                rate_limit,
+                snapshot_backfill_epoch: Some(42),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        }
+    }
+
+    fn fragment_info(
+        fragment_id: u32,
+        nodes: PbStreamNode,
+        actors: &[(u32, u32, u32)],
+    ) -> InflightFragmentInfo {
+        InflightFragmentInfo {
+            fragment_id: fragment_id.into(),
+            distribution_type: DistributionType::Hash,
+            fragment_type_mask: FragmentTypeMask::empty(),
+            vnode_count: 4,
+            nodes,
+            actors: actors
+                .iter()
+                .map(|&(actor_id, worker_id, vnode)| {
+                    let mut bitmap = vec![false; 4];
+                    bitmap[vnode as usize] = true;
+                    (
+                        actor_id.into(),
+                        InflightActorInfo {
+                            worker_id: worker_id.into(),
+                            vnode_bitmap: Some(Bitmap::from_iter(bitmap)),
+                            splits: vec![],
+                        },
+                    )
+                })
+                .collect(),
+            state_table_ids: HashSet::from([(fragment_id * 10).into()]),
+        }
+    }
+
+    fn stream_actors(info: &InflightFragmentInfo) -> Vec<StreamActor> {
+        info.actors
+            .iter()
+            .map(|(&actor_id, actor)| StreamActor {
+                actor_id,
+                fragment_id: info.fragment_id,
+                vnode_bitmap: actor.vnode_bitmap.clone(),
+                mview_definition: String::new(),
+                expr_context: None,
+                config_override: "".into(),
+            })
+            .collect()
+    }
+
+    fn relation(
+        downstream: u32,
+        dist_key_indices: Vec<u32>,
+        width: usize,
+    ) -> DownstreamFragmentRelation {
+        DownstreamFragmentRelation {
+            downstream_fragment_id: downstream.into(),
+            dispatcher_type: DispatcherType::Hash,
+            dist_key_indices,
+            output_mapping: DispatchOutputMapping::identical(width),
+        }
+    }
+
+    #[test]
+    fn test_rewrite_active_fragments() {
+        // The running scan reads columns [1, 2] with a rate limit set after the DDL started.
+        let scan = fragment_info(1, scan_node(vec![1, 2], Some(7)), &[(11, 1, 0), (12, 2, 1)]);
+        let writer = fragment_info(2, PbStreamNode::default(), &[(21, 1, 0), (22, 2, 1)]);
+        let active_stream_actors = HashMap::from([
+            (scan.fragment_id, stream_actors(&scan)),
+            (writer.fragment_id, stream_actors(&writer)),
+        ]);
+        let active_downstreams =
+            FragmentDownstreamRelation::from([(scan.fragment_id, vec![relation(2, vec![0], 2)])]);
+        let active_fragment_infos =
+            HashMap::from([(scan.fragment_id, scan), (writer.fragment_id, writer)]);
+        let new_scan_nodes = scan_node(vec![1, 2, 3], None);
+        let rewrite = PkIndexSinkFragmentRewrite {
+            fragment_nodes: HashMap::from([(FragmentId::from(1u32), new_scan_nodes)]),
+            scan_downstream: (1.into(), relation(2, vec![0], 3)),
+            sink: Default::default(),
+        };
+        let actor_id_generator = AtomicU32::new(100);
+
+        let (fragment_infos, stream_actors, downstreams) = rewrite_active_fragments(
+            &active_fragment_infos,
+            &active_stream_actors,
+            &active_downstreams,
+            &rewrite,
+            &actor_id_generator,
+        )
+        .unwrap();
+
+        // Every actor is replaced by a fresh actor at the same place.
+        assert_eq!(actor_id_generator.into_inner(), 104);
+        for (fragment_id, old) in &active_fragment_infos {
+            let new = &fragment_infos[fragment_id];
+            assert_eq!(new.state_table_ids, old.state_table_ids);
+            let mut old_places = old
+                .actors
+                .values()
+                .map(|actor| (actor.worker_id, actor.vnode_bitmap.clone()))
+                .collect_vec();
+            let mut new_places = new
+                .actors
+                .values()
+                .map(|actor| (actor.worker_id, actor.vnode_bitmap.clone()))
+                .collect_vec();
+            old_places.sort_by_key(|(worker_id, _)| *worker_id);
+            new_places.sort_by_key(|(worker_id, _)| *worker_id);
+            assert_eq!(old_places, new_places);
+            for actor_id in new.actors.keys() {
+                assert!(actor_id.as_raw_id() >= 100);
+                let actor = stream_actors[fragment_id]
+                    .iter()
+                    .find(|actor| actor.actor_id == *actor_id)
+                    .unwrap();
+                assert_eq!(actor.vnode_bitmap, new.actors[actor_id].vnode_bitmap);
+            }
+        }
+
+        // The scan uses the new plan and keeps the rate limit of the running plan.
+        let NodeBody::StreamScan(scan) = fragment_infos[&FragmentId::from(1u32)]
+            .nodes
+            .node_body
+            .as_ref()
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(scan.upstream_column_ids, vec![1, 2, 3]);
+        assert_eq!(scan.rate_limit, Some(7));
+        assert_eq!(scan.snapshot_backfill_epoch, Some(42));
+        assert_eq!(
+            downstreams[&FragmentId::from(1u32)][0]
+                .output_mapping
+                .indices,
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn test_rewrite_active_fragments_rejects_unknown_fragment() {
+        let scan = fragment_info(1, scan_node(vec![1], None), &[(11, 1, 0)]);
+        let active_stream_actors = HashMap::from([(scan.fragment_id, stream_actors(&scan))]);
+        let active_fragment_infos = HashMap::from([(scan.fragment_id, scan)]);
+        let rewrite = PkIndexSinkFragmentRewrite {
+            fragment_nodes: HashMap::from([(FragmentId::from(9u32), scan_node(vec![1], None))]),
+            scan_downstream: (9.into(), relation(2, vec![0], 1)),
+            sink: Default::default(),
+        };
+        rewrite_active_fragments(
+            &active_fragment_infos,
+            &active_stream_actors,
+            &Default::default(),
+            &rewrite,
+            &AtomicU32::new(100),
+        )
+        .unwrap_err();
+    }
 }

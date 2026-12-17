@@ -18,7 +18,9 @@ use risingwave_pb::iceberg_compaction::PkIndexCompactionResult;
 
 use super::*;
 use crate::MetaError;
-use crate::barrier::{Command, IcebergPkIndexCompactionOverwrite};
+use crate::barrier::{
+    Command, IcebergPkIndexCompactionDeferred, IcebergPkIndexCompactionOverwrite,
+};
 use crate::manager::iceberg_pk_index_sink::is_iceberg_pk_index_sink;
 
 enum CommandApplicationError {
@@ -211,8 +213,14 @@ impl IcebergCompactionManager {
                 )
                 .map_err(CommandApplicationError::NotStarted)?
         };
-        // Only synchronous rejection proves the command was never admitted.
-        completion.await.map_err(CommandApplicationError::Unknown)
+        // Only synchronous rejection, or a typed deferral, proves the command was never admitted.
+        completion.await.map_err(|error| {
+            if IcebergPkIndexCompactionDeferred::is_cause_of(&error) {
+                CommandApplicationError::NotStarted(error)
+            } else {
+                CommandApplicationError::Unknown(error)
+            }
+        })
     }
 
     async fn prepare_apply_sink(&self, report: &IcebergReportTask) -> anyhow::Result<SinkCatalog> {
