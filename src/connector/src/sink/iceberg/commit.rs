@@ -1194,18 +1194,10 @@ fn deserialize_metadata(bytes: Vec<u8>) -> Vec<Vec<u8>> {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use iceberg::spec::{
-        FormatVersion, MAIN_BRANCH, PrimitiveType, Schema, Snapshot, SnapshotReference,
-        SnapshotRetention, SortOrder, Summary, TableMetadataBuilder, UnboundPartitionSpec,
-    };
-    use risingwave_common::array::arrow::arrow_schema_iceberg::{
-        DataType as ArrowDataType, Field as ArrowField, FieldRef as ArrowFieldRef,
-        Fields as ArrowFields, Schema as ArrowSchema,
-    };
+// Iceberg's MemoryCatalog requires a native Tokio runtime, which madsim does not provide.
+#[cfg(all(test, not(madsim)))]
+mod precheck_catalog_tests {
+    use iceberg::spec::{PrimitiveType, Schema, SortOrder, UnboundPartitionSpec};
 
     use super::*;
 
@@ -1349,7 +1341,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(madsim))]
     #[tokio::test]
     async fn test_schema_precheck_refreshes_table_without_a_second_load_on_precommit() {
         use futures::FutureExt;
@@ -1380,23 +1371,6 @@ mod tests {
                 .expect("schema-only pre-commit must complete without waiting for the catalog")
                 .unwrap();
         assert!(metadata.is_none());
-    }
-
-    #[test]
-    fn test_schema_precheck_collects_list_and_map_field_ids() {
-        use iceberg::spec::{ListType, MapType};
-
-        let string = Type::Primitive(PrimitiveType::String);
-        let map = Type::Map(MapType::new(
-            NestedField::map_key_element(3, string.clone()).into(),
-            NestedField::map_value_element(4, string, false).into(),
-        ));
-        let list = Type::List(ListType::new(
-            NestedField::list_element(2, map, false).into(),
-        ));
-        let mut ids = HashSet::new();
-        collect_field_ids(&NestedField::optional(1, "payload", list), &mut ids);
-        assert_eq!(ids, HashSet::from([1, 2, 3, 4]));
     }
 
     #[tokio::test]
@@ -1686,6 +1660,39 @@ mod tests {
                 .metadata_location(),
             table.metadata_location()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use iceberg::spec::{
+        FormatVersion, MAIN_BRANCH, PrimitiveType, Schema, Snapshot, SnapshotReference,
+        SnapshotRetention, SortOrder, Summary, TableMetadataBuilder, UnboundPartitionSpec,
+    };
+    use risingwave_common::array::arrow::arrow_schema_iceberg::{
+        DataType as ArrowDataType, Field as ArrowField, FieldRef as ArrowFieldRef,
+        Fields as ArrowFields, Schema as ArrowSchema,
+    };
+
+    use super::*;
+
+    #[test]
+    fn test_schema_precheck_collects_list_and_map_field_ids() {
+        use iceberg::spec::{ListType, MapType};
+
+        let string = Type::Primitive(PrimitiveType::String);
+        let map = Type::Map(MapType::new(
+            NestedField::map_key_element(3, string.clone()).into(),
+            NestedField::map_value_element(4, string, false).into(),
+        ));
+        let list = Type::List(ListType::new(
+            NestedField::list_element(2, map, false).into(),
+        ));
+        let mut ids = HashSet::new();
+        collect_field_ids(&NestedField::optional(1, "payload", list), &mut ids);
+        assert_eq!(ids, HashSet::from([1, 2, 3, 4]));
     }
 
     #[test]
