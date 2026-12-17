@@ -60,6 +60,9 @@ pub struct PostgresOffset {
     /// Decoded transactions the next scan must see if it resumes without its buffer.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pending_xids: BTreeSet<i64>,
+    /// Number of ordered overflow chunks checkpointed alongside the serial scan cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill_count: Option<u64>,
 }
 
 /// Transactions below `xmax` were visible unless they were still in progress.
