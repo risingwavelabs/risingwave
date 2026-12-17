@@ -1683,21 +1683,21 @@ dependencies = [
 
 [[package]]
 name = "axum-extra"
-version = "0.10.3"
+version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9963ff19f40c6102c76756ef0a46004c0d58957d87259fc9208ff8441c12ab96"
+checksum = "fef252edff26ddba56bbcdf2ee3307b8129acb86f5749b68990c168a6fcc9c76"
 dependencies = [
  "axum",
  "axum-core 0.5.6",
  "bytes",
  "form_urlencoded",
+ "futures-core",
  "futures-util",
  "http",
  "http-body",
  "http-body-util",
  "mime",
  "pin-project-lite",
- "rustversion",
  "serde_core",
  "serde_html_form",
  "serde_path_to_error",
@@ -7675,8 +7675,9 @@ dependencies = [
 
 [[package]]
 name = "jsonbb"
-version = "0.2.3"
-source = "git+https://github.com/risingwavelabs/jsonbb.git?rev=f618cd8c9bc517f35dec192d4e7553650894a011#f618cd8c9bc517f35dec192d4e7553650894a011"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a4e36feebb9c5dce88084217b329ba9f0579839bab2a8e02dea2bc8b8b6f7f6"
 dependencies = [
  "bytes",
  "serde",
@@ -13954,14 +13955,14 @@ dependencies = [
  "ginepro",
  "hex",
  "hex-literal",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "iceberg",
  "itertools 0.14.0",
  "jsonbb",
  "linkme",
  "madsim-tokio",
  "madsim-tonic",
- "md-5 0.10.6",
+ "md-5 0.11.0",
  "moka",
  "num-traits",
  "openssl",
@@ -13978,8 +13979,8 @@ dependencies = [
  "self_cell",
  "serde",
  "serde_json",
- "sha1 0.10.6",
- "sha2 0.10.9",
+ "sha1 0.11.0",
+ "sha2 0.11.0",
  "smallvec",
  "sql-json-path",
  "thiserror 2.0.21",
@@ -14033,6 +14034,7 @@ dependencies = [
  "fixedbitset 0.5.7",
  "futures",
  "futures-async-stream",
+ "hex",
  "iana-time-zone",
  "iceberg",
  "itertools 0.14.0",
@@ -14041,7 +14043,7 @@ dependencies = [
  "madsim-tokio",
  "madsim-tonic",
  "maplit",
- "md-5 0.10.6",
+ "md-5 0.11.0",
  "memcomparable",
  "mysql_async",
  "num-integer",
@@ -14082,7 +14084,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "smallvec",
  "speedate",
  "static_assertions",

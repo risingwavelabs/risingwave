@@ -92,7 +92,7 @@ impl PendingChanges {
         &mut self,
         table: &mut StateTable<S>,
         pk_indices: &[usize],
-        raw: &StreamChunk,
+        (raw, base): (&StreamChunk, usize),
         chunk: &StreamChunk,
         low: &mut Option<PostgresOffset>,
         finished: bool,
@@ -100,7 +100,7 @@ impl PendingChanges {
         let mut emit = BitmapBuilder::zeroed(chunk.capacity());
         let before = self.ordinal;
         for (_, row) in chunk.rows() {
-            let source = raw.row_at(row.index()).1;
+            let source = raw.row_at(base + row.index()).1;
             let event =
                 PostgresOffset::parse_debezium_offset(source.datum_at(1).unwrap().into_utf8())?;
             let early_xid = low.is_none().then_some(event.txid);
@@ -180,8 +180,11 @@ impl PendingChanges {
             }
             table.try_flush().await?;
             if !payloads.is_empty() {
-                yield parse_payloads(parser, DataChunk::from_rows(&payloads, &[DataType::Jsonb]))
-                    .await?;
+                for chunk in
+                    parse_payloads(parser, payloads.iter().map(|row| row.datum_at(0))).await?
+                {
+                    yield chunk;
+                }
             }
             if !more {
                 break;
@@ -399,27 +402,39 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                 continue;
                             }
                             let raw = raw.compact_vis();
-                            let chunk = parse_debezium_chunk(&mut parser, &raw).await?;
-                            if finished && low.as_ref().is_none_or(|pg| pg.snapshot.is_none()) {
-                                yield Message::Chunk(mapping_chunk(chunk, &self.output_indices));
-                                continue;
-                            }
-                            let emit = pending
-                                .partition(
-                                    &mut state.state_table,
-                                    table.pk_indices(),
-                                    &raw,
-                                    &chunk,
-                                    &mut low,
-                                    finished,
-                                )
-                                .await?;
-                            if emit.count_ones() > 0 {
-                                Self::report_metrics(&self.metrics, 0, emit.count_ones() as u64);
-                                yield Message::Chunk(mapping_chunk(
-                                    chunk.clone_with_vis(emit),
-                                    &self.output_indices,
-                                ));
+                            let mut base = 0;
+                            for chunk in parse_debezium_chunk(&mut parser, &raw).await? {
+                                // Builder splits reset row.index(). Count invisible rows too.
+                                let start = base;
+                                base += chunk.capacity();
+                                if finished && low.as_ref().is_none_or(|pg| pg.snapshot.is_none()) {
+                                    yield Message::Chunk(mapping_chunk(
+                                        chunk,
+                                        &self.output_indices,
+                                    ));
+                                    continue;
+                                }
+                                let emit = pending
+                                    .partition(
+                                        &mut state.state_table,
+                                        table.pk_indices(),
+                                        (&raw, start),
+                                        &chunk,
+                                        &mut low,
+                                        finished,
+                                    )
+                                    .await?;
+                                if emit.count_ones() > 0 {
+                                    Self::report_metrics(
+                                        &self.metrics,
+                                        0,
+                                        emit.count_ones() as u64,
+                                    );
+                                    yield Message::Chunk(mapping_chunk(
+                                        chunk.clone_with_vis(emit),
+                                        &self.output_indices,
+                                    ));
+                                }
                             }
                         }
                     },

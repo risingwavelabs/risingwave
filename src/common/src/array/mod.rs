@@ -494,6 +494,35 @@ impl ArrayBuilderImpl {
         ty.create_array_builder(capacity)
     }
 
+    /// Whether any jsonb data in this builder, including jsonb nested in structs, lists and maps,
+    /// has reached `limit` bytes. See [`JsonbArrayBuilder::jsonb_limit_reached`].
+    pub fn jsonb_limit_reached(&self, limit: usize) -> bool {
+        match self {
+            Self::Jsonb(builder) => builder.jsonb_limit_reached(limit),
+            Self::Struct(builder) => builder.jsonb_limit_reached(limit),
+            Self::List(builder) => builder.jsonb_limit_reached(limit),
+            Self::Map(builder) => builder.jsonb_limit_reached(limit),
+            Self::Int16(_)
+            | Self::Int32(_)
+            | Self::Int64(_)
+            | Self::Int256(_)
+            | Self::Float32(_)
+            | Self::Float64(_)
+            | Self::Utf8(_)
+            | Self::Bool(_)
+            | Self::Decimal(_)
+            | Self::Interval(_)
+            | Self::Date(_)
+            | Self::Time(_)
+            | Self::Timestamp(_)
+            | Self::Timestamptz(_)
+            | Self::Variant(_)
+            | Self::Serial(_)
+            | Self::Vector(_)
+            | Self::Bytea(_) => false,
+        }
+    }
+
     pub fn append_array(&mut self, other: &ArrayImpl) {
         dispatch_array_builder_variants!(self, inner, { inner.append_array(other.into()) })
     }
