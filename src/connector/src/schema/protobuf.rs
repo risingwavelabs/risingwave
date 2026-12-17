@@ -145,6 +145,8 @@ fn compile_pb_subject(
 // `axum` does not work with the simulated network.
 #[cfg(all(test, not(madsim)))]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use axum::Json;
     use axum::extract::Path;
     use axum::http::StatusCode;
@@ -181,7 +183,12 @@ mod tests {
                 (import_resp.0, Json(import_resp.1))
             }
         };
-        let app = axum::Router::new().route("/subjects/{subject}/versions/{version}", get(subject));
+        load_from(axum::Router::new().route("/subjects/{subject}/versions/{version}", get(subject)))
+            .await
+    }
+
+    /// Loads `order.proto` from a registry served by `app`.
+    async fn load_from(app: axum::Router) -> Result<FileDescriptor, SchemaFetchError> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -231,6 +238,60 @@ mod tests {
             let err = load(WRAPPERS, "wrappers.proto", resp).await.unwrap_err();
             let err = err.to_report_string();
             assert!(err.contains(&code.to_string()), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_not_found_body_needs_not_found_status() {
+        for status in [StatusCode::FORBIDDEN, StatusCode::INTERNAL_SERVER_ERROR] {
+            let resp = error(status, 40401);
+            let err = load(WRAPPERS, "wrappers.proto", resp).await.unwrap_err();
+            assert!(err.to_report_string().contains("40401"), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_same_subject_at_two_versions() {
+        // `order.proto` and `child.proto` reference different versions of the same subject.
+        let requested = Arc::new(Mutex::new(vec![]));
+        let log = requested.clone();
+        let subject = move |Path((subject, version)): Path<(String, String)>| async move {
+            log.lock().unwrap().push((subject.clone(), version.clone()));
+            let wrappers = |v| json!({"name": WRAPPERS, "subject": WRAPPERS, "version": v});
+            let child = json!({"name": "child.proto", "subject": "child.proto", "version": 1});
+            let (schema, references) = match subject.as_str() {
+                "order.proto" => (
+                    format!(
+                        r#"syntax = "proto3"; import "{WRAPPERS}"; import "child.proto";
+                           message Order {{ google.protobuf.StringValue note = 1; }}"#
+                    ),
+                    // Listed in this order so that the queue pops `child.proto` first.
+                    json!([wrappers(1), child]),
+                ),
+                "child.proto" => (
+                    format!(r#"syntax = "proto3"; import "{WRAPPERS}"; message Child {{}}"#),
+                    json!([wrappers(2)]),
+                ),
+                _ => (
+                    r#"syntax = "proto3"; package google.protobuf;
+                       message StringValue { string value = 1; }"#
+                        .to_owned(),
+                    json!([]),
+                ),
+            };
+            let body = json!({
+                "id": 1, "version": version.parse::<i32>().unwrap_or(1), "subject": subject,
+                "schema": schema, "references": references,
+            });
+            (StatusCode::OK, Json(body))
+        };
+        let app = axum::Router::new().route("/subjects/{subject}/versions/{version}", get(subject));
+        load_from(app).await.unwrap();
+
+        let requested = requested.lock().unwrap();
+        for version in ["1", "2"] {
+            let expected = (WRAPPERS.to_owned(), version.to_owned());
+            assert!(requested.contains(&expected), "{requested:?}");
         }
     }
 

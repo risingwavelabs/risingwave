@@ -127,9 +127,10 @@ impl ConcurrentRequestError {
     /// failed in another way, it may still have the subject.
     fn is_not_found(&self) -> bool {
         !self.errs.is_empty()
-            && self.errs.iter().all(|e| {
-                matches!(e, itertools::Either::Left(RequestError::Unsuccessful(resp)) if resp.is_not_found())
-            })
+            && self
+                .errs
+                .iter()
+                .all(|e| matches!(e, itertools::Either::Left(e) if e.is_not_found()))
     }
 }
 
@@ -332,13 +333,14 @@ impl Client {
         subject: &str,
     ) -> SrResult<(Subject, Vec<Subject>)> {
         let mut subjects = vec![];
+        // (subject, version): one subject can be referenced at several versions.
         let mut visited = HashSet::new();
         // (reference name, subject, version)
         let mut queue = vec![(String::new(), subject.to_owned(), "latest".to_owned())];
         // use bfs to get all references
         while let Some((name, subject, version)) = queue.pop() {
             // It may have been queued more than once before it was visited.
-            if visited.contains(&subject) {
+            if visited.contains(&(subject.clone(), version.clone())) {
                 continue;
             }
             let res: GetBySubjectResp = match self
@@ -355,7 +357,7 @@ impl Client {
                         version,
                         "referenced subject not found in schema registry, using the bundled file"
                     );
-                    visited.insert(subject);
+                    visited.insert((subject, version));
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -369,11 +371,13 @@ impl Client {
                 name: res.subject.clone(),
             };
             subjects.push(ref_subject);
-            visited.insert(res.subject);
+            // Also mark the queued key, so a "latest" root is not fetched again.
+            visited.insert((res.subject, res.version.to_string()));
+            visited.insert((subject, version));
             queue.extend(
                 res.references
                     .into_iter()
-                    .filter(|r| !visited.contains(&r.subject))
+                    .filter(|r| !visited.contains(&(r.subject.clone(), r.version.to_string())))
                     .map(|r| (r.name, r.subject, r.version.to_string())),
             );
         }
