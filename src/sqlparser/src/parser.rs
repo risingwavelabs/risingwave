@@ -6494,9 +6494,7 @@ impl Parser<'_> {
         }
     }
 
-    /// True when the next tokens are a parenthesized query, which Postgres accepts as an
-    /// INSERT source (`INSERT INTO t (SELECT ...)`) and which must not be parsed as a column list.
-    fn parenthesized_insert_query_source(&self) -> bool {
+    fn may_start_parenthesized_insert_query(&self) -> bool {
         if self.peek_token().token != Token::LParen {
             return false;
         }
@@ -6515,13 +6513,16 @@ impl Parser<'_> {
         self.expect_keyword(Keyword::INTO)?;
 
         let table_name = self.parse_object_name()?;
-        // `(SELECT ...)` / `(VALUES ...)` / `(WITH ...)` is a parenthesized query source,
-        // not a column list. A column list is otherwise tried first so `INSERT INTO t (c) SELECT 1`
-        // keeps working. See #19875.
-        let columns = if self.parenthesized_insert_query_source() {
-            vec![]
-        } else {
-            self.parse_parenthesized_column_list(Optional)?
+        // SELECT, VALUES and WITH can also be column names. Prefer a complete column list
+        // and rewind for a parenthesized query only if the list fails to parse.
+        let checkpoint = *self;
+        let columns = match self.parse_parenthesized_column_list(Optional) {
+            Ok(columns) => columns,
+            Err(_) if checkpoint.may_start_parenthesized_insert_query() => {
+                *self = checkpoint;
+                vec![]
+            }
+            Err(err) => return Err(err),
         };
 
         let source = Box::new(self.parse_query()?);

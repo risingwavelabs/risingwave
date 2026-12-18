@@ -157,17 +157,18 @@ fn parse_insert_parenthesized_query() {
         _ => unreachable!(),
     }
 
-    // A real column list must still parse, and must not be mistaken for a query.
-    let sql = "INSERT INTO dst2 (d) SELECT 1";
-    match verified_stmt(sql) {
-        Statement::Insert {
+    for name in ["d", "values", "select", "with"] {
+        let sql = format!("INSERT INTO dst2 ({name}) SELECT 1");
+        let Statement::Insert {
             columns, source, ..
-        } => {
-            assert_eq!(columns, vec![Ident::new_unchecked("d")]);
-            assert!(matches!(source.body, SetExpr::Select(_)));
-        }
-        _ => unreachable!(),
+        } = verified_stmt(&sql)
+        else {
+            unreachable!()
+        };
+        assert_eq!(columns, vec![Ident::new_unchecked(name)]);
+        assert!(matches!(source.body, SetExpr::Select(_)));
     }
+    verified_stmt("INSERT INTO dst2 (values, n) (SELECT 1, 2)");
 
     let sql = "INSERT INTO dst2 (VALUES (1, 2))";
     match verified_stmt(sql) {
