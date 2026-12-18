@@ -210,6 +210,7 @@ impl StreamReaderBuilder {
         let (schema_change_tx, on_cdc_auto_schema_change_failure) = self.setup_auto_schema_change();
 
         let source_ctx = SourceContext::new_with_auto_schema_change_callback(
+            self.actor_ctx.database_id,
             self.actor_ctx.id,
             self.source_id,
             self.actor_ctx.fragment_id,
@@ -314,6 +315,7 @@ impl StreamReaderBuilder {
                         self.source_id.to_string(),
                         self.source_name.clone(),
                         self.actor_ctx.fragment_id.to_string(),
+                        self.actor_ctx.database_id.to_string(),
                     ]);
                     tokio::time::sleep(delay).await;
                     continue 'build_consume_loop;
@@ -344,6 +346,7 @@ impl StreamReaderBuilder {
                             self.source_id.to_string(),
                             self.source_name.clone(),
                             self.actor_ctx.fragment_id.to_string(),
+                            self.actor_ctx.database_id.to_string(),
                         ]);
                         is_error = true;
                         break 'consume;

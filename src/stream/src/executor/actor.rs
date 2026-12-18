@@ -31,7 +31,7 @@ use risingwave_common::types::Timestamptz;
 use risingwave_common::util::epoch::EpochPair;
 use risingwave_expr::ExprError;
 use risingwave_expr::expr_context::{FRAGMENT_ID, VNODE_COUNT, expr_context_scope};
-use risingwave_pb::id::SubscriberId;
+use risingwave_pb::id::{DatabaseId, SubscriberId};
 use risingwave_pb::plan_common::ExprContext;
 use risingwave_pb::stream_service::inject_barrier_request::BuildActorInfo;
 use risingwave_pb::stream_service::inject_barrier_request::build_actor_info::UpstreamActors;
@@ -49,6 +49,7 @@ use crate::task::{ActorId, FragmentId, LocalBarrierManager, StreamEnvironment};
 
 /// Shared by all operators of an actor.
 pub struct ActorContext {
+    pub database_id: DatabaseId,
     pub id: ActorId,
     pub fragment_id: FragmentId,
     pub vnode_count: usize,
@@ -92,6 +93,7 @@ impl ActorContext {
         config: StreamingConfig,
     ) -> ActorContextRef {
         Arc::new(Self {
+            database_id: DatabaseId::default(),
             id: id.into(),
             fragment_id: 0.into(),
             vnode_count: VirtualNode::COUNT_FOR_TEST,
@@ -114,9 +116,8 @@ impl ActorContext {
     pub fn create(
         stream_actor: &BuildActorInfo,
         fragment_id: FragmentId,
-        total_mem_val: Arc<TrAdder<i64>>,
+        database_id: DatabaseId,
         streaming_metrics: Arc<StreamingMetrics>,
-        meta_client: Option<MetaClient>,
         config: Arc<StreamingConfig>,
         stream_env: StreamEnvironment,
     ) -> ActorContextRef {
@@ -134,6 +135,7 @@ impl ActorContext {
         };
 
         Arc::new(Self {
+            database_id,
             id: stream_actor.actor_id,
             fragment_id,
             mview_definition: stream_actor.mview_definition.clone(),
@@ -143,7 +145,7 @@ impl ActorContext {
                 .map_or(1, |b| Bitmap::from(b).len()),
             cur_mem_val: Arc::new(0.into()),
             last_mem_val: Arc::new(0.into()),
-            total_mem_val,
+            total_mem_val: stream_env.total_mem_usage(),
             streaming_metrics,
             initial_dispatch_num: stream_actor.dispatchers.len(),
             initial_subscriber_ids: stream_actor
@@ -152,7 +154,7 @@ impl ActorContext {
                 .copied()
                 .collect(),
             initial_upstream_actors: stream_actor.fragment_upstreams.clone(),
-            meta_client,
+            meta_client: stream_env.meta_client(),
             config,
             time_zone,
             stream_env,

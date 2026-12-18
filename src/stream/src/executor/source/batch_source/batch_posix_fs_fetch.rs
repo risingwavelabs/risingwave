@@ -282,6 +282,7 @@ impl<S: StateStore> BatchPosixFsFetchExecutor<S> {
 
         let make_source_ctx = |rate_limit_rps: Option<u32>| {
             Arc::new(SourceContext::new(
+                actor_ctx.database_id,
                 actor_ctx.id,
                 core.source_id,
                 actor_ctx.fragment_id,

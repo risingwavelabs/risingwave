@@ -1220,7 +1220,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
         // get recovered.
         let recovery_timer = GLOBAL_META_METRICS
             .recovery_latency
-            .with_label_values(&["global"])
+            .with_label_values(&["global", ""])
             .start_timer();
 
         let enable_per_database_isolation = self.enable_per_database_isolation();
@@ -1494,7 +1494,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
             event_log_manager_ref.add_event_logs(vec![Event::Recovery(
                 EventRecovery::global_recovery_failure(recovery_reason.clone(), err.to_report_string()),
             )]);
-            GLOBAL_META_METRICS.recovery_failure_cnt.with_label_values(&["global"]).inc();
+            GLOBAL_META_METRICS.recovery_failure_cnt.with_label_values(&["global", ""]).inc();
         }))
         .instrument(tracing::info_span!("recovery_attempt"));
 

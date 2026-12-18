@@ -420,6 +420,28 @@ macro_rules! impl_as {
     }
 }
 
+/// The high 32 bits identify the database. A low half of `u32::MAX` denotes its main graph.
+pub fn to_partial_graph_id(
+    database_id: DatabaseId,
+    creating_job_id: Option<JobId>,
+) -> PartialGraphId {
+    let job_id = creating_job_id.map_or(u32::MAX, |id| {
+        assert_ne!(id, u32::MAX);
+        id.as_raw_id()
+    });
+    PartialGraphId::new((u64::from(database_id.as_raw_id()) << 32) | u64::from(job_id))
+}
+
+pub fn from_partial_graph_id(partial_graph_id: PartialGraphId) -> (DatabaseId, Option<JobId>) {
+    let id = partial_graph_id.as_raw_id();
+    let database_id = DatabaseId::new((id >> 32) as u32);
+    let job_id = id as u32;
+    (
+        database_id,
+        (job_id != u32::MAX).then(|| JobId::new(job_id)),
+    )
+}
+
 impl JobId {
     pub fn is_mv_table_id(self, table_id: TableId) -> bool {
         self.0 == table_id.0
@@ -640,6 +662,19 @@ impl_hummock_object_id!(HummockHnswGraphFileId);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_partial_graph_id_conversion() {
+        let database_id = DatabaseId::new(42);
+        for (job_id, raw_id) in [
+            (None, 0x0000_002a_ffff_ffff),
+            (Some(JobId::new(7)), 0x0000_002a_0000_0007),
+        ] {
+            let graph_id = PartialGraphId::new(raw_id);
+            assert_eq!(to_partial_graph_id(database_id, job_id), graph_id);
+            assert_eq!(from_partial_graph_id(graph_id), (database_id, job_id));
+        }
+    }
 
     #[test]
     fn test_typed_id_step_overflow() {

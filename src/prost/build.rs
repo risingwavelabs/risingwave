@@ -68,6 +68,7 @@ for_all_wrapped_id_fields! (
             table_id: TableId,
         }
         SourceNode {
+            database_id: DatabaseId,
             source_id: SourceId,
         }
         SysRowSeqScanNode {

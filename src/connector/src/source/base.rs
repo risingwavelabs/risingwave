@@ -25,7 +25,7 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use itertools::Itertools;
 use risingwave_common::array::StreamChunk;
 use risingwave_common::bail;
-use risingwave_common::id::{ActorId, FragmentId, SourceId};
+use risingwave_common::id::{ActorId, DatabaseId, FragmentId, SourceId};
 use risingwave_common::secret::LocalSecretManager;
 use risingwave_common::types::{JsonbVal, Scalar};
 use risingwave_pb::catalog::{PbSource, PbStreamSourceInfo};
@@ -328,6 +328,7 @@ pub struct SourceEnumeratorInfo {
 
 #[derive(Clone, Debug)]
 pub struct SourceContext {
+    pub database_id: DatabaseId,
     pub actor_id: ActorId,
     pub source_id: SourceId,
     pub fragment_id: FragmentId,
@@ -344,6 +345,7 @@ pub struct SourceContext {
 
 impl SourceContext {
     pub fn new(
+        database_id: DatabaseId,
         actor_id: ActorId,
         source_id: SourceId,
         fragment_id: FragmentId,
@@ -356,6 +358,7 @@ impl SourceContext {
         >,
     ) -> Self {
         Self::new_with_auto_schema_change_callback(
+            database_id,
             actor_id,
             source_id,
             fragment_id,
@@ -369,6 +372,7 @@ impl SourceContext {
     }
 
     pub fn new_with_auto_schema_change_callback(
+        database_id: DatabaseId,
         actor_id: ActorId,
         source_id: SourceId,
         fragment_id: FragmentId,
@@ -382,6 +386,7 @@ impl SourceContext {
         on_cdc_auto_schema_change_failure: Option<CdcAutoSchemaChangeFailCallback>,
     ) -> Self {
         Self {
+            database_id,
             actor_id,
             source_id,
             fragment_id,
@@ -398,6 +403,7 @@ impl SourceContext {
     /// where the real context doesn't matter.
     pub fn dummy() -> Self {
         Self::new(
+            DatabaseId::default(),
             0.into(),
             SourceId::new(0),
             0.into(),

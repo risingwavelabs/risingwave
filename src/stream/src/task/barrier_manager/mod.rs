@@ -16,7 +16,7 @@ pub mod cdc_progress;
 pub mod progress;
 
 pub use progress::CreateMviewProgressReporter;
-use risingwave_common::id::{SourceId, TableId};
+use risingwave_common::id::{DatabaseId, SourceId, TableId};
 use risingwave_common::util::epoch::EpochPair;
 use risingwave_pb::connector_service::SinkMetadata;
 use risingwave_pb::id::{FragmentId, PartialGraphId, SinkId};
@@ -102,6 +102,7 @@ pub(super) enum LocalBarrierEvent {
 /// See [`crate::task`] for architecture overview.
 #[derive(Clone)]
 pub struct LocalBarrierManager {
+    pub(crate) database_id: DatabaseId,
     barrier_event_sender: UnboundedSender<LocalBarrierEvent>,
     actor_failure_sender: UnboundedSender<(ActorId, StreamError)>,
     pub(crate) term_id: String,
@@ -110,6 +111,7 @@ pub struct LocalBarrierManager {
 
 impl LocalBarrierManager {
     pub(super) fn new(
+        database_id: DatabaseId,
         term_id: String,
         env: StreamEnvironment,
     ) -> (
@@ -121,6 +123,7 @@ impl LocalBarrierManager {
         let (err_tx, err_rx) = unbounded_channel();
         (
             Self {
+                database_id,
                 barrier_event_sender: event_tx,
                 actor_failure_sender: err_tx,
                 term_id,
@@ -132,7 +135,12 @@ impl LocalBarrierManager {
     }
 
     pub fn for_test() -> Self {
-        Self::new("114514".to_owned(), StreamEnvironment::for_test()).0
+        Self::new(
+            DatabaseId::default(),
+            "114514".to_owned(),
+            StreamEnvironment::for_test(),
+        )
+        .0
     }
 
     /// Event is handled by [`super::barrier_worker::managed_state::PartialGraphState::poll_next_event`]

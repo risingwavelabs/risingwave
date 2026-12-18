@@ -323,9 +323,11 @@ impl ConnectorSourceWorker {
 
         let source_id_str = source.id.to_string();
         let metric_labels = [source_id_str.as_str(), source.name.as_str()];
-        let source_is_up = metrics
-            .source_is_up
-            .with_guarded_label_values(&metric_labels);
+        let source_is_up = metrics.source_is_up.with_guarded_label_values(&[
+            &source_id_str,
+            &source.name,
+            &source.database_id.to_string(),
+        ]);
         let tick_duration = metrics
             .source_worker_tick_duration_seconds
             .with_guarded_label_values(&metric_labels);

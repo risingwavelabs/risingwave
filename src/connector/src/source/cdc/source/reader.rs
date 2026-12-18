@@ -216,6 +216,7 @@ impl<T: CdcSourceTypeTrait> CdcSplitReader<T> {
                         source_id.clone(),
                         self.source_ctx.source_name.clone(),
                         self.source_ctx.fragment_id.to_string(),
+                        self.source_ctx.database_id.to_string(),
                     ]);
                     Err(e)?;
                 }

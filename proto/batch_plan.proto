@@ -64,6 +64,7 @@ message SourceNode {
   repeated bytes split = 4;
   catalog.StreamSourceInfo info = 5;
   map<string, secret.SecretRef> secret_refs = 6;
+  uint32 database_id = 7;
 }
 
 message IcebergScanNode {

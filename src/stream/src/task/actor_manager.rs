@@ -495,9 +495,8 @@ impl StreamActorManager {
         let actor_context = ActorContext::create(
             &actor,
             fragment_id,
-            self.env.total_mem_usage(),
+            local_barrier_manager.database_id,
             self.streaming_metrics.clone(),
-            self.env.meta_client(),
             actor_config,
             self.env.clone(),
         );
@@ -549,9 +548,8 @@ impl StreamActorManager {
         let actor_context = ActorContext::create(
             &actor,
             fragment_id,
-            self.env.total_mem_usage(),
+            local_barrier_manager.database_id,
             self.streaming_metrics.clone(),
-            self.env.meta_client(),
             actor_config,
             self.env.clone(),
         );

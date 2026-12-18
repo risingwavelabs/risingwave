@@ -859,6 +859,7 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
                         sink_param.sink_id.to_string(),
                         sink_param.sink_name.clone(),
                         actor_context.fragment_id.to_string(),
+                        actor_context.database_id.to_string(),
                     ]);
 
                     if let Some(meta_client) = sink_writer_param.meta_client.as_ref() {
