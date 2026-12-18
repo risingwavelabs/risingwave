@@ -65,6 +65,7 @@ order_id integer false NULL
 tenant_id integer false NULL
 payload character varying false NULL
 _rw_timestamp timestamp with time zone true NULL
+_rw_vnode smallint true NULL
 primary key tenant_id, order_id NULL NULL
 distribution key tenant_id, order_id NULL NULL
 table description postgres_primary_key_include_rw NULL NULL

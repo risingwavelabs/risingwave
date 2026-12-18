@@ -18,7 +18,7 @@ use std::sync::Arc;
 use pgwire::pg_response::{PgResponse, StatementType};
 use risingwave_common::catalog::{ConflictBehavior, FunctionId, SecretId};
 use risingwave_common::hash::VnodeCount;
-use risingwave_common::id::ObjectId;
+use risingwave_common::id::RelationId;
 use risingwave_sqlparser::ast::{EmitMode, Ident, ObjectName, Query, Statement};
 
 use super::{HandlerArgs, RwPgResponse};
@@ -135,7 +135,7 @@ async fn handle_alter_mv_bound(
     handler_args: HandlerArgs,
     name: ObjectName,
     query: BoundQuery,
-    dependent_relations: HashSet<ObjectId>,
+    dependent_relations: HashSet<RelationId>,
     dependent_udfs: HashSet<FunctionId>, // TODO(rc): merge with `dependent_relations`
     dependent_secrets: HashSet<SecretId>,
     columns: Vec<Ident>,

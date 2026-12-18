@@ -17,7 +17,7 @@ use std::fmt;
 
 use super::{ConfigParam, FormatEncodeOptions, SqlOption};
 use crate::ast::{
-    DataType, Expr, Ident, ObjectName, Query, SecretRefValue, SetVariableValue, Value,
+    DataType, Expr, Ident, ObjectName, Query, SecretRefValue, Sensitive, SetVariableValue, Value,
     display_comma_separated, display_separated,
 };
 use crate::tokenizer::Token;
@@ -378,7 +378,7 @@ pub enum AlterConnectionOperation {
 pub enum AlterSecretOperation {
     ChangeCredential {
         with_options: Vec<SqlOption>,
-        new_credential: Value,
+        new_credential: Sensitive<Value>,
     },
     ChangeOwner {
         new_owner_name: Ident,
@@ -1088,16 +1088,10 @@ impl ColumnDef {
 
 impl fmt::Display for ColumnDef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} {}",
-            self.name,
-            if let Some(data_type) = &self.data_type {
-                data_type.to_string()
-            } else {
-                "None".to_owned()
-            }
-        )?;
+        write!(f, "{}", self.name)?;
+        if let Some(data_type) = &self.data_type {
+            write!(f, " {data_type}")?;
+        }
         for option in &self.options {
             write!(f, " {}", option)?;
         }

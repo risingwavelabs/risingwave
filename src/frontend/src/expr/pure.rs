@@ -43,6 +43,10 @@ impl ImpureAnalyzer {
 }
 
 impl ExprVisitor for ImpureAnalyzer {
+    fn visit_function_call_with_lambda(&mut self, call: &super::FunctionCallWithLambda) {
+        self.visit_function_call(&call.to_full_function_call());
+    }
+
     fn visit_user_defined_function(&mut self, func_call: &super::UserDefinedFunction) {
         if func_call.catalog.is_immutable {
             func_call.args.iter().for_each(|expr| self.visit_expr(expr));
@@ -404,12 +408,14 @@ impl ExprVisitor for ImpureAnalyzer {
             | Type::MakeTimestamptz
             | Type::PgIsInRecovery
             | Type::RwRecoveryStatus
+            | Type::RwWarmup
             | Type::RwClusterId
             | Type::RwFragmentVnodes
             | Type::RwActorVnodes
             | Type::PgTableIsVisible
             | Type::HasFunctionPrivilege
             | Type::OpenaiEmbedding
+            | Type::AiDecide
             | Type::HasDatabasePrivilege
             | Type::Random
             | Type::ClockTimestamp
@@ -486,7 +492,9 @@ mod tests {
     use risingwave_common::types::DataType;
     use risingwave_pb::expr::expr_node::Type;
 
-    use crate::expr::{ExprImpl, FunctionCall, InputRef, is_impure, is_pure};
+    use crate::expr::{
+        ExprImpl, FunctionCall, FunctionCallWithLambda, InputRef, is_impure, is_pure,
+    };
 
     fn expect_pure(expr: &ExprImpl) {
         assert!(is_pure(expr));
@@ -496,6 +504,31 @@ mod tests {
     fn expect_impure(expr: &ExprImpl) {
         assert!(!is_pure(expr));
         assert!(is_impure(expr));
+    }
+
+    #[test]
+    fn test_frontend_context_lambda_is_not_constant() {
+        let array = FunctionCall::new_unchecked(
+            Type::Array,
+            vec![ExprImpl::literal_int(1)],
+            DataType::Int32.list(),
+        )
+        .into();
+        let body = FunctionCall::new_unchecked(
+            Type::PgGetUserbyid,
+            vec![ExprImpl::literal_int(1)],
+            DataType::Varchar,
+        )
+        .into();
+        let expr: ExprImpl = FunctionCallWithLambda::new_unchecked(
+            Type::ArrayTransform,
+            vec![array],
+            body,
+            DataType::Varchar.list(),
+        )
+        .into();
+        expect_impure(&expr);
+        assert!(!expr.is_const());
     }
 
     #[test]

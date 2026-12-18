@@ -34,8 +34,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import oracle.jdbc.OracleConnection;
 import oracle.ucp.UniversalConnectionPoolAdapter;
 import oracle.ucp.UniversalConnectionPoolException;
 import oracle.ucp.admin.UniversalConnectionPoolManagerImpl;
@@ -49,13 +51,15 @@ import org.slf4j.LoggerFactory;
 /** Pull-based Oracle catalog and live table scan operations used by the Rust CDC backfill. */
 final class OracleExternalTable {
     private static final Logger LOG = LoggerFactory.getLogger(OracleExternalTable.class);
-    private static final int BATCH_ROW_COUNT = 256;
+    static final int BATCH_ROW_COUNT = 256;
     private static final BufferAllocator ROOT_ALLOCATOR = new RootAllocator();
     private static final int MAX_POOL_SIZE = 2;
     private static final int CONNECTION_WAIT_TIMEOUT_SECONDS = 60;
     private static final int INACTIVE_CONNECTION_TIMEOUT_SECONDS = 300;
     // Must be longer than the slowest legitimate single socket read, such as a query's first fetch.
     private static final long READ_TIMEOUT_MILLIS = TimeUnit.MINUTES.toMillis(10);
+    private static final long DISCOVER_READ_TIMEOUT_MILLIS = TimeUnit.SECONDS.toMillis(60);
+    private static final int CANCEL_TIMEOUT_SECONDS = 10;
     private static final AtomicLong NEXT_POOL_ID = new AtomicLong(1);
 
     private OracleExternalTable() {}
@@ -92,6 +96,11 @@ final class OracleExternalTable {
      * Cancels the Oracle query of one JNI call from a Rust external table reader, such as {@link
      * #snapshotRead} or {@link #currentScn}, terminating the call that runs it on a Tokio blocking
      * thread. A cancel before the query starts makes the call return without running it.
+     *
+     * <p>The interrupt needs a reply from Oracle. If the query is still running {@code
+     * CANCEL_TIMEOUT_SECONDS} after it, for example because Oracle no longer responds, the cancel
+     * closes the query's connection. The call then fails and the pool discards the connection, so
+     * it does not hold a pool slot until its socket read times out.
      */
     static final class OracleStatementCancel {
         private final String table;
@@ -121,10 +130,39 @@ final class OracleExternalTable {
                 }
                 LOG.info("Oracle {} of {}: cancel requested, interrupting the query", query, table);
                 try {
+                    // statement.cancel() only sends the interrupt; the reader thread stays in the
+                    // query until Oracle answers it.
+                    // - Answered: the reader leaves the query and its finally block runs
+                    //   unregister(), which clears statement and ends this wait with notifyAll().
+                    // - Not answered by the deadline: abort the connection, so that the reader
+                    //   fails with an exception and reaches the same finally block.
+                    // Without the deadline, the reader would stay blocked until the socket read
+                    // timeout whenever Oracle does not answer the interrupt.
                     statement.cancel();
+                    var deadline =
+                            System.nanoTime() + TimeUnit.SECONDS.toNanos(CANCEL_TIMEOUT_SECONDS);
+                    for (var left = deadline - System.nanoTime();
+                            statement != null && left > 0;
+                            left = deadline - System.nanoTime()) {
+                        TimeUnit.NANOSECONDS.timedWait(this, left);
+                    }
+                    if (statement != null) {
+                        LOG.warn(
+                                "Oracle {} of {}: the query is still running {} seconds after the interrupt, closing its connection",
+                                query,
+                                table,
+                                CANCEL_TIMEOUT_SECONDS);
+                        statement.getConnection().unwrap(OracleConnection.class).abort();
+                    }
                     LOG.info("Oracle {} of {}: query interrupted", query, table);
                 } catch (SQLException error) {
                     LOG.warn("Oracle {} of {}: failed to interrupt the query", query, table, error);
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    LOG.warn(
+                            "Oracle {} of {}: interrupted while waiting for the query to stop",
+                            query,
+                            table);
                 }
             }
         }
@@ -143,17 +181,21 @@ final class OracleExternalTable {
 
         private synchronized void unregister() {
             statement = null;
+            notifyAll();
         }
     }
 
     static ConnectorServiceProto.TableSchema discover(
             ConnectorServiceProto.OracleConnectionProperties properties) throws SQLException {
         var propertiesMap = properties.getPropertiesMap();
+        var connectionProperties = new Properties();
+        connectionProperties.setProperty("user", propertiesMap.get(DbzConnectorConfig.USER));
+        connectionProperties.setProperty(
+                "password", propertiesMap.get(DbzConnectorConfig.PASSWORD));
+        connectionProperties.setProperty(
+                "oracle.jdbc.ReadTimeout", String.valueOf(DISCOVER_READ_TIMEOUT_MILLIS));
         try (var connection =
-                DriverManager.getConnection(
-                        jdbcUrl(propertiesMap),
-                        propertiesMap.get(DbzConnectorConfig.USER),
-                        propertiesMap.get(DbzConnectorConfig.PASSWORD))) {
+                DriverManager.getConnection(jdbcUrl(propertiesMap), connectionProperties)) {
             initializeSession(connection, pdbName(propertiesMap));
             var schemaName = propertiesMap.get(DbzConnectorConfig.SCHEMA_NAME);
             var tableName = propertiesMap.get(DbzConnectorConfig.TABLE_NAME);
@@ -286,6 +328,8 @@ final class OracleExternalTable {
                 return false;
             }
             try {
+                // A single fetch can be delivered in multiple batches when the rows are big and
+                // reach BATCH_BYTE_SIZE in OracleArrowBatchWriter before all of them are read.
                 statement.setFetchSize(BATCH_ROW_COUNT);
                 for (int i = 0; i < bounds.size(); i++) {
                     statement.setObject(i + 1, bounds.get(i));
@@ -298,8 +342,7 @@ final class OracleExternalTable {
                 try (var result = statement.executeQuery()) {
                     while (result.next()) {
                         writer.append(result);
-                        if (writer.rowCount() == BATCH_ROW_COUNT
-                                && !sendBatch(writer, channelPtr)) {
+                        if (writer.isFull() && !sendBatch(writer, channelPtr)) {
                             return false;
                         }
                     }
@@ -363,13 +406,15 @@ final class OracleExternalTable {
             statement.setString(2, tableName);
             try (var result = statement.executeQuery()) {
                 while (result.next()) {
-                    var precision = nullableInteger(result, "DATA_PRECISION");
-                    var scale = nullableInteger(result, "DATA_SCALE");
+                    var columnInfo =
+                            new ColumnInfo(
+                                    result.getString("DATA_TYPE"),
+                                    nullableInteger(result, "DATA_PRECISION"),
+                                    nullableInteger(result, "DATA_SCALE"));
                     columns.add(
                             new OracleColumn(
                                     result.getString("COLUMN_NAME"),
-                                    oracleTypeToRisingWaveType(
-                                            result.getString("DATA_TYPE"), precision, scale),
+                                    oracleTypeToRisingWaveType(columnInfo),
                                     "Y".equals(result.getString("NULLABLE"))));
                 }
             }
@@ -377,7 +422,7 @@ final class OracleExternalTable {
         return columns;
     }
 
-    private static List<String> discoverPrimaryKeys(
+    static List<String> discoverPrimaryKeys(
             Connection connection, String schemaName, String tableName) throws SQLException {
         var primaryKeys = new ArrayList<String>();
         try (var statement =
@@ -478,19 +523,24 @@ final class OracleExternalTable {
                         + "or binary CHAR/VARCHAR2 in an AL32UTF8 database");
     }
 
-    private static Data.DataType oracleTypeToRisingWaveType(
-            String rawType, Integer precision, Integer scale) throws SQLException {
-        var oracleType = rawType.toUpperCase(Locale.ROOT);
+    /**
+     * Returns the RisingWave type that {@code CREATE TABLE (*)} derives for an Oracle column, and
+     * throws for Oracle types that are not supported at all. Source validation accepts only this
+     * type for a declared column. Unlike the other connectors, Oracle does not use {@code
+     * Binding.validateCdcSourceColumnType}: it discovers schemas and reads snapshots over JDBC, so
+     * the type mapping lives here in Java.
+     */
+    static Data.DataType oracleTypeToRisingWaveType(ColumnInfo columnInfo) throws SQLException {
+        var oracleType = columnInfo.dataType().toUpperCase(Locale.ROOT);
         var typeName =
                 switch (oracleType) {
                     case "BINARY_FLOAT" -> TypeName.FLOAT;
                     case "BINARY_DOUBLE" -> TypeName.DOUBLE;
-                        // Oracle FLOAT and its aliases are NUMBER subtypes with binary precision,
-                        // not
-                        // IEEE-754 values. Preserve their decimal semantics.
+                        // Oracle FLOAT and its aliases are NUMBER subtypes with binary
+                        // precision, not IEEE-754 values. Preserve their decimal semantics.
                     case "FLOAT", "REAL", "DOUBLE PRECISION" -> TypeName.DECIMAL;
                     case "NUMBER", "DECIMAL", "NUMERIC", "INTEGER", "INT", "SMALLINT" ->
-                            oracleNumberType(precision, scale);
+                            oracleNumberType(columnInfo.precision(), columnInfo.scale());
                     case "CHAR",
                                     "NCHAR",
                                     "VARCHAR",
@@ -498,13 +548,9 @@ final class OracleExternalTable {
                                     "NVARCHAR2",
                                     "CLOB",
                                     "NCLOB",
-                                    "LONG",
-                                    "ROWID",
-                                    "UROWID",
-                                    "XMLTYPE" ->
+                                    "ROWID" ->
                             TypeName.VARCHAR;
-                    case "RAW", "LONG RAW", "BLOB" -> TypeName.BYTEA;
-                    case "BOOLEAN" -> TypeName.BOOLEAN;
+                    case "RAW", "BLOB" -> TypeName.BYTEA;
                     case "DATE" -> TypeName.TIMESTAMP;
                     default -> {
                         if (oracleType.startsWith("TIMESTAMP")) {
@@ -512,13 +558,32 @@ final class OracleExternalTable {
                                     ? TypeName.TIMESTAMPTZ
                                     : TypeName.TIMESTAMP;
                         }
-                        throw new SQLException("Unsupported Oracle data type: " + rawType);
+                        throw new SQLException(
+                                "Unsupported Oracle data type: " + columnInfo.dataType());
                     }
                 };
         return Data.DataType.newBuilder().setTypeName(typeName).build();
     }
 
-    private static TypeName oracleNumberType(Integer precision, Integer scale) {
+    private static TypeName oracleNumberType(Integer precision, Integer scale) throws SQLException {
+        // This only covers a NUMBER with a declared precision. A NUMBER declared without one,
+        // such as NUMBER, NUMBER(*,s) or INTEGER, reports a null precision and is accepted,
+        // although it can also hold up to 38 significant digits. Rejecting it would block most
+        // Oracle tables, so it stays DECIMAL, and a value beyond RisingWave's decimal range
+        // still fails the snapshot when it is read. No other RisingWave type fits such a column:
+        // rw_int256 has the range but holds integers only, and the column may hold fractions.
+        if (precision != null
+                && scale != null
+                // A scale can be negative or exceed the precision, so all three are needed.
+                && (precision > 28 || scale > 28 || precision - scale > 28)) {
+            throw new SQLException(
+                    String.format(
+                            "Unsupported Oracle data type: NUMBER(%d,%d) can hold more than 28 "
+                                    + "digits or decimal places, which exceeds the precision of "
+                                    + "RisingWave's decimal type.\nHint: Declare the columns "
+                                    + "explicitly and leave this column out.",
+                            precision, scale));
+        }
         if (precision == null || precision <= 0 || scale == null || scale > 0) {
             return TypeName.DECIMAL;
         }
@@ -622,10 +687,12 @@ final class OracleExternalTable {
         }
     }
 
-    private static Integer nullableInteger(ResultSet result, String column) throws SQLException {
+    static Integer nullableInteger(ResultSet result, String column) throws SQLException {
         var value = result.getInt(column);
         return result.wasNull() ? null : value;
     }
+
+    record ColumnInfo(String dataType, Integer precision, Integer scale) {}
 
     private record OracleColumn(String name, Data.DataType dataType, boolean nullable) {}
 }

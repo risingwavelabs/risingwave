@@ -19,7 +19,8 @@ use risingwave_expr::define_context;
 
 use crate::session::AuthContext;
 
-// Only for local mode.
+// Only for local mode. Functions capturing these contexts must be classified by
+// `is_frontend_context_function` so they are evaluated in the frontend stage.
 define_context! {
     pub(super) CATALOG_READER: crate::catalog::CatalogReader,
     pub(super) USER_INFO_READER: crate::user::user_service::UserInfoReader,

@@ -62,6 +62,7 @@ mod gc;
 mod tests;
 mod versioning;
 pub use context::HummockVersionSafePoint;
+pub use versioning::HummockWriteLimitsReadGuard;
 use versioning::*;
 pub(crate) mod checkpoint;
 mod commit_epoch;
@@ -159,6 +160,8 @@ pub struct HummockManager {
     /// Lock order: `compaction`, `versioning`, `compaction_group_manager`, `context_info`
     /// - Lock `compaction` first, then `versioning`, then `compaction_group_manager` and finally `context_info`.
     /// - This order should be strictly followed to prevent deadlock.
+    /// - Acquire the catalog controller lock after Hummock locks: `commit_epoch` reads the
+    ///   catalog for time travel while holding versioning and possibly compaction group locks.
     compaction: MonitoredRwLock<Compaction>,
     versioning: MonitoredRwLock<Versioning>,
     /// `CompactionGroupManager` manages compaction configs for compaction groups.
@@ -276,7 +279,6 @@ impl HummockManager {
     ) -> Result<HummockManagerRef> {
         let sys_params = env.system_params_reader().await;
         let state_store_url = sys_params.state_store();
-        let state_store_url = state_store_url.expose();
 
         let state_store_dir: &str = sys_params.data_directory();
         let use_new_object_prefix_strategy: bool = sys_params.use_new_object_prefix_strategy();
@@ -287,7 +289,10 @@ impl HummockManager {
         object_store_config.set_atomic_write_dir();
         let object_store = Arc::new(
             build_remote_object_store(
-                state_store_url.strip_prefix("hummock+").unwrap_or("memory"),
+                state_store_url
+                    .expose()
+                    .strip_prefix("hummock+")
+                    .unwrap_or("memory"),
                 metrics.object_store_metric.clone(),
                 "Version Checkpoint",
                 Arc::new(object_store_config),

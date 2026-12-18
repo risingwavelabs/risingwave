@@ -28,6 +28,7 @@ use risingwave_common::util::value_encoding::DatumToProtoExt;
 use risingwave_common::util::worker_util::DEFAULT_RESOURCE_GROUP;
 use risingwave_common::{bail, hash};
 use risingwave_connector::WithOptionsSecResolved;
+use risingwave_connector::source::cdc::{CDC_COLUMN_EXCLUDE_LIST, parse_cdc_column_exclude_list};
 use risingwave_meta_model::fragment::DistributionType;
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::prelude::*;
@@ -61,7 +62,8 @@ use risingwave_pb::stream_plan::{PbDispatchOutputMapping, PbDispatcher, PbDispat
 use risingwave_pb::user::grant_privilege::{PbActionWithGrantOption, PbObject as PbGrantObject};
 use risingwave_pb::user::{PbAction, PbGrantPrivilege, PbUserInfo};
 use risingwave_sqlparser::ast::{
-    Ident, ObjectName, SecretRefAsType, SecretRefValue, SqlOption, Statement as SqlStatement,
+    CstyleEscapedString, Ident, ObjectName, SecretRefAsType, SecretRefValue, SqlOption,
+    SqlOptionValue, Statement as SqlStatement, Value,
 };
 use risingwave_sqlparser::parser::Parser;
 use sea_orm::sea_query::{
@@ -2109,6 +2111,28 @@ pub fn extract_external_table_name_from_definition(table_definition: &str) -> Op
     }
 }
 
+/// Columns listed in `column.exclude.list` in a CDC table definition. Empty if the definition
+/// cannot be parsed or has no such option.
+pub fn extract_cdc_excluded_columns_from_definition(table_definition: &str) -> HashSet<String> {
+    let Ok(SqlStatement::CreateTable { with_options, .. }) =
+        Parser::parse_exactly_one(table_definition)
+    else {
+        return HashSet::new();
+    };
+    with_options
+        .iter()
+        .find(|o| o.name.real_value() == CDC_COLUMN_EXCLUDE_LIST)
+        .and_then(|o| match &o.value {
+            SqlOptionValue::Value(Value::SingleQuotedString(s))
+            | SqlOptionValue::Value(Value::CstyleEscapedString(CstyleEscapedString {
+                value: s,
+                ..
+            })) => Some(parse_cdc_column_exclude_list(s)),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 /// `rename_relation` renames the target relation and its definition,
 /// it commits the changes to the transaction and returns the updated relations and the old name.
 pub async fn rename_relation(
@@ -2356,9 +2380,7 @@ pub async fn rename_relation_refer(
     Ok(to_update_relations)
 }
 
-/// Validate that subscription can be safely deleted, meeting any of the following conditions:
-/// 1. The upstream table is not referred to by any cross-db mv.
-/// 2. After deleting the subscription, the upstream table still has at least one subscription.
+/// Reject direct deletion of an internal cross-database subscription.
 pub async fn validate_subscription_deletion<C>(
     txn: &C,
     subscription_id: SubscriptionId,
@@ -2366,55 +2388,17 @@ pub async fn validate_subscription_deletion<C>(
 where
     C: ConnectionTrait,
 {
-    let upstream_table_id: ObjectId = Subscription::find_by_id(subscription_id)
+    let cross_db_downstream_job_id: Option<JobId> = Subscription::find_by_id(subscription_id)
         .select_only()
-        .column(subscription::Column::DependentTableId)
+        .column(subscription::Column::CrossDbDownstreamJobId)
         .into_tuple()
         .one(txn)
         .await?
         .ok_or_else(|| MetaError::catalog_id_not_found("subscription", subscription_id))?;
-
-    let cnt = Subscription::find()
-        .filter(subscription::Column::DependentTableId.eq(upstream_table_id))
-        .count(txn)
-        .await?;
-    if cnt > 1 {
-        // Ensure that at least one subscription is remained for the upstream table
-        // once the subscription is dropped.
-        return Ok(());
-    }
-
-    // Ensure that the upstream table is not referred by any cross-db mv.
-    let obj_alias = Alias::new("o1");
-    let used_by_alias = Alias::new("o2");
-    let count = ObjectDependency::find()
-        .join_as(
-            JoinType::InnerJoin,
-            object_dependency::Relation::Object2.def(),
-            obj_alias.clone(),
-        )
-        .join_as(
-            JoinType::InnerJoin,
-            object_dependency::Relation::Object1.def(),
-            used_by_alias.clone(),
-        )
-        .filter(
-            object_dependency::Column::Oid
-                .eq(upstream_table_id)
-                .and(object_dependency::Column::UsedBy.ne(subscription_id))
-                .and(
-                    Expr::col((obj_alias, object::Column::DatabaseId))
-                        .ne(Expr::col((used_by_alias, object::Column::DatabaseId))),
-                ),
-        )
-        .count(txn)
-        .await?;
-
-    if count != 0 {
-        return Err(MetaError::permission_denied(format!(
-            "Referenced by {} cross-db objects.",
-            count
-        )));
+    if cross_db_downstream_job_id.is_some() {
+        return Err(MetaError::permission_denied(
+            "internal cross-database subscriptions cannot be dropped directly".to_owned(),
+        ));
     }
 
     Ok(())

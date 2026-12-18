@@ -147,6 +147,11 @@ impl ListArrayBuilder {
     pub fn writer(&mut self) -> ListWriter<'_> {
         ListWriter::new(self)
     }
+
+    /// See [`crate::array::JsonbArrayBuilder::jsonb_limit_reached`].
+    pub fn jsonb_limit_reached(&self, limit: usize) -> bool {
+        self.value.jsonb_limit_reached(limit)
+    }
 }
 
 /// Each item of this `ListArray` is a `List<T>`, or called `T[]` (T array).

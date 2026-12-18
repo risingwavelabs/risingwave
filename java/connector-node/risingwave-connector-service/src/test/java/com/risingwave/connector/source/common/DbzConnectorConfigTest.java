@@ -28,6 +28,7 @@ import io.debezium.connector.mariadb.MariaDbStreamingChangeEventSource;
 import java.lang.management.ManagementFactory;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.management.ObjectName;
 import org.junit.Test;
@@ -136,7 +137,9 @@ public class DbzConnectorConfigTest {
 
             assertEquals("RW_CDC_123", props.getProperty("topic.prefix"));
             assertEquals("1024", props.getProperty("max.batch.size"));
-            assertEquals("initial", props.getProperty("snapshot.mode"));
+            // RisingWave handles Oracle backfill, so Debezium skips the data snapshot.
+            var snapshotMode = sourceType == SourceType.ORACLE ? "no_data" : "initial";
+            assertEquals(sourceType.name(), snapshotMode, props.getProperty("snapshot.mode"));
             assertEquals("60000", props.getProperty("heartbeat.interval.ms"));
 
             userProps.put("debezium.max.batch.size", "512");
@@ -149,6 +152,48 @@ public class DbzConnectorConfigTest {
             assertEquals("no_data", props.getProperty("snapshot.mode"));
             assertEquals("30000", props.getProperty("heartbeat.interval.ms"));
             assertEquals("literal_${source.id}", props.getProperty("topic.heartbeat.prefix"));
+        }
+    }
+
+    @Test
+    public void postgresJdbcUrlPreservesLiteralDatabaseName() {
+        for (var database :
+                new String[] {
+                    "sales",
+                    "sales+east",
+                    "sales%2Beast",
+                    "sales%",
+                    "sales?sslmode=disable",
+                    "sales?user=other&password=other",
+                    "sales east",
+                    "sales/east",
+                    "sales#east",
+                    "sales&east=west",
+                    "sales\"east",
+                    "销售"
+                }) {
+            var config =
+                    (PostgresDbzConnectorConfig)
+                            createConfig(
+                                    SourceType.POSTGRES,
+                                    46,
+                                    Map.of(
+                                            "hostname", "example.invalid",
+                                            "port", "5432",
+                                            "database.name", database));
+            var expected = new Properties();
+            expected.setProperty("PGHOST", "example.invalid");
+            expected.setProperty("PGPORT", "5432");
+            expected.setProperty("PGDBNAME", database);
+
+            // Exercise the URL shared by validation and publication creation without connecting.
+            assertEquals(
+                    database,
+                    expected,
+                    org.postgresql.Driver.parseURL(config.getJdbcUrl(), new Properties()));
+            assertEquals(database, config.getDbName());
+            assertEquals(
+                    database, config.getResolvedDebeziumProps().getProperty("database.dbname"));
         }
     }
 

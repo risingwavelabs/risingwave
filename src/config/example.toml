@@ -143,10 +143,16 @@ table_change_log_truncate_interval_sec = 600
 [meta.developer.compute_client_config]
 connect_timeout_secs = 5
 pool_setup_concurrency = 0
+http2_keep_alive_interval = ""
+keep_alive_timeout = ""
+keep_alive_while_idle = ""
 
 [meta.developer.stream_client_config]
 connect_timeout_secs = 5
 pool_setup_concurrency = 0
+http2_keep_alive_interval = ""
+keep_alive_timeout = ""
+keep_alive_while_idle = ""
 
 [meta.developer.frontend_client_config]
 connect_timeout_secs = 5
@@ -163,7 +169,6 @@ acquire_timeout_sec = 30
 worker_threads_num = ""
 distributed_query_limit = ""
 max_batch_queries_per_frontend_node = ""
-enable_barrier_read = false
 statement_timeout_in_sec = 3600
 frontend_compute_runtime_worker_threads = ""
 mask_worker_temporary_secs = 30
@@ -284,6 +289,7 @@ max_concurrent_kv_log_store_historical_read = 0
 [streaming.developer.compute_client_config]
 connect_timeout_secs = 5
 pool_setup_concurrency = 0
+stream_window_size = 33554432
 
 [storage]
 share_buffers_sync_parallelism = 1
@@ -354,6 +360,7 @@ block_cache_capacity_mb = ""
 block_cache_shard_num = ""
 meta_cache_capacity_mb = ""
 meta_cache_shard_num = ""
+pin_cache_shard_num = 64
 vector_block_cache_capacity_mb = 16
 vector_block_cache_shard_num = 16
 vector_meta_cache_capacity_mb = 16

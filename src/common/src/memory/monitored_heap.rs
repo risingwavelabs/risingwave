@@ -85,7 +85,6 @@ impl<T: Ord + EstimateSize> MemMonitoredHeap<T> {
     /// errors, or cancellation.
     ///
     /// ```rust
-    /// # #![feature(allocator_api)]
     /// # use prometheus::core::Atomic;
     /// # use risingwave_common::memory::{MemMonitoredHeap, MemoryContext};
     /// # use risingwave_common::metrics::TrAdderAtomic;

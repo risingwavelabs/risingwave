@@ -1,21 +1,28 @@
-# `transactional` and `cdc.source.needs.offset.commit.on.checkpoint` are set by RisingWave itself,
-# `auto.schema.change` is accepted only by the connectors that can apply the resulting DDL
-# events, and `heartbeat.table.auto.initialize` only by the connectors that can create the
-# heartbeat table. All checks run before the upstream database is contacted.
+# `cdc.source.needs.offset.commit.on.checkpoint` is set by RisingWave itself, `transactional` is
+# accepted only by the connectors that can keep the rows of one upstream transaction together,
+# `auto.schema.change` only by the connectors that can apply the resulting DDL events, and
+# `heartbeat.table.auto.initialize` only by the connectors that can create the heartbeat table.
+# All checks run before the upstream database is contacted.
 
-statement error 'transactional' cannot be set
-create source mysql_transactional with (
-  connector = 'mysql-cdc',
+statement error transactional CDC for connector sqlserver-cdc
+create source sqlserver_transactional with (
+  connector = 'sqlserver-cdc',
   transactional = 'true'
 ) format plain encode json;
 
-statement error 'transactional' cannot be set
-create source postgres_transactional with (
-  connector = 'postgres-cdc',
-  transactional = 'false'
+statement error transactional CDC for connector oracle-cdc
+create source oracle_transactional with (
+  connector = 'oracle-cdc',
+  transactional = 'true'
 ) format plain encode json;
 
-statement error 'transactional' cannot be set
+statement error invalid value of 'transactional' option
+create source mysql_transactional_invalid with (
+  connector = 'mysql-cdc',
+  transactional = 'yes'
+) format plain encode json;
+
+statement error transactional CDC for connector mongodb-cdc
 create table mongodb_transactional (_id jsonb primary key, payload jsonb) with (
   connector = 'mongodb-cdc',
   mongodb.url = 'mongodb://mongodb:27017/?replicaSet=rs0',
@@ -61,8 +68,9 @@ create source postgres_heartbeat_auto_initialize with (
   heartbeat.table.auto.initialize = 'yes'
 ) format plain encode json;
 
-# As a SECRET, the keys RisingWave sets and `auto.schema.change` are rejected outright. The other
-# checked options are checked by their resolved value, which the error does not show.
+# As a SECRET, the key RisingWave sets, `transactional` and `auto.schema.change` are rejected
+# outright. The other checked options are checked by their resolved value, which the error does
+# not show.
 
 statement ok
 create secret cdc_option_guards_secret with (backend = 'meta') as 'true';
@@ -70,7 +78,7 @@ create secret cdc_option_guards_secret with (backend = 'meta') as 'true';
 statement ok
 create secret cdc_option_guards_zero_secret with (backend = 'meta') as '0';
 
-statement error 'transactional' cannot be set
+statement error 'transactional' cannot be provided as a SECRET
 create source mysql_transactional_secret with (
   connector = 'mysql-cdc',
   transactional = secret cdc_option_guards_secret

@@ -28,6 +28,11 @@ SELECT a FROM test order by 1 LIMIT 1::bigint OFFSET 1::bigint;
 ----
 12
 
+query I
+SELECT COUNT(*) FROM (SELECT b FROM test OFFSET 1) AS t;
+----
+2
+
 # decimal limit
 # query I
 # SELECT a FROM test order by 1 LIMIT 1.25;

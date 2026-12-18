@@ -21,9 +21,8 @@ use postgres_openssl::MakeTlsConnector;
 use risingwave_common::bail;
 use risingwave_common::catalog::{ColumnDesc, ColumnId};
 use risingwave_common::types::{DataType, ScalarImpl, StructType};
-use sea_schema::postgres::def::{ColumnType as SeaType, TableDef, TableInfo};
-use sea_schema::postgres::discovery::SchemaDiscovery;
-use sea_schema::sea_query::{Alias, IntoIden};
+use sea_schema::postgres::def::{ColumnInfo, ColumnType as SeaType};
+use sea_schema::postgres::query::ColumnQueryResult;
 use serde::Deserialize;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{PgPool, Row};
@@ -35,6 +34,29 @@ use super::TcpKeepaliveConfig;
 #[cfg(not(madsim))]
 use super::maybe_tls_connector::MaybeMakeTlsConnector;
 use crate::error::ConnectorResult;
+
+/// The SELECT list follows sea-schema's positional `ColumnQueryResult` decoder.
+/// Resolve the array type by its catalog identity to avoid a type name lookup
+/// through the connection's `search_path`.
+/// Use bare names for spatial elements, matching how scalar columns are decoded.
+const DISCOVER_COLUMNS_QUERY: &str = r#"
+    SELECT c.column_name, c.data_type, c.column_default, c.generation_expression,
+           c.is_nullable, c.is_identity, c.numeric_precision, c.numeric_precision_radix,
+           c.numeric_scale, c.character_maximum_length, c.character_octet_length,
+           c.datetime_precision, c.interval_type, c.interval_precision, c.udt_name,
+           CASE WHEN e.typname IN ('geometry', 'geography') THEN e.typname || '[]'
+                ELSE t.oid::pg_catalog.regtype::text
+           END
+    FROM information_schema.columns c
+    LEFT JOIN pg_catalog.pg_namespace n
+      ON c.data_type = 'ARRAY' AND n.nspname = c.udt_schema
+    LEFT JOIN pg_catalog.pg_type t
+      ON t.typnamespace = n.oid AND t.typname = c.udt_name
+    LEFT JOIN pg_catalog.pg_type e
+      ON e.oid = t.typelem
+    WHERE c.table_schema = $1 AND c.table_name = $2
+    ORDER BY c.ordinal_position
+"#;
 
 /// SQL query to discover primary key columns directly from PostgreSQL system tables.
 /// This bypasses querying `information_schema.table_constraints` to avoid permission issues.
@@ -57,14 +79,16 @@ const DISCOVER_PRIMARY_KEY_QUERY: &str = r#"
     ORDER BY key.ordinality
 "#;
 
-/// Discover pgvector columns with both `atttypmod` (dimension) and `format_type` text.
+/// Discover pgvector columns with both the dimension and an unqualified type name.
 /// `vector(n)` is stored as `atttypmod = n`, while dimension-less `vector` uses `-1`.
 /// We rely on this to keep user-defined type modifiers that are not preserved by sea-schema.
 const DISCOVER_PGVECTOR_COLUMNS_QUERY: &str = r#"
     SELECT
       a.attname as column_name,
       a.atttypmod as atttypmod,
-      format_type(a.atttypid, a.atttypmod) as formatted_type
+      CASE WHEN a.atttypmod > 0 THEN 'vector(' || a.atttypmod || ')'
+           ELSE 'vector'
+      END as formatted_type
     FROM pg_attribute a
     JOIN pg_class c ON c.oid = a.attrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -233,6 +257,24 @@ struct PostgresTablePrivilege {
 }
 
 impl PostgresExternalTable {
+    async fn discover_columns(
+        connection: &PgPool,
+        schema: &str,
+        table: &str,
+    ) -> ConnectorResult<Vec<ColumnInfo>> {
+        let rows = sqlx::query(DISCOVER_COLUMNS_QUERY)
+            .bind(schema)
+            .bind(table)
+            .fetch_all(connection)
+            .await
+            .context("Failed to discover PostgreSQL columns")?;
+        let enums = HashMap::new();
+        Ok(rows
+            .iter()
+            .map(|row| ColumnQueryResult::from(row).parse(&enums))
+            .collect())
+    }
+
     /// Discover primary key columns directly from PostgreSQL system tables.
     /// This bypasses querying `information_schema.table_constraints` to avoid requiring table owner permissions.
     async fn discover_primary_key(
@@ -263,20 +305,11 @@ impl PostgresExternalTable {
         schema: &str,
         table: &str,
         required_table_privilege: Option<&str>,
-    ) -> ConnectorResult<(Vec<sea_schema::postgres::def::ColumnInfo>, Vec<String>)> {
+    ) -> ConnectorResult<(Vec<ColumnInfo>, Vec<String>)> {
         let options = config.to_sqlx_connect_options();
         let connection = PgPool::connect_with(options).await?;
 
-        // Keep using sea-schema for column discovery, then run targeted access diagnostics below.
-        let schema_discovery = SchemaDiscovery::new(connection.clone(), schema);
-        let empty_map: HashMap<String, Vec<String>> = HashMap::new();
-        let columns = schema_discovery
-            .discover_columns(
-                Alias::new(schema).into_iden(),
-                Alias::new(table).into_iden(),
-                &empty_map,
-            )
-            .await?;
+        let mut columns = Self::discover_columns(&connection, schema, table).await?;
 
         let pgvector_columns = sqlx::query(DISCOVER_PGVECTOR_COLUMNS_QUERY)
             .bind(schema)
@@ -294,13 +327,12 @@ impl PostgresExternalTable {
             })
             .collect();
 
-        // sea-schema reports pgvector as `Unknown("vector")` and drops the dimension.
-        // Patch it with PostgreSQL's formatted type text so we can derive vector(n).
-        let mut columns = columns;
         if let Some(privilege) = required_table_privilege {
             Self::ensure_table_privilege(&connection, schema, table, privilege).await?;
         }
 
+        // sea-schema reports pgvector as `Unknown("vector")` and drops the dimension.
+        // Patch it with the catalog dimension so we can derive vector(n).
         for col in &mut columns {
             if let SeaType::Unknown(name) = &col.col_type
                 && name.eq_ignore_ascii_case("vector")
@@ -383,28 +415,6 @@ impl PostgresExternalTable {
         Ok(())
     }
 
-    async fn discover_schema(
-        config: &PgConnectionConfig,
-        schema: &str,
-        table: &str,
-    ) -> ConnectorResult<TableDef> {
-        let options = config.to_sqlx_connect_options();
-        let connection = PgPool::connect_with(options).await?;
-        let schema_discovery = SchemaDiscovery::new(connection, schema);
-        // fetch column schema and primary key
-        let empty_map = HashMap::new();
-        let table_schema = schema_discovery
-            .discover_table(
-                TableInfo {
-                    name: table.to_owned(),
-                    of_type: None,
-                },
-                &empty_map,
-            )
-            .await?;
-        Ok(table_schema)
-    }
-
     pub async fn connect(
         config: &PgConnectionConfig,
         schema: &str,
@@ -474,13 +484,18 @@ impl PostgresExternalTable {
         is_append_only: bool,
     ) -> ConnectorResult<HashMap<String, tokio_postgres::types::Type>> {
         tracing::debug!("connect to postgres external table to get type mapping");
-        let table_schema = Self::discover_schema(config, schema, table).await?;
+        let connection = PgPool::connect_with(config.to_sqlx_connect_options()).await?;
+        let columns = Self::discover_columns(&connection, schema, table).await?;
         let mut column_name_to_pg_type = HashMap::new();
-        for col in &table_schema.columns {
+        for col in columns {
             let pg_type = sea_type_to_pg_type(&col.col_type)?;
-            column_name_to_pg_type.insert(col.name.clone(), pg_type);
+            column_name_to_pg_type.insert(col.name, pg_type);
         }
-        if !is_append_only && table_schema.primary_key_constraints.is_empty() {
+        if !is_append_only
+            && Self::discover_primary_key(&connection, schema, table)
+                .await?
+                .is_empty()
+        {
             return Err(anyhow!(
                 "Postgres table should define the primary key for non-append-only tables"
             )

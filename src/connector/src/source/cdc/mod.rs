@@ -24,7 +24,7 @@ pub mod source;
 pub mod split;
 pub mod sql_server;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::marker::PhantomData;
 
 use anyhow::anyhow;
@@ -65,6 +65,8 @@ pub const CDC_BACKFILL_AS_EVEN_SPLITS: &str = "backfill.as_even_splits";
 pub const CDC_BACKFILL_SPLIT_PK_COLUMN_INDEX: &str = "backfill.split_pk_column_index";
 // We enable transaction for shared cdc source by default
 pub const CDC_TRANSACTIONAL_KEY: &str = "transactional";
+/// Comma-separated upstream columns to leave out of a CDC table created with `(*)`.
+pub const CDC_COLUMN_EXCLUDE_LIST: &str = "column.exclude.list";
 pub const CDC_WAIT_FOR_STREAMING_START_TIMEOUT: &str = "cdc.source.wait.streaming.start.timeout";
 pub const CDC_NEEDS_OFFSET_COMMIT_ON_CHECKPOINT_KEY: &str =
     "cdc.source.needs.offset.commit.on.checkpoint";
@@ -85,6 +87,14 @@ pub fn build_cdc_table_id(source_id: SourceId, external_table_name: &str) -> Str
     format!("{}.{}", source_id, external_table_name)
 }
 
+/// Parse the value of `column.exclude.list`, e.g. `'a, b'`.
+pub fn parse_cdc_column_exclude_list(list: &str) -> HashSet<String> {
+    list.split(',')
+        .map(|c| c.trim().to_owned())
+        .filter(|c| !c.is_empty())
+        .collect()
+}
+
 pub trait CdcSourceTypeTrait: Send + Sync + Clone + std::fmt::Debug + 'static {
     const CDC_CONNECTOR_NAME: &'static str;
     fn source_type() -> CdcSourceType;
@@ -96,8 +106,11 @@ pub trait CdcSourceRuntimeFlags: CdcSourceTypeTrait {
     const CAN_BACKFILL: bool = false;
     /// When true, the planner may choose parallelized backfill.
     const CAN_BACKFILL_IN_PARALLEL: bool = false;
-    /// When true, a shared source sets Debezium's `provide.transaction.metadata`, so that all rows
-    /// of one upstream transaction go into a single chunk.
+    /// When true, the connector accepts `transactional = true`, which sets Debezium's
+    /// `provide.transaction.metadata`. RisingWave then tries to keep all rows of one upstream
+    /// transaction in a single chunk. This is best effort: a transaction with too many rows, or
+    /// a rate-limited source, is still split across chunks. A shared source of such a connector
+    /// enables it unless the user sets `transactional = false`.
     const CAN_USE_TRANSACTION_METADATA: bool = false;
     /// When true, the connector accepts `auto.schema.change = true`, which makes Debezium emit
     /// schema change events that RisingWave applies to the CDC tables of the source. Set it only
@@ -115,9 +128,14 @@ pub trait CdcSourceRuntimeFlags: CdcSourceTypeTrait {
     /// checkpoint via a JNI call. The CDC reader passes the flag to the Java engine, which then
     /// holds back Debezium's acknowledgement of each record until that commit.
     const NEEDS_OFFSET_COMMIT_ON_CHECKPOINT: bool = false;
-    /// When true, the Debezium JSON parser accepts a numeric value that arrives as a JSON string,
-    /// such as `"42"` for an integer column or `"123.45"` for a decimal column, and converts it to
-    /// the column type instead of rejecting it.
+    /// When true, the Debezium JSON parser accepts an integer or floating-point value that arrives
+    /// as a JSON string, such as `"42"` for an integer column or `"123.45"` for a float column, and
+    /// converts it to the column type. When false, it only converts a JSON number, such as `42` or
+    /// `123.45`, to the column type and rejects a string.
+    ///
+    /// A decimal column accepts a string regardless of this flag. How an upstream decimal is
+    /// written in the JSON event is decided by Debezium's `decimal.handling.mode`, which
+    /// RisingWave requires to be `string`.
     const NEEDS_PARSING_NUMBER_IN_DEBEZIUM_EVENT_AS_STRING: bool = false;
 }
 
