@@ -90,8 +90,25 @@ pub enum RequestError {
     Send(#[source] reqwest::Error),
     #[error("confluent registry parse resp error: {0}")]
     Json(#[source] reqwest::Error),
-    #[error(transparent)]
-    Unsuccessful(ErrorResp),
+    #[error("{resp}")]
+    Unsuccessful {
+        status: reqwest::StatusCode,
+        resp: ErrorResp,
+    },
+}
+
+impl RequestError {
+    /// The subject (40401) or its version (40402) does not exist. A not-found error code in any
+    /// other HTTP response, e.g. 403, is not trusted.
+    pub(crate) fn is_not_found(&self) -> bool {
+        match self {
+            RequestError::Unsuccessful { status, resp } => {
+                *status == reqwest::StatusCode::NOT_FOUND
+                    && matches!(resp.error_code, 40401 | 40402)
+            }
+            _ => false,
+        }
+    }
 }
 
 pub(crate) async fn req_inner<T>(
@@ -123,8 +140,8 @@ where
     if status.is_success() {
         res.json().await.map_err(RequestError::Json)
     } else {
-        let res = res.json().await.map_err(RequestError::Json)?;
-        Err(RequestError::Unsuccessful(res))
+        let resp = res.json().await.map_err(RequestError::Json)?;
+        Err(RequestError::Unsuccessful { status, resp })
     }
 }
 
@@ -152,8 +169,7 @@ pub struct Subject {
 /// (e.g., import "other.proto" in protobuf)
 #[derive(Debug, Deserialize)]
 pub struct SchemaReference {
-    /// The name of the reference.
-    #[expect(dead_code)]
+    /// The name of the reference (e.g. the import path in protobuf)
     pub name: String,
     /// The subject that the referenced schema belongs to
     pub subject: String,

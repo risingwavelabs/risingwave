@@ -141,3 +141,221 @@ fn compile_pb_subject(
     )
     .map_err(|e| SchemaFetchError::SchemaCompile(e.into()))
 }
+
+// `axum` does not work with the simulated network.
+#[cfg(all(test, not(madsim)))]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::Json;
+    use axum::extract::Path;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use serde_json::{Value, json};
+    use thiserror_ext::AsReport as _;
+
+    use super::*;
+
+    const WRAPPERS: &str = "google/protobuf/wrappers.proto";
+
+    /// Loads a schema whose only import is `import_path`, from a registry that answers with
+    /// `import_resp` when asked for the imported subject.
+    async fn load(
+        import_path: &'static str,
+        import_subject: &'static str,
+        import_resp: (StatusCode, Value),
+    ) -> Result<FileDescriptor, SchemaFetchError> {
+        let subject = move |Path((subject, _version)): Path<(String, String)>| async move {
+            if subject == "order.proto" {
+                let schema = format!(
+                    r#"syntax = "proto3"; import "{import_path}";
+                       message Order {{ google.protobuf.StringValue note = 1; }}"#
+                );
+                let references =
+                    json!([{"name": import_path, "subject": import_subject, "version": 1}]);
+                let body = json!({
+                    "id": 1, "version": 1, "subject": subject,
+                    "schema": schema, "references": references,
+                });
+                (StatusCode::OK, Json(body))
+            } else {
+                assert_eq!(subject, import_subject);
+                (import_resp.0, Json(import_resp.1))
+            }
+        };
+        load_from(axum::Router::new().route("/subjects/{subject}/versions/{version}", get(subject)))
+            .await
+    }
+
+    /// Loads `order.proto` from a registry served by `app`.
+    async fn load_from(app: axum::Router) -> Result<FileDescriptor, SchemaFetchError> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let options = [
+            ("schema.registry", url.as_str()),
+            ("schema.registry.name.strategy", "record_name_strategy"),
+            ("schema.registry.retries.max", "0"),
+            ("message", "order.proto"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        let loader = SchemaLoader::from_format_options("events", &options.into()).await?;
+        Ok(loader.load_val_schema().await?.1)
+    }
+
+    fn error(status: StatusCode, error_code: i32) -> (StatusCode, Value) {
+        let body = json!({"error_code": error_code, "message": "test error"});
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn test_missing_reference_to_bundled_file() {
+        for code in [40401, 40402] {
+            let resp = error(StatusCode::NOT_FOUND, code);
+            let file = load(WRAPPERS, "wrappers.proto", resp).await.unwrap();
+            let order = file.messages().next().unwrap();
+            let kind = order.get_field_by_name("note").unwrap().kind();
+            let note = kind.as_message().unwrap();
+            assert_eq!(note.full_name(), "google.protobuf.StringValue");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_missing_reference_to_other_file() {
+        let resp = error(StatusCode::NOT_FOUND, 40401);
+        let err = load("note.proto", "note.proto", resp).await.unwrap_err();
+        assert!(err.to_report_string().contains("40401"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn test_bundled_file_does_not_hide_other_errors() {
+        for (status, code) in [
+            (StatusCode::UNAUTHORIZED, 40101),
+            (StatusCode::INTERNAL_SERVER_ERROR, 50001),
+        ] {
+            let resp = error(status, code);
+            let err = load(WRAPPERS, "wrappers.proto", resp).await.unwrap_err();
+            let err = err.to_report_string();
+            assert!(err.contains(&code.to_string()), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_not_found_body_needs_not_found_status() {
+        for status in [StatusCode::FORBIDDEN, StatusCode::INTERNAL_SERVER_ERROR] {
+            let resp = error(status, 40401);
+            let err = load(WRAPPERS, "wrappers.proto", resp).await.unwrap_err();
+            assert!(err.to_report_string().contains("40401"), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_same_subject_at_two_versions() {
+        // `order.proto` and `child.proto` reference different versions of the same subject.
+        let requested = Arc::new(Mutex::new(vec![]));
+        let log = requested.clone();
+        let subject = move |Path((subject, version)): Path<(String, String)>| async move {
+            log.lock().unwrap().push((subject.clone(), version.clone()));
+            let wrappers = |v| json!({"name": WRAPPERS, "subject": WRAPPERS, "version": v});
+            let child = json!({"name": "child.proto", "subject": "child.proto", "version": 1});
+            let (schema, references) = match subject.as_str() {
+                "order.proto" => (
+                    format!(
+                        r#"syntax = "proto3"; import "{WRAPPERS}"; import "child.proto";
+                           message Order {{ google.protobuf.StringValue note = 1; }}"#
+                    ),
+                    // Listed in this order so that the queue pops `child.proto` first.
+                    json!([wrappers(1), child]),
+                ),
+                "child.proto" => (
+                    format!(r#"syntax = "proto3"; import "{WRAPPERS}"; message Child {{}}"#),
+                    json!([wrappers(2)]),
+                ),
+                _ => (
+                    r#"syntax = "proto3"; package google.protobuf;
+                       message StringValue { string value = 1; }"#
+                        .to_owned(),
+                    json!([]),
+                ),
+            };
+            let body = json!({
+                "id": 1, "version": version.parse::<i32>().unwrap_or(1), "subject": subject,
+                "schema": schema, "references": references,
+            });
+            (StatusCode::OK, Json(body))
+        };
+        let app = axum::Router::new().route("/subjects/{subject}/versions/{version}", get(subject));
+        load_from(app).await.unwrap();
+
+        let requested = requested.lock().unwrap();
+        for version in ["1", "2"] {
+            let expected = (WRAPPERS.to_owned(), version.to_owned());
+            assert!(requested.contains(&expected), "{requested:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_root_version_wins_over_later_edge() {
+        // `order.proto` uses a message that only version 1 of the subject defines.
+        let requested = Arc::new(Mutex::new(vec![]));
+        let log = requested.clone();
+        let subject = move |Path((subject, version)): Path<(String, String)>| async move {
+            log.lock().unwrap().push((subject.clone(), version.clone()));
+            let wrappers = |v| json!({"name": WRAPPERS, "subject": WRAPPERS, "version": v});
+            let child = json!({"name": "child.proto", "subject": "child.proto", "version": 1});
+            let (schema, references) = match (subject.as_str(), version.as_str()) {
+                ("order.proto", _) => (
+                    format!(
+                        r#"syntax = "proto3"; import "{WRAPPERS}"; import "child.proto";
+                           message Order {{ google.protobuf.StringValue note = 1; }}"#
+                    ),
+                    // Listed in this order so that the queue pops `wrappers(1)` first.
+                    json!([child, wrappers(1)]),
+                ),
+                ("child.proto", _) => (
+                    format!(r#"syntax = "proto3"; import "{WRAPPERS}"; message Child {{}}"#),
+                    json!([wrappers(2)]),
+                ),
+                (_, "1") => (
+                    r#"syntax = "proto3"; package google.protobuf;
+                       message StringValue { string value = 1; }"#
+                        .to_owned(),
+                    json!([]),
+                ),
+                _ => (
+                    r#"syntax = "proto3"; package google.protobuf;"#.to_owned(),
+                    json!([]),
+                ),
+            };
+            let body = json!({
+                "id": 1, "version": version.parse::<i32>().unwrap_or(1), "subject": subject,
+                "schema": schema, "references": references,
+            });
+            (StatusCode::OK, Json(body))
+        };
+        let app = axum::Router::new().route("/subjects/{subject}/versions/{version}", get(subject));
+        let result = load_from(app).await;
+
+        let requested = requested.lock().unwrap();
+        let v2 = (WRAPPERS.to_owned(), "2".to_owned());
+        assert!(!requested.contains(&v2), "{requested:?}");
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_registry_overrides_bundled_file() {
+        // For now, this needs the subject to be named after the import path.
+        let schema = r#"syntax = "proto3"; package google.protobuf;
+            message StringValue { string value = 1; string from_registry = 2; }"#;
+        let body = json!({"id": 2, "version": 1, "subject": WRAPPERS, "schema": schema});
+        let file = load(WRAPPERS, WRAPPERS, (StatusCode::OK, body))
+            .await
+            .unwrap();
+        let note = file
+            .parent_pool()
+            .get_message_by_name("google.protobuf.StringValue")
+            .unwrap();
+        assert!(note.get_field_by_name("from_registry").is_some());
+    }
+}
