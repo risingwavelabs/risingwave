@@ -404,7 +404,7 @@ impl PostgresExternalTableReader {
     fn is_bytewise_collation(provider: &str, locale: Option<&str>) -> bool {
         match provider {
             "c" => matches!(locale, Some("C" | "POSIX")),
-            "b" => matches!(locale, Some("C" | "C.UTF-8")),
+            "b" => matches!(locale, Some("C" | "C.UTF-8" | "PG_UNICODE_FAST")),
             _ => false,
         }
     }
@@ -2144,7 +2144,7 @@ mod tests {
                 Some(locale)
             ));
         }
-        for locale in ["C", "C.UTF-8"] {
+        for locale in ["C", "C.UTF-8", "PG_UNICODE_FAST"] {
             assert!(PostgresExternalTableReader::is_bytewise_collation(
                 "b",
                 Some(locale)
@@ -2165,8 +2165,8 @@ mod tests {
     }
 
     /// Run with `POSTGRES_TEST_CONNECTION_STRING` pointing to a UTF-8 database with
-    /// a libc C/POSIX, builtin C/C.UTF-8, or ICU default. Exercises pagination and parallel
-    /// split reads.
+    /// a libc C/POSIX, builtin `C`/`C.UTF-8`/`PG_UNICODE_FAST`, or ICU default.
+    /// Exercises pagination and parallel split reads.
     #[ignore]
     #[tokio::test]
     async fn test_postgres_bytewise_ordering_catalog() {
@@ -2195,7 +2195,7 @@ mod tests {
                     true
                 }
                 "b" => {
-                    assert!(matches!(db.get::<_, &str>(1), "C" | "C.UTF-8"));
+                    assert!(matches!(db.get::<_, &str>(1), "C" | "C.UTF-8" | "PG_UNICODE_FAST"));
                     true
                 }
                 "i" => false,
@@ -2210,7 +2210,7 @@ mod tests {
 
             // Small fixtures need a planner hint to test index ordering independently of cost.
             client.batch_execute("SET enable_seqscan = off").await.unwrap();
-            for (definition, secondary_index, native_columns) in [
+            let mut cases = vec![
                 ("id text PRIMARY KEY", if native_default { None } else { Some(r#"id COLLATE "C""#) }, vec![native_default]),
                 (r#"id text COLLATE "C" PRIMARY KEY"#, None, vec![true]),
                 (r#"id text COLLATE "POSIX" PRIMARY KEY"#, None, vec![true]),
@@ -2221,7 +2221,16 @@ mod tests {
                 ("id text NOT NULL", Some(r#"id COLLATE "C""#), vec![false]),
                 ("tenant text NOT NULL, id text NOT NULL",
                  Some(mixed_index), vec![native_default, false]),
-            ] {
+            ];
+            // PG18 builtin Unicode collation is bytewise and must use its native PK
+            // index. Older servers can still run the rest of this integration test.
+            if client.query_opt(
+                "SELECT 1 FROM pg_collation WHERE collname = 'pg_unicode_fast' \
+                 AND collnamespace = 'pg_catalog'::regnamespace", &[],
+            ).await.unwrap().is_some() {
+                cases.push((r#"id text COLLATE pg_catalog.pg_unicode_fast PRIMARY KEY"#, None, vec![true]));
+            }
+            for (definition, secondary_index, native_columns) in cases {
                 client.batch_execute(&format!(
                     "CREATE TEMP TABLE cdc_native_ordering_test ({definition})",
                 )).await.unwrap();
@@ -2253,7 +2262,7 @@ mod tests {
                 for (key, expected_native) in keys.iter().zip_eq_fast(&native_columns) {
                     assert_eq!(ordering[key].use_native, *expected_native, "{definition}: {key}");
                 }
-                let values = "(VALUES ('B'), ('a'), ('z'), ('é'), ('中'), ('🙂')) v(id)";
+                let values = "(VALUES ('B'), ('a'), ('z'), ('é'), ('中'), ('\u{e000}'), ('\u{10000}'), ('🙂')) v(id)";
                 let select = if keys.len() == 1 {
                     format!("SELECT id FROM {values}")
                 } else {
