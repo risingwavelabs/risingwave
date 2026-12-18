@@ -65,6 +65,52 @@ class CdcTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("Timed out", result.stderr)
 
+    def test_mysql_reset_waits_for_new_reader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "risedev").write_text("""#!/bin/bash
+case "$*" in
+    kill) rm -f "$STATE/resumed" ;;
+    ci-resume*) touch "$STATE/resumed" ;;
+    *-tAc*) echo __RW_EXPECTED_COUNT__ ;;
+    *"CASE WHEN"*) echo OK ;;
+esac
+""")
+            (root / "mysql").write_text("""#!/bin/bash
+case "$*" in
+    *"SHOW BINARY LOG STATUS"*) echo binlog.000002 ;;
+    *"MAX(ID)"*)
+        [[ ! -f "$STATE/resumed" ]] || exit 2
+        echo 42 ;;
+    *"Binlog Dump"*)
+        [[ -f "$STATE/resumed" && "$*" == *"ID > 42"* ]] || exit 2
+        if [[ ! -f "$STATE/probed" ]]; then
+            touch "$STATE/probed"
+            echo 0  # Only the old reader is visible.
+        elif [[ ! -f "$STATE/retried" ]]; then
+            touch "$STATE/retried"
+            echo 1
+            exit 1  # Do not trust output from a failed query.
+        else
+            touch "$STATE/ready"
+            echo 1
+        fi ;;
+    *batch4_after_restart_*)
+        [[ -f "$STATE/ready" ]] || exit 3
+        echo "$*" >> "$STATE/writes" ;;
+esac
+""")
+            for cli in ("mysql", "risedev"):
+                (root / cli).chmod(0o755)
+            env = dict(os.environ, STATE=tmp, PATH=tmp + os.pathsep + os.environ["PATH"])
+            subprocess.run(
+                ["bash", "-c", "sleep() { :; }; source ci/scripts/e2e-source-mysql-cdc-reset.sh"],
+                cwd=ROOT, env=env, timeout=10, check=True, stdout=subprocess.DEVNULL)
+            writes = (root / "writes").read_text().splitlines()
+            self.assertEqual(len(writes), 20)
+            for i, sql in enumerate(writes, 101):
+                self.assertIn(f"batch4_after_restart_{i}'", sql)
+
     def test_cdc_suites(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

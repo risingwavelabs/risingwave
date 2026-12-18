@@ -165,8 +165,20 @@ sleep 5
 echo "Restarting RW to ensure offset persistence..."
 risedev kill
 sleep 2
+# MySQL stays up across the RW restart. Exclude any lingering pre-restart reader.
+previous_mysql_id=$(timeout --kill-after=1s 5s mysql -sN -e \
+    "SELECT MAX(ID) FROM information_schema.PROCESSLIST")
+if [[ ! "$previous_mysql_id" =~ ^[0-9]+$ ]]; then
+    echo "Could not determine the previous MySQL connection ID" >&2
+    exit 1
+fi
 risedev ci-resume mysql-offline-schema-change-test
-sleep 5
+# RESET starts at the latest offset. Writes before the new reader streams can be lost.
+wait_for_cdc_output 30 1 "a new MySQL binlog reader after RESET (ID > $previous_mysql_id)" \
+    mysql -sN -e "SELECT EXISTS (
+        SELECT 1 FROM information_schema.PROCESSLIST
+        WHERE COMMAND IN ('Binlog Dump', 'Binlog Dump GTID') AND ID > $previous_mysql_id
+    )"
 
 echo "Inserting fourth batch (id=101-120) after restart..."
 for i in {101..120}; do
