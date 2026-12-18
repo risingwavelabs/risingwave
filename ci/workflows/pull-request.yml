@@ -769,13 +769,28 @@ steps:
     parallelism: 4
     retry: *auto-retry
 
-  - label: "end-to-end test (deterministic simulation)"
-    command: "TEST_NUM=4 ci/scripts/deterministic-e2e-test.sh"
-    if: |
+  - label: "pin SQLSmith snapshots"
+    command: "ci/scripts/pin-sqlsmith.sh"
+    if: &sqlsmith-selected |
       !(build.pull_request.labels includes "ci/pr/run-selected") && build.env("CI_STEPS") == null
       || build.pull_request.labels includes "ci/run-e2e-test-deterministic-simulation"
       || build.env("CI_STEPS") =~ /(^|,)e2e-tests?-deterministic-simulation(,|$$)/
-    depends_on: "build-simulation"
+    key: "sqlsmith-snapshot"
+    plugins:
+      - seek-oss/aws-sm#v2.3.2:
+          env:
+            GITHUB_TOKEN: github-token
+      - docker-compose#v5.5.0:
+          <<: *docker-compose
+          environment:
+          - GITHUB_TOKEN
+    timeout_in_minutes: 5
+    retry: *auto-retry
+
+  - label: "end-to-end test (deterministic simulation)"
+    command: "TEST_NUM=4 ci/scripts/deterministic-e2e-test.sh --shard-queries"
+    if: *sqlsmith-selected
+    depends_on: ["build-simulation", "sqlsmith-snapshot"]
     plugins:
       - seek-oss/aws-sm#v2.3.2:
           env:
