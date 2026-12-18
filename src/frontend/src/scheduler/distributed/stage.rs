@@ -25,20 +25,17 @@ use futures::stream::Fuse;
 use futures::{StreamExt, TryStreamExt, stream};
 use futures_async_stream::for_await;
 use itertools::Itertools;
-use risingwave_batch::error::BatchError;
 use risingwave_batch::executor::ExecutorBuilder;
 use risingwave_batch::task::{ShutdownMsg, ShutdownSender, ShutdownToken, TaskId as TaskIdBatch};
 use risingwave_batch::worker_manager::worker_node_manager::WorkerNodeSelector;
 use risingwave_common::array::DataChunk;
-use risingwave_common::hash::WorkerSlotMapping;
 use risingwave_common::util::addr::HostAddr;
-use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_connector::source::SplitMetaData;
 use risingwave_expr::expr_context::expr_context_scope;
 use risingwave_pb::batch_plan::plan_node::NodeBody;
 use risingwave_pb::batch_plan::{
-    DistributedLookupJoinNode, ExchangeNode, ExchangeSource, MergeSortExchangeNode, PlanFragment,
-    PlanNode as PbPlanNode, PlanNode, TaskId as PbTaskId, TaskOutputId,
+    ExchangeNode, ExchangeSource, MergeSortExchangeNode, PlanFragment, PlanNode as PbPlanNode,
+    TaskId as PbTaskId, TaskOutputId,
 };
 use risingwave_pb::common::{HostAddress, WorkerNode};
 use risingwave_pb::plan_common::ExprContext;
@@ -54,13 +51,12 @@ use tonic::Streaming;
 use tracing::{Instrument, debug, error, warn};
 
 use crate::catalog::catalog_service::CatalogReader;
-use crate::catalog::{FragmentId, TableId};
 use crate::optimizer::plan_node::BatchPlanNodeType;
 use crate::scheduler::SchedulerError::{TaskExecutionError, TaskRunningOutOfMemory};
 use crate::scheduler::distributed::QueryMessage;
 use crate::scheduler::distributed::stage::StageState::Pending;
 use crate::scheduler::plan_fragmenter::{
-    ExecutionPlanNode, PartitionInfo, Query, ROOT_TASK_ID, StageId, TaskId,
+    ExecutionPlanNode, PartitionInfo, Query, ROOT_TASK_ID, StageId, TaskId, set_file_scan_partition,
 };
 use crate::scheduler::{ExecutionContextRef, SchedulerError, SchedulerResult};
 
@@ -167,7 +163,7 @@ impl StageExecution {
         catalog_reader: CatalogReader,
         ctx: ExecutionContextRef,
     ) -> Self {
-        let tasks = (0..query.stage(stage_id).parallelism.unwrap())
+        let tasks = (0..query.stage(stage_id).tasks.len())
             .map(|task_id| (task_id as u64, TaskStatusHolder::new(task_id as u64)))
             .collect();
 
@@ -340,128 +336,21 @@ impl StageRunner {
         expr_context: ExprContext,
     ) -> SchedulerResult<()> {
         let mut futures = vec![];
-        let stage = &self.query.stage(self.stage_id);
-
-        if let Some(table_scan_info) = stage.table_scan_info.as_ref()
-            && let Some(vnode_bitmaps) = table_scan_info.partitions()
-        {
-            // If the stage has table scan nodes, we create tasks according to the data distribution
-            // and partition of the table.
-            // We let each task read one partition by setting the `vnode_ranges` of the scan node in
-            // the task.
-            // We schedule the task to the worker node that owns the data partition.
-            let worker_slot_ids = vnode_bitmaps.keys().cloned().collect_vec();
-            let workers = self
-                .worker_node_manager
-                .manager
-                .get_workers_by_worker_slot_ids(&worker_slot_ids)?;
-
-            for (i, (worker_slot_id, worker)) in worker_slot_ids
-                .into_iter()
-                .zip_eq_fast(workers.into_iter())
-                .enumerate()
-            {
-                let task_id = PbTaskId {
-                    query_id: self.query.query_id.id.clone(),
-                    stage_id: self.stage_id.into(),
-                    task_id: i as u64,
-                };
-                let vnode_ranges = vnode_bitmaps[&worker_slot_id].clone();
-                let plan_fragment =
-                    self.create_plan_fragment(i as u64, Some(PartitionInfo::Table(vnode_ranges)));
-                futures.push(self.schedule_task(
-                    task_id,
-                    plan_fragment,
-                    Some(worker),
-                    expr_context.clone(),
-                ));
-            }
-        } else if let Some(source_info) = stage.source_info.as_ref() {
-            // If there is no file in source, the `chunk_size` is set to 1.
-            let chunk_size = ((source_info.split_info().unwrap().len() as f32
-                / stage.parallelism.unwrap() as f32)
-                .ceil() as usize)
-                .max(1);
-            if source_info.split_info().unwrap().is_empty() {
-                // No file in source, schedule an empty task.
-                const EMPTY_TASK_ID: u64 = 0;
-                let task_id = PbTaskId {
-                    query_id: self.query.query_id.id.clone(),
-                    stage_id: self.stage_id.into(),
-                    task_id: EMPTY_TASK_ID,
-                };
-                let plan_fragment =
-                    self.create_plan_fragment(EMPTY_TASK_ID, Some(PartitionInfo::Source(vec![])));
-                let worker =
-                    self.choose_worker(&plan_fragment, EMPTY_TASK_ID as u32, stage.dml_table_id)?;
-                futures.push(self.schedule_task(
-                    task_id,
-                    plan_fragment,
-                    worker,
-                    expr_context.clone(),
-                ));
-            } else {
-                for (id, split) in source_info
-                    .split_info()
-                    .unwrap()
-                    .chunks(chunk_size)
-                    .enumerate()
-                {
-                    let task_id = PbTaskId {
-                        query_id: self.query.query_id.id.clone(),
-                        stage_id: self.stage_id.into(),
-                        task_id: id as u64,
-                    };
-                    let plan_fragment = self.create_plan_fragment(
-                        id as u64,
-                        Some(PartitionInfo::Source(split.to_vec())),
-                    );
-                    let worker =
-                        self.choose_worker(&plan_fragment, id as u32, stage.dml_table_id)?;
-                    futures.push(self.schedule_task(
-                        task_id,
-                        plan_fragment,
-                        worker,
-                        expr_context.clone(),
-                    ));
-                }
-            }
-        } else if let Some(file_scan_info) = stage.file_scan_info.as_ref() {
-            let chunk_size = (file_scan_info.file_location.len() as f32
-                / stage.parallelism.unwrap() as f32)
-                .ceil() as usize;
-            for (id, files) in file_scan_info.file_location.chunks(chunk_size).enumerate() {
-                let task_id = PbTaskId {
-                    query_id: self.query.query_id.id.clone(),
-                    stage_id: self.stage_id.into(),
-                    task_id: id as u64,
-                };
-                let plan_fragment =
-                    self.create_plan_fragment(id as u64, Some(PartitionInfo::File(files.to_vec())));
-                let worker = self.choose_worker(&plan_fragment, id as u32, stage.dml_table_id)?;
-                futures.push(self.schedule_task(
-                    task_id,
-                    plan_fragment,
-                    worker,
-                    expr_context.clone(),
-                ));
-            }
-        } else {
-            for id in 0..stage.parallelism.unwrap() {
-                let task_id = PbTaskId {
-                    query_id: self.query.query_id.id.clone(),
-                    stage_id: self.stage_id.into(),
-                    task_id: id as u64,
-                };
-                let plan_fragment = self.create_plan_fragment(id as u64, None);
-                let worker = self.choose_worker(&plan_fragment, id, stage.dml_table_id)?;
-                futures.push(self.schedule_task(
-                    task_id,
-                    plan_fragment,
-                    worker,
-                    expr_context.clone(),
-                ));
-            }
+        let stage = self.query.stage(self.stage_id);
+        let tasks = stage.scheduled_tasks(&self.worker_node_manager, &self.catalog_reader)?;
+        for (id, task) in tasks.into_iter().enumerate() {
+            let task_id = PbTaskId {
+                query_id: self.query.query_id.id.clone(),
+                stage_id: self.stage_id.into(),
+                task_id: id as u64,
+            };
+            let plan_fragment = self.create_plan_fragment(task_id.task_id, task.partition);
+            futures.push(self.schedule_task(
+                task_id,
+                plan_fragment,
+                task.worker,
+                expr_context.clone(),
+            ));
         }
 
         // Await each future and convert them into a set of streams.
@@ -732,111 +621,6 @@ impl StageRunner {
         Ok(())
     }
 
-    #[inline(always)]
-    fn get_fragment_id(&self, table_id: TableId) -> SchedulerResult<FragmentId> {
-        self.catalog_reader
-            .read_guard()
-            .get_any_table_by_id(table_id)
-            .map(|table| table.fragment_id)
-            .map_err(|e| SchedulerError::Internal(anyhow!(e)))
-    }
-
-    #[inline(always)]
-    fn get_table_dml_vnode_mapping(&self, table_id: TableId) -> SchedulerResult<WorkerSlotMapping> {
-        let guard = self.catalog_reader.read_guard();
-
-        let table = guard
-            .get_any_table_by_id(table_id)
-            .map_err(|e| SchedulerError::Internal(anyhow!(e)))?;
-
-        let fragment_id = match table.dml_fragment_id.as_ref() {
-            Some(dml_fragment_id) => dml_fragment_id,
-            // Backward compatibility for those table without `dml_fragment_id`.
-            None => &table.fragment_id,
-        };
-
-        self.worker_node_manager
-            .manager
-            .get_streaming_fragment_mapping(fragment_id)
-            .map_err(|e| e.into())
-    }
-
-    fn choose_worker(
-        &self,
-        plan_fragment: &PlanFragment,
-        task_id: u32,
-        dml_table_id: Option<TableId>,
-    ) -> SchedulerResult<Option<WorkerNode>> {
-        let plan_node = plan_fragment.root.as_ref().expect("fail to get plan node");
-
-        if let Some(table_id) = dml_table_id {
-            let vnode_mapping = self.get_table_dml_vnode_mapping(table_id)?;
-            let worker_slot_ids = vnode_mapping.iter_unique().collect_vec();
-            let candidates = self
-                .worker_node_manager
-                .manager
-                .get_workers_by_worker_slot_ids(&worker_slot_ids)?;
-            if candidates.is_empty() {
-                return Err(BatchError::EmptyWorkerNodes.into());
-            }
-            let stage = &self.query.stage(self.stage_id);
-            let candidate = if stage.batch_enable_distributed_dml {
-                // If distributed dml is enabled, we need to try our best to distribute dml tasks evenly to each worker.
-                // Using a `task_id` could be helpful in this case.
-                candidates[task_id as usize % candidates.len()].clone()
-            } else {
-                // If distributed dml is disabled, we need to guarantee that dml from the same session would be sent to a fixed worker/channel to provide a order guarantee.
-                candidates[stage.session_id.0 as usize % candidates.len()].clone()
-            };
-            return Ok(Some(candidate));
-        };
-
-        if let Some(distributed_lookup_join_node) =
-            Self::find_distributed_lookup_join_node(plan_node)
-        {
-            let fragment_id = self.get_fragment_id(
-                distributed_lookup_join_node
-                    .inner_side_table_desc
-                    .as_ref()
-                    .unwrap()
-                    .table_id,
-            )?;
-            let id_to_worker_slots = self
-                .worker_node_manager
-                .fragment_mapping(fragment_id, self.query.batch_parallelism())?
-                .iter_unique()
-                .collect_vec();
-
-            let worker_slot_id = id_to_worker_slots[task_id as usize];
-            let candidates = self
-                .worker_node_manager
-                .manager
-                .get_workers_by_worker_slot_ids(&[worker_slot_id])?;
-            if candidates.is_empty() {
-                return Err(BatchError::EmptyWorkerNodes.into());
-            }
-            Ok(Some(candidates[0].clone()))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn find_distributed_lookup_join_node(
-        plan_node: &PlanNode,
-    ) -> Option<&DistributedLookupJoinNode> {
-        let node_body = plan_node.node_body.as_ref().expect("fail to get node body");
-
-        match node_body {
-            NodeBody::DistributedLookupJoin(distributed_lookup_join_node) => {
-                Some(distributed_lookup_join_node)
-            }
-            _ => plan_node
-                .children
-                .iter()
-                .find_map(Self::find_distributed_lookup_join_node),
-        }
-    }
-
     /// Write message into channel to notify query runner current stage have been scheduled.
     async fn notify_stage_scheduled(&self, msg: QueryMessage) {
         self.notify_stage_state_changed(
@@ -931,10 +715,9 @@ impl StageRunner {
         &self,
         task_id: PbTaskId,
         plan_fragment: PlanFragment,
-        worker: Option<WorkerNode>,
+        mut worker: WorkerNode,
         expr_context: ExprContext,
     ) -> SchedulerResult<Fuse<Streaming<TaskInfoResponse>>> {
-        let mut worker = worker.unwrap_or(self.worker_node_manager.next_random_worker()?);
         let worker_node_addr = worker.host.take().unwrap();
         let compute_client = self
             .compute_client_pool
@@ -972,11 +755,9 @@ impl StageRunner {
 
         let plan_node_prost =
             self.convert_plan_node(&stage.root, task_id, partition, &mut identity_id);
-        let exchange_info = stage.exchange_info.clone().unwrap();
-
         PlanFragment {
             root: Some(plan_node_prost),
-            exchange_info: Some(exchange_info),
+            exchange_info: Some(stage.exchange_info.clone()),
         }
     }
 
@@ -1063,6 +844,19 @@ impl StageRunner {
                     children: vec![],
                     identity,
                     node_body: Some(NodeBody::LogRowSeqScan(scan_node)),
+                }
+            }
+            BatchPlanNodeType::BatchFileScan => {
+                let mut node_body = execution_plan_node.node.clone();
+                let files = partition
+                    .expect("no partition info for file scan")
+                    .into_file()
+                    .expect("expected a file partition");
+                set_file_scan_partition(&mut node_body, files);
+                PbPlanNode {
+                    children: vec![],
+                    identity,
+                    node_body: Some(node_body),
                 }
             }
             BatchPlanNodeType::BatchSource | BatchPlanNodeType::BatchKafkaScan => {
