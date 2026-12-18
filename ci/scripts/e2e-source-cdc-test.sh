@@ -34,9 +34,10 @@ esac
 source_test_env_setup "$profile" --risedev-profile ci-source-cdc-test --need-connector --need-python
 
 export MYSQL_HOST=mysql MYSQL_TCP_PORT=3306 MYSQL_PWD=123456
+# The legacy JDBC regression needs these variables even without sqlcmd.
+export SQLCMDSERVER=sqlserver-server SQLCMDUSER=SA SQLCMDPASSWORD="SomeTestOnly@SA" SQLCMDDBNAME=mydb SQLCMDPORT=1433
 if [[ "$suite" != legacy ]]; then
   install_sqlserver_client
-  export SQLCMDSERVER=sqlserver-server SQLCMDUSER=SA SQLCMDPASSWORD="SomeTestOnly@SA" SQLCMDDBNAME=mydb SQLCMDPORT=1433
 
   echo "--- Install mongosh"
   wget --no-verbose https://repo.mongodb.org/apt/ubuntu/dists/noble/mongodb-org/8.0/multiverse/binary-amd64/mongodb-mongosh_2.5.8_amd64.deb

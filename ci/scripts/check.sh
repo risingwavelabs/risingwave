@@ -15,6 +15,9 @@ for script in ci/**/*.sh; do
     fi
 done
 
+echo "--- Check PR test selection and CDC setup"
+python3 -B -m unittest discover -s ci/scripts -p test_pr_shards.py
+
 source ci/scripts/common.sh
 
 echo "--- Set openssl static link env vars"

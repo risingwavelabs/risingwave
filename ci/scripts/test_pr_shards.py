@@ -51,6 +51,20 @@ class SimulationTests(unittest.TestCase):
 
 
 class CdcTests(unittest.TestCase):
+    def test_wait_for_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Path(tmp) / "risedev"
+            cli.write_text("#!/bin/bash\necho __RW_EXPECTED_COUNT__\n")
+            cli.chmod(0o755)
+            cmd = ["bash", "-c", 'source ci/scripts/cdc-wait.sh; wait_for_count "SELECT 1" 1 1']
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
+            subprocess.run(cmd, cwd=ROOT, env=env, timeout=5, check=True)
+            # Also cover a query that ignores TERM, including the diagnostic path.
+            cli.write_text("#!/bin/bash\ntrap '' TERM\nexec sleep 20\n")
+            result = subprocess.run(cmd, cwd=ROOT, env=env, timeout=5, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Timed out", result.stderr)
+
     def test_cdc_suites(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -63,17 +77,18 @@ class CdcTests(unittest.TestCase):
                 (root / f"ci/scripts/e2e-source-{script}.sh").write_text(f"echo {script}\\n")
             (root / "ci/scripts/cdc-wait.sh").write_text("wait_for_count() { :; }")
             (root / "ci/scripts/common.sh").write_text("""
-for cmd in source_test_env_setup install_sqlserver_client wget dpkg javac java mysql createdb psql sleep; do
+for cmd in source_test_env_setup install_sqlserver_client wget dpkg javac mysql createdb psql sleep; do
     ln -sf /bin/true "./$cmd"
 done
 export PATH="$PWD:$PATH"
+java() { test -n "$SQLCMDPASSWORD"; }
 risedev() { echo "partition=${BUILDKITE_PARALLEL_JOB:-none} $*"; }
 cargo() { echo "$*"; }
 """)
             def run(suite):
                 return subprocess.check_output(
                     ["bash", HERE / "e2e-source-cdc-test.sh", "-p", "ci-dev", *suite],
-                    cwd=root, env=dict(os.environ, BUILDKITE_PARALLEL_JOB="1",
+                    cwd=root, env=dict(os.environ, SQLCMDPASSWORD="", BUILDKITE_PARALLEL_JOB="1",
                                        BUILDKITE_PARALLEL_JOB_COUNT="2"), text=True)
             inline, legacy, original = run(["inline"]), run(["legacy"]), run([])
             def slts(log):
