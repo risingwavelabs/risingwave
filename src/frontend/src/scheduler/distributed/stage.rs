@@ -30,7 +30,7 @@ use risingwave_batch::executor::ExecutorBuilder;
 use risingwave_batch::task::{ShutdownMsg, ShutdownSender, ShutdownToken, TaskId as TaskIdBatch};
 use risingwave_batch::worker_manager::worker_node_manager::WorkerNodeSelector;
 use risingwave_common::array::DataChunk;
-use risingwave_common::hash::WorkerSlotMapping;
+use risingwave_common::hash::{WorkerSlotId, WorkerSlotMapping};
 use risingwave_common::util::addr::HostAddr;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_connector::source::SplitMetaData;
@@ -65,6 +65,19 @@ use crate::scheduler::plan_fragmenter::{
 use crate::scheduler::{ExecutionContextRef, SchedulerError, SchedulerResult};
 
 const TASK_SCHEDULING_PARALLELISM: usize = 10;
+
+fn lookup_join_worker_slot_for_task(
+    worker_slots: &[WorkerSlotId],
+    task_id: u32,
+) -> SchedulerResult<WorkerSlotId> {
+    worker_slots.get(task_id as usize).copied().ok_or_else(|| {
+        SchedulerError::Internal(anyhow!(
+            "distributed lookup join task {} has no worker slot (worker slot count: {})",
+            task_id,
+            worker_slots.len()
+        ))
+    })
+}
 
 #[derive(Debug)]
 enum StageState {
@@ -807,7 +820,7 @@ impl StageRunner {
                 .iter_unique()
                 .collect_vec();
 
-            let worker_slot_id = id_to_worker_slots[task_id as usize];
+            let worker_slot_id = lookup_join_worker_slot_for_task(&id_to_worker_slots, task_id)?;
             let candidates = self
                 .worker_node_manager
                 .manager
@@ -1140,5 +1153,26 @@ impl StageRunner {
         self.worker_node_manager
             .manager
             .mask_worker_node(worker.id, duration);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_join_worker_slot_for_task_returns_error_outside_mapping() {
+        let worker_slots = vec![WorkerSlotId::from(0)];
+
+        let result = lookup_join_worker_slot_for_task(&worker_slots, 1);
+
+        let Err(err) = result else {
+            panic!("expected an error for a task outside the worker slot mapping");
+        };
+        assert!(matches!(&err, SchedulerError::Internal(_)));
+        assert!(
+            err.to_string()
+                .contains("distributed lookup join task 1 has no worker slot")
+        );
     }
 }
