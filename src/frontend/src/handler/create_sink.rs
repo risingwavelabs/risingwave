@@ -522,6 +522,7 @@ pub async fn gen_sink_plan(
     let dependencies =
         RelationCollectorVisitor::collect_with(dependent_relations, sink_plan.clone())
             .into_iter()
+            .map_into()
             .chain(dependent_udfs.iter().copied().map_into())
             .chain(
                 dependent_secrets

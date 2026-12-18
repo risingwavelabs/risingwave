@@ -20,7 +20,6 @@
 //! risingwave_expr_impl::enable!();
 //! ```
 
-#![feature(iterator_try_collect)]
 #![feature(coroutines)]
 #![cfg_attr(test, feature(test))]
 #![feature(iter_array_chunks)]

@@ -200,8 +200,9 @@ impl Join<StreamPlanRef> {
         let left_kind = reject_upsert_input!(self.left, "Join");
         let right_kind = reject_upsert_input!(self.right, "Join");
 
-        // Inner join won't change the append-only behavior of the stream. The rest might.
-        if let JoinType::Inner | JoinType::AsofInner = self.join_type
+        // Inner join won't change the append-only behavior of the stream. The rest might: even an
+        // as-of inner join retracts a match when a closer one arrives.
+        if let JoinType::Inner = self.join_type
             && let StreamKind::AppendOnly = left_kind
             && let StreamKind::AppendOnly = right_kind
         {

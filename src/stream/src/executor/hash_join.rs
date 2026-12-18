@@ -35,6 +35,7 @@ use tokio::time::Instant;
 use self::builder::JoinChunkBuilder;
 use super::barrier_align::*;
 use super::join::hash_join::*;
+use super::join::output_watermarks::OutputWatermarks;
 use super::join::row::{JoinEncoding, JoinRow};
 use super::join::*;
 use super::watermark::*;
@@ -182,6 +183,7 @@ pub struct HashJoinExecutor<K: HashKey, S: StateStore, const T: JoinTypePrimitiv
     /// Join-key positions and cleaning flags for watermark handling.
     /// Each entry: (join-key position, `do_state_cleaning`).
     watermark_indices_in_jk: Vec<(usize, bool)>,
+    output_watermarks: OutputWatermarks,
 
     /// Whether the logic can be optimized for append-only stream
     append_only_optimize: bool,
@@ -275,6 +277,7 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
         chunk_size: usize,
         high_join_amplification_threshold: usize,
         watermark_indices_in_jk: Vec<(usize, bool)>,
+        output_watermark_columns: Option<HashSet<usize>>,
     ) -> Self {
         Self::new_with_cache_size(
             ctx,
@@ -298,6 +301,7 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
             high_join_amplification_threshold,
             None,
             watermark_indices_in_jk,
+            output_watermark_columns,
         )
     }
 
@@ -324,6 +328,7 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
         high_join_amplification_threshold: usize,
         entry_state_max_rows: Option<usize>,
         watermark_indices_in_jk: Vec<(usize, bool)>,
+        output_watermark_columns: Option<HashSet<usize>>,
     ) -> Self {
         let entry_state_max_rows = match entry_state_max_rows {
             None => ctx.config.developer.hash_join_entry_state_max_rows,
@@ -470,8 +475,6 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
             .collect_vec();
 
         if append_only_optimize {
-            l_inequal_state_clean_columns.clear();
-            r_inequal_state_clean_columns.clear();
             l_non_null_fields.clear();
             r_non_null_fields.clear();
         }
@@ -569,6 +572,7 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
             inequality_pairs,
             inequality_watermarks,
             watermark_indices_in_jk,
+            output_watermarks: OutputWatermarks::new(output_watermark_columns),
             append_only_optimize,
             metrics,
             chunk_size,
@@ -911,6 +915,7 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
                 self.side_r.ht.update_watermark(val);
             }
         }
+        self.output_watermarks.retain(&mut watermarks_to_emit);
         Ok(watermarks_to_emit)
     }
 
@@ -1238,9 +1243,14 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
         }
 
         // apply append_only optimization to clean matched_rows which have been persisted
-        if append_only_optimize && let Some(row) = append_only_matched_row {
+        if append_only_optimize && let Some((row, need_state_clean)) = append_only_matched_row {
             assert_matches!(JOIN_OP, JoinOp::Insert);
-            side_match.ht.delete_handle_degree(key, row)?;
+            if need_state_clean {
+                // The table watermark may have already removed the row from the state table.
+                side_match.ht.delete_row_in_mem(key, &row.row)?;
+            } else {
+                side_match.ht.delete_handle_degree(key, row)?;
+            }
             return Ok(());
         }
 
@@ -1282,7 +1292,7 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
         useful_state_clean_columns: &[(usize, &'a Watermark)],
         total_matches: &mut usize,
         append_only_optimize: bool,
-        append_only_matched_row: &mut Option<JoinRow<RO>>,
+        append_only_matched_row: &mut Option<(JoinRow<RO>, bool)>,
         matched_rows_to_clean: &mut Vec<JoinRow<RO>>,
         map_output: impl Fn(R) -> RO,
     ) -> Option<StreamChunk> {
@@ -1361,12 +1371,8 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
             // Since join key contains pk and pk is unique, there should be only
             // one row if matched.
             assert!(append_only_matched_row.is_none());
-            *append_only_matched_row = Some(matched_row.map(map_output));
+            *append_only_matched_row = Some((matched_row.map(map_output), need_state_clean));
         } else if need_state_clean {
-            debug_assert!(
-                !append_only_optimize,
-                "`append_only_optimize` and `need_state_clean` must not both be true"
-            );
             matched_rows_to_clean.push(matched_row.map(map_output));
         }
 
@@ -1540,6 +1546,7 @@ mod tests {
         null_safe: bool,
         condition_text: Option<String>,
         inequality_pairs: Vec<InequalityPairInfo>,
+        output_watermark_columns: Option<HashSet<usize>>,
     ) -> (MessageSender, MessageSender, BoxedMessageStream) {
         let schema = Schema {
             fields: vec![
@@ -1642,6 +1649,7 @@ mod tests {
             1024,
             2048,
             vec![(0, true)],
+            output_watermark_columns,
         );
         (tx_l, tx_r, executor.boxed().execute())
     }
@@ -1651,7 +1659,7 @@ mod tests {
         null_safe: bool,
         condition_text: Option<String>,
     ) -> (MessageSender, MessageSender, BoxedMessageStream) {
-        create_executor::<T>(with_condition, null_safe, condition_text, vec![]).await
+        create_executor::<T>(with_condition, null_safe, condition_text, vec![], None).await
     }
 
     async fn create_append_only_executor<const T: JoinTypePrimitive>(
@@ -1670,7 +1678,26 @@ mod tests {
         let source_r = source_r.into_executor(schema, vec![0]);
         let params_l = JoinParams::new(vec![0, 1], vec![]);
         let params_r = JoinParams::new(vec![0, 1], vec![]);
-        let cond = with_condition.then(|| create_cond(None));
+        // `left.2 <= right.0`, whose watermark cleans the right state by its first join key.
+        let cond = with_condition.then(|| {
+            create_cond(Some(
+                "(less_than_or_equal:boolean $2:int8 $3:int8)".to_owned(),
+            ))
+        });
+        let inequality_pairs = with_condition
+            .then_some(InequalityPairInfo {
+                left_idx: 2,
+                right_idx: 0,
+                clean_left_state: false,
+                clean_right_state: true,
+                op: InequalityType::LessThanOrEqual,
+            })
+            .into_iter()
+            .collect_vec();
+        let r_clean_watermark_indices = inequality_pairs
+            .iter()
+            .map(|pair| pair.right_idx)
+            .collect_vec();
 
         let mem_state = MemoryStateStore::new();
 
@@ -1687,7 +1714,7 @@ mod tests {
         )
         .await;
 
-        let (state_r, degree_state_r) = create_in_memory_state_table(
+        let (state_r, degree_state_r) = create_in_memory_state_table_with_watermark(
             mem_state,
             &[DataType::Int64, DataType::Int64, DataType::Int64],
             &[
@@ -1697,6 +1724,9 @@ mod tests {
             ],
             &[0, 1, 1],
             1,
+            None,
+            r_clean_watermark_indices,
+            vec![],
         )
         .await;
 
@@ -1721,7 +1751,7 @@ mod tests {
             vec![false],
             (0..schema_len).collect_vec(),
             cond,
-            vec![],
+            inequality_pairs,
             state_l,
             degree_state_l,
             state_r,
@@ -1732,6 +1762,7 @@ mod tests {
             1024,
             2048,
             vec![(0, true)],
+            None,
         );
         (tx_l, tx_r, executor.boxed().execute())
     }
@@ -1769,6 +1800,7 @@ mod tests {
                 clean_right_state: false,
                 op: InequalityType::GreaterThanOrEqual,
             }],
+            None,
         )
         .await;
 
@@ -2213,7 +2245,7 @@ mod tests {
         );
 
         let (mut tx_l, mut tx_r, mut hash_join) =
-            create_append_only_executor::<{ JoinType::Inner }>(false).await;
+            create_append_only_executor::<{ JoinType::Inner }>(true).await;
 
         // push the init barrier for left and right
         tx_l.push_barrier(test_epoch(1), false);
@@ -2256,6 +2288,23 @@ mod tests {
                 + 3 6 3 3 6 5"
             )
         );
+
+        tx_l.push_int64_watermark(2, 7);
+        tx_r.push_int64_watermark(0, 7);
+        hash_join.next_unwrap_ready_watermark()?;
+        tx_l.push_barrier(test_epoch(3), false);
+        tx_r.push_barrier(test_epoch(3), false);
+        hash_join.next_unwrap_ready_barrier()?;
+
+        // Right row `6 9 3` is still cached, but the watermark has removed it from the state table.
+        tx_l.push_chunk(StreamChunk::from_pretty(
+            "  I I I
+             + 6 9 8",
+        ));
+        hash_join.next_unwrap_pending();
+        tx_l.push_barrier(test_epoch(4), false);
+        tx_r.push_barrier(test_epoch(4), false);
+        hash_join.next_unwrap_ready_barrier()?;
 
         Ok(())
     }
@@ -3733,6 +3782,23 @@ mod tests {
             }
         );
 
+        // With a list in the plan, only the listed columns get watermarks.
+        let (mut tx_l, mut tx_r, mut hash_join) = create_executor::<{ JoinType::Inner }>(
+            true,
+            false,
+            None,
+            vec![],
+            Some(HashSet::from([0])),
+        )
+        .await;
+        tx_l.push_barrier(test_epoch(1), false);
+        tx_r.push_barrier(test_epoch(1), false);
+        hash_join.next_unwrap_ready_barrier()?;
+        tx_l.push_int64_watermark(0, 100);
+        tx_r.push_int64_watermark(0, 50);
+        assert_eq!(hash_join.next_unwrap_ready_watermark()?.col_idx, 0);
+        hash_join.next_unwrap_pending();
+
         Ok(())
     }
 
@@ -3807,6 +3873,7 @@ mod tests {
             1024,
             2048,
             vec![(0, true)],
+            None,
         );
         (tx_l, tx_r, executor.boxed().execute())
     }

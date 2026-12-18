@@ -1312,19 +1312,21 @@ pub async fn transform_upstream(
     pin_mut!(upstream);
     #[for_await]
     for msg in upstream {
-        let mut msg = msg?;
-        if let Message::Chunk(chunk) = &mut msg {
-            let parsed_chunk = parse_debezium_chunk(&mut parser, chunk).await?;
-            let _ = std::mem::replace(chunk, parsed_chunk);
+        let msg = msg?;
+        let Message::Chunk(chunk) = msg else {
+            yield msg;
+            continue;
+        };
+        for parsed_chunk in parse_debezium_chunk(&mut parser, &chunk).await? {
+            yield Message::Chunk(parsed_chunk);
         }
-        yield msg;
     }
 }
 
 async fn parse_debezium_chunk(
     parser: &mut DebeziumParser,
     chunk: &StreamChunk,
-) -> StreamExecutorResult<StreamChunk> {
+) -> StreamExecutorResult<Vec<StreamChunk>> {
     // here we transform the input chunk in `(payload varchar, _rw_offset varchar, _rw_table_name varchar)` schema
     // to chunk with downstream table schema `info.schema` of MergeNode contains the schema of the
     // table job with `_rw_offset` in the end
@@ -1363,22 +1365,33 @@ async fn parse_debezium_chunk(
     }
     builder.finish_current_chunk();
 
-    let parsed_chunk = {
-        let mut iter = builder.consume_ready_chunks();
-        assert_eq!(1, iter.len());
-        iter.next().unwrap()
-    };
-    assert_eq!(parsed_chunk.capacity(), chunk.capacity()); // each payload is expected to generate one row
-    let (ops, mut columns, vis) = parsed_chunk.into_inner();
-    // note that `vis` is not necessarily the same as the original chunk's visibilities
+    // More than one chunk if the parsed jsonb reaches the builder's jsonb limit.
+    let parsed_chunks = builder.consume_ready_chunks().collect_vec();
+    let parsed_len: usize = parsed_chunks.iter().map(|c| c.capacity()).sum();
+    assert_eq!(parsed_len, chunk.capacity()); // each payload is expected to generate one row
 
-    // concat the rows in the parsed chunk with the `_rw_offset` column
-    columns.extend(offsets.into_parts().0);
-
-    Ok(StreamChunk::from_parts(
-        ops,
-        DataChunk::from_parts(columns.into(), vis),
-    ))
+    // concat the rows in each parsed chunk with the `_rw_offset` column
+    let offsets = offsets.column_at(0);
+    let single = parsed_chunks.len() == 1;
+    let mut offset_iter = offsets.iter();
+    let chunks = parsed_chunks
+        .into_iter()
+        .map(|parsed_chunk| {
+            let (ops, mut columns, vis) = parsed_chunk.into_inner();
+            let chunk_offsets = if single {
+                offsets.clone()
+            } else {
+                let mut offset_builder = offsets.create_builder(ops.len());
+                for offset in offset_iter.by_ref().take(ops.len()) {
+                    offset_builder.append(offset);
+                }
+                offset_builder.finish().into()
+            };
+            columns.push(chunk_offsets);
+            StreamChunk::from_parts(ops, DataChunk::from_parts(columns.into(), vis))
+        })
+        .collect();
+    Ok(chunks)
 }
 
 impl<S: StateStore> Execute for CdcBackfillExecutor<S> {

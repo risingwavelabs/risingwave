@@ -49,6 +49,7 @@ pub mod prefix;
 
 pub use error::*;
 use object_metrics::ObjectStoreMetrics;
+use risingwave_common::system_param::StateStoreUrlRef;
 use risingwave_common::util::retry::exponential_backoff;
 use thiserror_ext::AsReport;
 use tokio::io::{AsyncRead, ReadBuf};
@@ -1040,7 +1041,7 @@ pub async fn build_remote_object_store(
         other => {
             unimplemented!(
                 "{} remote object store only supports s3, minio, gcs, oss, cos, azure blob, hdfs, disk, memory.",
-                other
+                StateStoreUrlRef::from(other)
             )
         }
     }

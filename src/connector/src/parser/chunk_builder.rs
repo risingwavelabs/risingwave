@@ -39,6 +39,13 @@ use crate::source::{SourceColumnDesc, SourceColumnType, SourceCtrlOpts, SourceMe
 /// committed to avoid potential OOM.
 const MAX_TRANSACTION_SIZE: usize = 4096;
 
+/// Maximum bytes written to a jsonb array in one chunk, including jsonb nested in structs, lists and
+/// maps. If a chunk (or transaction) reaches this, it will be force committed. This is half of the
+/// `2^29 - 1` bytes allowed by jsonbb's internal offsets, as all values of a jsonb array are encoded
+/// as a single jsonbb array value. The size is checked after each record, so the other half leaves
+/// room for the last record and finishing.
+const MAX_JSONB_ARRAY_BYTES: usize = 256 << 20;
+
 /// Represents an ongoing transaction.
 struct Transaction {
     id: Box<str>,
@@ -206,16 +213,21 @@ impl SourceStreamChunkBuilder {
 
         let curr_chunk_size = self.current_chunk_len();
         let max_chunk_size = self.source_ctrl_opts.chunk_size;
+        let jsonb_limit_reached = self
+            .builders
+            .iter()
+            .any(|builder| builder.jsonb_limit_reached(MAX_JSONB_ARRAY_BYTES));
 
         if let Some(ref mut txn) = self.ongoing_txn {
             txn.len += 1;
 
             if txn.len >= MAX_TRANSACTION_SIZE
+                || jsonb_limit_reached
                 || (self.source_ctrl_opts.split_txn && curr_chunk_size >= max_chunk_size)
             {
                 self.finish_current_chunk();
             }
-        } else if curr_chunk_size >= max_chunk_size {
+        } else if curr_chunk_size >= max_chunk_size || jsonb_limit_reached {
             self.finish_current_chunk();
         }
     }
@@ -622,5 +634,49 @@ impl RowWriterAction for UpdateAction {
     fn rollback(builder: &mut ArrayBuilderImpl) {
         builder.pop().unwrap();
         builder.pop().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::array::{JsonbArray, ListValue, MapValue};
+    use risingwave_common::catalog::ColumnId;
+    use risingwave_common::types::{DataType, JsonbVal, MapType, ScalarImpl};
+
+    use super::*;
+
+    #[test]
+    fn test_jsonb_bytes_split_transaction() {
+        // Jsonb nested in a map is checked through the map's list, struct and jsonb builders.
+        let ty = DataType::Map(MapType::from_kv(DataType::Varchar, DataType::Jsonb));
+        let columns = vec![SourceColumnDesc::simple("payload", ty, ColumnId::from(0))];
+        let mut builder = SourceStreamChunkBuilder::new(columns, SourceCtrlOpts::for_test());
+
+        // Each value takes exactly 1 MiB in the jsonbb buffer: a 4-byte length plus the string.
+        let jsonb = JsonbVal::from(serde_json::Value::String("a".repeat((1 << 20) - 4)));
+        let keys = ListValue::from_iter(["k"]);
+        let values = ListValue::new(JsonbArray::from_iter([jsonb]).into());
+        let value: Datum = Some(ScalarImpl::Map(
+            MapValue::try_from_kv(keys, values).unwrap(),
+        ));
+
+        // 520 rows in one transaction.
+        builder.begin_transaction("txn".into());
+        let mut chunk_lens = vec![];
+        for _ in 0..520 {
+            builder
+                .row_writer()
+                .do_insert(|_| Ok(value.clone()))
+                .unwrap();
+            let chunks = builder.consume_ready_chunks();
+            chunk_lens.extend(chunks.map(|c| c.cardinality()));
+        }
+        builder.commit_transaction("txn".into());
+        builder.finish_current_chunk();
+        let chunks = builder.consume_ready_chunks();
+        chunk_lens.extend(chunks.map(|c| c.cardinality()));
+
+        // 256 rows of 1 MiB reach `MAX_JSONB_ARRAY_BYTES`.
+        assert_eq!(chunk_lens, vec![256, 256, 8]);
     }
 }
