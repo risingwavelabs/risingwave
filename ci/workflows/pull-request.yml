@@ -251,21 +251,29 @@ steps:
 
 
   - label: "end-to-end cdc source test"
-    command: "ci/scripts/e2e-source-cdc-test.sh -p ci-dev"
-    if: |
+    command: "ci/scripts/e2e-source-cdc-test.sh -p ci-dev inline"
+    if: &cdc-selected |
       !(build.pull_request.labels includes "ci/pr/run-selected") && build.env("CI_STEPS") == null
       || build.pull_request.labels includes "ci/run-e2e-cdc-source-tests"
       || build.env("CI_STEPS") =~ /(^|,)e2e-cdc-source-tests?(,|$$)/
     depends_on:
       - "build"
       - "build-other"
-    plugins:
+    plugins: &cdc-plugins
       - docker-compose#v5.5.0:
           <<: *docker-compose
           run: source-cdc-test-env
       - ./ci/plugins/upload-failure-logs
     timeout_in_minutes: 40
     parallelism: 2
+    retry: *auto-retry
+
+  - label: "CDC integration and recovery"
+    command: "ci/scripts/e2e-source-cdc-test.sh -p ci-dev legacy"
+    if: *cdc-selected
+    depends_on: ["build", "build-other"]
+    plugins: *cdc-plugins
+    timeout_in_minutes: 40
     retry: *auto-retry
 
   - label: "end-to-end pulsar source test"

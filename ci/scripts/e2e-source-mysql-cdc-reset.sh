@@ -19,6 +19,7 @@
 # - Expected final count: 25 rows (5 + 20)
 
 set -euo pipefail
+source ci/scripts/cdc-wait.sh
 
 export MYSQL_HOST=mysql MYSQL_TCP_PORT=3306 MYSQL_PWD=123456
 
@@ -73,7 +74,7 @@ for i in {1..5}; do
     mysql -e "USE binlog_test; INSERT INTO test_table (id, value) VALUES ($i, 'batch1_$i');"
 done
 
-sleep 5
+wait_for_count "SELECT COUNT(*) FROM test_table" 5
 
 echo "--- Verify first batch (should be 5 rows)"
 OUTPUT=$(risedev psql -t -c "SELECT CASE WHEN COUNT(*) = 5 THEN 'OK' ELSE 'FAIL' END FROM test_table;" 2>&1)
@@ -172,7 +173,7 @@ for i in {101..120}; do
     mysql -e "USE binlog_test; INSERT INTO test_table (id, value) VALUES ($i, 'batch4_after_restart_$i');"
 done
 
-sleep 10
+wait_for_count "SELECT COUNT(*) FROM test_table WHERE id BETWEEN 101 AND 120" 20
 
 echo "\n\n\n-------------Final Verification------------\n\n\n"
 

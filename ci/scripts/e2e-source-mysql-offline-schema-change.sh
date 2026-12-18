@@ -1,6 +1,7 @@
 #!/bin/bash
 
 set -euo pipefail
+source ci/scripts/cdc-wait.sh
 
 export MYSQL_HOST=mysql MYSQL_TCP_PORT=3306 MYSQL_PWD=123456
 
@@ -72,7 +73,7 @@ mysql -e "
     INSERT INTO t1 VALUES (1, 'abc');
 "
 
-sleep 10
+wait_for_count "SELECT COUNT(*) FROM t" 1
 echo "--- Verify t before schema change (should be 1 row)"
 OUTPUT=$(risedev psql -t -c "SELECT CASE WHEN COUNT(*) = 1 THEN 'OK' ELSE 'FAIL' END FROM t;" 2>&1)
 if echo "$OUTPUT" | grep -q "OK"; then
@@ -84,7 +85,7 @@ else
     exit 1
 fi
 
-sleep 5
+wait_for_count "SELECT COUNT(*) FROM t1" 1
 echo "--- Verify t1 before schema change (should be 1 row)"
 OUTPUT=$(risedev psql -t -c "SELECT CASE WHEN COUNT(*) = 1 THEN 'OK' ELSE 'FAIL' END FROM t1;" 2>&1)
 if echo "$OUTPUT" | grep -q "OK"; then
@@ -122,7 +123,7 @@ risedev ci-resume mysql-offline-schema-change-test
 # Verify data
 # If the bug is reproduced, you won't see rows with k=2 and k=3, check the logs of compute-node!
 
-sleep 20
+wait_for_count "SELECT COUNT(*) FROM t" 3
 echo "--- Verify t after schema change (should be 3 rows)"
 OUTPUT=$(risedev psql -t -c "SELECT CASE WHEN COUNT(*) = 3 THEN 'OK' ELSE 'FAIL' END FROM t;" 2>&1)
 if echo "$OUTPUT" | grep -q "OK"; then
@@ -145,7 +146,7 @@ else
     exit 1
 fi
 
-sleep 10
+wait_for_count "SELECT COUNT(*) FROM t1" 3
 echo "--- Verify t1 after schema change (should be 3 rows)"
 OUTPUT=$(risedev psql -t -c "SELECT CASE WHEN COUNT(*) = 3 THEN 'OK' ELSE 'FAIL' END FROM t1;" 2>&1)
 if echo "$OUTPUT" | grep -q "OK"; then
