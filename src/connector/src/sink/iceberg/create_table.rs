@@ -22,8 +22,8 @@ use iceberg::metadata_columns::{
     RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER, RESERVED_COL_NAME_ROW_ID,
 };
 use iceberg::spec::{
-    FormatVersion, NullOrder, SortDirection, SortField, SortOrder, TableProperties, Transform,
-    UnboundPartitionField, UnboundPartitionSpec,
+    FormatVersion, ManifestContentType, NullOrder, SortDirection, SortField, SortOrder,
+    TableProperties, Transform, UnboundPartitionField, UnboundPartitionSpec,
 };
 use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, TableCreation};
@@ -109,6 +109,39 @@ pub async fn create_and_load_table_impl(
     }
 
     Ok(table)
+}
+
+/// Rejects a target table that already holds data for a new pk-index sink.
+///
+/// A pk-index sink starts with an empty pk index and fills it only from the rows it writes. It
+/// cannot replace or delete rows that were in the table before it was created, so it would
+/// append a second copy of every key from its snapshot backfill.
+///
+/// Only data manifests matter here: delete files alone cannot make a table hold rows. A manifest
+/// that does not record its file counts is treated as holding data.
+pub async fn validate_pk_index_target_table_is_empty(table: &Table) -> Result<()> {
+    let Some(snapshot) = table.metadata().current_snapshot() else {
+        return Ok(());
+    };
+    let manifest_list = table
+        .object_cache()
+        .get_manifest_list(snapshot, &table.metadata_ref())
+        .await
+        .map_err(|err| SinkError::Iceberg(anyhow!(err)))?;
+    let has_data_files = manifest_list.entries().iter().any(|manifest| {
+        manifest.content == ManifestContentType::Data
+            && (manifest.has_added_files() || manifest.has_existing_files())
+    });
+    if has_data_files {
+        return Err(SinkError::Config(anyhow!(
+            "Iceberg sink with `enable_pk_index = 'true'` requires an empty target table, \
+             but table `{}` already holds data. The sink can only update or delete rows it \
+             wrote itself, so the existing rows would be duplicated. Drop the Iceberg table \
+             or choose another `table.name`.",
+            table.identifier()
+        )));
+    }
+    Ok(())
 }
 
 /// Iceberg V3 stores row lineage in data files as the reserved `_row_id` and
