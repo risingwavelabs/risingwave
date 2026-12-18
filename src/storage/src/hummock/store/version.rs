@@ -1231,6 +1231,16 @@ impl HummockVersionReader {
             }
         };
 
+        if options.require_end_epoch
+            && !change_log
+                .last()
+                .is_some_and(|log| log.epochs().contains(&epoch_range.1))
+        {
+            return Err(HummockError::other(format!(
+                "subscription changelog epoch {} is no longer retained for table {}",
+                epoch_range.1, options.table_id,
+            )));
+        }
         if let Some(max_epoch_change_log) = change_log.last() {
             let (_, max_epoch) = epoch_range;
             if !max_epoch_change_log.epochs().contains(&max_epoch) {
