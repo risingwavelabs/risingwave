@@ -1420,34 +1420,42 @@ mod tests {
     fn test_bigquery_primary_key_uses_visible_columns() {
         use risingwave_common::catalog::ColumnId;
         use risingwave_common::types::DataType;
-        use risingwave_pb::catalog::PbSink;
 
         let desc = |name, id| ColumnDesc::named(name, ColumnId::new(id), DataType::Int64);
-        let catalog = |pk| {
-            SinkCatalog::from(PbSink {
-                columns: [
-                    ColumnCatalog::visible(desc("tenant", 1)),
-                    ColumnCatalog::hidden(desc("upstream_id", 2)),
-                    ColumnCatalog::visible(desc("event_id", 3)),
-                    ColumnCatalog::hidden(desc("row_id", 4)),
-                ]
-                .iter()
-                .map(ColumnCatalog::to_protobuf)
-                .collect(),
-                downstream_pk: pk,
+        let full_columns = [
+            ColumnCatalog::visible(desc("tenant", 1)),
+            ColumnCatalog::hidden(desc("upstream_id", 2)),
+            ColumnCatalog::visible(desc("event_id", 3)),
+            ColumnCatalog::hidden(desc("row_id", 4)),
+        ];
+        let project = |pk| {
+            SinkParam {
+                sink_id: 1.into(),
+                sink_name: "test_sink".to_owned(),
                 properties: btreemap([(CONNECTOR_TYPE_KEY, "bigquery")]),
-                sink_type: PbSinkType::Upsert as i32,
-                ..Default::default()
-            })
+                columns: full_columns
+                    .iter()
+                    .filter(|col| !col.is_hidden)
+                    .map(|col| col.column_desc.clone())
+                    .collect(),
+                downstream_pk: Some(pk),
+                sink_type: SinkType::Upsert,
+                ignore_delete: false,
+                format_desc: None,
+                db_name: "dev".to_owned(),
+                sink_from_name: "test_table".to_owned(),
+            }
+            .project_primary_key(&full_columns)
         };
 
-        let param = SinkParam::try_from_sink_catalog(catalog(vec![2, 0])).unwrap();
-        assert_eq!(param.downstream_pk, Some(vec![1, 0]));
-        assert_eq!(param.columns[1].name, "event_id");
+        let param = project(vec![2, 0]).unwrap();
+        let pk = param.downstream_pk.unwrap();
+        assert_eq!(pk, [1, 0]);
+        assert_eq!(param.columns[pk[0]].name, "event_id");
 
-        // After projection, index 1 would name a different column and index 3 is out of bounds.
-        for index in [1, 3] {
-            assert!(SinkParam::try_from_sink_catalog(catalog(vec![0, index])).is_err());
+        // Reject hidden columns and indices outside the full schema.
+        for index in [1, 3, full_columns.len()] {
+            assert!(project(vec![0, index]).is_err());
         }
     }
 
