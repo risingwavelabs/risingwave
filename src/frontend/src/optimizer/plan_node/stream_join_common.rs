@@ -117,14 +117,11 @@ impl<'a> JoinWatermarkDeriver<'a> {
         ) else {
             return false;
         };
-        for internal in [self.left_internal(left_idx), self.right_internal(right_idx)]
-            .into_iter()
-            .flatten()
-        {
-            let group =
-                left_group.same_or_else(right_group, || self.core.ctx().next_watermark_group_id());
-            self.watermark_columns.insert(internal, group);
-        }
+        let columns = [self.left_internal(left_idx), self.right_internal(right_idx)];
+        self.watermark_columns
+            .insert_equal(columns.into_iter().flatten(), || {
+                left_group.same_or_else(right_group, || self.core.ctx().next_watermark_group_id())
+            });
         true
     }
 
