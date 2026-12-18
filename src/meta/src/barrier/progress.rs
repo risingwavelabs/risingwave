@@ -18,8 +18,12 @@ use std::mem::take;
 use risingwave_common::catalog::{FragmentTypeFlag, TableId};
 use risingwave_common::id::JobId;
 use risingwave_common::util::epoch::Epoch;
+use risingwave_common::util::stream_graph_visitor::visit_stream_node;
+use risingwave_connector::WithPropertiesExt;
+use risingwave_pb::catalog::StreamSourceInfo;
 use risingwave_pb::hummock::HummockVersionStats;
 use risingwave_pb::stream_plan::StreamNode;
+use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_service::barrier_complete_response::CreateMviewProgress;
 
 use crate::MetaResult;
@@ -447,6 +451,13 @@ enum CreateMviewStatus {
     },
 }
 
+fn is_shared_cdc_source(
+    info: Option<&StreamSourceInfo>,
+    properties: &impl WithPropertiesExt,
+) -> bool {
+    info.is_some_and(StreamSourceInfo::is_shared) && properties.is_cdc_connector()
+}
+
 impl CreateMviewProgressTracker {
     pub fn recover(
         creating_job_id: JobId,
@@ -457,8 +468,27 @@ impl CreateMviewProgressTracker {
         let tracking_job = TrackingJob::recovered(creating_job_id, fragment_infos);
         let actors = InflightStreamingJobInfo::tracking_progress_actor_ids(fragment_infos);
         let status = if actors.is_empty() {
-            CreateMviewStatus::Finished {
-                table_ids_to_truncate: vec![],
+            // Rebuild the readiness check from the persisted plan. Only the source's own
+            // job can consume its offset report, even if another plan embeds the source.
+            let is_cdc_source = fragment_infos.values().any(|fragment| {
+                let mut found = false;
+                visit_stream_node(&fragment.nodes, |node| {
+                    if let Some(NodeBody::Source(source)) = &node.node_body
+                        && let Some(inner) = &source.source_inner
+                        && inner.source_id.as_share_source_job_id() == creating_job_id
+                        && is_shared_cdc_source(inner.info.as_ref(), &inner.with_properties)
+                    {
+                        found = true;
+                    }
+                });
+                found
+            });
+            if is_cdc_source {
+                CreateMviewStatus::CdcSourceInit
+            } else {
+                CreateMviewStatus::Finished {
+                    table_ids_to_truncate: vec![],
+                }
             }
         } else {
             let mut states = HashMap::new();
@@ -758,16 +788,10 @@ impl CreateMviewProgressTracker {
         let actors = InflightStreamingJobInfo::tracking_progress_actor_ids(fragment_infos);
         let tracking_job = TrackingJob::new(&info.stream_job_fragments);
         if actors.is_empty() {
-            // NOTE: This CDC source detection uses hardcoded property checks and should be replaced
-            // with a more reliable identification method in the future.
             let is_cdc_source = matches!(
                 streaming_job,
                 crate::manager::StreamingJob::Source(source)
-                    if source.info.as_ref().map(|info| info.is_shared()).unwrap_or(false) && source
-                    .get_with_properties()
-                    .get("connector")
-                    .map(|connector| connector.to_lowercase().contains("-cdc"))
-                    .unwrap_or(false)
+                    if is_shared_cdc_source(source.info.as_ref(), &source.with_properties)
             );
             if is_cdc_source {
                 // Mark CDC source as CdcSourceInit, will be finished when offset is updated
@@ -1003,8 +1027,6 @@ mod tests {
 
     #[test]
     fn test_recover_legacy_cdc_progress_in_mixed_job() {
-        use risingwave_pb::stream_plan::stream_node::NodeBody;
-
         for modern_mask in [false, true] {
             let mut cdc = sample_inflight_fragment(
                 FragmentId::new(10),
@@ -1181,7 +1203,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         use risingwave_meta_model::streaming_job;
-        use risingwave_pb::catalog::{CreateType, PbSource, StreamSourceInfo};
+        use risingwave_pb::catalog::{CreateType, PbSource};
 
         use crate::barrier::command::CreateStreamingJobCommandInfo;
         use crate::manager::{StreamingJob, StreamingJobType};
@@ -1252,6 +1274,49 @@ mod tests {
         assert!(!tracker.is_finished());
     }
 
+    #[test]
+    fn test_recover_creating_source() {
+        use risingwave_pb::stream_plan::{SourceNode, StreamSource};
+
+        let job_id = JobId::new(100);
+        for (connector, source_job_id, waits_for_offset) in [
+            ("postgres-cdc", job_id, true),
+            ("mysql-cdc", job_id, true),
+            ("postgres-cdc", JobId::new(101), false),
+            ("kafka", job_id, false),
+        ] {
+            let mut fragment = sample_inflight_fragment(
+                FragmentId::new(10),
+                &[ActorId::new(1)],
+                FragmentTypeFlag::Source,
+            );
+            fragment.nodes.node_body = Some(NodeBody::Project(Default::default()));
+            fragment.nodes.input.push(PbStreamNode {
+                node_body: Some(NodeBody::Source(Box::new(SourceNode {
+                    source_inner: Some(StreamSource {
+                        source_id: source_job_id.as_shared_source_id(),
+                        info: Some(StreamSourceInfo {
+                            cdc_source_job: true,
+                            ..Default::default()
+                        }),
+                        with_properties: [("connector".to_owned(), connector.to_owned())].into(),
+                        ..Default::default()
+                    }),
+                }))),
+                ..Default::default()
+            });
+            let mut tracker = CreateMviewProgressTracker::recover(
+                job_id,
+                &HashMap::from([(fragment.fragment_id, fragment)]),
+                BackfillOrderState::default(),
+                &HummockVersionStats::default(),
+            );
+            assert_eq!(tracker.is_finished(), !waits_for_offset);
+            tracker.mark_cdc_source_finished();
+            assert!(tracker.is_finished());
+        }
+    }
+
     // CDC source should transition from CdcSourceInit to Finished when offset is updated
     #[test]
     fn test_cdc_source_transitions_to_finished_on_offset_update() {
@@ -1290,7 +1355,6 @@ mod tests {
         use std::collections::{BTreeMap, BTreeSet};
 
         use risingwave_common::id::SourceId;
-        use risingwave_pb::stream_plan::stream_node::NodeBody;
         use risingwave_pb::stream_plan::{MergeNode, SourceBackfillNode};
 
         use crate::model::Fragment;
