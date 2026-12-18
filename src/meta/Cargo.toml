@@ -39,7 +39,7 @@ itertools = { workspace = true }
 jsonbb = { workspace = true }
 lz4 = "1.28.0"
 maplit = "1.0.2"
-notify = { version = "8", default-features = false, features = [
+notify = { version = "9", default-features = false, features = [
     "macos_fsevent",
 ] }
 otlp-embedded = { workspace = true }
