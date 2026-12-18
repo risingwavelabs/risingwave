@@ -469,7 +469,8 @@ where
     .expect("items in the same `Array` type should be able to compare")
 }
 
-fn compare_rows_in_chunk(
+/// Compares row `lhs_idx` of `lhs_data_chunk` with row `rhs_idx` of `rhs_data_chunk` by `column_orders`.
+pub fn compare_rows_in_chunk(
     lhs_data_chunk: &DataChunk,
     lhs_idx: usize,
     rhs_data_chunk: &DataChunk,

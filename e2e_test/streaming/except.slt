@@ -85,3 +85,95 @@ drop materialized view regional_stock;
 
 statement ok
 drop table inventory;
+
+# A unique left input still has to match the whole row, including NULLs.
+statement ok
+create table except_left (sku int primary key, stock int);
+
+statement ok
+create table except_right (id int primary key, sku int, stock int);
+
+statement ok
+insert into except_left values (1, 314), (2, null);
+
+statement ok
+insert into except_right values (1, 1, null), (2, 2, null), (3, 2, null);
+
+statement ok
+create materialized view except_unique as
+select sku, stock from except_left except select sku, stock from except_right;
+
+query II
+select * from except_unique order by sku;
+----
+1 314
+
+statement ok
+update except_left set stock = null where sku = 1;
+
+query II
+select * from except_unique;
+----
+
+statement ok
+delete from except_right where id in (1, 2);
+
+query II
+select * from except_unique order by sku;
+----
+1 NULL
+
+statement ok
+delete from except_right where id = 3;
+
+statement ok
+update except_left set stock = 500 where sku = 1;
+
+query II
+select * from except_unique order by sku;
+----
+1 500
+2 NULL
+
+# Projecting away the key must keep distinct and count duplicate rows.
+statement ok
+insert into except_left values (3, 500);
+
+statement ok
+create materialized view except_projected as
+select stock from except_left except select stock from except_right;
+
+query I
+select stock from except_projected order by stock nulls first;
+----
+NULL
+500
+
+statement ok
+delete from except_left where sku = 1;
+
+query I
+select stock from except_projected order by stock nulls first;
+----
+NULL
+500
+
+statement ok
+delete from except_left where sku = 3;
+
+query I
+select stock from except_projected;
+----
+NULL
+
+statement ok
+drop materialized view except_projected;
+
+statement ok
+drop materialized view except_unique;
+
+statement ok
+drop table except_right;
+
+statement ok
+drop table except_left;

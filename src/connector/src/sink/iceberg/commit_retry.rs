@@ -278,7 +278,7 @@ where
 }
 
 #[cfg(all(test, not(madsim)))]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -328,12 +328,23 @@ mod tests {
     struct CountingCatalog {
         table: Table,
         loads: AtomicUsize,
+        stall_after_first_load: bool,
+    }
+
+    pub fn stall_after_first_load(table: Table) -> Arc<dyn Catalog> {
+        Arc::new(CountingCatalog {
+            table,
+            loads: AtomicUsize::new(0),
+            stall_after_first_load: true,
+        })
     }
 
     #[async_trait]
     impl Catalog for CountingCatalog {
         async fn load_table(&self, _table: &TableIdent) -> iceberg::Result<Table> {
-            self.loads.fetch_add(1, Ordering::SeqCst);
+            if self.loads.fetch_add(1, Ordering::SeqCst) > 0 && self.stall_after_first_load {
+                std::future::pending::<()>().await;
+            }
             Ok(self.table.clone())
         }
 
@@ -427,6 +438,7 @@ mod tests {
         let catalog = Arc::new(CountingCatalog {
             table: table.clone(),
             loads: AtomicUsize::new(0),
+            stall_after_first_load: false,
         });
         let attempts = AtomicUsize::new(0);
 
@@ -468,6 +480,7 @@ mod tests {
         let catalog = Arc::new(CountingCatalog {
             table: table.clone(),
             loads: AtomicUsize::new(0),
+            stall_after_first_load: false,
         });
 
         let error = run_with_retry_from_table(
@@ -494,6 +507,7 @@ mod tests {
         let catalog = Arc::new(CountingCatalog {
             table: table.clone(),
             loads: AtomicUsize::new(0),
+            stall_after_first_load: false,
         });
         let attempts = AtomicUsize::new(0);
 

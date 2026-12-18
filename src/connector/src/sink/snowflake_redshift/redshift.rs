@@ -201,6 +201,8 @@ impl TryFrom<SinkParam> for RedshiftSink {
 impl Sink for RedshiftSink {
     type LogSinker = CoordinatedLogSinker<RedShiftSinkWriter>;
 
+    // Enabled when the coordinator schema precheck is implemented.
+    const AUTO_SCHEMA_CHANGE_REQUIRES_PRECHECK: bool = false;
     const SINK_NAME: &'static str = REDSHIFT_SINK;
 
     crate::impl_validate_sink_unknown_fields!();

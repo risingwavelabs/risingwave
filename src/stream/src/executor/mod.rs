@@ -876,10 +876,7 @@ impl Mutation {
                         })
                     }).collect()
                 }),
-                sink_schema_change: sink_schema_change
-                    .iter()
-                    .map(|(sink_id, change)| ((*sink_id).as_raw_id(), change.clone()))
-                    .collect(),
+                sink_schema_change: sink_schema_change.clone(),
                 subscriptions_to_drop: subscriptions_to_drop.clone(),
                 iceberg_pk_index_compaction: iceberg_pk_index_compaction.clone(),
             }),
@@ -1068,11 +1065,7 @@ impl Mutation {
                             .clone()
                             .unwrap_or_default(),
                     ),
-                sink_schema_change: update
-                    .sink_schema_change
-                    .iter()
-                    .map(|(sink_id, change)| (SinkId::from(*sink_id), change.clone()))
-                    .collect(),
+                sink_schema_change: update.sink_schema_change.clone(),
                 subscriptions_to_drop: update.subscriptions_to_drop.clone(),
                 iceberg_pk_index_compaction: update.iceberg_pk_index_compaction.clone(),
             }),

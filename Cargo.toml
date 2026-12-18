@@ -147,7 +147,7 @@ aws-smithy-runtime-api = "1.9"
 aws-smithy-types = { version = "1.3", default-features = false }
 aws-types = "1.3"
 axum = { version = "0.8.8", features = ["ws"] }
-axum-extra = "0.10"
+axum-extra = "0.12"
 chrono = { version = "0.4.40", default-features = false }
 clap = { version = "4", features = ["cargo", "derive", "env"] }
 criterion = { version = "0.8", features = ["async_futures"] }
@@ -185,14 +185,14 @@ iceberg-storage-opendal = { git = "https://github.com/risingwavelabs/iceberg-rus
 indexmap = { version = "2.12.0", features = ["serde"] }
 itertools = "0.14.0"
 jni = { version = "0.21.1", features = ["invocation"] }
-jsonbb = { version = "0.2.3", features = ["float_roundtrip"] }
-jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
+jsonbb = { version = "0.2.5", features = ["float_roundtrip"] }
+jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
 # Keep the direct Lance dependencies aligned with the version pinned by LanceDB.
 lance = { version = "=9.0.0", default-features = false }
 lancedb = { version = "=0.33.0", default-features = false }
 linkme = { version = "0.3.32", features = ["used_linker"] }
 lru = "0.18"
-madsim = { git = "https://github.com/risingwavelabs/madsim.git", rev = "445ad746e7aef82764f60e95882ade730d3d5d68" }
+madsim = { git = "https://github.com/risingwavelabs/madsim.git", rev = "d2758e24ac35947ea8673d61558681af5a6608a0" }
 mixtrics = { version = "0.2", features = ["prometheus"] }
 # For mysql_common, prefer using re-exports from mysql_async so the versions are always aligned.
 mysql_async = { version = "0.37", features = [
@@ -226,7 +226,7 @@ prost-build = { version = "=0.14.3" }
 prost-reflect = { version = "0.16.3", features = ["serde"] }
 prost-types = { version = "=0.14.3" }
 rand = { version = "0.9", features = ["small_rng"] }
-rdkafka = { package = "madsim-rdkafka", git = "https://github.com/risingwavelabs/madsim.git", rev = "445ad746e7aef82764f60e95882ade730d3d5d68", features = [
+rdkafka = { package = "madsim-rdkafka", git = "https://github.com/risingwavelabs/madsim.git", rev = "d2758e24ac35947ea8673d61558681af5a6608a0", features = [
     "cmake-build",
 ] }
 redis = { version = "1.0" }
@@ -307,7 +307,7 @@ tikv-jemallocator = { git = "https://github.com/risingwavelabs/jemallocator.git"
     "profiling",
     "stats",
 ], rev = "64a2d988d687a94cd859855e19241cd8b0705466" }
-tokio = { package = "madsim-tokio", git = "https://github.com/risingwavelabs/madsim.git", rev = "445ad746e7aef82764f60e95882ade730d3d5d68", features = [
+tokio = { package = "madsim-tokio", git = "https://github.com/risingwavelabs/madsim.git", rev = "d2758e24ac35947ea8673d61558681af5a6608a0", features = [
     "macros",
     "rt",
     "rt-multi-thread",
@@ -321,10 +321,10 @@ tokio-stream = { git = "https://github.com/madsim-rs/tokio.git", rev = "0dd1055"
 ] }
 tokio-util = "0.7"
 toml = "1.0"
-tonic = { package = "madsim-tonic", git = "https://github.com/risingwavelabs/madsim.git", rev = "445ad746e7aef82764f60e95882ade730d3d5d68", features = [
+tonic = { package = "madsim-tonic", git = "https://github.com/risingwavelabs/madsim.git", rev = "d2758e24ac35947ea8673d61558681af5a6608a0", features = [
     "zstd",
 ] }
-tonic-build = { package = "madsim-tonic-build", git = "https://github.com/risingwavelabs/madsim.git", rev = "445ad746e7aef82764f60e95882ade730d3d5d68" }
+tonic-build = { package = "madsim-tonic-build", git = "https://github.com/risingwavelabs/madsim.git", rev = "d2758e24ac35947ea8673d61558681af5a6608a0" }
 tracing-opentelemetry = "0.34.0"
 
 [workspace.lints.rust]
@@ -458,13 +458,13 @@ sasl2-sys = { git = "https://github.com/risingwavelabs/rust-sasl.git", rev = "23
 foyer = { git = "https://github.com/foyer-rs/foyer.git", rev = "66753449513d2292e702f0ad66dea2b173a52702" }
 faiss = { git = "https://github.com/risingwavelabs/faiss-rs.git", rev = "f6f0acb" }
 # Keep transitive madsim-family resolution aligned to the same upstream rev.
-madsim = { git = "https://github.com/risingwavelabs/madsim.git", rev = "445ad746e7aef82764f60e95882ade730d3d5d68" }
-madsim-aws-sdk-s3 = { git = "https://github.com/risingwavelabs/madsim.git", rev = "445ad746e7aef82764f60e95882ade730d3d5d68" }
-madsim-macros = { git = "https://github.com/risingwavelabs/madsim.git", rev = "445ad746e7aef82764f60e95882ade730d3d5d68" }
-madsim-rdkafka = { git = "https://github.com/risingwavelabs/madsim.git", rev = "445ad746e7aef82764f60e95882ade730d3d5d68" }
-madsim-tokio = { git = "https://github.com/risingwavelabs/madsim.git", rev = "445ad746e7aef82764f60e95882ade730d3d5d68" }
-madsim-tonic = { git = "https://github.com/risingwavelabs/madsim.git", rev = "445ad746e7aef82764f60e95882ade730d3d5d68" }
-madsim-tonic-build = { git = "https://github.com/risingwavelabs/madsim.git", rev = "445ad746e7aef82764f60e95882ade730d3d5d68" }
+madsim = { git = "https://github.com/risingwavelabs/madsim.git", rev = "d2758e24ac35947ea8673d61558681af5a6608a0" }
+madsim-aws-sdk-s3 = { git = "https://github.com/risingwavelabs/madsim.git", rev = "d2758e24ac35947ea8673d61558681af5a6608a0" }
+madsim-macros = { git = "https://github.com/risingwavelabs/madsim.git", rev = "d2758e24ac35947ea8673d61558681af5a6608a0" }
+madsim-rdkafka = { git = "https://github.com/risingwavelabs/madsim.git", rev = "d2758e24ac35947ea8673d61558681af5a6608a0" }
+madsim-tokio = { git = "https://github.com/risingwavelabs/madsim.git", rev = "d2758e24ac35947ea8673d61558681af5a6608a0" }
+madsim-tonic = { git = "https://github.com/risingwavelabs/madsim.git", rev = "d2758e24ac35947ea8673d61558681af5a6608a0" }
+madsim-tonic-build = { git = "https://github.com/risingwavelabs/madsim.git", rev = "d2758e24ac35947ea8673d61558681af5a6608a0" }
 # Patch third-party crates for deterministic simulation.
 getrandom = { git = "https://github.com/madsim-rs/getrandom.git", rev = "e79a7ae" }
 # Don't patch `tokio-stream`, but only use the madsim version for **direct** dependencies.
@@ -476,8 +476,6 @@ tokio-retry = { git = "https://github.com/madsim-rs/rust-tokio-retry.git", rev =
 sqlx = { git = "https://github.com/madsim-rs/sqlx.git", rev = "573762c38d31347ad43b1612fa61c5c7fd5ee367" }
 # patch to remove preserve_order from serde_json
 bson = { git = "https://github.com/risingwavelabs/bson-rust", tag = "v2.15.0-json-no-preserve_order" }
-# patch to revert `Hash for StringRef` for compatibility with `&str` in vnode
-jsonbb = { git = "https://github.com/risingwavelabs/jsonbb.git", rev = "f618cd8c9bc517f35dec192d4e7553650894a011" }
 # patch to print positive exponents as `e` instead of `e+`, matching ryu
 zmij = { git = "https://github.com/risingwavelabs/zmij.git", tag = "1.0.23-ryu" }
 # keep timezone data up to date while upstream is unmaintained
