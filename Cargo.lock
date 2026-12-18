@@ -11700,9 +11700,9 @@ dependencies = [
 
 [[package]]
 name = "prometheus-http-query"
-version = "0.9.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "936d26139d1671e3281b77333edfd37b1d76b1953123721942e9385ec5aeee00"
+checksum = "198100266d50548bf47d2bc155a3c41dcae1b1e1d3033e40b86293f4e91e0b00"
 dependencies = [
  "enum-as-inner 0.6.1",
  "mime",
