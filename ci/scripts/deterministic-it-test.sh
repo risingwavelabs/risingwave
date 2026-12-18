@@ -53,6 +53,23 @@ export RW_COVERAGE_CARGO_PROFILE="ci-sim"
 # image already bakes the pinned toolchain.
 cargo --version
 
+# Use the archived binaries to discover cases once per PR shard. Keep
+# the original seed range and the log-store exclusion for all partitions.
+if [[ "${1:-}" == pull-request && -n "$NEXTEST_PARTITION_ARG" ]]; then
+    filter=$(NEXTEST_PROFILE=ci-sim cargo nextest list --message-format json \
+        --cargo-metadata target/nextest/cargo-metadata.json \
+        --binaries-metadata target/nextest/binaries-metadata.json \
+        -E 'not test(/^log_store/)' | python3 ci/scripts/simulation-shard.py \
+        "$BUILDKITE_PARALLEL_JOB_COUNT" "$BUILDKITE_PARALLEL_JOB")
+    if [[ -n "$filter" ]]; then
+        NEXTEST_PARTITION_ARG=""
+        TEST_PATTERN="-E '$filter'"
+        echo "Simulation shard $BUILDKITE_PARALLEL_JOB: $filter"
+    else
+        echo "Using the original nextest hash partition"
+    fi
+fi
+
 echo "--- Run integration tests in deterministic simulation mode"
 seq "$TEST_NUM" | parallel -j 8 --line-buffer "MADSIM_TEST_SEED={} NEXTEST_PROFILE=ci-sim \
  cargo nextest run \

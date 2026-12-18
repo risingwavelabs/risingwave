@@ -4,6 +4,7 @@
 set -euo pipefail
 
 source ci/scripts/common.sh
+source ci/scripts/sqlsmith-common.sh
 
 echo "--- Download artifacts"
 mkdir -p target/debug
@@ -19,11 +20,15 @@ popd
 
 echo "--- Extract data for SqlSmith"
 pushd ./src/tests/sqlsmith/tests
-git clone https://"$GITHUB_TOKEN"@github.com/risingwavelabs/sqlsmith-query-snapshots.git
-# FIXME(kwannoel): Uncomment this to stage changes. Should have a better approach.
-# pushd sqlsmith-query-snapshots
-# git checkout stage
-# popd
+if [[ "${1:-}" == --shard-queries ]]; then
+  sha=$(buildkite-agent meta-data get sqlsmith-snapshot)
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+  git init -q sqlsmith-query-snapshots
+  snapshot_git -C sqlsmith-query-snapshots fetch -q --depth=1 "$snapshot_url" "$sha"
+  git -C sqlsmith-query-snapshots checkout -q --detach "$sha"
+else
+  snapshot_git clone "$snapshot_url"
+fi
 popd
 
 export LOGDIR=.risingwave/log
@@ -50,7 +55,12 @@ echo "--- deterministic simulation e2e, ci-3cn-2fe, parallel, batch"
 seq "$TEST_NUM" | parallel 'MADSIM_TEST_SEED={} $RW_SIM -j 16 ./e2e_test/batch/\*\*/\*.slt 2> $LOGDIR/parallel-batch-{}.log && rm $LOGDIR/parallel-batch-{}.log'
 
 echo "--- deterministic simulation e2e, ci-3cn-2fe, fuzzing (pre-generated-queries)"
-timeout 20m seq 64 | parallel RUST_MIN_STACK=4194304 'MADSIM_TEST_SEED={} $RW_SIM  --run-sqlsmith-queries ./src/tests/sqlsmith/tests/sqlsmith-query-snapshots/{} 2> $LOGDIR/fuzzing-{}.log && rm $LOGDIR/fuzzing-{}.log'
+# Full runs keep their existing job budget for all 64 queries.
+query_timeout=()
+if [[ "${1:-}" == --shard-queries ]]; then
+  query_timeout=(timeout 20m)
+fi
+shard_seeds 64 | "${query_timeout[@]}" parallel RUST_MIN_STACK=4194304 'MADSIM_TEST_SEED={} $RW_SIM  --run-sqlsmith-queries ./src/tests/sqlsmith/tests/sqlsmith-query-snapshots/{} 2> $LOGDIR/fuzzing-{}.log && rm $LOGDIR/fuzzing-{}.log'
 
 echo "--- deterministic simulation e2e, ci-3cn-2fe, e2e extended mode test"
-seq "$TEST_NUM" | parallel 'MADSIM_TEST_SEED={} $RW_SIM -e 2> $LOGDIR/extended-{}.log && rm $LOGDIR/extended-{}.log'
+shard_seeds "$TEST_NUM" | parallel 'MADSIM_TEST_SEED={} $RW_SIM -e 2> $LOGDIR/extended-{}.log && rm $LOGDIR/extended-{}.log'
