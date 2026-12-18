@@ -473,7 +473,7 @@ getrandom = { git = "https://github.com/madsim-rs/getrandom.git", rev = "e79a7ae
 tokio-postgres = { git = "https://github.com/madsim-rs/rust-postgres.git", rev = "ac00d88" }
 tokio-retry = { git = "https://github.com/madsim-rs/rust-tokio-retry.git", rev = "95e2fd3" }
 # sqlx version: v0.8.2
-sqlx = { git = "https://github.com/madsim-rs/sqlx.git", rev = "a504e5c8112e3e88e865a43888d4e551eae9ee71" }
+sqlx = { git = "https://github.com/madsim-rs/sqlx.git", rev = "573762c38d31347ad43b1612fa61c5c7fd5ee367" }
 # patch to remove preserve_order from serde_json
 bson = { git = "https://github.com/risingwavelabs/bson-rust", tag = "v2.15.0-json-no-preserve_order" }
 # patch to revert `Hash for StringRef` for compatibility with `&str` in vnode
