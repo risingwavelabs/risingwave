@@ -29,6 +29,20 @@ select * from v_flag_only;
 4
 
 statement ok
+create materialized view v_brand as
+SELECT brand, sum(sales) AS total, sum(sales) FILTER (WHERE size = 'L') AS large_sales
+FROM items_sold GROUP BY GROUPING SETS ((brand));
+
+query TII rowsort
+select * from v_brand;
+----
+Bar 20 5
+Foo 30 10
+
+statement ok
+drop materialized view v_brand;
+
+statement ok
 drop materialized view v_flag_only;
 
 statement ok

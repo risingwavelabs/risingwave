@@ -22,5 +22,12 @@ SELECT count(*) FROM items_sold GROUP BY GROUPING SETS ((), ());
 4
 4
 
+query TII rowsort
+SELECT brand, sum(sales), sum(sales) FILTER (WHERE size = 'L')
+FROM items_sold GROUP BY GROUPING SETS ((brand));
+----
+Bar 20 5
+Foo 30 10
+
 statement ok
 drop table items_sold;
