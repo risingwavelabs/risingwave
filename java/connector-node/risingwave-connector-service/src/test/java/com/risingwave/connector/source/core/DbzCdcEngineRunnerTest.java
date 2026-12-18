@@ -27,6 +27,7 @@ import com.risingwave.connector.source.common.DbzConnectorConfig;
 import com.risingwave.proto.ConnectorServiceProto.GetEventStreamRequest;
 import com.risingwave.proto.ConnectorServiceProto.SourceType;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -35,7 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 
 public class DbzCdcEngineRunnerTest {
-    private static CdcSource source() {
+    private static CdcSource source(String snapshotMode) {
         // Use a connector that can prepare the fake engine without an upstream connection.
         return CdcSourceFactory.createSource(
                 GetEventStreamRequest.newBuilder()
@@ -51,15 +52,80 @@ public class DbzCdcEngineRunnerTest {
                                         "server.id", "12345",
                                         "username", "postgres",
                                         "password", "postgres",
-                                        "debezium.snapshot.mode", "rw_cdc_backfill",
+                                        "debezium.snapshot.mode", snapshotMode,
                                         "cdc.source.wait.streaming.start.timeout", "3600"))
                         .setSnapshotDone(true)
                         .build());
     }
 
     @Test(timeout = 10000)
+    public void cancelledReplacementDoesNotBypassPreviousEngineCleanup() throws Exception {
+        var source = source("no_data");
+        var config = source.getConfig();
+        var allowCleanupToFinish = new CompletableFuture<Void>();
+
+        var first = new WaitingEngine(source, config);
+        first.allowCleanupToFinish = allowCleanupToFinish;
+        var cancelled = new WaitingEngine(source, config);
+        var overlap = new AtomicBoolean();
+        var last =
+                new WaitingEngine(source, config) {
+                    @Override
+                    public void run() {
+                        overlap.set(first.terminated.getCount() != 0);
+                        super.run();
+                    }
+                };
+
+        var a = new DbzCdcEngineRunner(config, first);
+        var b = new DbzCdcEngineRunner(config, cancelled);
+        var c = new DbzCdcEngineRunner(config, last);
+
+        try {
+            assertTrue(a.startJNI(() -> true));
+            assertTrue(first.started.await(5, TimeUnit.SECONDS));
+            a.stop();
+            assertEquals(1, first.terminated.getCount());
+
+            var receiverOpen = new AtomicBoolean(true);
+            assertFalse(b.startJNI(() -> receiverOpen.getAndSet(false)));
+            b.stop();
+            assertEquals(1, cancelled.started.getCount());
+
+            var waiting = new CountDownLatch(1);
+            try (var executor = Executors.newSingleThreadExecutor()) {
+                var startup =
+                        executor.submit(
+                                () ->
+                                        c.startJNI(
+                                                () -> {
+                                                    waiting.countDown();
+                                                    return true;
+                                                }));
+
+                try {
+                    assertTrue(waiting.await(5, TimeUnit.SECONDS));
+                    assertEquals(1, last.started.getCount());
+                } finally {
+                    allowCleanupToFinish.complete(null);
+                }
+
+                assertTrue(startup.get(5, TimeUnit.SECONDS));
+                assertTrue(first.terminated.await(5, TimeUnit.SECONDS));
+                assertTrue(last.started.await(5, TimeUnit.SECONDS));
+                assertFalse(overlap.get());
+            }
+        } finally {
+            allowCleanupToFinish.complete(null);
+            a.stop();
+            b.stop();
+            c.stop();
+        }
+    }
+
+    @Test(timeout = 10000)
     public void receiverClosureDuringStartupAllowsEngineCleanup() throws Exception {
-        var source = source();
+        var source = source("rw_cdc_backfill");
         var config = source.getConfig();
         var engine = new WaitingEngine(source, config);
         var runner = new DbzCdcEngineRunner(config, engine);
@@ -100,7 +166,7 @@ public class DbzCdcEngineRunnerTest {
 
     @Test(timeout = 10000)
     public void stopDuringStartupDoesNotRestoreRunningState() throws Exception {
-        var source = source();
+        var source = source("rw_cdc_backfill");
         var config = source.getConfig();
         var engine = new WaitingEngine(source, config);
         var runner = new DbzCdcEngineRunner(config, engine);
@@ -122,7 +188,7 @@ public class DbzCdcEngineRunnerTest {
 
     @Test(timeout = 10000)
     public void stopFailureStillInterruptsEngineThread() throws Exception {
-        var source = source();
+        var source = source("rw_cdc_backfill");
         var config = source.getConfig();
         var engine = new WaitingEngine(source, config);
         engine.failStop = true;
@@ -142,9 +208,10 @@ public class DbzCdcEngineRunnerTest {
     private static class WaitingEngine extends DbzCdcEngine {
         final CountDownLatch started = new CountDownLatch(1);
         final CountDownLatch terminated = new CountDownLatch(1);
-        final CountDownLatch stopped = new CountDownLatch(1);
+        final CountDownLatch stopRequested = new CountDownLatch(1);
         final AtomicInteger stopCalls = new AtomicInteger();
         boolean failStop;
+        CompletableFuture<Void> allowCleanupToFinish = CompletableFuture.completedFuture(null);
 
         WaitingEngine(CdcSource source, DbzConnectorConfig config) {
             super(source, config, (success, message, error) -> {});
@@ -154,10 +221,11 @@ public class DbzCdcEngineRunnerTest {
         public void run() {
             started.countDown();
             try {
-                stopped.await();
+                this.stopRequested.await();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } finally {
+                this.allowCleanupToFinish.join();
                 terminated.countDown();
             }
         }
@@ -168,7 +236,7 @@ public class DbzCdcEngineRunnerTest {
             if (failStop) {
                 throw new IllegalStateException("close failed");
             }
-            stopped.countDown();
+            this.stopRequested.countDown();
         }
     }
 }
