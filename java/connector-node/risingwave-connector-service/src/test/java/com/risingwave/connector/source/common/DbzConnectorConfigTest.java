@@ -72,28 +72,28 @@ public class DbzConnectorConfigTest {
                         "Example$${username}9!",
                         "Example${missing}9!"
                     }) {
-                // Secret-backed credentials also arrive as resolved strings in the request.
-                var config =
-                        createConfig(
-                                sourceType,
-                                123,
-                                Map.of(
-                                        "username", value,
-                                        "password", value,
-                                        "heartbeat.table.name", "TEST.RW_HEARTBEAT"));
-
-                assertEquals(sourceType.name(), value, config.getUser());
-                assertEquals(sourceType.name(), value, config.getPassword());
-                assertEquals(
-                        sourceType.name(),
-                        value,
-                        config.getResolvedDebeziumProps().getProperty("database.user"));
-                assertEquals(
-                        sourceType.name(),
-                        value,
-                        config.getResolvedDebeziumProps().getProperty("database.password"));
+                assertLiteralCredentials(sourceType, "audit_user", value);
+                assertLiteralCredentials(sourceType, value, "audit_password");
             }
         }
+    }
+
+    private static void assertLiteralCredentials(
+            SourceType sourceType, String username, String password) {
+        // Secret-backed credentials also arrive as resolved strings in the request.
+        var config =
+                createConfig(
+                        sourceType,
+                        123,
+                        Map.of(
+                                "username", username,
+                                "password", password,
+                                "heartbeat.table.name", "TEST.RW_HEARTBEAT"));
+        var props = config.getResolvedDebeziumProps();
+        assertEquals(sourceType.name(), username, config.getUser());
+        assertEquals(sourceType.name(), password, config.getPassword());
+        assertEquals(sourceType.name(), username, props.getProperty("database.user"));
+        assertEquals(sourceType.name(), password, props.getProperty("database.password"));
     }
 
     @Test
