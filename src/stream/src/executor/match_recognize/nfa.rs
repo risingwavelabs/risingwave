@@ -782,7 +782,6 @@ impl Visited {
         }
     }
 
-    /// Marks `s` visited; returns whether it was newly inserted (mirrors `HashSet::insert`).
     /// Whether this variant can hold states of an automaton with `n_states` states.
     fn fits(&self, n_states: usize) -> bool {
         matches!(
@@ -791,6 +790,7 @@ impl Visited {
         )
     }
 
+    /// Marks `s` visited; returns whether it was newly inserted (mirrors `HashSet::insert`).
     fn insert(&mut self, s: StateId) -> bool {
         match self {
             Visited::Small(bits) => {
