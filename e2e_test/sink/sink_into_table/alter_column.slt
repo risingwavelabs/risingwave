@@ -663,6 +663,52 @@ drop table t_multi_d2;
 statement ok
 drop table m_multi_d;
 
+# The type of a column can change unless a sink writes it.
+statement ok
+create table t_type_1 (v1 int, w struct<x int>);
+
+statement ok
+create table m_type_1 (v1 int primary key, w struct<x int>, s struct<x int>);
+
+statement ok
+create sink s_type_1 into m_type_1 (v1, w) as select v1, w from t_type_1;
+
+statement ok
+alter table m_type_1 alter column s type struct<x int, y int>;
+
+statement error failed to change the type of column "w" because it's written by sink\(s\) "s_type_1"
+alter table m_type_1 alter column w type struct<x int, y int>;
+
+statement ok
+insert into t_type_1 values (1, row(10));
+
+statement ok
+flush;
+
+statement ok
+recover;
+
+statement ok
+insert into t_type_1 values (2, row(20));
+
+statement ok
+flush;
+
+query ITT rowsort
+select v1, w, s from m_type_1;
+----
+1 (10) NULL
+2 (20) NULL
+
+statement ok
+drop sink s_type_1;
+
+statement ok
+drop table m_type_1;
+
+statement ok
+drop table t_type_1;
+
 # multiple sinks exist before alter: with default, then add a new sink using new column, then alter again
 statement ok
 create table t_multi_b1 (v1 int);
