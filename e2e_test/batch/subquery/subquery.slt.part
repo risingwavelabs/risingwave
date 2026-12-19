@@ -274,3 +274,102 @@ drop table exists_agg_a;
 
 statement ok
 drop table exists_agg_b;
+
+statement ok
+create table correlated_join_t0(x int, y int);
+
+statement ok
+create table correlated_join_t1(a int primary key, c int);
+
+statement ok
+create table correlated_join_t2(b int primary key, d int);
+
+statement ok
+insert into correlated_join_t0 values (1, 1), (2, 1), (3, 2), (4, 2), (null, 1);
+
+statement ok
+insert into correlated_join_t1 values (1, 1), (2, 1), (3, 2);
+
+statement ok
+insert into correlated_join_t2 values (1, 1), (3, 2), (4, 1);
+
+# The full outer join must keep its unmatched rows for every outer row.
+query I rowsort
+select x from correlated_join_t0 where x in (
+  select b from correlated_join_t1 full join correlated_join_t2 on a = b and a = x
+);
+----
+1
+3
+4
+
+query III rowsort
+select x, y, (select count(*) from correlated_join_t1 full join correlated_join_t2 on a = b and c = y and d = y) from correlated_join_t0;
+----
+1 1 5
+2 1 5
+3 2 5
+4 2 5
+NULL 1 5
+
+# So must the right outer join.
+query III rowsort
+select x, y, (
+  select count(*) from (select * from correlated_join_t1 where c = y) t1 right join correlated_join_t2 on a = b
+) from correlated_join_t0;
+----
+1 1 3
+2 1 3
+3 2 3
+4 2 3
+NULL 1 3
+
+# Scalar subqueries in the same select list are combined with a full outer join.
+query III rowsort
+select x, (select c from correlated_join_t1 where a = x + 2), (select d from correlated_join_t2 where b = x + 2) from correlated_join_t0;
+----
+1 2 2
+2 NULL 1
+3 NULL NULL
+4 NULL NULL
+NULL NULL NULL
+
+# The remaining conditions must refer to the right columns.
+query II rowsort
+select x, y from correlated_join_t0 where exists (
+  select 1 from correlated_join_t1 join (select * from correlated_join_t2 where d = y) t2 on a = b where a + b = x
+);
+----
+2 1
+
+query III rowsort
+select x, y, (
+  select count(*) from correlated_join_t1 left join (select * from correlated_join_t2 where d = y) t2 on a = b where a + b = x
+) from correlated_join_t0;
+----
+1 1 0
+2 1 1
+3 2 0
+4 2 0
+NULL 1 0
+
+# A condition must not be pushed to the side that is padded with nulls.
+query III rowsort
+select x, y, (
+  select count(*) from correlated_join_t1 full join correlated_join_t2 on a = b and c = y and d = y where a is null or a = x
+) from correlated_join_t0;
+----
+1 1 3
+2 1 3
+3 2 3
+4 2 2
+NULL 1 2
+
+statement ok
+drop table correlated_join_t0;
+
+statement ok
+drop table correlated_join_t1;
+
+statement ok
+drop table correlated_join_t2;
