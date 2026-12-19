@@ -11,7 +11,6 @@
   before:
   - create_tables
   sql: |
-    set streaming_use_snapshot_backfill = false;
     select A.v, B.v as Bv from A join B using(k1);
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
@@ -22,8 +21,8 @@
     StreamMaterialize { columns: [v, bv, ak1.k1(hidden), ak1.a._row_id(hidden), bk1.k1(hidden), bk1.b._row_id(hidden)], stream_key: [ak1.k1, ak1.a._row_id, bk1.b._row_id], pk_columns: [ak1.k1, ak1.a._row_id, bk1.b._row_id], pk_conflict: NoCheck }
     └─StreamExchange { dist: HashShard(ak1.k1, ak1.a._row_id, bk1.b._row_id) }
       └─StreamDeltaJoin { type: Inner, predicate: ak1.k1 = bk1.k1, output: [ak1.v, bk1.v, ak1.k1, ak1.a._row_id, bk1.k1, bk1.b._row_id] }
-        ├─StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) }
-        └─StreamTableScan { table: bk1, columns: [bk1.k1, bk1.v, bk1.b._row_id], stream_scan_type: UpstreamOnly, stream_key: [bk1.k1, bk1.b._row_id], pk: [k1, b._row_id], dist: UpstreamHashShard(bk1.k1) }
+        ├─StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: SnapshotBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) }
+        └─StreamTableScan { table: bk1, columns: [bk1.k1, bk1.v, bk1.b._row_id], stream_scan_type: SnapshotBackfill, stream_key: [bk1.k1, bk1.b._row_id], pk: [k1, b._row_id], dist: UpstreamHashShard(bk1.k1) }
   stream_dist_plan: |+
     Fragment 0
     StreamMaterialize { columns: [v, bv, ak1.k1(hidden), ak1.a._row_id(hidden), bk1.k1(hidden), bk1.b._row_id(hidden)], stream_key: [ak1.k1, ak1.a._row_id, bk1.b._row_id], pk_columns: [ak1.k1, ak1.a._row_id, bk1.b._row_id], pk_conflict: NoCheck }
@@ -35,12 +34,12 @@
     └── StreamExchange Hash([2]) from 5
 
     Fragment 2
-    StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) } { tables: [ StreamScan: 0 ] }
+    StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: SnapshotBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) } { tables: [ StreamScan: 0 ] }
     ├── Upstream
     └── BatchPlanNode
 
     Fragment 3
-    StreamTableScan { table: bk1, columns: [bk1.k1, bk1.v, bk1.b._row_id], stream_scan_type: UpstreamOnly, stream_key: [bk1.k1, bk1.b._row_id], pk: [k1, b._row_id], dist: UpstreamHashShard(bk1.k1) } { tables: [ StreamScan: 1 ] }
+    StreamTableScan { table: bk1, columns: [bk1.k1, bk1.v, bk1.b._row_id], stream_scan_type: SnapshotBackfill, stream_key: [bk1.k1, bk1.b._row_id], pk: [k1, b._row_id], dist: UpstreamHashShard(bk1.k1) } { tables: [ StreamScan: 1 ] }
     ├── Upstream
     └── BatchPlanNode
 
@@ -54,9 +53,9 @@
     ├── StreamExchange Hash([0]) from 2
     └── StreamExchange NoShuffle from 3
 
-    Table 0 { columns: [ vnode, k1, a__row_id, backfill_finished, row_count, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
+    Table 0 { columns: [ vnode, epoch, row_count, is_epoch_finished, k1, a__row_id, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4, 5 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
 
-    Table 1 { columns: [ vnode, k1, b__row_id, backfill_finished, row_count, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
+    Table 1 { columns: [ vnode, epoch, row_count, is_epoch_finished, k1, b__row_id, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4, 5 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
 
     Table 4294967294
     ├── columns: [ v, bv, ak1.k1, ak1.a._row_id, bk1.k1, bk1.b._row_id, _rw_timestamp, _rw_vnode ]
@@ -69,7 +68,6 @@
   before:
   - create_tables
   sql: |
-    set streaming_use_snapshot_backfill = false;
     select A.v, B.v as Bv from Ak1 as A join B using(k1)
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
@@ -80,8 +78,8 @@
     StreamMaterialize { columns: [v, bv, ak1.k1(hidden), ak1.a._row_id(hidden), bk1.k1(hidden), bk1.b._row_id(hidden)], stream_key: [ak1.k1, ak1.a._row_id, bk1.b._row_id], pk_columns: [ak1.k1, ak1.a._row_id, bk1.b._row_id], pk_conflict: NoCheck }
     └─StreamExchange { dist: HashShard(ak1.k1, ak1.a._row_id, bk1.b._row_id) }
       └─StreamDeltaJoin { type: Inner, predicate: ak1.k1 = bk1.k1, output: [ak1.v, bk1.v, ak1.k1, ak1.a._row_id, bk1.k1, bk1.b._row_id] }
-        ├─StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) }
-        └─StreamTableScan { table: bk1, columns: [bk1.k1, bk1.v, bk1.b._row_id], stream_scan_type: UpstreamOnly, stream_key: [bk1.k1, bk1.b._row_id], pk: [k1, b._row_id], dist: UpstreamHashShard(bk1.k1) }
+        ├─StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: SnapshotBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) }
+        └─StreamTableScan { table: bk1, columns: [bk1.k1, bk1.v, bk1.b._row_id], stream_scan_type: SnapshotBackfill, stream_key: [bk1.k1, bk1.b._row_id], pk: [k1, b._row_id], dist: UpstreamHashShard(bk1.k1) }
   stream_dist_plan: |+
     Fragment 0
     StreamMaterialize { columns: [v, bv, ak1.k1(hidden), ak1.a._row_id(hidden), bk1.k1(hidden), bk1.b._row_id(hidden)], stream_key: [ak1.k1, ak1.a._row_id, bk1.b._row_id], pk_columns: [ak1.k1, ak1.a._row_id, bk1.b._row_id], pk_conflict: NoCheck }
@@ -93,12 +91,12 @@
     └── StreamExchange Hash([2]) from 5
 
     Fragment 2
-    StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) } { tables: [ StreamScan: 0 ] }
+    StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: SnapshotBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) } { tables: [ StreamScan: 0 ] }
     ├── Upstream
     └── BatchPlanNode
 
     Fragment 3
-    StreamTableScan { table: bk1, columns: [bk1.k1, bk1.v, bk1.b._row_id], stream_scan_type: UpstreamOnly, stream_key: [bk1.k1, bk1.b._row_id], pk: [k1, b._row_id], dist: UpstreamHashShard(bk1.k1) } { tables: [ StreamScan: 1 ] }
+    StreamTableScan { table: bk1, columns: [bk1.k1, bk1.v, bk1.b._row_id], stream_scan_type: SnapshotBackfill, stream_key: [bk1.k1, bk1.b._row_id], pk: [k1, b._row_id], dist: UpstreamHashShard(bk1.k1) } { tables: [ StreamScan: 1 ] }
     ├── Upstream
     └── BatchPlanNode
 
@@ -112,9 +110,9 @@
     ├── StreamExchange Hash([0]) from 2
     └── StreamExchange NoShuffle from 3
 
-    Table 0 { columns: [ vnode, k1, a__row_id, backfill_finished, row_count, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
+    Table 0 { columns: [ vnode, epoch, row_count, is_epoch_finished, k1, a__row_id, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4, 5 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
 
-    Table 1 { columns: [ vnode, k1, b__row_id, backfill_finished, row_count, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
+    Table 1 { columns: [ vnode, epoch, row_count, is_epoch_finished, k1, b__row_id, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4, 5 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
 
     Table 4294967294
     ├── columns: [ v, bv, ak1.k1, ak1.a._row_id, bk1.k1, bk1.b._row_id, _rw_timestamp, _rw_vnode ]
@@ -127,7 +125,6 @@
   before:
   - create_tables
   sql: |
-    set streaming_use_snapshot_backfill = false;
     select A.v, B.v as Bv from A join Bk1 as B using(k1)
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
@@ -138,8 +135,8 @@
     StreamMaterialize { columns: [v, bv, ak1.k1(hidden), ak1.a._row_id(hidden), bk1.k1(hidden), bk1.b._row_id(hidden)], stream_key: [ak1.k1, ak1.a._row_id, bk1.b._row_id], pk_columns: [ak1.k1, ak1.a._row_id, bk1.b._row_id], pk_conflict: NoCheck }
     └─StreamExchange { dist: HashShard(ak1.k1, ak1.a._row_id, bk1.b._row_id) }
       └─StreamDeltaJoin { type: Inner, predicate: ak1.k1 = bk1.k1, output: [ak1.v, bk1.v, ak1.k1, ak1.a._row_id, bk1.k1, bk1.b._row_id] }
-        ├─StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) }
-        └─StreamTableScan { table: bk1, columns: [bk1.k1, bk1.v, bk1.b._row_id], stream_scan_type: UpstreamOnly, stream_key: [bk1.k1, bk1.b._row_id], pk: [k1, b._row_id], dist: UpstreamHashShard(bk1.k1) }
+        ├─StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: SnapshotBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) }
+        └─StreamTableScan { table: bk1, columns: [bk1.k1, bk1.v, bk1.b._row_id], stream_scan_type: SnapshotBackfill, stream_key: [bk1.k1, bk1.b._row_id], pk: [k1, b._row_id], dist: UpstreamHashShard(bk1.k1) }
   stream_dist_plan: |+
     Fragment 0
     StreamMaterialize { columns: [v, bv, ak1.k1(hidden), ak1.a._row_id(hidden), bk1.k1(hidden), bk1.b._row_id(hidden)], stream_key: [ak1.k1, ak1.a._row_id, bk1.b._row_id], pk_columns: [ak1.k1, ak1.a._row_id, bk1.b._row_id], pk_conflict: NoCheck }
@@ -151,12 +148,12 @@
     └── StreamExchange Hash([2]) from 5
 
     Fragment 2
-    StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) } { tables: [ StreamScan: 0 ] }
+    StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: SnapshotBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) } { tables: [ StreamScan: 0 ] }
     ├── Upstream
     └── BatchPlanNode
 
     Fragment 3
-    StreamTableScan { table: bk1, columns: [bk1.k1, bk1.v, bk1.b._row_id], stream_scan_type: UpstreamOnly, stream_key: [bk1.k1, bk1.b._row_id], pk: [k1, b._row_id], dist: UpstreamHashShard(bk1.k1) } { tables: [ StreamScan: 1 ] }
+    StreamTableScan { table: bk1, columns: [bk1.k1, bk1.v, bk1.b._row_id], stream_scan_type: SnapshotBackfill, stream_key: [bk1.k1, bk1.b._row_id], pk: [k1, b._row_id], dist: UpstreamHashShard(bk1.k1) } { tables: [ StreamScan: 1 ] }
     ├── Upstream
     └── BatchPlanNode
 
@@ -170,9 +167,9 @@
     ├── StreamExchange Hash([0]) from 2
     └── StreamExchange NoShuffle from 3
 
-    Table 0 { columns: [ vnode, k1, a__row_id, backfill_finished, row_count, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
+    Table 0 { columns: [ vnode, epoch, row_count, is_epoch_finished, k1, a__row_id, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4, 5 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
 
-    Table 1 { columns: [ vnode, k1, b__row_id, backfill_finished, row_count, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
+    Table 1 { columns: [ vnode, epoch, row_count, is_epoch_finished, k1, b__row_id, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4, 5 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
 
     Table 4294967294
     ├── columns: [ v, bv, ak1.k1, ak1.a._row_id, bk1.k1, bk1.b._row_id, _rw_timestamp, _rw_vnode ]
@@ -185,7 +182,6 @@
   before:
   - create_tables
   sql: |
-    set streaming_use_snapshot_backfill = false;
     select A.v, B.v as Bv from Ak1 as A join Bk1 as B using(k1)
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
@@ -196,8 +192,8 @@
     StreamMaterialize { columns: [v, bv, ak1.k1(hidden), ak1.a._row_id(hidden), bk1.k1(hidden), bk1.b._row_id(hidden)], stream_key: [ak1.k1, ak1.a._row_id, bk1.b._row_id], pk_columns: [ak1.k1, ak1.a._row_id, bk1.b._row_id], pk_conflict: NoCheck }
     └─StreamExchange { dist: HashShard(ak1.k1, ak1.a._row_id, bk1.b._row_id) }
       └─StreamDeltaJoin { type: Inner, predicate: ak1.k1 = bk1.k1, output: [ak1.v, bk1.v, ak1.k1, ak1.a._row_id, bk1.k1, bk1.b._row_id] }
-        ├─StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) }
-        └─StreamTableScan { table: bk1, columns: [bk1.k1, bk1.v, bk1.b._row_id], stream_scan_type: UpstreamOnly, stream_key: [bk1.k1, bk1.b._row_id], pk: [k1, b._row_id], dist: UpstreamHashShard(bk1.k1) }
+        ├─StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: SnapshotBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) }
+        └─StreamTableScan { table: bk1, columns: [bk1.k1, bk1.v, bk1.b._row_id], stream_scan_type: SnapshotBackfill, stream_key: [bk1.k1, bk1.b._row_id], pk: [k1, b._row_id], dist: UpstreamHashShard(bk1.k1) }
   stream_dist_plan: |+
     Fragment 0
     StreamMaterialize { columns: [v, bv, ak1.k1(hidden), ak1.a._row_id(hidden), bk1.k1(hidden), bk1.b._row_id(hidden)], stream_key: [ak1.k1, ak1.a._row_id, bk1.b._row_id], pk_columns: [ak1.k1, ak1.a._row_id, bk1.b._row_id], pk_conflict: NoCheck }
@@ -209,12 +205,12 @@
     └── StreamExchange Hash([2]) from 5
 
     Fragment 2
-    StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) } { tables: [ StreamScan: 0 ] }
+    StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: SnapshotBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) } { tables: [ StreamScan: 0 ] }
     ├── Upstream
     └── BatchPlanNode
 
     Fragment 3
-    StreamTableScan { table: bk1, columns: [bk1.k1, bk1.v, bk1.b._row_id], stream_scan_type: UpstreamOnly, stream_key: [bk1.k1, bk1.b._row_id], pk: [k1, b._row_id], dist: UpstreamHashShard(bk1.k1) } { tables: [ StreamScan: 1 ] }
+    StreamTableScan { table: bk1, columns: [bk1.k1, bk1.v, bk1.b._row_id], stream_scan_type: SnapshotBackfill, stream_key: [bk1.k1, bk1.b._row_id], pk: [k1, b._row_id], dist: UpstreamHashShard(bk1.k1) } { tables: [ StreamScan: 1 ] }
     ├── Upstream
     └── BatchPlanNode
 
@@ -228,9 +224,9 @@
     ├── StreamExchange Hash([0]) from 2
     └── StreamExchange NoShuffle from 3
 
-    Table 0 { columns: [ vnode, k1, a__row_id, backfill_finished, row_count, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
+    Table 0 { columns: [ vnode, epoch, row_count, is_epoch_finished, k1, a__row_id, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4, 5 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
 
-    Table 1 { columns: [ vnode, k1, b__row_id, backfill_finished, row_count, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
+    Table 1 { columns: [ vnode, epoch, row_count, is_epoch_finished, k1, b__row_id, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4, 5 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
 
     Table 4294967294
     ├── columns: [ v, bv, ak1.k1, ak1.a._row_id, bk1.k1, bk1.b._row_id, _rw_timestamp, _rw_vnode ]

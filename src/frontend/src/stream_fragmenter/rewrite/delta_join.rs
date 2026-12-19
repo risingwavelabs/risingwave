@@ -24,7 +24,6 @@ use risingwave_pb::stream_plan::{
 };
 
 use super::super::{BuildFragmentGraphState, StreamFragment, StreamFragmentEdge};
-use crate::error::ErrorCode::NotSupported;
 use crate::error::Result;
 use crate::stream_fragmenter::build_and_add_fragment;
 
@@ -169,7 +168,7 @@ fn build_delta_join_inner(
         LookupNode {
             stream_key: delta_join_node.right_key.clone(),
             arrange_key: delta_join_node.left_key.clone(),
-            use_current_epoch: false,
+            use_current_epoch: true,
             // will be updated later to a global id
             arrangement_table_id: if is_local_table_id {
                 Some(ArrangementTableId::TableId(delta_join_node.left_table_id))
@@ -179,8 +178,8 @@ fn build_delta_join_inner(
             column_mapping: lookup_0_column_reordering,
             arrangement_table_info: delta_join_node.left_info.clone(),
             null_safe: delta_join_node.null_safe.clone(),
-            // The union takes the output of this lookup first.
-            receive_first: ReceiveFirst::None as _,
+            // The union blocks the output of this lookup until `lookup_1` has finished the epoch.
+            receive_first: ReceiveFirst::Both as _,
         },
     );
     let lookup_1_column_reordering = {
@@ -201,7 +200,7 @@ fn build_delta_join_inner(
         LookupNode {
             stream_key: delta_join_node.left_key.clone(),
             arrange_key: delta_join_node.right_key.clone(),
-            use_current_epoch: true,
+            use_current_epoch: false,
             // will be updated later to a global id
             arrangement_table_id: if is_local_table_id {
                 Some(ArrangementTableId::TableId(delta_join_node.right_table_id))
@@ -211,8 +210,8 @@ fn build_delta_join_inner(
             column_mapping: lookup_1_column_reordering,
             arrangement_table_info: delta_join_node.right_info.clone(),
             null_safe: delta_join_node.null_safe.clone(),
-            // The union blocks the output of this lookup until `lookup_0` has finished the epoch.
-            receive_first: ReceiveFirst::Both as _,
+            // The union takes the output of this lookup first.
+            receive_first: ReceiveFirst::None as _,
         },
     );
 
@@ -286,9 +285,9 @@ fn build_delta_join_inner(
     // LookupUnion's inputs might have different distribution and we need to unify them by using
     // hash shuffle.
     //
-    // `lookup_0` joins the changes of the right input with the left arrangement of the previous
-    // epoch, which turns the old join result into `left_old join right_new`. `lookup_1` then
-    // joins the changes of the left input with the right arrangement of the current epoch, which
+    // `lookup_1` joins the changes of the left input with the right arrangement of the previous
+    // epoch, which turns the old join result into `left_new join right_old`. `lookup_0` then
+    // joins the changes of the right input with the left arrangement of the current epoch, which
     // turns it into `left_new join right_new`. The outputs must be emitted in this order, otherwise
     // the output is not a consistent change stream when both inputs change the same join result in
     // an epoch, e.g. an update in a self join.
@@ -299,7 +298,7 @@ fn build_delta_join_inner(
         fields: node.fields.clone(),
         stream_key: node.stream_key.clone(),
         node_body: Some(NodeBody::LookupUnion(Box::new(LookupUnionNode {
-            order: vec![0, 1],
+            order: vec![1, 0],
         }))),
         input: vec![exchange_l0m.clone(), exchange_l1m.clone()],
         stream_kind: node.stream_kind,
@@ -332,6 +331,18 @@ fn build_delta_join_inner(
     Ok(union)
 }
 
+/// Lets the scan consume only the changes after the snapshot.
+///
+/// Joining the snapshot of one input with the others gives the whole result. This has to be the input
+/// whose changes the union takes first, because the union never blocks its rows. It is the leftmost
+/// one, which usually has the most rows: to scan them is faster than to look them up.
+fn skip_snapshot(arrangement: &mut StreamNode) {
+    let Some(NodeBody::StreamScan(scan)) = &mut arrangement.node_body else {
+        unreachable!("input of delta join should be a scan")
+    };
+    scan.skip_snapshot = true;
+}
+
 pub(crate) fn build_delta_join_without_arrange(
     state: &mut BuildFragmentGraphState,
     current_fragment: &StreamFragment,
@@ -361,26 +372,20 @@ pub(crate) fn build_delta_join_without_arrange(
     }
 
     let arrange_0 = pass_through_exchange(arrange_0);
-    let arrange_1 = pass_through_exchange(arrange_1);
+    let mut arrange_1 = pass_through_exchange(arrange_1);
+
+    // The union takes the changes of the left input first, see `build_delta_join_inner`.
+    skip_snapshot(&mut arrange_1);
 
     let arrange_0_frag = build_and_add_fragment(state, arrange_0)?;
     let arrange_1_frag = build_and_add_fragment(state, arrange_1)?;
 
-    let union = build_delta_join_inner(
+    build_delta_join_inner(
         state,
         current_fragment,
         arrange_0_frag,
         arrange_1_frag,
         &node,
         false,
-    )?;
-
-    if state.has_snapshot_backfill {
-        return Err(NotSupported(
-            "Delta join with snapshot backfill is not supported".to_owned(),
-            "Please use a different join strategy or disable snapshot backfill by `SET streaming_use_snapshot_backfill = false`.".to_owned(),
-        ).into());
-    }
-
-    Ok(union)
+    )
 }

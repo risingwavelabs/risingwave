@@ -20,6 +20,8 @@ use risingwave_common::util::iter_util::ZipEqDebug;
 use risingwave_common::util::sort_util::ColumnOrder;
 use risingwave_pb::stream_plan::lookup_node::ReceiveFirst;
 use risingwave_storage::row_serde::value_serde::ValueRowSerde;
+use risingwave_storage::table::batch_table::BatchTable;
+use tokio::sync::OnceCell;
 
 use crate::common::metrics::MetricsInfo;
 use crate::common::table::state_table::ReplicatedStateTable;
@@ -93,6 +95,9 @@ pub struct LookupExecutorParams<S: StateStore, SD: ValueRowSerde> {
 
     pub state_table: ReplicatedStateTable<S, SD>,
 
+    /// The table of the arrangement, with the same columns as `state_table`.
+    pub committed_table: BatchTable<S>,
+
     pub watermark_epoch: AtomicU64Ref,
 
     pub chunk_size: usize,
@@ -114,6 +119,7 @@ impl<S: StateStore, SD: ValueRowSerde> LookupExecutor<S, SD> {
             null_safe,
             column_mapping,
             state_table: storage_table,
+            committed_table,
             watermark_epoch,
             chunk_size,
         } = params;
@@ -223,6 +229,9 @@ impl<S: StateStore, SD: ValueRowSerde> LookupExecutor<S, SD> {
                 key_indices: arrangement_key_indices,
                 use_current_epoch,
                 state_table: storage_table,
+                committed_table,
+                upstream: None,
+                committed_snapshot: OnceCell::new(),
             },
             receive_first,
         }
@@ -251,22 +260,17 @@ impl<S: StateStore, SD: ValueRowSerde> LookupExecutor<S, SD> {
             self.ctx.fragment_id,
         );
 
-        // Yield the barrier before init_epoch: init_epoch calls wait_for_epoch(epoch.prev)
-        // which blocks until the previous epoch is committed, and that requires all actors
-        // to have already forwarded this barrier downstream.
-        yield Message::Barrier(first_barrier.clone());
-        self.arrangement
-            .state_table
-            .init_epoch(first_barrier.epoch)
-            .await?;
+        let mut barrier = first_barrier;
+        yield Message::Barrier(barrier.clone());
 
         loop {
+            self.arrangement.start_epoch(&barrier).await?;
             let mut epoch = EpochInput::default();
             while !epoch.has_received(self.receive_first) {
                 epoch.receive(input.as_mut()).await?;
-            }
-            if self.arrangement.use_current_epoch {
-                self.apply_to_arrangement(take(&mut epoch.arrangement_chunks));
+                if self.arrangement.use_current_epoch {
+                    self.apply_to_arrangement(take(&mut epoch.arrangement_chunks));
+                }
             }
 
             #[for_await]
@@ -278,16 +282,13 @@ impl<S: StateStore, SD: ValueRowSerde> LookupExecutor<S, SD> {
             }
 
             let arrangement_chunks = take(&mut epoch.arrangement_chunks);
-            let barrier = epoch.into_barrier();
+            barrier = epoch.into_barrier();
             barrier.assume_no_update_vnode_bitmap(self.ctx.id)?;
-            self.arrangement
-                .state_table
-                .commit_assert_no_update_vnode_bitmap(barrier.epoch)
-                .await?;
+            self.arrangement.finish_epoch(&barrier).await?;
             if !self.arrangement.use_current_epoch {
                 self.apply_to_arrangement(arrangement_chunks);
             }
-            yield Message::Barrier(barrier);
+            yield Message::Barrier(barrier.clone());
         }
     }
 
@@ -295,7 +296,7 @@ impl<S: StateStore, SD: ValueRowSerde> LookupExecutor<S, SD> {
     fn apply_to_arrangement(&mut self, chunks: Vec<StreamChunk>) {
         self.stream.lookup_cache.evict();
         for chunk in chunks {
-            self.arrangement.state_table.write_chunk(chunk.clone());
+            self.arrangement.write_chunk(chunk.clone());
             self.stream
                 .lookup_cache
                 .apply_batch(chunk, &self.arrangement.key_indices);

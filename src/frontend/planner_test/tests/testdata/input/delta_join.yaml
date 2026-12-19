@@ -1,17 +1,17 @@
-- name: snapshot backfill skips delta join
+- name: delta join requires snapshot backfill
   sql: |
     set rw_streaming_enable_delta_join = true;
+    set streaming_use_snapshot_backfill = false;
     create table a (a1 int, a2 int);
     create index i_a1 on a(a1);
     create table b (b1 int, b2 int);
     create index i_b1 on b(b1);
-    /* snapshot backfill should skip delta join */
+    /* should fall back to a hash join */
     select * from a join b on a.a1 = b.b1 ;
   expected_outputs:
   - stream_plan
 - sql: |
     set rw_streaming_enable_delta_join = true;
-    set streaming_use_snapshot_backfill = false;
     create table a (a1 int, a2 int);
     create index i_a1 on a(a1);
     create table b (b1 int, b2 int);
@@ -22,7 +22,6 @@
   - stream_plan
 - sql: |
     set rw_streaming_enable_delta_join = true;
-    set streaming_use_snapshot_backfill = false;
     create table a (a1 int primary key, a2 int);
     create table b (b1 int, b2 int);
     create index i_b1 on b(b1);
@@ -32,7 +31,6 @@
   - stream_plan
 - sql: |
     set rw_streaming_enable_delta_join = true;
-    set streaming_use_snapshot_backfill = false;
     create table a (a1 int primary key, a2 int);
     create table b (b1 int primary key, b2 int);
     /* should generate delta join plan, and stream index scan */
@@ -42,7 +40,6 @@
 - name: unaligned delta join
   sql: |
     set rw_streaming_enable_delta_join = true;
-    set streaming_use_snapshot_backfill = false;
     set streaming_enable_unaligned_join = true;
     create table a (a1 int primary key, a2 int);
     create table b (b1 int primary key, b2 int);
@@ -53,7 +50,6 @@
 - name: delta join does not use an index that lacks a column of the scan
   sql: |
     set rw_streaming_enable_delta_join = true;
-    set streaming_use_snapshot_backfill = false;
     create table a (a1 int, a2 int);
     create index i_a1 on a(a1);
     create table c (id int primary key, x int, v int);
@@ -65,7 +61,6 @@
 - name: the join key of a delta join can be any column
   sql: |
     set rw_streaming_enable_delta_join = true;
-    set streaming_use_snapshot_backfill = false;
     create table a (a1 int, a2 int primary key, a3 int);
     create table b (b1 int, b2 int, b3 int primary key);
     create index i_b2 on b(b2);
@@ -75,7 +70,6 @@
 - name: each column of the join key is compared with one column in a delta join
   sql: |
     set rw_streaming_enable_delta_join = true;
-    set streaming_use_snapshot_backfill = false;
     create table a (a1 int, a2 int, primary key (a1, a2));
     create table b (b1 int, b2 int, primary key (b1, b1));
     select a1, a2, b2 from a join b on a.a1 = b.b1 and a.a2 = b.b1;
@@ -84,16 +78,23 @@
 - name: delta join does not look up a row id, which can be null
   sql: |
     set rw_streaming_enable_delta_join = true;
-    set streaming_use_snapshot_backfill = false;
     create table a (a1 int);
     create table b (b1 int);
     select a1, b1 from a join b on a._row_id = b._row_id;
   expected_outputs:
   - stream_plan
+- name: the stream key has all primary key columns of the index
+  sql: |
+    set rw_streaming_enable_delta_join = true;
+    create table a (a1 int, a2 int primary key, a3 int);
+    create index i_a on a(a1, a3);
+    create table b (b1 int primary key, b2 int);
+    select a.a2, b.b2 from a join b on a.a1 = b.b1;
+  expected_outputs:
+  - stream_plan
 - name: operators by the join key need no exchange after a shared delta join, which is created once
   sql: |
     set rw_streaming_enable_delta_join = true;
-    set streaming_use_snapshot_backfill = false;
     create table a (a1 int, a2 int);
     create index i_a1 on a(a1);
     create table b (b1 int, b2 int);
@@ -104,7 +105,6 @@
 - name: delta join does not look up a table whose rows expire by a watermark
   sql: |
     set rw_streaming_enable_delta_join = true;
-    set streaming_use_snapshot_backfill = false;
     create table a (a1 int primary key, ts int, watermark for ts as ts - 10 with ttl);
     create table b (b1 int primary key, b2 int);
     select * from a join b on a.a1 = b.b1;
@@ -113,7 +113,6 @@
 - name: delta join does not look up a table whose rows expire by time
   sql: |
     set rw_streaming_enable_delta_join = true;
-    set streaming_use_snapshot_backfill = false;
     create table a (a1 int, a2 int) append only with (retention_seconds = 3600);
     create index i_a1 on a(a1);
     create table b (b1 int primary key, b2 int);
@@ -123,7 +122,6 @@
 - name: a join that provides watermarks is no delta join
   sql: |
     set rw_streaming_enable_delta_join = true;
-    set streaming_use_snapshot_backfill = false;
     create table a (ts timestamp, a2 int, watermark for ts as ts - interval '5 seconds') append only;
     create index i_a on a(ts);
     create table b (ts timestamp, b2 int, watermark for ts as ts - interval '5 seconds') append only;

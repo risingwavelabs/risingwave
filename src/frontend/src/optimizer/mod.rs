@@ -1288,7 +1288,7 @@ impl LogicalPlanRoot {
                 )
                 .into());
             }
-            BackfillType::SnapshotBackfill
+            BackfillType::SnapshotBackfillIndependent
         } else if since_timestamp {
             assert!(
                 target_table.is_none(),

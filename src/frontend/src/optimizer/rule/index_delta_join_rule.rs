@@ -50,23 +50,21 @@ impl Rule<Stream> for IndexDeltaJoinRule {
         let input_right = input_right_dyn.as_stream_table_scan()?;
         let left_indices = join.eq_join_predicate().left_eq_indexes();
         let right_indices = join.eq_join_predicate().right_eq_indexes();
-        let left_backfill_type = input_left.backfill_type();
-        if left_backfill_type != BackfillType::ArrangementBackfill {
+        // The lookups have to read a table as of the changes they join it with, also while the job is
+        // behind its upstream. Only snapshot backfill tracks the upstream epoch of the changes.
+        let backfill_type = input_left.backfill_type();
+        if backfill_type != BackfillType::SnapshotBackfill {
             plan.ctx().session_ctx().notice_to_user(format!(
-                "Delta join requires ArrangementBackfill on the backfilled side, but got {:?}. Fall back to regular join.",
-                left_backfill_type
+                "Delta join requires SnapshotBackfill, but got {:?}. Fall back to regular join.",
+                backfill_type
             ));
             return None;
         }
 
-        // Delta join only needs to backfill one stream flow and others should be upstream only
-        // chain. Here we choose the left one to backfill and right one to upstream only
-        // chain.
-        let Some(left) = to_arrangement(input_left, &left_indices, left_backfill_type) else {
+        let Some(left) = to_arrangement(input_left, &left_indices) else {
             return Some(plan);
         };
-        let Some(right) = to_arrangement(input_right, &right_indices, BackfillType::Replicated)
-        else {
+        let Some(right) = to_arrangement(input_right, &right_indices) else {
             return Some(plan);
         };
         if !plan.watermark_columns().is_empty() {
@@ -83,11 +81,7 @@ impl Rule<Stream> for IndexDeltaJoinRule {
 
 /// Returns a scan of the same rows from a table that can be looked up by the join key, which is the
 /// table of the scan itself or one of its indexes.
-fn to_arrangement(
-    scan: &StreamTableScan,
-    join_key: &[usize],
-    backfill_type: BackfillType,
-) -> Option<StreamTableScan> {
+fn to_arrangement(scan: &StreamTableScan, join_key: &[usize]) -> Option<StreamTableScan> {
     let core = scan.core();
     if core.cross_database() {
         // A cross-database scan is always a cross-database snapshot backfill, which follows the
@@ -95,11 +89,13 @@ fn to_arrangement(
         // database.
         return None;
     }
-    if can_look_up(&core.table_catalog, &core.output_col_idx, join_key) {
-        return Some(StreamTableScan::new_with_backfill_type(
-            core.clone(),
-            backfill_type,
-        ));
+    if can_look_up(
+        &core.table_catalog,
+        &core.output_col_idx,
+        core.table_scan_stream_key()?,
+        join_key,
+    ) {
+        return Some(scan.clone());
     }
     let index = core.table_indexes.iter().find(|index| {
         // Only full covering index can be used in delta join. `full_covering` only compares the number
@@ -113,19 +109,30 @@ fn to_arrangement(
             .iter()
             .map(|column| index.primary_to_secondary_mapping()[column])
             .collect_vec();
-        can_look_up(&index.index_table, &output_col_idx, join_key)
+        let index_table = &index.index_table;
+        can_look_up(
+            index_table,
+            &output_col_idx,
+            &index_table.stream_key(),
+            join_key,
+        )
     })?;
     Some(scan.to_index_scan(
         index.index_table.clone(),
         index.primary_to_secondary_mapping(),
         index.function_mapping(),
-        backfill_type,
+        scan.backfill_type(),
     ))
 }
 
 /// Whether a lookup can find the rows of the table for a join key. `join_key` has positions in
 /// `output_col_idx`, everything else has columns of the table.
-fn can_look_up(table: &TableCatalog, output_col_idx: &[usize], join_key: &[usize]) -> bool {
+fn can_look_up(
+    table: &TableCatalog,
+    output_col_idx: &[usize],
+    stream_key: &[usize],
+    join_key: &[usize],
+) -> bool {
     let join_key = join_key
         .iter()
         .map(|&idx| output_col_idx[idx])
@@ -149,6 +156,10 @@ fn can_look_up(table: &TableCatalog, output_col_idx: &[usize], join_key: &[usize
         // Rows that expire are missing in the table, although the stream has not deleted them.
         && table.retention_seconds.is_none()
         && table.clean_watermark_indices.is_empty()
+        // While the job catches up, the changes of the table are replayed in the order of its primary
+        // key. If two rows with different primary keys could have the same stream key, the old one
+        // would be deleted after the new one is inserted.
+        && primary_key.iter().all(|column| stream_key.contains(column))
 }
 
 impl IndexDeltaJoinRule {

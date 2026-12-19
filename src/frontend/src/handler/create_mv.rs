@@ -155,7 +155,7 @@ pub fn gen_create_mv_plan_bound(
 
     let backfill_type = if refresh_interval_sec.is_some() {
         plan_root.require_snapshot_backfill_for_batch_refresh()?;
-        BackfillType::SnapshotBackfill
+        BackfillType::SnapshotBackfillIndependent
     } else {
         plan_root.derive_backfill_type(true)
     };

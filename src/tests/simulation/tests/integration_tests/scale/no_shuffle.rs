@@ -30,6 +30,10 @@ async fn test_delta_join() -> Result<()> {
     session
         .run("set rw_streaming_enable_delta_join = true;")
         .await?;
+    // Required by delta join
+    session
+        .run("set streaming_use_snapshot_backfill = true;")
+        .await?;
 
     session
         .run("create table a (a1 int primary key, a2 int);")
@@ -140,6 +144,16 @@ async fn test_delta_join() -> Result<()> {
         .run(format!(
             "alter table b set parallelism = {}",
             total_cores - 1
+        ))
+        .await?;
+
+    test_works!();
+
+    // Scale-in the delta join itself
+    cluster
+        .run(format!(
+            "alter materialized view v set parallelism = {}",
+            total_cores - 2
         ))
         .await?;
 

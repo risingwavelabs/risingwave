@@ -6,9 +6,6 @@ statement ok
 set rw_implicit_flush = true;
 
 statement ok
-set streaming_use_snapshot_backfill = false;
-
-statement ok
 create table bursts (x int);
 
 statement ok
@@ -40,9 +37,10 @@ set rw_streaming_enable_delta_join = true;
 statement ok
 set streaming_parallelism = 1;
 
+# The delta join takes the changes of `r` first.
 statement ok
 create materialized view v as
-select count(*) as n, sum(l.id) as l_ids, sum(r.id) as r_ids from l join r on l.k = r.k;
+select count(*) as n, sum(l.id) as l_ids, sum(r.id) as r_ids from r join l on l.k = r.k;
 
 statement ok
 insert into bursts values (1);
