@@ -448,17 +448,14 @@ impl<T: UpstreamTable> Stream for ConsumeUpstreamStream<'_, T> {
                 }
             }
         };
-        match result {
-            Err(error) if is_retention_or_snapshot_expired_error(&error) => {
-                log_retention_or_snapshot_expired(&error);
-                self.state = ConsumeUpstreamStreamState::StoppedOnRetentionMiss;
-                Poll::Pending
-            }
-            Err(error) => {
-                self.state = ConsumeUpstreamStreamState::Err;
-                Poll::Ready(Some(Err(error)))
-            }
-            Ok(unreachable) => match unreachable {},
+        let error = result.into_err();
+        if is_retention_or_snapshot_expired_error(&error) {
+            log_retention_or_snapshot_expired(&error);
+            self.state = ConsumeUpstreamStreamState::StoppedOnRetentionMiss;
+            Poll::Pending
+        } else {
+            self.state = ConsumeUpstreamStreamState::Err;
+            Poll::Ready(Some(Err(error)))
         }
     }
 }

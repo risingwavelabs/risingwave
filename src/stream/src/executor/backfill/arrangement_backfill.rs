@@ -437,8 +437,6 @@ where
                 // - switch snapshot
 
                 // consume snapshot rows left in builder.
-                // NOTE(kwannoel): `zip_eq_debug` does not work here,
-                // we encounter "higher-ranked lifetime error".
                 for (vnode, chunk) in builders.iter_mut().map(|(vnode, b)| {
                     let chunk = b.consume_all().map(|chunk| {
                         let ops = vec![Op::Insert; chunk.capacity()];
