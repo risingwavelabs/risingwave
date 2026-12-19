@@ -28,4 +28,7 @@ where abs(date_part('epoch', now() - _changelog_row_id::timestamptz)) < 60;
 1
 
 statement ok
-drop table t cascade;
+drop materialized view t_changelog;
+
+statement ok
+drop table t;

@@ -1,0 +1,108 @@
+# Keep entries exact so new streaming SLTs run by default. Each group documents why it is skipped.
+# Prefix a reason with `runtime:` only when an actual cross-database run fails despite passing the
+# static eligibility check. Other entries fail the dry-run as stale once their syntax is supported.
+
+# Batch-refresh materialized views do not use the streaming cross-database progress protocol.
+e2e_test/streaming/batch_refresh_periodic.slt
+e2e_test/streaming/batch_refresh_snapshot.slt
+
+# These sink-into-table tests contain no materialized view, so running them in the source database
+# does not exercise any cross-database MV topology.
+e2e_test/streaming/bug_fixes/issue_23857.slt
+e2e_test/streaming/sink_into_table_ignore_delete.slt
+e2e_test/streaming/sink_into_wide_table.slt
+
+# A mixed table-plus-VALUES plan blocks background DDL submission while backfill is paused, before
+# runtime: The runner cannot discover and resume its progress table because DDL submission blocks.
+e2e_test/streaming/values.slt
+
+# Cross-database CHANGELOG FROM observes 12 rows where the same noop-update sequence expects 18;
+# runtime: Keep the observed semantic mismatch visible instead of weakening the assertion.
+e2e_test/streaming/noop_update_elimination.slt
+
+# This test changes background_ddl itself, conflicting with paused progress-table capture.
+e2e_test/streaming/alter_mv/alter_mv_concurrency_check.slt
+
+# The RisingWave SQL parser cannot parse this SLT's __NOW__ parameter placeholder during preflight.
+e2e_test/streaming/now.slt
+
+# Temporal joins require direct table identity, which proxy views do not preserve.
+e2e_test/streaming/temporal_join/append_only/broadcast.slt
+e2e_test/streaming/temporal_join/append_only/issue_15257.slt
+e2e_test/streaming/temporal_join/append_only/nested_loop.slt
+e2e_test/streaming/temporal_join/append_only/temporal_join.slt
+e2e_test/streaming/temporal_join/append_only/temporal_join_non_loopup_cond.slt
+e2e_test/streaming/temporal_join/non_append_only/temporal_join.slt
+e2e_test/streaming/temporal_join/non_append_only/temporal_join_non_lookup_cond.slt
+
+# Indexes, cross-database-MV sinks, functions, ALTER MV, and database DDL need additional lifecycle handling.
+e2e_test/streaming/aggregate/hdr_approx_percentile.slt
+e2e_test/streaming/aggregate/wrap_scalar.slt
+e2e_test/streaming/alter_mv/alter_mv_simple.slt
+e2e_test/streaming/bug_fixes/issue_26654.slt
+e2e_test/streaming/changelog.slt
+e2e_test/streaming/cross_db_mv.slt
+e2e_test/streaming/delta_join/delta_join_snapshot.slt
+e2e_test/streaming/delta_join/delta_join_upstream.slt
+e2e_test/streaming/delta_join/delta_join_upstream_with_index_different_types.slt
+e2e_test/streaming/index.slt
+e2e_test/streaming/mv_on_index.slt
+e2e_test/streaming/nexmark_snapshot.slt
+e2e_test/streaming/nexmark_upstream.slt
+e2e_test/streaming/noop_update_elimination_cross_db.slt
+e2e_test/streaming/temporal_join/append_only/temporal_join_multiple_rows.slt
+e2e_test/streaming/temporal_join/append_only/temporal_join_with_index.slt
+e2e_test/streaming/temporal_join/non_append_only/broadcast.slt
+e2e_test/streaming/temporal_join/non_append_only/temporal_join_with_index.slt
+e2e_test/streaming/temporal_join/non_append_only/temporal_join_with_index2.slt
+e2e_test/streaming/temporal_join/non_append_only/temporal_join_with_index3.slt
+
+# Watermark and EOWC metadata is not preserved through proxy views.
+e2e_test/streaming/append_only_dedup_state_cleaning.slt
+e2e_test/streaming/eowc/eowc_group_agg.slt
+e2e_test/streaming/eowc/eowc_group_top_n.slt
+e2e_test/streaming/eowc/eowc_over_window.slt
+e2e_test/streaming/eowc/eowc_over_window_numbering_functions.slt
+e2e_test/streaming/eowc/eowc_over_window_numbering_no_partition.slt
+e2e_test/streaming/eowc/eowc_over_window_watermark.slt
+e2e_test/streaming/eowc/eowc_select.slt
+e2e_test/streaming/eowc/eowc_top_n_watermark_forwarding.slt
+e2e_test/streaming/gap_fill_eowc.slt
+e2e_test/streaming/join/main.slt
+e2e_test/streaming/match_recognize.slt
+e2e_test/streaming/match_recognize_aggregate.slt
+e2e_test/streaming/match_recognize_classifier.slt
+e2e_test/streaming/match_recognize_define_nav.slt
+e2e_test/streaming/match_recognize_define_running.slt
+e2e_test/streaming/match_recognize_duplicate_output.slt
+e2e_test/streaming/match_recognize_eviction.slt
+e2e_test/streaming/match_recognize_idle_within_eviction.slt
+e2e_test/streaming/match_recognize_long_match.slt
+e2e_test/streaming/match_recognize_multi_partition.slt
+e2e_test/streaming/match_recognize_nav_horizon.slt
+e2e_test/streaming/match_recognize_navigation.slt
+e2e_test/streaming/match_recognize_null_order.slt
+e2e_test/streaming/match_recognize_order_multi.slt
+e2e_test/streaming/match_recognize_permute.slt
+e2e_test/streaming/match_recognize_permute_preference.slt
+e2e_test/streaming/match_recognize_preference_supersession.slt
+e2e_test/streaming/match_recognize_projection.slt
+e2e_test/streaming/match_recognize_reluctant.slt
+e2e_test/streaming/match_recognize_rescale.slt
+e2e_test/streaming/match_recognize_skip.slt
+e2e_test/streaming/match_recognize_skip_first_last_within.slt
+e2e_test/streaming/match_recognize_subset.slt
+e2e_test/streaming/match_recognize_terminal_finality.slt
+e2e_test/streaming/match_recognize_validation.slt
+e2e_test/streaming/match_recognize_watermark_boundary.slt
+e2e_test/streaming/match_recognize_within.slt
+e2e_test/streaming/match_recognize_within_boundary.slt
+e2e_test/streaming/match_recognize_within_held_emit.slt
+e2e_test/streaming/match_recognize_within_overflow.slt
+e2e_test/streaming/match_recognize_within_prune.slt
+e2e_test/streaming/over_window/watermark_forwarding.slt
+e2e_test/streaming/over_window/state_cleaning.slt
+e2e_test/streaming/temporal_join/append_only/temporal_join_watermark.slt
+e2e_test/streaming/watermark.slt
+e2e_test/streaming/watermark_ttl.slt
+e2e_test/streaming/watermark_ttl_append_only_rowid.slt

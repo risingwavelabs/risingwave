@@ -146,6 +146,18 @@ pub struct Args {
     /// Set vnode count (`STREAMING_MAX_PARALLELISM`) to random value before running DDL.
     #[clap(long, env = "RW_SIM_RANDOM_VNODE_COUNT")]
     random_vnode_count: bool,
+
+    /// Run streaming `SQLLogicTests` with every materialized view in a separate database.
+    #[clap(long)]
+    cross_db: bool,
+
+    /// Exact paths to skip in cross-database mode, grouped under reason comments.
+    #[clap(long, requires = "cross_db")]
+    cross_db_blacklist: Option<String>,
+
+    /// Validate cross-database rewriting and its blacklist without starting a cluster.
+    #[clap(long, requires = "cross_db")]
+    cross_db_dry_run: bool,
 }
 
 #[tokio::main]
@@ -165,6 +177,16 @@ async fn main() {
         .try_init();
 
     let args = Args::parse();
+
+    if args.cross_db_dry_run {
+        risingwave_simulation::slt::cross_db::report_cross_db_slt_coverage(
+            &args.files,
+            args.cross_db_blacklist.as_deref(),
+        )
+        .unwrap();
+        return;
+    }
+
     let config = Configuration {
         config_path: ConfigPath::Regular(args.config_path.unwrap_or_default()),
         frontend_nodes: args.frontend_nodes,
@@ -265,7 +287,16 @@ async fn main() {
     cluster
         .run_on_client(async move {
             let glob = &args.files;
-            if let Some(jobs) = args.jobs {
+            if args.cross_db {
+                run_cross_db_slt_task(
+                    cluster0,
+                    glob,
+                    args.cross_db_blacklist.as_deref(),
+                    kill_opts,
+                )
+                .await
+                .unwrap();
+            } else if let Some(jobs) = args.jobs {
                 run_parallel_slt_task(glob, jobs).await.unwrap();
             } else {
                 let opts = Opts {
