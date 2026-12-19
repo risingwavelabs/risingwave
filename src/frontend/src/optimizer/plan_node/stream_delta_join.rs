@@ -122,6 +122,22 @@ impl PlanTreeNodeBinary<Stream> for StreamDeltaJoin {
 
 impl_plan_tree_node_for_binary! { Stream, StreamDeltaJoin }
 
+/// Describes the table that is read by `scan` for the lookups of a delta join.
+pub(super) fn arrangement_info(scan: &generic::TableScan) -> SchedulerResult<ArrangementInfo> {
+    Ok(ArrangementInfo {
+        // TODO: remove it
+        arrange_key_orders: scan.get_out_column_index_order().to_protobuf(),
+        // TODO: remove it
+        column_descs: scan
+            .column_descs()
+            .iter()
+            .map(ColumnDesc::to_protobuf)
+            .collect(),
+        table_desc: Some(scan.table_catalog.table_desc().try_to_protobuf()?),
+        output_col_idx: scan.output_col_idx.iter().map(|&v| v as u32).collect(),
+    })
+}
+
 impl TryToStreamPb for StreamDeltaJoin {
     fn try_to_stream_prost_body(
         &self,
@@ -166,38 +182,8 @@ impl TryToStreamPb for StreamDeltaJoin {
                 .transpose()?,
             left_table_id: left_table_catalog.id,
             right_table_id: right_table_catalog.id,
-            left_info: Some(ArrangementInfo {
-                // TODO: remove it
-                arrange_key_orders: left_table.get_out_column_index_order().to_protobuf(),
-                // TODO: remove it
-                column_descs: left_table
-                    .column_descs()
-                    .iter()
-                    .map(ColumnDesc::to_protobuf)
-                    .collect(),
-                table_desc: Some(left_table_catalog.table_desc().try_to_protobuf()?),
-                output_col_idx: left_table
-                    .output_col_idx
-                    .iter()
-                    .map(|&v| v as u32)
-                    .collect(),
-            }),
-            right_info: Some(ArrangementInfo {
-                // TODO: remove it
-                arrange_key_orders: right_table.get_out_column_index_order().to_protobuf(),
-                // TODO: remove it
-                column_descs: right_table
-                    .column_descs()
-                    .iter()
-                    .map(ColumnDesc::to_protobuf)
-                    .collect(),
-                table_desc: Some(right_table_catalog.table_desc().try_to_protobuf()?),
-                output_col_idx: right_table
-                    .output_col_idx
-                    .iter()
-                    .map(|&v| v as u32)
-                    .collect(),
-            }),
+            left_info: Some(arrangement_info(left_table)?),
+            right_info: Some(arrangement_info(right_table)?),
             output_indices: self.core.output_indices.iter().map(|&x| x as u32).collect(),
             null_safe: eq_join_predicate.null_safes(),
             dist_key: match self.distribution() {

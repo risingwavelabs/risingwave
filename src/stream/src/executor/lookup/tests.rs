@@ -518,11 +518,18 @@ async fn create_lookup(
     (tx_stream, tx_arrangement, lookup.execute())
 }
 
+async fn assert_waiting(executor: &mut BoxedMessageStream) {
+    let next = tokio::time::timeout(Duration::from_millis(100), executor.next()).await;
+    assert!(next.is_err(), "{next:?}");
+}
+
 #[tokio::test]
 async fn test_receive_first() {
     for (use_current_epoch, receive_first) in [
         (false, ReceiveFirst::None),
+        (false, ReceiveFirst::Arrangement),
         (false, ReceiveFirst::Both),
+        (true, ReceiveFirst::Arrangement),
         (true, ReceiveFirst::Both),
     ] {
         let table_id = TableId::new(1);
@@ -537,13 +544,14 @@ async fn test_receive_first() {
         stream.push_barrier(test_epoch(3), false);
         assert!(lookup.next().await.unwrap().unwrap().is_barrier());
 
-        // The arrangement has finished the epoch, but the stream side may still send rows.
         arrangement.push_chunk(StreamChunk::from_pretty("I I\n + 12 6"));
-        arrangement.push_barrier(test_epoch(4), false);
         stream.push_chunk(StreamChunk::from_pretty("I I\n + 6 1"));
+        if receive_first != ReceiveFirst::None {
+            assert_waiting(&mut lookup).await;
+            arrangement.push_barrier(test_epoch(4), false);
+        }
         if receive_first == ReceiveFirst::Both {
-            let waiting = tokio::time::timeout(Duration::from_millis(100), lookup.next()).await;
-            assert!(waiting.is_err(), "{waiting:?}");
+            assert_waiting(&mut lookup).await;
             stream.push_barrier(test_epoch(4), false);
         }
         check_chunk_eq(
@@ -555,6 +563,9 @@ async fn test_receive_first() {
             }),
         );
         if receive_first == ReceiveFirst::None {
+            arrangement.push_barrier(test_epoch(4), false);
+        }
+        if receive_first != ReceiveFirst::Both {
             stream.push_barrier(test_epoch(4), false);
         }
         assert!(lookup.next().await.unwrap().unwrap().is_barrier());
