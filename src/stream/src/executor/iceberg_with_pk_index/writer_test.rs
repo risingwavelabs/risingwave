@@ -27,6 +27,7 @@ use risingwave_pb::stream_plan::IcebergPkIndexCompactionContext;
 use risingwave_pb::stream_plan::iceberg_pk_index_compaction_context::{Phase, ResolverTaskInput};
 use risingwave_storage::memory::MemoryStateStore;
 use thiserror_ext::AsReport;
+use tokio::sync::oneshot;
 
 use super::*;
 use crate::common::table::test_utils::gen_pbtable;
@@ -70,6 +71,12 @@ struct IcebergWriterMock {
     file_path: String,
     next_offset: i64,
     written_chunks: Arc<Mutex<Vec<StreamChunk>>>,
+    /// Returned by `init`.
+    data_file_locator: Option<PkIndexDataFileLocator>,
+    /// If set, `init` waits for it, as the real writer waits for meta to commit.
+    init_gate: Option<oneshot::Receiver<()>>,
+    /// The epoch `init` was called with.
+    init_wait_epoch: Arc<Mutex<Option<u64>>>,
 }
 
 impl IcebergWriterMock {
@@ -78,7 +85,15 @@ impl IcebergWriterMock {
             file_path: file_path.to_owned(),
             next_offset: 0,
             written_chunks: Arc::new(Mutex::new(Vec::new())),
+            data_file_locator: None,
+            init_gate: None,
+            init_wait_epoch: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn with_data_file_locator(mut self, locator: PkIndexDataFileLocator) -> Self {
+        self.data_file_locator = Some(locator);
+        self
     }
 
     fn written_chunks(&self) -> Arc<Mutex<Vec<StreamChunk>>> {
@@ -88,6 +103,17 @@ impl IcebergWriterMock {
 
 #[async_trait::async_trait]
 impl IcebergWriter for IcebergWriterMock {
+    async fn init(
+        &mut self,
+        wait_epoch: u64,
+    ) -> StreamExecutorResult<Option<PkIndexDataFileLocator>> {
+        if let Some(gate) = self.init_gate.take() {
+            gate.await.unwrap();
+        }
+        *self.init_wait_epoch.lock().unwrap() = Some(wait_epoch);
+        Ok(self.data_file_locator.take())
+    }
+
     async fn write_chunk(
         &mut self,
         chunk: DataChunk,
@@ -173,29 +199,29 @@ impl WriterTestHarness {
     /// Build a harness with a custom input schema. The PK is always the first column (Int64)
     /// so the shared `create_pk_index_state_table` schema applies.
     async fn with_options(input_schema: Schema, max_batch_rows: usize) -> Self {
-        Self::build(input_schema, max_batch_rows, TEST_FILE_PATH, None).await
+        Self::build(
+            input_schema,
+            max_batch_rows,
+            IcebergWriterMock::new(TEST_FILE_PATH),
+        )
+        .await
     }
 
     /// Build a harness whose PK index stores data file uuids, with the mock writer writing every
     /// row to `file_path`.
     async fn with_data_file_locator(locator: PkIndexDataFileLocator, file_path: &str) -> Self {
-        Self::build(input_schema(), MAX_BATCH_ROWS, file_path, Some(locator)).await
+        let writer = IcebergWriterMock::new(file_path).with_data_file_locator(locator);
+        Self::build(input_schema(), MAX_BATCH_ROWS, writer).await
     }
 
-    async fn build(
-        input_schema: Schema,
-        max_batch_rows: usize,
-        file_path: &str,
-        data_file_locator: Option<PkIndexDataFileLocator>,
-    ) -> Self {
-        let data_file_type = match data_file_locator {
+    async fn build(input_schema: Schema, max_batch_rows: usize, writer: IcebergWriterMock) -> Self {
+        let data_file_type = match writer.data_file_locator {
             Some(_) => DataType::Bytea,
             None => DataType::Varchar,
         };
         let store = MemoryStateStore::new();
         let state_table =
             create_pk_index_state_table(store, TableId::new(1), data_file_type.clone()).await;
-        let writer = IcebergWriterMock::new(file_path);
         let written_chunks = writer.written_chunks();
 
         let (left_tx, left_source) = MockSource::channel();
@@ -216,7 +242,6 @@ impl WriterTestHarness {
             vec![0],
             state_table,
             writer,
-            data_file_locator,
             CHUNK_SIZE,
             LOOKUP_CONCURRENCY,
             max_batch_rows,
@@ -319,6 +344,34 @@ async fn test_writer_executor_insert_only() {
                 + 3 30",
         )]
     );
+}
+
+#[tokio::test]
+async fn test_writer_executor_inits_writer_after_first_barrier() {
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let mut writer = IcebergWriterMock::new(TEST_FILE_PATH);
+    writer.init_gate = Some(gate_rx);
+    let init_wait_epoch = writer.init_wait_epoch.clone();
+    let mut harness = WriterTestHarness::build(input_schema(), MAX_BATCH_ROWS, writer).await;
+
+    // The first barrier is yielded while the writer is still waiting to init.
+    harness.init().await;
+    harness.push_pretty_chunk(
+        " I I
+          + 1 10",
+    );
+    harness.push_barrier(2);
+    assert!(harness.executor.next().now_or_never().is_none());
+    assert!(harness.written_chunks().is_empty());
+
+    // Once init returns, the executor waited for the epoch before its first barrier.
+    gate_tx.send(()).unwrap();
+    harness.expect_barrier().await;
+    assert_eq!(
+        *init_wait_epoch.lock().unwrap(),
+        Some(Barrier::new_test_barrier(test_epoch(1)).epoch.prev)
+    );
+    assert_eq!(harness.written_chunks().len(), 1);
 }
 
 #[tokio::test]
@@ -1024,7 +1077,6 @@ async fn test_writer_executor_compaction_rejects_right_eof_before_b2() {
         vec![0],
         state_table,
         writer,
-        None,
         CHUNK_SIZE,
         LOOKUP_CONCURRENCY,
         MAX_BATCH_ROWS,
@@ -1071,7 +1123,6 @@ async fn test_writer_executor_compaction_rejects_left_eof_before_b2() {
         vec![0],
         state_table,
         writer,
-        None,
         CHUNK_SIZE,
         LOOKUP_CONCURRENCY,
         MAX_BATCH_ROWS,

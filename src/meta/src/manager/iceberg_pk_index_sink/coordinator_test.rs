@@ -19,8 +19,8 @@ use async_trait::async_trait;
 use iceberg::io::FileIO;
 use iceberg::spec::{
     DataFileBuilder, DataFileFormat, FormatVersion, Literal, NestedField, Operation, PrimitiveType,
-    Schema, SortOrder, TableMetadataBuilder, Transform, Type, UnboundPartitionField,
-    UnboundPartitionSpec,
+    Schema, SortOrder, TableMetadataBuilder, TableMetadataRef, Transform, Type,
+    UnboundPartitionField, UnboundPartitionSpec,
 };
 use iceberg::{
     Catalog, Namespace, NamespaceIdent, Runtime, TableCommit, TableCreation, TableIdent,
@@ -321,6 +321,7 @@ async fn compactor_output_ids_are_validated_before_physical_rewrite() -> Result<
             Some(CompactionOverwrite {
                 sink_id: SinkId::new(42),
                 epoch: 1,
+                // Not a schema of the table.
                 schema_id: 99,
                 partition_spec_id: 0,
                 output_files: vec![],
@@ -421,59 +422,146 @@ fn pre_commit_state_decodes_legacy_state_without_format_version() -> Result<()> 
     Ok(())
 }
 
+/// Metadata of a V3 table with a historical schema 0 and the current schema 1, which adds an
+/// optional column. The default partition spec is 0.
+fn evolved_table_metadata() -> TableMetadataRef {
+    let id = NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long));
+    let schema = Schema::builder()
+        .with_fields(vec![id.clone().into()])
+        .build()
+        .unwrap();
+    let evolved_schema = Schema::builder()
+        .with_fields(vec![
+            id.into(),
+            NestedField::optional(2, "v", Type::Primitive(PrimitiveType::Int)).into(),
+        ])
+        .build()
+        .unwrap();
+    let metadata = TableMetadataBuilder::new(
+        schema,
+        UnboundPartitionSpec::builder().build(),
+        SortOrder::unsorted_order(),
+        "memory://evolved".to_owned(),
+        FormatVersion::V3,
+        HashMap::new(),
+    )
+    .unwrap()
+    .build()
+    .unwrap()
+    .metadata
+    .into_builder(None)
+    .add_current_schema(evolved_schema)
+    .unwrap()
+    .build()
+    .unwrap()
+    .metadata;
+    assert_eq!(metadata.current_schema_id(), 1);
+    assert_eq!(metadata.default_partition_spec_id(), 0);
+    Arc::new(metadata)
+}
+
 #[test]
 fn ordinary_aggregate_accepts_table_ids() {
+    let metadata = evolved_table_metadata();
     let aggregate = aggregate_ordinary_reports(
         &[
             report(
                 PbIcebergPkIndexSinkRole::Writer,
                 Some(writer_metadata(
-                    3,
-                    4,
+                    1,
+                    0,
                     vec![serialized_file("ordinary-data")],
                 )),
             ),
             report(
                 PbIcebergPkIndexSinkRole::PositionDeleteMerger,
-                Some(merger_metadata(3, 4, vec![], vec![])),
+                Some(merger_metadata(1, 0, vec![], vec![])),
             ),
         ],
-        3,
-        4,
-        FormatVersion::V3,
+        &metadata,
     )
     .unwrap()
     .expect("ordinary metadata should produce an aggregate");
 
-    assert_eq!(aggregate.schema_id, 3);
-    assert_eq!(aggregate.partition_spec_id, 4);
+    assert_eq!(aggregate.schema_id, 1);
+    assert_eq!(aggregate.partition_spec_id, 0);
 }
 
 #[test]
-fn ordinary_aggregate_rejects_schema_id_different_from_table() {
+fn ordinary_aggregate_accepts_historical_and_mixed_schema_ids() {
+    let metadata = evolved_table_metadata();
+    // A writer built before the schema change and a merger built after it report in one epoch.
+    let aggregate = aggregate_ordinary_reports(
+        &[
+            report(
+                PbIcebergPkIndexSinkRole::Writer,
+                Some(writer_metadata(0, 0, vec![serialized_file("data")])),
+            ),
+            report(
+                PbIcebergPkIndexSinkRole::PositionDeleteMerger,
+                Some(merger_metadata(
+                    1,
+                    0,
+                    vec![serialized_file("delete")],
+                    vec![],
+                )),
+            ),
+        ],
+        &metadata,
+    )
+    .unwrap()
+    .expect("ordinary metadata should produce an aggregate");
+
+    // The aggregate records the schema current at pre-commit.
+    assert_eq!(aggregate.schema_id, 1);
+    assert_eq!(aggregate.data_files.len(), 1);
+    assert_eq!(aggregate.delete_files.len(), 1);
+}
+
+#[test]
+fn ordinary_aggregate_rejects_unknown_schema_id() {
+    let metadata = evolved_table_metadata();
     let error = aggregate_ordinary_reports(
         &[report(
             PbIcebergPkIndexSinkRole::Writer,
-            Some(writer_metadata(2, 4, vec![serialized_file("data")])),
+            Some(writer_metadata(2, 0, vec![serialized_file("data")])),
         )],
-        3,
-        4,
-        FormatVersion::V3,
+        &metadata,
     )
-    .expect_err("schema mismatch should fail");
+    .expect_err("unknown schema should fail");
     assert!(error.to_string().contains("schema_id 2"));
 }
 
 #[test]
 fn ordinary_aggregate_rejects_partition_spec_id_different_from_table() {
+    let metadata = evolved_table_metadata();
     let error = aggregate_ordinary_reports(
         &[report(
             PbIcebergPkIndexSinkRole::Writer,
-            Some(writer_metadata(3, 5, vec![serialized_file("data")])),
+            Some(writer_metadata(1, 5, vec![serialized_file("data")])),
         )],
-        3,
-        4,
-        FormatVersion::V3,
+        &metadata,
+    )
+    .expect_err("partition spec mismatch should fail");
+    assert!(error.to_string().contains("partition_spec_id 5"));
+}
+
+#[test]
+fn ordinary_aggregate_rejects_any_report_with_partition_spec_id_different_from_table() {
+    let metadata = evolved_table_metadata();
+    // The first report matches the table; the second one does not.
+    let error = aggregate_ordinary_reports(
+        &[
+            report(
+                PbIcebergPkIndexSinkRole::Writer,
+                Some(writer_metadata(1, 0, vec![serialized_file("data")])),
+            ),
+            report(
+                PbIcebergPkIndexSinkRole::PositionDeleteMerger,
+                Some(merger_metadata(1, 5, vec![], vec![])),
+            ),
+        ],
+        &metadata,
     )
     .expect_err("partition spec mismatch should fail");
     assert!(error.to_string().contains("partition_spec_id 5"));
@@ -481,14 +569,13 @@ fn ordinary_aggregate_rejects_partition_spec_id_different_from_table() {
 
 #[test]
 fn ordinary_aggregate_all_empty_is_noop_without_ids() {
+    let metadata = evolved_table_metadata();
     let aggregate = aggregate_ordinary_reports(
         &[
             report(PbIcebergPkIndexSinkRole::Writer, None),
             report(PbIcebergPkIndexSinkRole::PositionDeleteMerger, None),
         ],
-        3,
-        4,
-        FormatVersion::V3,
+        &metadata,
     )
     .unwrap();
     assert!(aggregate.is_none());
@@ -496,29 +583,30 @@ fn ordinary_aggregate_all_empty_is_noop_without_ids() {
 
 #[test]
 fn combine_compaction_aggregate_merges_every_input() {
-    let resolver = decode_compaction_resolver_delete_reports([report(
-        PbIcebergPkIndexSinkRole::CompactionResolver,
-        Some(merger_metadata(
-            3,
-            4,
-            vec![serialized_file("resolver-delete")],
-            vec![],
-        )),
-    )])
-    .unwrap();
-
-    let merged = combine_compaction_aggregate(
-        3,
-        4,
-        FormatVersion::V3,
-        vec![serialized_file("compactor-output")],
-        resolver,
-        vec![serialized_file("resolved-overwrite")],
+    let metadata = evolved_table_metadata();
+    let resolver_delete_files = decode_compaction_resolver_delete_reports(
+        [report(
+            PbIcebergPkIndexSinkRole::CompactionResolver,
+            Some(merger_metadata(
+                0,
+                0,
+                vec![serialized_file("resolver-delete")],
+                vec![],
+            )),
+        )],
+        &metadata,
     )
     .unwrap();
 
-    assert_eq!(merged.schema_id, 3);
-    assert_eq!(merged.partition_spec_id, 4);
+    let merged = combine_compaction_aggregate(
+        &metadata,
+        vec![serialized_file("compactor-output")],
+        resolver_delete_files,
+        vec![serialized_file("resolved-overwrite")],
+    );
+
+    assert_eq!(merged.schema_id, 1);
+    assert_eq!(merged.partition_spec_id, 0);
     assert_eq!(merged.format_version, Some(FormatVersion::V3));
     assert_eq!(merged.data_files.len(), 1);
     assert_eq!(merged.delete_files.len(), 1);
@@ -526,38 +614,38 @@ fn combine_compaction_aggregate_merges_every_input() {
 }
 
 #[test]
-fn combine_compaction_aggregate_rejects_resolver_ids_different_from_table() {
-    let resolver = decode_compaction_resolver_delete_reports([report(
-        PbIcebergPkIndexSinkRole::CompactionResolver,
-        Some(merger_metadata(3, 5, vec![], vec![])),
-    )])
-    .unwrap();
-    let error = combine_compaction_aggregate(3, 4, FormatVersion::V3, vec![], resolver, vec![])
-        .expect_err("partition spec mismatch should fail");
+fn decode_compaction_resolver_reports_rejects_ids_different_from_table() {
+    let metadata = evolved_table_metadata();
+    let Err(error) = decode_compaction_resolver_delete_reports(
+        [report(
+            PbIcebergPkIndexSinkRole::CompactionResolver,
+            Some(merger_metadata(1, 5, vec![], vec![])),
+        )],
+        &metadata,
+    ) else {
+        panic!("partition spec mismatch should fail");
+    };
     assert!(error.to_string().contains("partition_spec_id 5"));
 }
 
 #[test]
-fn aggregate_reports_ignores_empty_ordinary_metadata() {
-    let merger_metadata = SinkMetadata::try_from(&IcebergPositionDeleteCommitResult {
-        schema_id: 3,
-        partition_spec_id: 4,
-        delete_files: vec![],
-        overwrite_files: vec![],
-    })
-    .unwrap();
-    let merged = aggregate_reports(&[
-        report(PbIcebergPkIndexSinkRole::Writer, None),
-        report(
-            PbIcebergPkIndexSinkRole::PositionDeleteMerger,
-            Some(merger_metadata),
-        ),
-    ])
+fn ordinary_aggregate_ignores_empty_ordinary_metadata() {
+    let metadata = evolved_table_metadata();
+    let merged = aggregate_ordinary_reports(
+        &[
+            report(PbIcebergPkIndexSinkRole::Writer, None),
+            report(
+                PbIcebergPkIndexSinkRole::PositionDeleteMerger,
+                Some(merger_metadata(0, 0, vec![], vec![])),
+            ),
+        ],
+        &metadata,
+    )
     .unwrap()
     .expect("merger metadata should produce an aggregate");
 
-    assert_eq!(merged.schema_id, 3);
-    assert_eq!(merged.partition_spec_id, 4);
+    assert_eq!(merged.schema_id, 1);
+    assert_eq!(merged.partition_spec_id, 0);
 }
 
 fn empty_epoch_commit(snapshot_id: i64, staged_on_current_table: bool) -> EpochCommit {
