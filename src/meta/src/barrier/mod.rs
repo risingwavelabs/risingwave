@@ -34,7 +34,7 @@ pub mod cdc_progress;
 mod checkpoint;
 mod command;
 pub use command::RescheduleContext;
-pub(crate) use command::build_sink_schema_change;
+pub(crate) use command::{build_sink_schema_change, sink_original_schema_fields};
 mod complete_task;
 pub(super) mod context;
 mod edge_builder;

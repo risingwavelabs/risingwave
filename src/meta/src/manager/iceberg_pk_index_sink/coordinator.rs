@@ -20,15 +20,17 @@
 //!
 //! [`IcebergPkIndexSinkCoordinator::init`] is synchronous with respect to registration: it loads the iceberg
 //! catalog/table, reads `pending_sink_state`, and drains any recovered pending epoch via an iceberg
-//! `overwrite_files` transaction BEFORE returning a ready coordinator. Only once init completes does the
-//! sink start accepting live pre-commit/commit calls.
+//! `overwrite_files` transaction, then makes the Iceberg schema match the sink catalog, BEFORE returning a
+//! ready coordinator. Only once init completes does the sink start accepting live pre-commit/commit
+//! calls and schema change checks.
 //!
 //! The two phases dispatched from `complete_barrier`:
 //!
 //! 1. `pre_commit` — reload the table, aggregate the reports, generate a `snapshot_id`, and persist
-//!    the merged file list under `pending_sink_state`.
+//!    the merged file list and the epoch's schema change, if any, under `pending_sink_state`.
 //! 2. `commit` — run an iceberg `overwrite_files` transaction (keyed on the pre-generated `snapshot_id`
-//!    for idempotency), then mark the row Committed and prune the prior epoch's row.
+//!    for idempotency), then apply the epoch's schema change if it is not applied yet, then mark the
+//!    row Committed and prune the prior epoch's row.
 //!
 //! On retry-exhausted commit failure the error propagates to the caller; the barrier then fails and the
 //! meta-recovery path drops the coordinator, re-registers it (re-running `init`), and retries from the
@@ -47,16 +49,19 @@ use iceberg::spec::{
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, FastAppendAction, Transaction};
 use prost::Message;
-use risingwave_common::catalog::RISINGWAVE_ICEBERG_COMMIT_EPOCH;
+use risingwave_common::catalog::{Field, RISINGWAVE_ICEBERG_COMMIT_EPOCH};
 use risingwave_connector::connector_common::IcebergCommittedSnapshot;
 use risingwave_connector::sink::catalog::SinkId;
 use risingwave_connector::sink::iceberg::commit_retry::{self, CommitError, CommitRetryLogContext};
 use risingwave_connector::sink::iceberg::{
-    IcebergCommitResult, IcebergConfig, IcebergPositionDeleteCommitResult, commit_branch,
-    resolve_partition_type, serialize_data_files_default_spec,
+    IcebergCommitResult, IcebergConfig, IcebergPositionDeleteCommitResult,
+    check_schema_change_applied, commit_branch, prepare_schema_change_on_table,
+    reconcile_table_schema, resolve_partition_type, serialize_data_files_default_spec,
+    validate_schema_change,
 };
 use risingwave_meta_model::pending_sink_state::SinkState;
 use risingwave_pb::connector_service::PbIcebergPkIndexPreCommitState;
+use risingwave_pb::stream_plan::PbSinkSchemaChange;
 use risingwave_pb::stream_service::PbIcebergPkIndexSinkRole;
 use risingwave_pb::stream_service::barrier_complete_response::PbIcebergPkIndexSinkMetadata;
 use sea_orm::DatabaseConnection;
@@ -74,7 +79,15 @@ use crate::manager::exactly_once_util::{
 /// on timeout `init` returns an error and registration fails (the caller surfaces it / retries).
 const INIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// One epoch's worth of pre-committed state queued inside the coordinator. Holds the decoded merged file
+/// One epoch pre-committed but not yet committed: its data, if any, and the schema change committed
+/// after the data, if any. The schema change is persisted with the epoch in `pending_sink_state`.
+struct PendingEpoch {
+    epoch: u64,
+    data: Option<EpochCommit>,
+    schema_change: Option<PbSinkSchemaChange>,
+}
+
+/// The data of one pre-committed epoch. Holds the decoded merged file
 /// list and the pre-generated `snapshot_id`. The blob form ([`PbIcebergPkIndexPreCommitState`]) is only
 /// materialized when persisting to `pending_sink_state`; in-memory we keep the structured form.
 #[derive(Clone)]
@@ -103,8 +116,10 @@ pub struct IcebergPkIndexSinkCoordinator {
     table: Table,
     target_branch: String,
     retry_num: usize,
+    /// The `order_key` of the sink, which dropped columns must not break.
+    order_key: Option<String>,
     /// The epoch pre-committed but not yet committed, carried from `pre_commit` to the next `commit`.
-    waiting_commit: Option<EpochCommit>,
+    waiting_commit: Option<PendingEpoch>,
     prev_committed_epoch: Option<u64>,
     committed_data_file_partitions: Option<CommittedDataFilePartitions>,
 }
@@ -124,6 +139,7 @@ impl IcebergPkIndexSinkCoordinator {
             table,
             target_branch: "main".to_owned(),
             retry_num: 0,
+            order_key: None,
             waiting_commit: None,
             prev_committed_epoch: None,
             committed_data_file_partitions: None,
@@ -131,11 +147,13 @@ impl IcebergPkIndexSinkCoordinator {
     }
 
     /// Build a ready-to-serve coordinator: load the iceberg catalog/table, recover any persisted pending
-    /// state, and drain recovered pending epochs to iceberg. Returns only once recovery is complete, so a
-    /// successful return means the sink is ready to accept live pre-commit/commit calls.
+    /// state, drain recovered pending epochs to iceberg, and make the Iceberg schema match `columns`,
+    /// the columns of the sink. Returns only once recovery is complete, so a successful return means
+    /// the sink is ready to accept live pre-commit/commit calls and schema change checks.
     pub async fn init(
         sink_id: SinkId,
         iceberg_config: IcebergConfig,
+        columns: Vec<Field>,
         db: DatabaseConnection,
     ) -> Result<Self> {
         let (catalog, table) = timeout(INIT_TIMEOUT, load_catalog_and_table(&iceberg_config))
@@ -168,29 +186,63 @@ impl IcebergPkIndexSinkCoordinator {
             table,
             target_branch,
             retry_num,
+            order_key: iceberg_config.order_key.clone(),
             waiting_commit: None,
             prev_committed_epoch,
             committed_data_file_partitions: None,
         };
 
-        for commit in recovered {
-            coordinator.waiting_commit = Some(commit);
+        for pending in recovered {
+            coordinator.waiting_commit = Some(pending);
             coordinator
                 .commit()
                 .await
                 .with_context(|| format!("drain recovered pending epoch for sink {}", sink_id))?;
         }
 
+        // Recovery rebuilds the sink with the plan of its catalog, and loses a schema switch that the
+        // sink had not reached yet, together with its schema change. A sink has at most one
+        // unfinished schema change, so repair that one change here. The sink is the only writer of
+        // its table and its writers load the table only after init.
+        coordinator.table = reconcile_table_schema(
+            coordinator.catalog.as_ref(),
+            coordinator.table.clone(),
+            &columns,
+            coordinator.order_key.as_deref(),
+        )
+        .await
+        .with_context(|| format!("reconcile Iceberg schema of pk-index sink {}", sink_id))?;
+
         Ok(coordinator)
     }
 
+    /// Pre-commit one epoch: persist its data, if any, together with `schema_change`, which is
+    /// committed after the data.
     pub async fn pre_commit(
         &mut self,
         prev_epoch: u64,
         reports: Vec<PbIcebergPkIndexSinkMetadata>,
         compaction: Option<CompactionOverwrite>,
+        schema_change: Option<PbSinkSchemaChange>,
     ) -> Result<()> {
-        self.reload_table_for_pre_commit().await?;
+        self.reload_table().await?;
+        let data = self
+            .merge_pre_commit_reports(prev_epoch, reports, compaction)
+            .await?;
+        if data.is_none() && schema_change.is_none() {
+            return Ok(());
+        }
+        self.stage_pre_commit(prev_epoch, data, schema_change).await
+    }
+
+    /// Merge the reports of an epoch, or its compaction output, into the files to commit and
+    /// whether the epoch is a compaction. Returns `None` if there is nothing to commit.
+    async fn merge_pre_commit_reports(
+        &mut self,
+        prev_epoch: u64,
+        reports: Vec<PbIcebergPkIndexSinkMetadata>,
+        compaction: Option<CompactionOverwrite>,
+    ) -> Result<Option<(IcebergPkIndexSinkAggResult, bool)>> {
         let table_metadata = self.table.metadata_ref();
         let (ordinary_reports, resolver_reports): (Vec<_>, Vec<_>) =
             reports.into_iter().partition(|report| {
@@ -207,7 +259,7 @@ impl IcebergPkIndexSinkCoordinator {
                 bail!("compaction resolver reports require compaction pre-commit metadata");
             }
             let Some(merged) = ordinary_aggregate else {
-                return Ok(());
+                return Ok(None);
             };
             if merged.data_files.is_empty() && merged.delete_files.is_empty() {
                 bail!(
@@ -215,9 +267,7 @@ impl IcebergPkIndexSinkCoordinator {
                     prev_epoch
                 );
             }
-            return self
-                .stage_pre_commit(prev_epoch, merged, is_compaction)
-                .await;
+            return Ok(Some((merged, is_compaction)));
         };
         let CompactionOverwrite {
             sink_id,
@@ -274,43 +324,57 @@ impl IcebergPkIndexSinkCoordinator {
             resolver_delete_files,
             overwrite_files,
         );
-        self.stage_pre_commit(prev_epoch, merged, is_compaction)
-            .await
+        Ok(Some((merged, is_compaction)))
     }
 
-    async fn reload_table_for_pre_commit(&mut self) -> Result<()> {
+    async fn reload_table(&mut self) -> Result<()> {
         self.table = self
             .catalog
             .load_table(self.table.identifier())
             .await
-            .map_err(|error| {
-                anyhow!(error).context("reload iceberg table before pk-index pre-commit")
-            })?;
+            .map_err(|error| anyhow!(error).context("reload iceberg table"))?;
         Ok(())
     }
 
     async fn stage_pre_commit(
         &mut self,
         prev_epoch: u64,
-        merged: IcebergPkIndexSinkAggResult,
-        is_compaction: bool,
+        data: Option<(IcebergPkIndexSinkAggResult, bool)>,
+        schema_change: Option<PbSinkSchemaChange>,
     ) -> Result<()> {
-        let (mut merged, materialized_add_files) =
-            self.backfill_delete_file_partitions(merged).await?;
-        merged.is_compaction = is_compaction;
-        let merged = Arc::new(merged);
+        let data = match data {
+            Some((merged, is_compaction)) => {
+                let (mut merged, materialized_add_files) =
+                    self.backfill_delete_file_partitions(merged).await?;
+                merged.is_compaction = is_compaction;
+                Some(EpochCommit {
+                    epoch: prev_epoch,
+                    merged: Arc::new(merged),
+                    snapshot_id: FastAppendAction::generate_snapshot_id(&self.table),
+                    has_new_data: !is_compaction,
+                    materialized_add_files,
+                    staged_on_current_table: true,
+                })
+            }
+            None => None,
+        };
+        let blob = data
+            .as_ref()
+            .map(|commit| encode_pre_commit_state(&commit.merged, commit.snapshot_id))
+            .transpose()?;
+        persist_pre_commit_metadata(
+            &self.db,
+            self.sink_id,
+            prev_epoch,
+            blob,
+            schema_change.as_ref(),
+        )
+        .await?;
 
-        let snapshot_id = FastAppendAction::generate_snapshot_id(&self.table);
-        let blob = encode_pre_commit_state(&merged, snapshot_id)?;
-        persist_pre_commit_metadata(&self.db, self.sink_id, prev_epoch, Some(blob), None).await?;
-
-        self.waiting_commit = Some(EpochCommit {
+        self.waiting_commit = Some(PendingEpoch {
             epoch: prev_epoch,
-            merged,
-            snapshot_id,
-            has_new_data: !is_compaction,
-            materialized_add_files,
-            staged_on_current_table: true,
+            data,
+            schema_change,
         });
         Ok(())
     }
@@ -373,11 +437,54 @@ impl IcebergPkIndexSinkCoordinator {
             .map_err(Into::into)
     }
 
+    /// Commit the pre-committed epoch, if any: commit its data, then its schema change, then mark
+    /// it committed. Each step is idempotent, so a recovered epoch can be committed again. Returns
+    /// the committed snapshot and whether it has new data if the epoch had data.
     pub async fn commit(&mut self) -> Result<Option<(IcebergCommittedSnapshot, bool)>> {
-        let Some(commit) = self.waiting_commit.take() else {
+        let Some(pending) = self.waiting_commit.take() else {
             return Ok(None);
         };
 
+        if let Some(commit) = &pending.data {
+            self.commit_data(commit).await?;
+        }
+        // The schema change takes effect after the data of its epoch, the last epoch written
+        // with the old plan, and before any data of the new plan.
+        if let Some(schema_change) = &pending.schema_change {
+            self.commit_schema_change(pending.epoch, schema_change)
+                .await
+                .with_context(|| {
+                    format!(
+                        "iceberg pk-index sink schema change failed for sink {} epoch {}",
+                        self.sink_id, pending.epoch
+                    )
+                })?;
+        }
+
+        commit_and_prune_epoch(
+            &self.db,
+            self.sink_id,
+            pending.epoch,
+            self.prev_committed_epoch,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "iceberg pk-index sink mark_committed failed for sink {} epoch {}",
+                self.sink_id, pending.epoch
+            )
+        })?;
+
+        self.prev_committed_epoch = Some(pending.epoch);
+        let Some(commit) = pending.data else {
+            return Ok(None);
+        };
+        Ok(self
+            .latest_observed_snapshot()
+            .map(|snapshot| (snapshot, commit.has_new_data)))
+    }
+
+    async fn commit_data(&mut self, commit: &EpochCommit) -> Result<()> {
         let initial_table = commit.staged_on_current_table.then(|| self.table.clone());
         let (refreshed_table, removed_data_files) = commit_one_epoch(
             self.catalog.clone(),
@@ -385,7 +492,7 @@ impl IcebergPkIndexSinkCoordinator {
             initial_table,
             self.target_branch.clone(),
             self.sink_id,
-            &commit,
+            commit,
             self.retry_num,
         )
         .await
@@ -402,7 +509,7 @@ impl IcebergPkIndexSinkCoordinator {
         self.committed_data_file_partitions = self
             .committed_data_file_partitions
             .take()
-            .and_then(|committed| committed.advance(&self.table, &commit, removed_data_files));
+            .and_then(|committed| committed.advance(&self.table, commit, removed_data_files));
 
         // Leave the durable overwrite's row Pending so recovery must replay it.
         if !commit.merged.overwrite_files.is_empty() {
@@ -411,25 +518,50 @@ impl IcebergPkIndexSinkCoordinator {
                 anyhow!("injected failure after compaction commit, before marking Committed")
             ));
         }
+        Ok(())
+    }
 
-        commit_and_prune_epoch(
-            &self.db,
-            self.sink_id,
-            commit.epoch,
-            self.prev_committed_epoch,
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "iceberg pk-index sink mark_committed failed for sink {} epoch {}",
-                self.sink_id, commit.epoch
-            )
-        })?;
+    /// Commit `schema_change` to the Iceberg table unless it is already applied.
+    async fn commit_schema_change(
+        &mut self,
+        epoch: u64,
+        schema_change: &PbSinkSchemaChange,
+    ) -> Result<()> {
+        self.reload_table().await?;
+        if check_schema_change_applied(&self.table, schema_change)? {
+            tracing::info!(
+                sink_id = %self.sink_id,
+                epoch,
+                "iceberg pk-index sink schema change already applied"
+            );
+            return Ok(());
+        }
+        self.table = prepare_schema_change_on_table(&self.table, schema_change)?
+            .commit(self.catalog.as_ref())
+            .await
+            .context("commit Iceberg schema change")?;
+        tracing::info!(
+            sink_id = %self.sink_id,
+            epoch,
+            ?schema_change,
+            "committed iceberg pk-index sink schema change"
+        );
+        Ok(())
+    }
 
-        self.prev_committed_epoch = Some(commit.epoch);
-        Ok(self
-            .latest_observed_snapshot()
-            .map(|snapshot| (snapshot, commit.has_new_data)))
+    /// Check `schema_change` against the current Iceberg table, without changing it.
+    pub async fn check_schema_change(&mut self, schema_change: &PbSinkSchemaChange) -> Result<()> {
+        self.reload_table().await?;
+        validate_schema_change(&self.table, schema_change, self.order_key.as_deref())
+            .context("check Iceberg schema change")?;
+        // The commit applies the change unless `check_schema_change_applied` finds it applied, so
+        // it must recognize the current schema as the schema before the change.
+        if check_schema_change_applied(&self.table, schema_change)
+            .context("check Iceberg schema change")?
+        {
+            bail!("the Iceberg table already has the schema after the change");
+        }
+        Ok(())
     }
 
     pub fn latest_observed_snapshot(&self) -> Option<IcebergCommittedSnapshot> {
@@ -664,11 +796,11 @@ async fn load_catalog_and_table(
     Ok((catalog, table))
 }
 
-/// Read every persisted row for this sink, recovering `prev_committed_epoch` and pending commits.
+/// Read every persisted row for this sink, recovering `prev_committed_epoch` and pending epochs.
 async fn recovery(
     db: &DatabaseConnection,
     sink_id: SinkId,
-) -> Result<(Option<u64>, Vec<EpochCommit>)> {
+) -> Result<(Option<u64>, Vec<PendingEpoch>)> {
     fail::fail_point!("iceberg_v3_recovery_fail", |_| Err(anyhow::anyhow!(
         "injected: iceberg_v3_recovery_fail"
     )));
@@ -679,31 +811,36 @@ async fn recovery(
     let mut prev_committed_epoch = None;
     let mut pending = Vec::new();
     let mut aborted_epochs = Vec::new();
-    for (epoch, state, metadata, _schema_change) in rows {
+    for (epoch, state, metadata, schema_change) in rows {
         match state {
             SinkState::Committed => {
                 prev_committed_epoch = Some(epoch);
             }
             SinkState::Pending => {
-                let blob = metadata.ok_or_else(|| {
-                    anyhow!(
-                        "pk-index sink pending row at epoch {} missing metadata blob",
-                        epoch
-                    )
-                })?;
-                let (merged, snapshot_id) = decode_pre_commit_state(&blob).with_context(|| {
-                    format!("decode pk-index sink pre-commit state at epoch {}", epoch)
-                })?;
-                pending.push(EpochCommit {
+                // A row without metadata carries only a schema change.
+                let data = metadata
+                    .map(|blob| {
+                        let (merged, snapshot_id) =
+                            decode_pre_commit_state(&blob).with_context(|| {
+                                format!("decode pk-index sink pre-commit state at epoch {}", epoch)
+                            })?;
+                        anyhow::Ok(EpochCommit {
+                            epoch,
+                            merged,
+                            snapshot_id,
+                            // Registration seeds a fresh evaluation after recovery.
+                            has_new_data: true,
+                            // Recovered from the persisted blob; the commit materializes files
+                            // from `merged` once.
+                            materialized_add_files: None,
+                            staged_on_current_table: false,
+                        })
+                    })
+                    .transpose()?;
+                pending.push(PendingEpoch {
                     epoch,
-                    merged,
-                    snapshot_id,
-                    // Registration seeds a fresh evaluation after recovery.
-                    has_new_data: true,
-                    // Recovered from the persisted blob; the commit materializes files from
-                    // `merged` once.
-                    materialized_add_files: None,
-                    staged_on_current_table: false,
+                    data,
+                    schema_change,
                 });
             }
             SinkState::Aborted => {

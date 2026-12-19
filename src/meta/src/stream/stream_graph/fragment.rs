@@ -23,13 +23,14 @@ use itertools::Itertools;
 use risingwave_common::bail;
 use risingwave_common::catalog::{
     CDC_SOURCE_COLUMN_NUM, ColumnCatalog, ColumnId, Field, FragmentTypeFlag, FragmentTypeMask,
-    TableId, generate_internal_table_name_with_type,
+    TableDesc, TableId, generate_internal_table_name_with_type,
 };
 use risingwave_common::hash::VnodeCount;
 use risingwave_common::id::JobId;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common::util::stream_graph_visitor::{
-    self, visit_stream_node_cont, visit_stream_node_cont_mut,
+    self, visit_stream_node_cont, visit_stream_node_cont_mut, visit_stream_node_mut,
+    visit_stream_node_stream_scan,
 };
 use risingwave_connector::sink::catalog::SinkType;
 use risingwave_meta_model::streaming_job::BackfillOrders;
@@ -43,9 +44,9 @@ use risingwave_pb::stream_plan::stream_fragment_graph::{
 };
 use risingwave_pb::stream_plan::stream_node::{NodeBody, PbNodeBody};
 use risingwave_pb::stream_plan::{
-    BackfillOrder, DispatchOutputMapping, DispatchStrategy, DispatcherType, PbStreamNode,
-    PbStreamScanType, StreamFragmentGraph as StreamFragmentGraphProto, StreamNode, StreamScanNode,
-    StreamScanType,
+    BackfillOrder, DispatchOutputMapping, DispatchStrategy, DispatcherType, PbSinkDesc,
+    PbStreamNode, PbStreamScanType, StreamFragmentGraph as StreamFragmentGraphProto, StreamNode,
+    StreamScanNode, StreamScanType,
 };
 
 use crate::barrier::SnapshotBackfillInfo;
@@ -416,40 +417,43 @@ pub fn check_sink_fragments_support_refresh_schema(
     let [stream_input_node] = sink_node.input.as_slice() else {
         panic!("Sink has more than 1 input: {:?}", sink_node.input);
     };
-    let stream_scan_node = match stream_input_node.node_body.as_ref().unwrap() {
-        PbNodeBody::StreamScan(_) => stream_input_node,
+    check_scan_under_optional_project(stream_input_node, PbStreamScanType::ArrangementBackfill)
+}
+
+/// Check that `input` is a `StreamScan` of `expected_scan_type` over a `Merge`, optionally under a
+/// `Project`, as auto schema change of sinks requires.
+fn check_scan_under_optional_project(
+    input: &StreamNode,
+    expected_scan_type: PbStreamScanType,
+) -> MetaResult<()> {
+    let stream_scan_node = match input.node_body.as_ref().unwrap() {
+        PbNodeBody::StreamScan(_) => input,
         PbNodeBody::Project(_) => {
-            let [stream_scan_node] = stream_input_node.input.as_slice() else {
-                return Err(anyhow!(
+            let [stream_scan_node] = input.input.as_slice() else {
+                bail!(
                     "Project node must have exactly 1 input for auto schema change, but got {:?}",
-                    stream_input_node.input.len()
-                )
-                .into());
+                    input.input.len()
+                );
             };
             stream_scan_node
         }
-        _ => {
-            return Err(anyhow!(
-                "expect PbNodeBody::StreamScan or PbNodeBody::Project but got: {:?}",
-                stream_input_node.node_body
-            )
-            .into());
-        }
+        _ => bail!(
+            "expect PbNodeBody::StreamScan or PbNodeBody::Project but got: {:?}",
+            input.node_body
+        ),
     };
     let PbNodeBody::StreamScan(scan) = stream_scan_node.node_body.as_ref().unwrap() else {
-        return Err(anyhow!(
+        bail!(
             "expect PbNodeBody::StreamScan but got: {:?}",
             stream_scan_node.node_body
-        )
-        .into());
+        );
     };
     let stream_scan_type = PbStreamScanType::try_from(scan.stream_scan_type).unwrap();
-    if stream_scan_type != PbStreamScanType::ArrangementBackfill {
-        return Err(anyhow!(
+    if stream_scan_type != expected_scan_type {
+        bail!(
             "unsupported stream_scan_type for auto refresh schema: {:?}",
             stream_scan_type
-        )
-        .into());
+        );
     }
     let [merge_node, _batch_plan_node] = stream_scan_node.input.as_slice() else {
         panic!(
@@ -458,11 +462,10 @@ pub fn check_sink_fragments_support_refresh_schema(
         );
     };
     let NodeBody::Merge(_) = merge_node.node_body.as_ref().unwrap() else {
-        return Err(anyhow!(
+        bail!(
             "expect PbNodeBody::Merge but got: {:?}",
             merge_node.node_body
-        )
-        .into());
+        );
     };
     Ok(())
 }
@@ -530,10 +533,19 @@ fn rewrite_log_store_table(
 }
 
 /// Rewrite `StreamScan` + Merge to match the new upstream schema.
+///
+/// With `strip_added_column_defaults`, the scan's table desc omits the default values of the
+/// added columns. Rows stored before the columns were added then read them as NULL instead of the
+/// defaults. Sinks that replay the upstream change log across the schema change need this to
+/// produce the same output as when they processed those rows before the change. A sink finishes
+/// a schema change before the next one starts, so it never replays rows stored before the columns
+/// added by an earlier change.
 fn rewrite_stream_scan_and_merge(
     stream_scan_node: &mut StreamNode,
+    expected_scan_type: PbStreamScanType,
     removed_column_ids: &HashSet<ColumnId>,
     newly_added_columns: &[ColumnCatalog],
+    strip_added_column_defaults: bool,
     upstream_table: &PbTable,
     upstream_table_fragment_id: FragmentId,
 ) -> MetaResult<ScanRewriteResult> {
@@ -559,7 +571,7 @@ fn rewrite_stream_scan_and_merge(
     };
 
     let stream_scan_type = PbStreamScanType::try_from(scan.stream_scan_type).unwrap();
-    if stream_scan_type != PbStreamScanType::ArrangementBackfill {
+    if stream_scan_type != expected_scan_type {
         return Err(anyhow!(
             "unsupported stream_scan_type for auto refresh schema: {:?}",
             stream_scan_type
@@ -567,6 +579,10 @@ fn rewrite_stream_scan_and_merge(
         .into());
     }
 
+    let added_column_ids: HashSet<i32> = newly_added_columns
+        .iter()
+        .map(|col| col.column_id().get_id())
+        .collect();
     let upstream_columns_by_id: HashMap<i32, PbColumnDesc> = upstream_table
         .columns
         .iter()
@@ -615,20 +631,44 @@ fn rewrite_stream_scan_and_merge(
         }
     }
 
-    scan.arrangement_table = Some(upstream_table.clone());
     scan.upstream_column_ids = new_upstream_column_ids;
     scan.output_indices = new_output_indices;
-    let table_desc = scan.table_desc.as_mut().unwrap();
-    table_desc.columns = scan
-        .upstream_column_ids
-        .iter()
-        .map(|column_id| {
-            upstream_columns_by_id
-                .get(column_id)
-                .unwrap_or_else(|| panic!("upstream column id not found: {}", column_id))
-                .clone()
-        })
-        .collect();
+    if expected_scan_type == PbStreamScanType::SnapshotBackfill {
+        // Snapshot backfill reads the upstream table through `table_desc`, which must describe
+        // the whole new table, as the frontend plans it.
+        let mut table_desc = TableDesc::from_pb_table(upstream_table)
+            .try_to_protobuf()
+            .context("failed to build the table desc of the upstream table")?;
+        if strip_added_column_defaults {
+            for desc in &mut table_desc.columns {
+                if added_column_ids.contains(&desc.column_id) {
+                    desc.generated_or_default_column = None;
+                }
+            }
+        }
+        scan.table_desc = Some(table_desc);
+    } else {
+        scan.arrangement_table = Some(upstream_table.clone());
+        let table_desc = scan.table_desc.as_mut().unwrap();
+        table_desc.columns = scan
+            .upstream_column_ids
+            .iter()
+            .map(|column_id| {
+                let mut desc = upstream_columns_by_id
+                    .get(column_id)
+                    .unwrap_or_else(|| panic!("upstream column id not found: {}", column_id))
+                    .clone();
+                if strip_added_column_defaults && added_column_ids.contains(column_id) {
+                    desc.generated_or_default_column = None;
+                }
+                desc
+            })
+            .collect();
+    }
+    stream_scan_node.stream_key = remap_indices(
+        &stream_scan_node.stream_key,
+        &old_output_index_to_new_output_index,
+    )?;
 
     stream_scan_node.fields = new_output_column_ids
         .iter()
@@ -844,8 +884,10 @@ pub fn rewrite_refresh_schema_sink_fragment(
     };
     let scan_rewrite = rewrite_stream_scan_and_merge(
         stream_scan_node,
+        PbStreamScanType::ArrangementBackfill,
         &removed_column_ids,
         newly_added_columns,
+        false,
         upstream_table,
         upstream_table_fragment_id,
     )?;
@@ -866,6 +908,349 @@ pub fn rewrite_refresh_schema_sink_fragment(
         sink_node.fields = scan_rewrite.output_fields;
     }
     Ok((new_sink_fragment, new_sink_columns, new_log_store_table))
+}
+
+/// Map each index through `mapping`. Fails if an index has no mapping, i.e. refers to a removed
+/// column.
+fn remap_indices(indices: &[u32], mapping: &HashMap<u32, u32>) -> MetaResult<Vec<u32>> {
+    indices
+        .iter()
+        .map(|index| {
+            mapping.get(index).copied().ok_or_else(|| {
+                anyhow!("column at index {} is removed but still referenced", index).into()
+            })
+        })
+        .collect()
+}
+
+/// The rewritten plan of an Iceberg pk-index sink following its upstream table's schema.
+#[derive(Debug, Clone)]
+pub struct PkIndexSinkFragmentRewrite {
+    /// New stream nodes of the rewritten fragments. The fragment ids, distributions and internal
+    /// tables are unchanged.
+    pub fragment_nodes: HashMap<FragmentId, PbStreamNode>,
+    /// The new scan -> writer relation.
+    pub scan_downstream: (FragmentId, crate::model::DownstreamFragmentRelation),
+    /// The new sink catalog.
+    pub sink: PbSink,
+}
+
+/// The fragments of an Iceberg pk-index sink job:
+/// `scan [-> project] => writer <= resolver`, `writer => merger`.
+struct PkIndexSinkFragments<'a> {
+    scan: &'a Fragment,
+    writer: &'a Fragment,
+    merger: &'a Fragment,
+}
+
+/// Find the first node under `root`, in pre-order, for which `f` returns `Some`.
+fn find_node<'a, T>(
+    root: &'a PbStreamNode,
+    f: impl Fn(&'a PbStreamNode) -> Option<T>,
+) -> Option<T> {
+    let mut found = None;
+    visit_stream_node_cont(root, |node| {
+        found = f(node);
+        found.is_none()
+    });
+    found
+}
+
+fn find_node_mut(
+    root: &mut PbStreamNode,
+    pred: impl Fn(&PbNodeBody) -> bool + Copy,
+) -> Option<&mut PbStreamNode> {
+    if root.node_body.as_ref().is_some_and(pred) {
+        return Some(root);
+    }
+    root.input
+        .iter_mut()
+        .find_map(|input| find_node_mut(input, pred))
+}
+
+/// Find the fragments of an Iceberg pk-index sink job, and check that they have the shape that
+/// [`rewrite_pk_index_sink_fragments`] supports: a snapshot-backfill scan of the followed table,
+/// optionally under a `Project` of input refs, feeding the writer.
+fn pk_index_sink_fragments<'a>(
+    fragments: &'a BTreeMap<FragmentId, Fragment>,
+    downstreams: &FragmentDownstreamRelation,
+) -> MetaResult<PkIndexSinkFragments<'a>> {
+    let (writer, writer_node, writer_body) = fragments
+        .values()
+        .find_map(|fragment| {
+            find_node(&fragment.nodes, |node| match &node.node_body {
+                Some(PbNodeBody::IcebergWithPkIndexWriter(body)) => Some((fragment, node, body)),
+                _ => None,
+            })
+        })
+        .ok_or_else(|| anyhow!("Iceberg pk-index sink has no writer fragment"))?;
+    if writer_body
+        .sink_desc
+        .as_ref()
+        .is_some_and(|desc| desc.extra_partition_col_idx.is_some())
+    {
+        bail!("auto schema change does not support a sink with a computed partition column");
+    }
+    let Some(PbNodeBody::Merge(normal_merge)) = writer_node
+        .input
+        .first()
+        .and_then(|input| input.node_body.as_ref())
+    else {
+        bail!("Iceberg pk-index writer's normal input must be a Merge node");
+    };
+    let scan = fragments
+        .get(&normal_merge.upstream_fragment_id)
+        .ok_or_else(|| anyhow!("Iceberg pk-index sink has no scan fragment"))?;
+    if let Some(PbNodeBody::Project(project)) = &scan.nodes.node_body
+        && project
+            .select_list
+            .iter()
+            .any(|expr| !matches!(expr.rex_node, Some(expr_node::RexNode::InputRef(_))))
+    {
+        bail!("auto schema change only supports a Project of input refs");
+    }
+    check_scan_under_optional_project(&scan.nodes, PbStreamScanType::SnapshotBackfill)?;
+    let [merger_relation] = downstreams
+        .get(&writer.fragment_id)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    else {
+        bail!("Iceberg pk-index writer must have exactly one downstream fragment");
+    };
+    let merger = fragments
+        .get(&merger_relation.downstream_fragment_id)
+        .ok_or_else(|| anyhow!("Iceberg pk-index sink has no merger fragment"))?;
+    Ok(PkIndexSinkFragments {
+        scan,
+        writer,
+        merger,
+    })
+}
+
+/// Check that an Iceberg pk-index sink job supports auto schema change, see
+/// [`pk_index_sink_fragments`].
+pub fn check_pk_index_sink_fragments_support_refresh_schema(
+    fragments: &BTreeMap<FragmentId, Fragment>,
+    downstreams: &FragmentDownstreamRelation,
+) -> MetaResult<()> {
+    pk_index_sink_fragments(fragments, downstreams)?;
+    Ok(())
+}
+
+/// Copy the rate limit of the `StreamScan` in `from` to the `StreamScan` in `to`. The rate limit
+/// can change at runtime, after `to` was derived from `from`.
+pub fn copy_stream_scan_rate_limit(from: &StreamNode, to: &mut StreamNode) {
+    let mut rate_limit = None;
+    visit_stream_node_stream_scan(from, |scan| rate_limit = Some(scan.rate_limit));
+    if let Some(rate_limit) = rate_limit {
+        visit_stream_node_mut(to, |body| {
+            if let PbNodeBody::StreamScan(scan) = body {
+                scan.rate_limit = rate_limit;
+            }
+        });
+    }
+}
+
+/// Copy the connector properties of the Iceberg pk-index writer or merger in `from` to the one in
+/// `to`. `ALTER SINK ... SET` and `ALTER TABLE ... CONNECTOR WITH` change them without the
+/// reschedule lock, so they can change after `to` was derived from `from`.
+pub fn copy_pk_index_sink_properties(from: &StreamNode, to: &mut StreamNode) {
+    fn sink_desc_mut(body: &mut PbNodeBody) -> Option<&mut PbSinkDesc> {
+        match body {
+            PbNodeBody::IcebergWithPkIndexWriter(node) => node.sink_desc.as_mut(),
+            PbNodeBody::IcebergWithPkIndexPositionDeleteMerger(node) => node.sink_desc.as_mut(),
+            _ => None,
+        }
+    }
+
+    let mut properties = None;
+    let mut from = from.clone();
+    visit_stream_node_mut(&mut from, |body| {
+        if let Some(sink_desc) = sink_desc_mut(body) {
+            properties = Some(std::mem::take(&mut sink_desc.properties));
+        }
+    });
+    if let Some(properties) = properties {
+        visit_stream_node_mut(to, |body| {
+            if let Some(sink_desc) = sink_desc_mut(body) {
+                sink_desc.properties = properties.clone();
+            }
+        });
+    }
+}
+
+/// Rewrite the plan of an Iceberg pk-index sink following `upstream_table` after columns are
+/// added to or removed from the table. The sink keeps its fragments, distributions and internal
+/// tables. Only the scan, the writer and the merger change:
+/// - the scan reads the new columns of the table, without the defaults of added columns;
+/// - the scan -> writer relation forwards the new columns, hashed by the same pk columns;
+/// - the writer and the merger write the new sink columns.
+pub fn rewrite_pk_index_sink_fragments(
+    fragments: &BTreeMap<FragmentId, Fragment>,
+    downstreams: &FragmentDownstreamRelation,
+    sink: &PbSink,
+    newly_added_columns: &[ColumnCatalog],
+    removed_columns: &[ColumnCatalog],
+    upstream_table: &PbTable,
+    upstream_table_fragment_id: FragmentId,
+) -> MetaResult<PkIndexSinkFragmentRewrite> {
+    let PkIndexSinkFragments {
+        scan,
+        writer,
+        merger,
+    } = pk_index_sink_fragments(fragments, downstreams)?;
+
+    // Sink columns correspond one by one to the writer's input columns. Retained columns keep
+    // their order and added columns are appended, both in the sink and in the scan output.
+    let removed_column_ids: HashSet<_> =
+        removed_columns.iter().map(|col| col.column_id()).collect();
+    let removed_sink_column_names: HashSet<_> = removed_columns
+        .iter()
+        .map(|col| col.column_desc.name.clone())
+        .collect();
+    let new_sink_columns =
+        build_new_sink_columns(sink, &removed_sink_column_names, newly_added_columns);
+    let mut old_to_new_sink_index = HashMap::new();
+    for (old_index, column) in sink.columns.iter().enumerate() {
+        let name = &column.column_desc.as_ref().unwrap().name;
+        if !removed_sink_column_names.contains(name) {
+            let new_index = old_to_new_sink_index.len() as u32;
+            old_to_new_sink_index.insert(old_index as u32, new_index);
+        }
+    }
+    let remap_sink_indices = |indices: &[i32]| -> MetaResult<Vec<i32>> {
+        let indices = indices.iter().map(|&i| i as u32).collect_vec();
+        Ok(remap_indices(&indices, &old_to_new_sink_index)
+            .context("cannot drop a primary key or distribution key column of the sink")?
+            .into_iter()
+            .map(|i| i as i32)
+            .collect())
+    };
+
+    let mut new_sink = sink.clone();
+    new_sink.columns = new_sink_columns.clone();
+    new_sink.downstream_pk = remap_sink_indices(&sink.downstream_pk)?;
+    new_sink.distribution_key = remap_sink_indices(&sink.distribution_key)?;
+    for order in &mut new_sink.plan_pk {
+        order.column_index = *old_to_new_sink_index
+            .get(&order.column_index)
+            .ok_or_else(|| anyhow!("cannot drop a stream key column of the sink"))?;
+    }
+
+    // Scan fragment.
+    let mut scan_root = scan.nodes.clone();
+    let scan_is_project = matches!(scan_root.node_body, Some(PbNodeBody::Project(_)));
+    {
+        let stream_scan_node = if scan_is_project {
+            &mut scan_root.input[0]
+        } else {
+            &mut scan_root
+        };
+        let scan_rewrite = rewrite_stream_scan_and_merge(
+            stream_scan_node,
+            PbStreamScanType::SnapshotBackfill,
+            &removed_column_ids,
+            newly_added_columns,
+            true,
+            upstream_table,
+            upstream_table_fragment_id,
+        )?;
+        if scan_is_project {
+            let old_project_stream_key = scan_root.stream_key.clone();
+            let old_width = scan_root.fields.len();
+            rewrite_project_node(
+                &mut scan_root,
+                &scan_rewrite,
+                newly_added_columns,
+                &removed_column_ids,
+                &upstream_table.name,
+            )?;
+            // Project outputs map like sink columns: retained ones in order, then added ones.
+            let project_mapping: HashMap<u32, u32> = old_to_new_sink_index
+                .iter()
+                .filter(|(old, _)| (**old as usize) < old_width)
+                .map(|(old, new)| (*old, *new))
+                .collect();
+            scan_root.stream_key = remap_indices(&old_project_stream_key, &project_mapping)?;
+        }
+    }
+    if scan_root.fields.len() != new_sink_columns.len() {
+        bail!(
+            "scan of Iceberg pk-index sink {} outputs {} columns after the schema change, but the sink has {}",
+            sink.id,
+            scan_root.fields.len(),
+            new_sink_columns.len()
+        );
+    }
+    let new_input_fields = scan_root.fields.clone();
+
+    // Scan -> writer relation.
+    let scan_relation = downstreams
+        .get(&scan.fragment_id)
+        .and_then(|relations| {
+            relations
+                .iter()
+                .find(|relation| relation.downstream_fragment_id == writer.fragment_id)
+        })
+        .ok_or_else(|| anyhow!("Iceberg pk-index scan fragment has no edge to the writer"))?;
+    let mut new_scan_relation = scan_relation.clone();
+    new_scan_relation.dist_key_indices =
+        remap_indices(&scan_relation.dist_key_indices, &old_to_new_sink_index)
+            .context("cannot drop a distribution key column of the sink")?;
+    new_scan_relation.output_mapping = DispatchOutputMapping::identical(new_sink_columns.len());
+
+    // Sink desc of the writer and the merger.
+    let update_sink_desc = |desc: &mut risingwave_pb::stream_plan::PbSinkDesc| {
+        desc.column_catalogs = new_sink_columns.clone();
+        desc.downstream_pk = new_sink.downstream_pk.iter().map(|&i| i as u32).collect();
+        desc.distribution_key = new_sink
+            .distribution_key
+            .iter()
+            .map(|&i| i as u32)
+            .collect();
+        desc.plan_pk = new_sink.plan_pk.clone();
+    };
+
+    let mut writer_root = writer.nodes.clone();
+    {
+        let writer_node = find_node_mut(&mut writer_root, |body| {
+            matches!(body, PbNodeBody::IcebergWithPkIndexWriter(_))
+        })
+        .unwrap();
+        writer_node.stream_key = remap_indices(&writer_node.stream_key, &old_to_new_sink_index)?;
+        let Some(PbNodeBody::IcebergWithPkIndexWriter(writer_body)) = &mut writer_node.node_body
+        else {
+            unreachable!()
+        };
+        update_sink_desc(writer_body.sink_desc.as_mut().unwrap());
+        let normal_input = &mut writer_node.input[0];
+        normal_input.fields = new_input_fields;
+        normal_input.stream_key = remap_indices(&normal_input.stream_key, &old_to_new_sink_index)?;
+    }
+
+    let mut merger_root = merger.nodes.clone();
+    {
+        let merger_node = find_node_mut(&mut merger_root, |body| {
+            matches!(body, PbNodeBody::IcebergWithPkIndexPositionDeleteMerger(_))
+        })
+        .ok_or_else(|| anyhow!("Iceberg pk-index merger fragment has no merger node"))?;
+        let Some(PbNodeBody::IcebergWithPkIndexPositionDeleteMerger(merger_body)) =
+            &mut merger_node.node_body
+        else {
+            unreachable!()
+        };
+        update_sink_desc(merger_body.sink_desc.as_mut().unwrap());
+    }
+
+    Ok(PkIndexSinkFragmentRewrite {
+        fragment_nodes: HashMap::from([
+            (scan.fragment_id, scan_root),
+            (writer.fragment_id, writer_root),
+            (merger.fragment_id, merger_root),
+        ]),
+        scan_downstream: (scan.fragment_id, new_scan_relation),
+        sink: new_sink,
+    })
 }
 
 /// Adjacency list (G) of backfill orders.
@@ -2779,5 +3164,353 @@ mod tests {
             vec![table("Source", 1)],
         )
         .unwrap_err();
+    }
+
+    /// Build an Iceberg pk-index sink job over `t(columns)`: scan (1) => writer (2) <= resolver
+    /// (4), writer (2) => merger (3). The sink has the same columns, keyed by `pk`.
+    fn make_pk_index_sink_job(
+        columns: &[ColumnCatalog],
+        pk: usize,
+    ) -> (
+        PbSink,
+        BTreeMap<FragmentId, Fragment>,
+        FragmentDownstreamRelation,
+    ) {
+        use risingwave_pb::common::ColumnOrder as PbColumnOrder;
+        use risingwave_pb::stream_plan::{
+            IcebergWithPkIndexPositionDeleteMergerNode, IcebergWithPkIndexWriterNode,
+        };
+
+        let sink = PbSink {
+            columns: columns.iter().map(|col| col.to_protobuf()).collect(),
+            downstream_pk: vec![pk as i32],
+            distribution_key: vec![pk as i32],
+            plan_pk: vec![PbColumnOrder {
+                column_index: pk as u32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let sink_desc = SinkDesc {
+            column_catalogs: sink.columns.clone(),
+            downstream_pk: vec![pk as u32],
+            distribution_key: vec![pk as u32],
+            plan_pk: sink.plan_pk.clone(),
+            ..Default::default()
+        };
+        let mut scan = make_stream_scan_node("t", 1, columns);
+        let PbNodeBody::StreamScan(scan_body) = scan.node_body.as_mut().unwrap() else {
+            unreachable!()
+        };
+        scan_body.stream_scan_type = StreamScanType::SnapshotBackfill as i32;
+        scan.stream_key = vec![pk as u32];
+        let fields = scan.fields.clone();
+        let merge = |upstream: u32, fields, stream_key| StreamNode {
+            node_body: Some(NodeBody::Merge(Box::new(MergeNode {
+                upstream_fragment_id: upstream.into(),
+                ..Default::default()
+            }))),
+            fields,
+            stream_key,
+            ..Default::default()
+        };
+        let writer = StreamNode {
+            node_body: Some(NodeBody::IcebergWithPkIndexWriter(Box::new(
+                IcebergWithPkIndexWriterNode {
+                    sink_desc: Some(sink_desc.clone()),
+                    pk_index_table: None,
+                },
+            ))),
+            input: vec![merge(1, fields, vec![pk as u32]), merge(4, vec![], vec![])],
+            stream_key: vec![pk as u32],
+            ..Default::default()
+        };
+        let merger = StreamNode {
+            node_body: Some(NodeBody::IcebergWithPkIndexPositionDeleteMerger(Box::new(
+                IcebergWithPkIndexPositionDeleteMergerNode {
+                    sink_desc: Some(sink_desc),
+                },
+            ))),
+            input: vec![merge(2, vec![], vec![])],
+            ..Default::default()
+        };
+        let resolver = StreamNode {
+            node_body: Some(NodeBody::CompactionResolver(Box::default())),
+            ..Default::default()
+        };
+        let fragments = [(1, scan), (2, writer), (3, merger), (4, resolver)]
+            .into_iter()
+            .map(|(id, nodes)| {
+                (
+                    FragmentId::from(id),
+                    Fragment {
+                        fragment_id: id.into(),
+                        fragment_type_mask: FragmentTypeMask::default(),
+                        distribution_type: PbFragmentDistributionType::Hash,
+                        state_table_ids: vec![],
+                        maybe_vnode_count: None,
+                        nodes,
+                    },
+                )
+            })
+            .collect();
+        let relation =
+            |downstream: u32, dist_key_indices, width| crate::model::DownstreamFragmentRelation {
+                downstream_fragment_id: downstream.into(),
+                dispatcher_type: risingwave_meta_model::DispatcherType::Hash,
+                dist_key_indices,
+                output_mapping: DispatchOutputMapping::identical(width),
+            };
+        let downstreams = FragmentDownstreamRelation::from([
+            (1.into(), vec![relation(2, vec![pk as u32], columns.len())]),
+            (2.into(), vec![relation(3, vec![0], 2)]),
+            (4.into(), vec![relation(2, vec![0], 3)]),
+        ]);
+        (sink, fragments, downstreams)
+    }
+
+    /// The upstream table `t(columns)` after the schema change, keyed by `pk`.
+    fn make_pk_index_upstream_table(columns: &[ColumnCatalog], pk: usize) -> PbTable {
+        PbTable {
+            id: 1.into(),
+            name: "t".to_owned(),
+            columns: columns.iter().map(|col| col.to_protobuf()).collect(),
+            pk: vec![risingwave_pb::common::ColumnOrder {
+                column_index: pk as u32,
+                order_type: Some(
+                    risingwave_common::util::sort_util::OrderType::ascending().to_protobuf(),
+                ),
+            }],
+            stream_key: vec![pk as i32],
+            distribution_key: vec![pk as i32],
+            value_indices: (0..columns.len() as i32).collect(),
+            version: Some(Default::default()),
+            maybe_vnode_count: Some(256),
+            ..Default::default()
+        }
+    }
+
+    fn pk_index_sink_desc(rewrite: &PkIndexSinkFragmentRewrite, fragment_id: u32) -> SinkDesc {
+        find_node(
+            &rewrite.fragment_nodes[&FragmentId::from(fragment_id)],
+            |node| match node.node_body.as_ref()? {
+                PbNodeBody::IcebergWithPkIndexWriter(writer) => writer.sink_desc.clone(),
+                PbNodeBody::IcebergWithPkIndexPositionDeleteMerger(merger) => {
+                    merger.sink_desc.clone()
+                }
+                _ => None,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_rewrite_pk_index_sink_fragments_add_column() {
+        use risingwave_pb::plan_common::DefaultColumnDesc;
+        use risingwave_pb::plan_common::column_desc::GeneratedOrDefaultColumn;
+
+        let columns = vec![
+            make_column("a", 1, DataType::Int64),
+            make_column("b", 2, DataType::Int64),
+        ];
+        let mut new_column = make_column("c", 3, DataType::Int32);
+        new_column.column_desc.generated_or_default_column = Some(
+            GeneratedOrDefaultColumn::DefaultColumn(DefaultColumnDesc::default()),
+        );
+        let mut table_columns = columns.clone();
+        table_columns.push(new_column.clone());
+        let table = make_pk_index_upstream_table(&table_columns, 0);
+        let (sink, fragments, downstreams) = make_pk_index_sink_job(&columns, 0);
+
+        let rewrite = rewrite_pk_index_sink_fragments(
+            &fragments,
+            &downstreams,
+            &sink,
+            std::slice::from_ref(&new_column),
+            &[],
+            &table,
+            7.into(),
+        )
+        .unwrap();
+
+        let scan = &rewrite.fragment_nodes[&FragmentId::from(1u32)];
+        let PbNodeBody::StreamScan(scan_body) = scan.node_body.as_ref().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(scan_body.upstream_column_ids, vec![1, 2, 3]);
+        assert_eq!(scan_body.output_indices, vec![0, 1, 2]);
+        // The table desc describes the whole new table. Rows stored before the column was added
+        // read NULL instead of the default.
+        let table_desc = scan_body.table_desc.as_ref().unwrap();
+        assert_eq!(table_desc.columns.len(), 3);
+        assert_eq!(table_desc.value_indices, vec![0, 1, 2]);
+        assert_eq!(table_desc.pk[0].column_index, 0);
+        assert!(table_desc.columns[2].generated_or_default_column.is_none());
+        assert!(scan_body.arrangement_table.is_none());
+        assert_eq!(scan.fields.len(), 3);
+        let Some(PbNodeBody::Merge(merge)) = scan.input[0].node_body.as_ref() else {
+            unreachable!()
+        };
+        assert_eq!(merge.upstream_fragment_id, FragmentId::from(7u32));
+
+        let (scan_fragment_id, relation) = &rewrite.scan_downstream;
+        assert_eq!(*scan_fragment_id, FragmentId::from(1u32));
+        assert_eq!(relation.downstream_fragment_id, FragmentId::from(2u32));
+        assert_eq!(relation.dist_key_indices, vec![0]);
+        assert_eq!(relation.output_mapping.indices, vec![0, 1, 2]);
+
+        for fragment_id in [2, 3] {
+            let desc = pk_index_sink_desc(&rewrite, fragment_id);
+            assert_eq!(desc.column_catalogs.len(), 3);
+            assert_eq!(desc.downstream_pk, vec![0]);
+        }
+        let writer = &rewrite.fragment_nodes[&FragmentId::from(2u32)];
+        assert_eq!(writer.input[0].fields.len(), 3);
+        assert_eq!(rewrite.sink.columns.len(), 3);
+        assert_eq!(rewrite.sink.downstream_pk, vec![0]);
+        assert!(!rewrite.fragment_nodes.contains_key(&FragmentId::from(4u32)));
+    }
+
+    #[test]
+    fn test_rewrite_pk_index_sink_fragments_strips_only_newly_added_column_defaults() {
+        use risingwave_pb::plan_common::DefaultColumnDesc;
+        use risingwave_pb::plan_common::column_desc::GeneratedOrDefaultColumn;
+
+        let with_default = |mut column: ColumnCatalog| {
+            column.column_desc.generated_or_default_column = Some(
+                GeneratedOrDefaultColumn::DefaultColumn(DefaultColumnDesc::default()),
+            );
+            column
+        };
+        let columns = vec![
+            make_column("a", 1, DataType::Int64),
+            make_column("b", 2, DataType::Int64),
+        ];
+        let c = with_default(make_column("c", 3, DataType::Int32));
+        let d = with_default(make_column("d", 4, DataType::Int32));
+        let (sink, mut fragments, mut downstreams) = make_pk_index_sink_job(&columns, 0);
+
+        // ADD c, then ADD d on top of the first rewrite.
+        let mut table_columns = columns;
+        table_columns.push(c.clone());
+        let table = make_pk_index_upstream_table(&table_columns, 0);
+        let first = rewrite_pk_index_sink_fragments(
+            &fragments,
+            &downstreams,
+            &sink,
+            std::slice::from_ref(&c),
+            &[],
+            &table,
+            7.into(),
+        )
+        .unwrap();
+        for (fragment_id, nodes) in &first.fragment_nodes {
+            fragments.get_mut(fragment_id).unwrap().nodes = nodes.clone();
+        }
+        let (scan_fragment_id, relation) = first.scan_downstream.clone();
+        downstreams.insert(scan_fragment_id, vec![relation]);
+
+        table_columns.push(d.clone());
+        let table = make_pk_index_upstream_table(&table_columns, 0);
+        let second = rewrite_pk_index_sink_fragments(
+            &fragments,
+            &downstreams,
+            &first.sink,
+            std::slice::from_ref(&d),
+            &[],
+            &table,
+            8.into(),
+        )
+        .unwrap();
+
+        let scan = &second.fragment_nodes[&FragmentId::from(1u32)];
+        let PbNodeBody::StreamScan(scan_body) = scan.node_body.as_ref().unwrap() else {
+            unreachable!()
+        };
+        let table_desc = scan_body.table_desc.as_ref().unwrap();
+        assert_eq!(scan_body.upstream_column_ids, vec![1, 2, 3, 4]);
+        // The sink has finished adding c, so it never replays rows stored before c was added.
+        assert!(table_desc.columns[2].generated_or_default_column.is_some());
+        // Rows stored before d was added read it as NULL.
+        assert!(table_desc.columns[3].generated_or_default_column.is_none());
+    }
+
+    #[test]
+    fn test_rewrite_pk_index_sink_fragments_drop_column_before_pk() {
+        let columns = vec![
+            make_column("a", 1, DataType::Int64),
+            make_column("b", 2, DataType::Int64),
+            make_column("k", 3, DataType::Int64),
+        ];
+        let table = make_pk_index_upstream_table(&columns[1..], 1);
+        let (sink, fragments, downstreams) = make_pk_index_sink_job(&columns, 2);
+
+        let rewrite = rewrite_pk_index_sink_fragments(
+            &fragments,
+            &downstreams,
+            &sink,
+            &[],
+            std::slice::from_ref(&columns[0]),
+            &table,
+            7.into(),
+        )
+        .unwrap();
+
+        let scan = &rewrite.fragment_nodes[&FragmentId::from(1u32)];
+        let PbNodeBody::StreamScan(scan_body) = scan.node_body.as_ref().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(scan_body.upstream_column_ids, vec![2, 3]);
+        assert_eq!(scan.stream_key, vec![1]);
+        assert_eq!(rewrite.scan_downstream.1.dist_key_indices, vec![1]);
+        assert_eq!(rewrite.scan_downstream.1.output_mapping.indices, vec![0, 1]);
+        assert_eq!(rewrite.sink.downstream_pk, vec![1]);
+        assert_eq!(rewrite.sink.distribution_key, vec![1]);
+        assert_eq!(rewrite.sink.plan_pk[0].column_index, 1);
+        let writer = &rewrite.fragment_nodes[&FragmentId::from(2u32)];
+        assert_eq!(writer.stream_key, vec![1]);
+        assert_eq!(writer.input[0].stream_key, vec![1]);
+        let desc = pk_index_sink_desc(&rewrite, 3);
+        assert_eq!(desc.downstream_pk, vec![1]);
+        assert_eq!(
+            desc.column_catalogs
+                .iter()
+                .map(|col| col.column_desc.as_ref().unwrap().name.as_str())
+                .collect_vec(),
+            vec!["b", "k"]
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pk_index_sink_fragments_rejects_dropping_pk() {
+        let columns = vec![
+            make_column("a", 1, DataType::Int64),
+            make_column("k", 2, DataType::Int64),
+        ];
+        let table = make_pk_index_upstream_table(&columns[..1], 0);
+        let (sink, fragments, downstreams) = make_pk_index_sink_job(&columns, 1);
+        rewrite_pk_index_sink_fragments(
+            &fragments,
+            &downstreams,
+            &sink,
+            &[],
+            std::slice::from_ref(&columns[1]),
+            &table,
+            7.into(),
+        )
+        .unwrap_err();
+    }
+
+    #[test]
+    fn test_check_pk_index_sink_fragments_rejects_arrangement_backfill() {
+        let columns = vec![make_column("a", 1, DataType::Int64)];
+        let (_, mut fragments, downstreams) = make_pk_index_sink_job(&columns, 0);
+        check_pk_index_sink_fragments_support_refresh_schema(&fragments, &downstreams).unwrap();
+        let scan = &mut fragments.get_mut(&FragmentId::from(1u32)).unwrap().nodes;
+        let PbNodeBody::StreamScan(scan_body) = scan.node_body.as_mut().unwrap() else {
+            unreachable!()
+        };
+        scan_body.stream_scan_type = StreamScanType::ArrangementBackfill as i32;
+        check_pk_index_sink_fragments_support_refresh_schema(&fragments, &downstreams).unwrap_err();
     }
 }

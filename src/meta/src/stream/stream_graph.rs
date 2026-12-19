@@ -23,8 +23,10 @@ pub use actor::{ActorGraphBuildResult, ActorGraphBuilder};
 pub use assignment::*;
 pub use fragment::{
     CompleteStreamFragmentGraph, ExtendedFragmentBackfillOrder, FragmentGraphDownstreamContext,
-    FragmentGraphUpstreamContext, StreamFragmentGraph, UserDefinedFragmentBackfillOrder,
-    check_sink_fragments_support_refresh_schema, fill_snapshot_backfill_epoch,
+    FragmentGraphUpstreamContext, PkIndexSinkFragmentRewrite, StreamFragmentGraph,
+    UserDefinedFragmentBackfillOrder, check_pk_index_sink_fragments_support_refresh_schema,
+    check_sink_fragments_support_refresh_schema, copy_pk_index_sink_properties,
+    copy_stream_scan_rate_limit, fill_snapshot_backfill_epoch, rewrite_pk_index_sink_fragments,
     rewrite_refresh_schema_sink_fragment,
 };
 pub(crate) use id::GlobalActorIdGen;

@@ -27,7 +27,6 @@ use risingwave_common::id::{ObjectId, TableId};
 use risingwave_common::system_param::adaptive_parallelism_strategy::parse_strategy;
 use risingwave_common::types::DataType;
 use risingwave_common::util::stream_graph_visitor;
-use risingwave_connector::sink::iceberg::ENABLE_PK_INDEX;
 use risingwave_meta::barrier::{BarrierScheduler, Command, ResumeBackfillTarget};
 use risingwave_meta::controller::utils::extract_cdc_excluded_columns_from_definition;
 use risingwave_meta::manager::{EventLogManagerRef, MetadataManager, iceberg_compaction};
@@ -1906,17 +1905,10 @@ impl DdlService for DdlServiceImpl {
         // Mark sink as background creation, so that it won't block source creation.
         sink.create_type = PbCreateType::Background as _;
 
-        let enable_pk_index = sink
-            .properties
-            .get(ENABLE_PK_INDEX)
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        // The internal iceberg sink is planned before the table catalog exists, so this field
-        // still carries a placeholder table id when the request reaches meta.
-        sink.auto_refresh_schema_from_table = if enable_pk_index {
-            None
-        } else {
-            Some(table_catalog.id)
-        };
+        // The internal iceberg sink follows the table's schema. It is planned before the table
+        // catalog exists, so this field still carries a placeholder table id when the request
+        // reaches meta.
+        sink.auto_refresh_schema_from_table = Some(table_catalog.id);
 
         let mut fragment_graph = fragment_graph.unwrap();
 

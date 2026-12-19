@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
+use std::sync::Arc;
 
 use chrono::NaiveDateTime;
 use itertools::Itertools;
@@ -72,8 +73,8 @@ use crate::model::{
 };
 use crate::stream::{
     AutoRefreshSchemaSinkContext, ConnectorPropsChange, ExtendedFragmentBackfillOrder,
-    RefreshCycleActors, ReplaceJobSplitPlan, SourceSplitAssignment, SplitAssignment, SplitState,
-    UpstreamSinkInfo, build_actor_connector_splits,
+    PkIndexSinkSchemaChange, RefreshCycleActors, ReplaceJobSplitPlan, SourceSplitAssignment,
+    SplitAssignment, SplitState, UpstreamSinkInfo, build_actor_connector_splits,
 };
 use crate::{MetaError, MetaResult};
 
@@ -329,6 +330,8 @@ pub struct ReplaceStreamJobPlan {
     /// The state table ids to be dropped.
     pub to_drop_state_table_ids: Vec<TableId>,
     pub auto_refresh_schema_sinks: Option<Vec<AutoRefreshSchemaSinkContext>>,
+    /// Iceberg pk-index sinks switching to a new plan at this barrier.
+    pub pk_index_sink_schema_changes: Vec<Arc<PkIndexSinkSchemaChange>>,
 }
 
 impl ReplaceStreamJobPlan {
@@ -873,7 +876,8 @@ pub(crate) fn build_sink_schema_change(
     }
 }
 
-fn sink_original_schema_fields(columns: &[PbColumnCatalog]) -> Vec<PbField> {
+/// The fields of the visible columns of a sink, which its writers write.
+pub(crate) fn sink_original_schema_fields(columns: &[PbColumnCatalog]) -> Vec<PbField> {
     columns
         .iter()
         .filter(|col| !col.is_hidden)
