@@ -19,7 +19,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt;
 use itertools::Itertools;
+use parking_lot::Mutex;
 use prometheus::Registry;
 use prometheus::core::Collector;
 use prometheus::proto::MetricFamily;
@@ -57,7 +59,8 @@ use tokio::time::Instant;
 use crate::controller::catalog::CatalogController;
 use crate::controller::cluster::ClusterController;
 use crate::controller::streaming_job::{
-    CommittedEpochTruncateJob, ProgressTableChangeLogSubscriber, TableChangeLogTruncateInfo,
+    CommittedEpochTruncateJob, PinnedVersions, ProgressTableChangeLogSubscriber,
+    TableChangeLogTruncateInfo,
 };
 use crate::hummock::compaction::compaction_config::CompactionConfigBuilder;
 use crate::hummock::compaction::selector::{ManualCompactionOption, default_compaction_selector};
@@ -66,7 +69,10 @@ use crate::hummock::manager::checkpoint::HummockVersionCheckpoint;
 use crate::hummock::model::ext::to_table_change_log_meta_store_model;
 use crate::hummock::table_write_throughput_statistic::TableWriteThroughputStatisticManager;
 use crate::hummock::test_utils::*;
-use crate::hummock::{CompactorManager, HummockManager, HummockManagerRef, MockHummockMetaClient};
+use crate::hummock::{
+    CompactorManager, HummockManager, HummockManagerRef, MockHummockMetaClient,
+    start_vacuum_time_travel_metadata_loop,
+};
 use crate::manager::{MetaOpts, MetaSrvEnv};
 use crate::rpc::metrics::MetaMetrics;
 
@@ -301,10 +307,15 @@ async fn check_truncate_table_change_log_persisted_and_in_memory(is_iceberg_pk_i
             }]
         },
     };
+    let read_truncate_info = async || {
+        // Nothing can be committed while the readers are read.
+        assert!(hummock_manager.versioning.read().now_or_never().is_none());
+        Some(truncate_info())
+    };
     if is_iceberg_pk_index {
         // After recovery, missing checkpoint progress vetoes even a zero-retention subscription.
         hummock_manager
-            .truncate_table_change_log(truncate_info())
+            .truncate_table_change_log(read_truncate_info())
             .await
             .unwrap();
         assert_eq!(
@@ -332,7 +343,7 @@ async fn check_truncate_table_change_log_persisted_and_in_memory(is_iceberg_pk_i
         ]);
     }
     hummock_manager
-        .truncate_table_change_log(truncate_info())
+        .truncate_table_change_log(read_truncate_info())
         .await
         .unwrap();
 
@@ -416,7 +427,7 @@ async fn check_truncate_table_change_log_persisted_and_in_memory(is_iceberg_pk_i
         // Missing reports after cache reset remain conservative until a new checkpoint commits.
         hummock_manager.table_change_log_progress.write().clear();
         hummock_manager
-            .truncate_table_change_log(truncate_info())
+            .truncate_table_change_log(read_truncate_info())
             .await
             .unwrap();
         assert_eq!(
@@ -433,7 +444,7 @@ async fn check_truncate_table_change_log_persisted_and_in_memory(is_iceberg_pk_i
             },
         ]);
         hummock_manager
-            .truncate_table_change_log(truncate_info())
+            .truncate_table_change_log(read_truncate_info())
             .await
             .unwrap();
         assert_eq!(
@@ -4372,7 +4383,7 @@ async fn test_time_travel_vacuum_with_cross_database_epoch_order() {
     }
 
     hummock_manager
-        .truncate_time_travel_metadata(50, HashMap::new())
+        .truncate_time_travel_metadata(50, MAX_HUMMOCK_VERSION_ID, HashMap::new())
         .await
         .unwrap();
     assert_eq!(
@@ -4391,7 +4402,7 @@ async fn test_time_travel_vacuum_with_cross_database_epoch_order() {
     );
 
     hummock_manager
-        .truncate_time_travel_metadata(250, HashMap::new())
+        .truncate_time_travel_metadata(250, MAX_HUMMOCK_VERSION_ID, HashMap::new())
         .await
         .unwrap();
 
@@ -4412,7 +4423,7 @@ async fn test_time_travel_vacuum_with_cross_database_epoch_order() {
     );
 
     hummock_manager
-        .truncate_time_travel_metadata(350, HashMap::new())
+        .truncate_time_travel_metadata(350, MAX_HUMMOCK_VERSION_ID, HashMap::new())
         .await
         .unwrap();
     assert_eq!(
@@ -4483,6 +4494,143 @@ async fn test_time_travel_epoch_mapping_excludes_internal_tables() {
         epoch_mappings[0].table_id,
         i64::from(user_table_id.as_raw_id())
     );
+}
+
+/// The snapshot that a job reads is saved although time travel is disabled. It is kept while it is
+/// pinned in memory or recorded in the catalog, and nothing is left of it afterwards.
+#[tokio::test]
+async fn test_keep_snapshot_of_job() {
+    use risingwave_meta_model::{hummock_sstable_info, hummock_time_travel_version, table};
+    use risingwave_pb::catalog::table::PbTableType;
+    use risingwave_pb::catalog::{PbHandleConflictBehavior, PbTable};
+    use sea_orm::ActiveValue::NotSet;
+
+    let mut opts = MetaOpts::test(false);
+    opts.time_travel_vacuum_max_version_count = Some(1);
+    opts.hummock_time_travel_snapshot_interval = 100;
+    let (env, hummock_manager, _, worker_id) = setup_compute_env_with_meta_opts(80, opts).await;
+    let table_id = TableId::new(1);
+    register_table_ids_to_compaction_group(
+        &hummock_manager,
+        &[table_id],
+        StaticCompactionGroupId::StateDefault,
+    )
+    .await;
+    let meta_client = Arc::new(MockHummockMetaClient::new(
+        hummock_manager.clone(),
+        worker_id as _,
+    ));
+    let commit = async |epoch| {
+        add_ssts(epoch, &hummock_manager, meta_client.clone()).await;
+    };
+    let saved_sst_num = async |epoch| {
+        let version = hummock_manager.epoch_to_version(epoch, table_id).await?;
+        Ok::<_, Error>(version.get_sst_infos().count())
+    };
+    let recorded_epochs = Arc::new(Mutex::new(HashMap::new()));
+    let min_delta_join_epoch = Arc::new(Mutex::new(None));
+    let (vacuum_tx, mut vacuum_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (join_handle, shutdown) = start_vacuum_time_travel_metadata_loop(
+        hummock_manager.clone(),
+        Duration::from_millis(1),
+        Box::new({
+            let recorded_epochs = recorded_epochs.clone();
+            let min_delta_join_epoch = min_delta_join_epoch.clone();
+            move || {
+                vacuum_tx.send(()).unwrap();
+                Box::pin(std::future::ready(Some(PinnedVersions {
+                    snapshot_epochs: recorded_epochs.lock().clone(),
+                    min_delta_join_epoch: *min_delta_join_epoch.lock(),
+                })))
+            }
+        }),
+    );
+    // The vacuum that is running may have read the pins before. Waits until the next two have finished.
+    let mut vacuum = async || {
+        while vacuum_rx.try_recv().is_ok() {}
+        for _ in 0..4 {
+            vacuum_rx.recv().await.unwrap();
+        }
+    };
+
+    commit(1).await;
+    assert!(saved_sst_num(1).await.is_err());
+
+    let pins = [2, 3, 4].map(|epoch| env.time_travel_pins.pin(HashSet::from([table_id]), epoch));
+    for epoch in 2..=4 {
+        commit(epoch).await;
+        vacuum().await;
+        assert_eq!(saved_sst_num(2).await.unwrap(), 6);
+    }
+    recorded_epochs
+        .lock()
+        .insert(table_id, HashSet::from([2, 3, 4]));
+    drop(pins);
+    vacuum().await;
+    assert_eq!(saved_sst_num(2).await.unwrap(), 6);
+
+    recorded_epochs.lock().clear();
+    vacuum().await;
+    assert!(saved_sst_num(2).await.is_err());
+    let conn = &env.meta_store_ref().conn;
+    let ssts = hummock_sstable_info::Entity::find().all(conn).await;
+    assert!(ssts.unwrap().is_empty());
+    let versions = hummock_time_travel_version::Entity::find().all(conn).await;
+    assert!(versions.unwrap().is_empty());
+
+    // It does not depend on what has been saved before.
+    let pin = env.time_travel_pins.pin(HashSet::from([table_id]), 5);
+    commit(5).await;
+    assert_eq!(saved_sst_num(5).await.unwrap(), 15);
+
+    // A job with a delta join also reads the later versions. Only tables in the catalog have them.
+    let mut table = table::ActiveModel::from(PbTable {
+        id: table_id,
+        table_type: PbTableType::MaterializedView as i32,
+        handle_pk_conflict_behavior: PbHandleConflictBehavior::NoCheck as i32,
+        ..Default::default()
+    });
+    table.fragment_id = NotSet;
+    table::Entity::insert(table).exec(conn).await.unwrap();
+    for epoch in 6..=8 {
+        commit(epoch).await;
+    }
+    vacuum().await;
+    *min_delta_join_epoch.lock() = Some(6);
+    for pin in [Some(pin), None] {
+        vacuum().await;
+        assert_eq!(saved_sst_num(5).await.is_ok(), pin.is_some());
+        for epoch in 6..=8 {
+            assert_eq!(saved_sst_num(epoch).await.unwrap(), epoch as usize * 3);
+        }
+    }
+
+    shutdown.send(()).unwrap();
+    join_handle.await.unwrap();
+    // Another job chooses a snapshot with the same SSTs after the vacuum has read the pins.
+    commit(9).await;
+    let max_version_id = hummock_manager.get_current_version().await.id;
+    let _pin = env.time_travel_pins.pin(HashSet::from([table_id]), 10);
+    commit(10).await;
+    hummock_manager
+        .delete_time_travel_metadata(max_version_id, None, HashMap::new())
+        .await
+        .unwrap();
+    assert!(saved_sst_num(8).await.is_err());
+    assert_eq!(saved_sst_num(10).await.unwrap(), 30);
+
+    // While there is a pin, a version is rebuilt from at most ten deltas.
+    let whole_version_num = async || {
+        let versions = hummock_time_travel_version::Entity::find().all(conn).await;
+        versions.unwrap().len()
+    };
+    let num = whole_version_num().await;
+    for epoch in 11..=20 {
+        commit(epoch).await;
+    }
+    assert_eq!(whole_version_num().await, num);
+    commit(21).await;
+    assert_eq!(whole_version_num().await, num + 1);
 }
 
 #[tokio::test]
@@ -4592,10 +4740,13 @@ async fn test_time_travel_vacuum_pins_snapshot_epoch() {
     insert_epoch_mapping(&env, table_id, 200, 4).await;
     insert_epoch_mapping(&env, table_id, 300, 5).await;
     insert_epoch_mapping(&env, TableId::new(2), 50, 6).await;
+    // Committed after the pins have been read
+    insert_epoch_mapping(&env, TableId::new(3), 60, 7).await;
 
     hummock_manager
         .truncate_time_travel_metadata(
             250,
+            5.into(),
             HashMap::from([
                 (table_id, HashSet::from([100, 125, 150])),
                 (TableId::new(2), HashSet::from([50])),
@@ -4615,7 +4766,7 @@ async fn test_time_travel_vacuum_pins_snapshot_epoch() {
             .iter()
             .map(|row| u64::try_from(row.epoch).unwrap())
             .collect_vec(),
-        vec![50, 100, 150, 300]
+        vec![50, 60, 100, 150, 300]
     );
     let version_ids: Vec<risingwave_meta_model::HummockVersionId> =
         hummock_time_travel_version::Entity::find()
@@ -4685,7 +4836,7 @@ async fn test_time_travel_vacuum_pins_snapshot_epoch() {
     );
 
     hummock_manager
-        .truncate_time_travel_metadata(350, HashMap::new())
+        .truncate_time_travel_metadata(350, MAX_HUMMOCK_VERSION_ID, HashMap::new())
         .await
         .unwrap();
     assert!(

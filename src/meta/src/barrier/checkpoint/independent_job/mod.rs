@@ -187,6 +187,7 @@ fn build_initial_add_mutation(
     fragment_infos: &HashMap<FragmentId, InflightFragmentInfo>,
     backfill_ordering: &ExtendedFragmentBackfillOrder,
     actor_splits: HashMap<ActorId, ConnectorSplits>,
+    snapshot_epoch: u64,
 ) -> Mutation {
     Mutation::Add(AddMutation {
         actor_dispatchers: Default::default(),
@@ -204,6 +205,7 @@ fn build_initial_add_mutation(
         new_upstream_sinks: Default::default(),
         dropped_actors: Default::default(),
         sink_log_store_flush: Default::default(),
+        snapshot_backfill_epoch: Some(snapshot_epoch),
     })
 }
 

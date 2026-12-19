@@ -26,7 +26,7 @@ mod metrics_utils;
 pub mod mock_hummock_meta_client;
 pub mod model;
 pub mod test_utils;
-use std::collections::{HashMap, HashSet};
+pub mod time_travel_pins;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -34,17 +34,15 @@ pub use compactor_manager::*;
 use futures::future::BoxFuture;
 #[cfg(any(test, feature = "test"))]
 pub use mock_hummock_meta_client::MockHummockMetaClient;
-use risingwave_common::catalog::TableId;
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot::Sender;
 use tokio::task::JoinHandle;
 
 use crate::MetaOpts;
 use crate::backup_restore::BackupManagerRef;
-use crate::controller::streaming_job::TableChangeLogTruncateInfo;
+use crate::controller::streaming_job::{PinnedVersions, TableChangeLogTruncateInfo};
 
-type PinnedSnapshotEpochsFetcher =
-    Box<dyn Fn() -> BoxFuture<'static, Option<HashMap<TableId, HashSet<u64>>>> + Send>;
+type PinnedVersionsFetcher = Box<dyn Fn() -> BoxFuture<'static, Option<PinnedVersions>> + Send>;
 type TableChangeLogTruncateInfoFetcher =
     Box<dyn Fn() -> BoxFuture<'static, Option<TableChangeLogTruncateInfo>> + Send>;
 
@@ -65,7 +63,7 @@ pub fn start_hummock_workers(
     backup_manager: BackupManagerRef,
     meta_opts: &MetaOpts,
     get_table_change_log_truncate_info: TableChangeLogTruncateInfoFetcher,
-    get_pinned_snapshot_epochs: PinnedSnapshotEpochsFetcher,
+    get_pinned_versions: PinnedVersionsFetcher,
 ) -> Vec<(JoinHandle<()>, Sender<()>)> {
     // These critical tasks are put in their own timer loop deliberately, to avoid long-running ones
     // from blocking others.
@@ -88,7 +86,7 @@ pub fn start_hummock_workers(
         start_vacuum_time_travel_metadata_loop(
             hummock_manager,
             Duration::from_secs(meta_opts.time_travel_vacuum_interval_sec),
-            get_pinned_snapshot_epochs,
+            get_pinned_versions,
         ),
     ];
     workers
@@ -111,14 +109,8 @@ pub fn start_truncate_table_change_log_loop(
                     return;
                 }
             }
-            let Some(truncate_info) = get_truncate_info().await else {
-                tracing::warn!(
-                    "table change log truncation paused because retention metadata is unavailable"
-                );
-                continue;
-            };
             if let Err(err) = hummock_manager
-                .truncate_table_change_log(truncate_info)
+                .truncate_table_change_log(get_truncate_info())
                 .await
             {
                 tracing::warn!(error = %err.as_report(), "Table change log truncation error");
@@ -158,7 +150,7 @@ pub fn start_vacuum_metadata_loop(
 pub fn start_vacuum_time_travel_metadata_loop(
     hummock_manager: HummockManagerRef,
     interval: Duration,
-    get_pinned_snapshot_epochs: PinnedSnapshotEpochsFetcher,
+    get_pinned_versions: PinnedVersionsFetcher,
 ) -> (JoinHandle<()>, Sender<()>) {
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
     let join_handle = tokio::spawn(async move {
@@ -174,14 +166,28 @@ pub fn start_vacuum_time_travel_metadata_loop(
                     return;
                 }
             }
-            let Some(pinned_snapshot_epochs) = get_pinned_snapshot_epochs().await else {
-                tracing::warn!(
-                    "time travel vacuum paused because pinned snapshots are unavailable"
-                );
+            // A snapshot that is committed after this version may be pinned too, so only older ones can
+            // be deleted. See `TimeTravelPins` for the order of the two kinds of pins.
+            let (max_version_id, min_pinned_epoch) = hummock_manager
+                .on_current_version(|version| {
+                    let min_pinned_epoch = hummock_manager.env.time_travel_pins.min_epoch();
+                    (version.id, min_pinned_epoch)
+                })
+                .await;
+            let Some(pinned_versions) = get_pinned_versions().await else {
+                tracing::warn!("time travel vacuum paused because pinned versions are unavailable");
                 continue;
             };
+            let min_pinned_epoch = min_pinned_epoch
+                .into_iter()
+                .chain(pinned_versions.min_delta_join_epoch)
+                .min();
             if let Err(err) = hummock_manager
-                .delete_time_travel_metadata(pinned_snapshot_epochs)
+                .delete_time_travel_metadata(
+                    max_version_id,
+                    min_pinned_epoch,
+                    pinned_versions.snapshot_epochs,
+                )
                 .await
             {
                 tracing::warn!(error = %err.as_report(), "Vacuum time travel metadata error");

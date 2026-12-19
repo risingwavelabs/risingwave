@@ -376,6 +376,7 @@ impl IcebergV3JobCheckpointControl {
             &fragment_infos,
             &info.fragment_backfill_ordering,
             Default::default(),
+            snapshot_epoch,
         );
 
         let opts = &partial_graph_manager.control_stream_manager().env.opts;

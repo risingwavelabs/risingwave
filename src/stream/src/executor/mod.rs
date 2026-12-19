@@ -348,6 +348,7 @@ pub struct AddMutation {
     pub actor_cdc_table_snapshot_splits: CdcTableSnapshotSplitAssignmentWithGeneration,
     pub new_upstream_sinks: HashMap<FragmentId, PbNewUpstreamSink>,
     pub sink_log_store_flush: HashSet<SinkId>,
+    pub snapshot_backfill_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -621,6 +622,15 @@ impl Barrier {
         }
     }
 
+    /// The epoch of the upstream snapshot that the job starts from, if this is the first barrier of a
+    /// snapshot backfill job that is not connected to the live upstream yet.
+    pub fn snapshot_backfill_epoch(&self) -> Option<u64> {
+        match self.mutation.as_deref()? {
+            Mutation::Add(add) => add.snapshot_backfill_epoch,
+            _ => None,
+        }
+    }
+
     /// Whether this barrier is for resume.
     pub fn is_resume(&self) -> bool {
         matches!(self.mutation.as_deref(), Some(Mutation::Resume))
@@ -891,6 +901,7 @@ impl Mutation {
                 actor_cdc_table_snapshot_splits,
                 new_upstream_sinks,
                 sink_log_store_flush,
+                snapshot_backfill_epoch,
             }) => PbMutation::Add(PbAddMutation {
                 actor_dispatchers: adds
                     .iter()
@@ -929,6 +940,7 @@ impl Mutation {
                     .collect(),
                 dropped_actors: dropped_actors.iter().copied().collect(),
                 sink_log_store_flush: sink_log_store_flush.iter().copied().collect(),
+                snapshot_backfill_epoch: *snapshot_backfill_epoch,
             }),
             Mutation::SourceChangeSplit(changes) => {
                 PbMutation::Splits(PbSourceChangeSplitMutation {
@@ -1118,6 +1130,7 @@ impl Mutation {
                     .map(|(k, v)| (*k, v.clone()))
                     .collect(),
                 sink_log_store_flush: add.sink_log_store_flush.iter().copied().collect(),
+                snapshot_backfill_epoch: add.snapshot_backfill_epoch,
             }),
 
             PbMutation::Splits(s) => {

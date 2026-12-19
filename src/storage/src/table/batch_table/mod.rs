@@ -812,7 +812,7 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         &self,
         prefix_hint: Option<Bytes>,
         (start_bound, end_bound): (Bound<Bytes>, Bound<Bytes>),
-        wait_epoch: HummockReadEpoch,
+        read_snapshot: &S::ReadSnapshot,
         vnode_hint: Option<VirtualNode>,
         ordered: bool,
         prefetch_options: PrefetchOptions,
@@ -833,21 +833,10 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
             None => self.distribution.vnodes().iter_vnodes().collect_vec(),
         };
 
-        let read_snapshot = self
-            .store
-            .new_read_snapshot(
-                wait_epoch,
-                NewReadSnapshotOptions {
-                    table_id: self.table_id,
-                    table_option: self.table_option,
-                },
-            )
-            .await?;
-
         build_vnode_stream(
             |vnode| {
                 self.iter_vnode_with_encoded_key_range(
-                    &read_snapshot,
+                    read_snapshot,
                     prefix_hint.clone(),
                     (start_bound.as_ref(), end_bound.as_ref()),
                     vnode,
@@ -856,7 +845,7 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
             },
             |vnode| {
                 self.iter_vnode_with_encoded_key_range(
-                    &read_snapshot,
+                    read_snapshot,
                     prefix_hint.clone(),
                     (start_bound.as_ref(), end_bound.as_ref()),
                     vnode,
@@ -1004,15 +993,31 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         }
     }
 
-    /// Iterates on the table with the given prefix of the pk in `pk_prefix` and the range bounds.
-    async fn iter_with_pk_bounds(
+    /// Opens a version of the table. Waits until it is readable.
+    pub async fn new_read_snapshot(
         &self,
         epoch: HummockReadEpoch,
-        pk_prefix: impl Row,
-        range_bounds: impl RangeBounds<OwnedRow>,
+    ) -> StorageResult<S::ReadSnapshot> {
+        self.store
+            .new_read_snapshot(
+                epoch,
+                NewReadSnapshotOptions {
+                    table_id: self.table_id,
+                    table_option: self.table_option,
+                },
+            )
+            .await
+    }
+
+    /// Iterates on the table with the given prefix of the pk in `pk_prefix` and the range bounds.
+    pub async fn iter_snapshot_with_pk_bounds<P: Row, B: RangeBounds<OwnedRow>>(
+        &self,
+        read_snapshot: &S::ReadSnapshot,
+        pk_prefix: P,
+        range_bounds: B,
         ordered: bool,
         prefetch_options: PrefetchOptions,
-    ) -> StorageResult<impl Stream<Item = StorageResult<OwnedRow>> + Send> {
+    ) -> StorageResult<impl Stream<Item = StorageResult<OwnedRow>> + Send + use<S, SD, P, B>> {
         let (start_key, end_key) = self.serialize_pk_bounds(&pk_prefix, &range_bounds);
         assert!(pk_prefix.len() <= self.pk_indices.len());
         let pk_prefix_indices = (0..pk_prefix.len())
@@ -1035,21 +1040,21 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
             Some(Bytes::from(encoded_prefix[..prefix_len].to_vec()))
         } else {
             trace!(
-                "iter_with_pk_bounds dist_key_indices table_id {} not match prefix pk_prefix {:?}  pk_prefix_indices {:?}",
+                "iter_snapshot_with_pk_bounds dist_key_indices table_id {} not match prefix pk_prefix {:?}  pk_prefix_indices {:?}",
                 self.table_id, pk_prefix, pk_prefix_indices
             );
             None
         };
 
         trace!(
-            "iter_with_pk_bounds table_id {} prefix_hint {:?} start_key: {:?}, end_key: {:?} pk_prefix {:?}  pk_prefix_indices {:?}",
+            "iter_snapshot_with_pk_bounds table_id {} prefix_hint {:?} start_key: {:?}, end_key: {:?} pk_prefix {:?}  pk_prefix_indices {:?}",
             self.table_id, prefix_hint, start_key, end_key, pk_prefix, pk_prefix_indices
         );
 
         self.iter_with_encoded_key_range(
             prefix_hint,
             (start_key, end_key),
-            epoch,
+            read_snapshot,
             self.distribution.try_compute_vnode_by_pk_prefix(pk_prefix),
             ordered,
             prefetch_options,
@@ -1116,7 +1121,7 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         prefetch_options: PrefetchOptions,
     ) -> StorageResult<impl Stream<Item = StorageResult<(Vec<ArrayRef>, usize)>> + Send> {
         let iter = self
-            .iter_with_pk_bounds(epoch, pk_prefix, range_bounds, ordered, prefetch_options)
+            .batch_iter_with_pk_bounds(epoch, pk_prefix, range_bounds, ordered, prefetch_options)
             .await?;
 
         Ok(Self::convert_row_stream_to_array_vec_stream(
@@ -1136,8 +1141,15 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         ordered: bool,
         prefetch_options: PrefetchOptions,
     ) -> StorageResult<impl Stream<Item = StorageResult<OwnedRow>> + Send> {
-        self.iter_with_pk_bounds(epoch, pk_prefix, range_bounds, ordered, prefetch_options)
-            .await
+        let read_snapshot = self.new_read_snapshot(epoch).await?;
+        self.iter_snapshot_with_pk_bounds(
+            &read_snapshot,
+            pk_prefix,
+            range_bounds,
+            ordered,
+            prefetch_options,
+        )
+        .await
     }
 
     // The returned iterator will iterate data from a snapshot corresponding to the given `epoch`.

@@ -714,13 +714,13 @@ pub async fn start_service_as_election_leader(
                 let catalog_controller = catalog_controller.clone();
                 Box::pin(async move {
                     catalog_controller
-                        .get_pinned_snapshot_epochs()
+                        .get_pinned_versions()
                         .await
                         .map(Some)
                         .unwrap_or_else(|e| {
                             tracing::warn!(
                                 err = %e.as_report(),
-                                "failed to collect pinned snapshot epochs; pausing time-travel vacuum",
+                                "failed to collect pinned versions; pausing time-travel vacuum",
                             );
                             None
                         })

@@ -658,6 +658,7 @@ impl PartialGraphRecoverer<'_> {
             cdc_table_snapshot_split_assignment: HashMap<ActorId, PbCdcTableSnapshotSplits>,
             backfill_orders: &ExtendedFragmentBackfillOrder,
             is_paused: bool,
+            snapshot_backfill_epoch: Option<u64>,
         ) -> Mutation {
             let backfill_nodes_to_pause = get_nodes_with_backfill_dependencies(backfill_orders)
                 .into_iter()
@@ -676,6 +677,7 @@ impl PartialGraphRecoverer<'_> {
                 new_upstream_sinks: Default::default(),
                 dropped_actors: Default::default(),
                 sink_log_store_flush: Default::default(),
+                snapshot_backfill_epoch,
             })
         }
 
@@ -850,14 +852,11 @@ impl PartialGraphRecoverer<'_> {
                 InflightFragmentInfo::existing_table_ids(fragment_infos.values()),
             );
             if committed_epoch == barrier_info.prev_epoch() {
-                info!(
-                    "recovered creating snapshot backfill job {} catch up with upstream already",
+                return Err(anyhow!(
+                    "snapshot backfill job {} has caught up with its upstream, but has not been finished",
                     job_id
-                );
-                database_jobs
-                    .try_insert(job_id, (fragment_infos, true))
-                    .expect("non-duplicate");
-                continue;
+                )
+                .into());
             }
             let snapshot_backfill_info = StreamFragmentGraph::collect_snapshot_backfill_info_impl(
                 fragment_infos
@@ -1039,6 +1038,7 @@ impl PartialGraphRecoverer<'_> {
                 cdc_table_snapshot_split_assignment,
                 &database_backfill_orders,
                 is_paused,
+                None,
             );
 
             let partial_graph_id = to_partial_graph_id(database_id, None);
@@ -1105,6 +1105,7 @@ impl PartialGraphRecoverer<'_> {
                 Default::default(), // no cdc backfill job for
                 &job_backfill_orders,
                 false,
+                Some(snapshot_epoch),
             );
             let control = IndependentJobControl::recovered(
                 IndependentJobInfo::from_fragment_infos(
@@ -1187,6 +1188,7 @@ impl PartialGraphRecoverer<'_> {
                 Default::default(),
                 &job_backfill_orders,
                 false,
+                Some(snapshot_epoch),
             );
             let partial_graph_id = to_partial_graph_id(database_id, Some(job_id));
             let control = IndependentJobControl::recovered(
@@ -1264,6 +1266,7 @@ impl PartialGraphRecoverer<'_> {
                 Default::default(),
                 &job_backfill_orders,
                 false,
+                Some(snapshot_epoch),
             );
 
             let refresh_interval_sec = job_extra_info

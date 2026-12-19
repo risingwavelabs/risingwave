@@ -513,6 +513,7 @@ impl BatchRefreshJobCheckpointControl {
             &render_result.fragment_infos,
             backfill_ordering,
             Default::default(), // No splits: batch refresh jobs reject source fragments.
+            snapshot_epoch,
         );
 
         let (snapshot, initial_barrier_info) = SnapshotPhaseControl::for_new_job(
@@ -1175,6 +1176,7 @@ impl BatchRefreshJobCheckpointControl {
             new_upstream_sinks: Default::default(),
             dropped_actors: Default::default(),
             sink_log_store_flush: Default::default(),
+            snapshot_backfill_epoch: Some(self.control.info.snapshot_epoch),
         });
 
         let node_actors = &render_result.node_actors;

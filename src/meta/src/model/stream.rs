@@ -611,6 +611,8 @@ impl StreamJobFragments {
     /// Resolve dependent table
     fn resolve_dependent_table(stream_node: &StreamNode, table_ids: &mut HashMap<TableId, usize>) {
         let table_id = match stream_node.node_body.as_ref() {
+            // There are no rows to backfill.
+            Some(NodeBody::StreamScan(stream_scan)) if stream_scan.skip_snapshot => None,
             Some(NodeBody::StreamScan(stream_scan)) => Some(stream_scan.table_id),
             Some(NodeBody::StreamCdcScan(stream_scan)) => Some(stream_scan.table_id),
             Some(NodeBody::LocalityProvider(state)) => {

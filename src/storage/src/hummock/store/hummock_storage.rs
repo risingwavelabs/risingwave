@@ -374,12 +374,44 @@ impl HummockStorageReadSnapshot {
         Ok(version)
     }
 
+    async fn capture_committed_version(&mut self) -> StorageResult<()> {
+        let version = match self.epoch {
+            HummockReadEpoch::LatestCommitted(_) => {
+                self.recent_versions.load().latest_version().clone()
+            }
+            HummockReadEpoch::Committed(epoch) => {
+                self.get_epoch_hummock_version(epoch, self.table_id).await?
+            }
+            _ => return Ok(()),
+        };
+        let Some(committed_epoch) = version.table_committed_epoch(self.table_id) else {
+            return Err(HummockError::other(format!(
+                "table {} not found in version",
+                self.table_id
+            ))
+            .into());
+        };
+        if let HummockReadEpoch::Committed(epoch) = self.epoch
+            && committed_epoch != epoch
+        {
+            return Err(HummockError::committed_epoch_mismatch(
+                self.table_id,
+                committed_epoch,
+                epoch,
+            )
+            .into());
+        }
+        self.epoch = HummockReadEpoch::Committed(committed_epoch);
+        self.committed_version = Some(version);
+        Ok(())
+    }
+
     async fn build_read_version_tuple(
         &self,
         epoch: HummockReadEpoch,
         key_range: TableKeyRange,
     ) -> StorageResult<(TableKeyRange, ReadVersionTuple)> {
-        if let Some(version) = &self.latest_committed_version {
+        if let Some(version) = &self.committed_version {
             return Ok(get_committed_read_version_tuple(
                 version.clone(),
                 self.table_id,
@@ -393,28 +425,7 @@ impl HummockStorageReadSnapshot {
                 self.build_read_version_tuple_from_backup(epoch, self.table_id, key_range)
                     .await
             }
-            HummockReadEpoch::Committed(epoch) => {
-                let tuple = self
-                    .build_read_version_tuple_from_committed(epoch, self.table_id, key_range)
-                    .await?;
-                let (_, (_, _, version)) = &tuple;
-                let Some(committed_epoch) = version.table_committed_epoch(self.table_id) else {
-                    return Err(HummockError::other(format!(
-                        "table {} not found in version",
-                        self.table_id
-                    ))
-                    .into());
-                };
-                if committed_epoch != epoch {
-                    return Err(HummockError::committed_epoch_mismatch(
-                        self.table_id,
-                        committed_epoch,
-                        epoch,
-                    )
-                    .into());
-                }
-                Ok(tuple)
-            }
+            HummockReadEpoch::Committed(_) => unreachable!("the version should have been captured"),
             HummockReadEpoch::BatchQueryCommitted(epoch, _)
             | HummockReadEpoch::TimeTravel(epoch) => {
                 self.build_read_version_tuple_from_committed(epoch, self.table_id, key_range)
@@ -454,7 +465,7 @@ impl HummockStorageReadSnapshot {
         epoch: u64,
         table_id: TableId,
     ) -> StorageResult<PinnedVersion> {
-        if let Some(version) = &self.latest_committed_version {
+        if let Some(version) = &self.committed_version {
             return Ok(version.clone());
         }
         match self
@@ -601,8 +612,9 @@ impl HummockStorage {
 #[derive(Clone)]
 pub struct HummockStorageReadSnapshot {
     epoch: HummockReadEpoch,
-    /// The version captured atomically with the epoch for a latest-committed request.
-    latest_committed_version: Option<PinnedVersion>,
+    /// The version of a `Committed` epoch. For a latest-committed request, it is captured atomically with
+    /// the epoch.
+    committed_version: Option<PinnedVersion>,
     table_id: TableId,
     table_option: TableOption,
     recent_versions: Arc<ArcSwap<RecentVersions>>,
@@ -889,25 +901,9 @@ impl StateStore for HummockStorage {
         options: NewReadSnapshotOptions,
     ) -> StorageResult<Self::ReadSnapshot> {
         self.try_wait_epoch_impl(epoch, options.table_id).await?;
-        let (epoch, latest_committed_version) =
-            if matches!(epoch, HummockReadEpoch::LatestCommitted(_)) {
-                let version = self.recent_versions.load().latest_version().clone();
-                let committed_epoch =
-                    version
-                        .table_committed_epoch(options.table_id)
-                        .ok_or_else(|| {
-                            HummockError::other(format!(
-                                "table {} is not available in the local committed version",
-                                options.table_id
-                            ))
-                        })?;
-                (HummockReadEpoch::Committed(committed_epoch), Some(version))
-            } else {
-                (epoch, None)
-            };
-        Ok(HummockStorageReadSnapshot {
+        let mut snapshot = HummockStorageReadSnapshot {
             epoch,
-            latest_committed_version,
+            committed_version: None,
             table_id: options.table_id,
             table_option: options.table_option,
             recent_versions: self.recent_versions.clone(),
@@ -915,7 +911,9 @@ impl StateStore for HummockStorage {
             backup_reader: self.backup_reader.clone(),
             hummock_meta_client: self.hummock_meta_client.clone(),
             simple_time_travel_version_cache: self.simple_time_travel_version_cache.clone(),
-        })
+        };
+        snapshot.capture_committed_version().await?;
+        Ok(snapshot)
     }
 
     async fn new_vector_writer(&self, options: NewVectorWriterOptions) -> Self::VectorWriter {

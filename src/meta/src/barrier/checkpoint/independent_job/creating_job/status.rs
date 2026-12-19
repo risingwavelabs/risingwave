@@ -22,6 +22,7 @@ use risingwave_pb::stream_service::barrier_complete_response::CreateMviewProgres
 use crate::barrier::BarrierInfo;
 use crate::barrier::checkpoint::independent_job::SnapshotPhaseControl;
 use crate::barrier::checkpoint::independent_job::creating_job::CreatingJobInfo;
+use crate::barrier::checkpoint::independent_job::creating_job::replay::ReplayControl;
 use crate::barrier::command::{ThrottleConfigMap, extract_throttle_config};
 use crate::barrier::partial_graph::PartialGraphManager;
 use crate::barrier::progress::TrackingJob;
@@ -152,14 +153,11 @@ impl CreatingStreamingJobStatus {
         &mut self,
         partial_graph_manager: &PartialGraphManager,
         partial_graph_id: PartialGraphId,
-        max_pending_barrier_num: usize,
+        replay: &ReplayControl,
         barrier_info: &BarrierInfo,
         mutation: Option<Mutation>, // mutation to be set for the first barrier to inject
     ) -> Vec<(BarrierInfo, Option<Mutation>)> {
-        let resolve_initial_barrier_num_to_inject = || {
-            max_pending_barrier_num
-                .saturating_sub(partial_graph_manager.pending_barrier_num(partial_graph_id))
-        };
+        let pending_barrier_num = || partial_graph_manager.pending_barrier_num(partial_graph_id);
         match self {
             CreatingStreamingJobStatus::ConsumingSnapshot {
                 pending_upstream_barriers,
@@ -167,7 +165,7 @@ impl CreatingStreamingJobStatus {
                 ..
             } => {
                 let mutation = mutation.or_else(|| snapshot.take_start_backfill_mutation());
-                let barrier_num_to_inject = resolve_initial_barrier_num_to_inject();
+                let barrier_num_to_inject = replay.barrier_num_to_inject(pending_barrier_num());
                 pending_upstream_barriers.push(barrier_info.clone());
                 // Mutation barriers must be forwarded even when the partial graph has reached the
                 // configured pending-barrier limit.
@@ -182,14 +180,12 @@ impl CreatingStreamingJobStatus {
                 // Throttle has no effect on the snapshot executor after it starts consuming the
                 // log store. The updated fragment plan is kept for the actors created on merge,
                 // so the mutation does not need to be forwarded in this phase.
-                drain_pending_barriers(
-                    pending_barriers,
-                    barrier_info.clone(),
-                    resolve_initial_barrier_num_to_inject(),
-                )
-                .into_iter()
-                .map(|barrier_info| (barrier_info, None))
-                .collect()
+                pending_barriers.push_back(barrier_info.clone());
+                replay
+                    .next_barriers(pending_barriers, pending_barrier_num())
+                    .into_iter()
+                    .map(|barrier_info| (barrier_info, None))
+                    .collect()
             }
             CreatingStreamingJobStatus::ConsumingUpstream { .. } => {
                 vec![(barrier_info.clone(), mutation)]
@@ -256,16 +252,6 @@ impl CreatingStreamingJobStatus {
     }
 }
 
-fn drain_pending_barriers(
-    pending_barriers: &mut VecDeque<BarrierInfo>,
-    new_upstream_barrier: BarrierInfo,
-    barrier_num_to_inject: usize,
-) -> Vec<BarrierInfo> {
-    pending_barriers.push_back(new_upstream_barrier);
-    let barrier_count = pending_barriers.len().min(barrier_num_to_inject);
-    pending_barriers.drain(..barrier_count).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use risingwave_common::util::epoch::Epoch;
@@ -273,61 +259,6 @@ mod tests {
 
     use super::*;
     use crate::barrier::{BarrierKind, TracedEpoch};
-
-    fn barrier(prev_epoch: u64, curr_epoch: u64) -> BarrierInfo {
-        BarrierInfo {
-            prev_epoch: TracedEpoch::new(Epoch(prev_epoch)),
-            curr_epoch: TracedEpoch::new(Epoch(curr_epoch)),
-            kind: BarrierKind::Barrier,
-        }
-    }
-
-    fn epochs(barriers: &[BarrierInfo]) -> Vec<(u64, u64)> {
-        barriers
-            .iter()
-            .map(|barrier| (barrier.prev_epoch(), barrier.curr_epoch()))
-            .collect()
-    }
-
-    #[test]
-    fn test_drain_pending_barriers_with_available_capacity() {
-        let mut pending_barriers = VecDeque::from([barrier(1, 2), barrier(2, 3), barrier(3, 4)]);
-
-        let injected = drain_pending_barriers(&mut pending_barriers, barrier(4, 5), 0);
-        assert!(injected.is_empty());
-        assert_eq!(
-            epochs(pending_barriers.make_contiguous()),
-            vec![(1, 2), (2, 3), (3, 4), (4, 5)]
-        );
-
-        let injected = drain_pending_barriers(&mut pending_barriers, barrier(5, 6), 2);
-        assert_eq!(epochs(&injected), vec![(1, 2), (2, 3)]);
-        assert_eq!(
-            epochs(pending_barriers.make_contiguous()),
-            vec![(3, 4), (4, 5), (5, 6)]
-        );
-
-        let injected = drain_pending_barriers(&mut pending_barriers, barrier(6, 7), 2);
-        assert_eq!(epochs(&injected), vec![(3, 4), (4, 5)]);
-        assert_eq!(
-            epochs(pending_barriers.make_contiguous()),
-            vec![(5, 6), (6, 7)]
-        );
-
-        let injected = drain_pending_barriers(&mut pending_barriers, barrier(7, 8), 2);
-        assert_eq!(epochs(&injected), vec![(5, 6), (6, 7)]);
-        assert_eq!(epochs(pending_barriers.make_contiguous()), vec![(7, 8)]);
-    }
-
-    #[test]
-    fn test_drain_pending_barriers_without_backlog() {
-        let mut pending_barriers = VecDeque::new();
-
-        let injected = drain_pending_barriers(&mut pending_barriers, barrier(1, 2), 100);
-
-        assert_eq!(epochs(&injected), vec![(1, 2)]);
-        assert!(pending_barriers.is_empty());
-    }
 
     #[test]
     fn test_drop_admission_during_upstream_handoff() {

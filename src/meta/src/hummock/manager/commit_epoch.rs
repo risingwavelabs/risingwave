@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cmp::min;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -19,6 +20,7 @@ use itertools::Itertools;
 use risingwave_common::bail;
 use risingwave_common::catalog::TableId;
 use risingwave_common::config::meta::default::compaction_config;
+use risingwave_common::system_param::reader::SystemParamsRead;
 use risingwave_hummock_sdk::change_log::EpochNewChangeLog;
 use risingwave_hummock_sdk::compaction_group::group_split::split_sst_with_table_ids;
 use risingwave_hummock_sdk::sstable_info::SstableInfo;
@@ -49,6 +51,10 @@ use crate::hummock::time_travel::should_mark_next_time_travel_version_snapshot;
 use crate::hummock::{
     CommittedTableChangeLogProgress, HummockManager, commit_multi_var_with_provided_txn,
 };
+
+/// The most deltas that a version is rebuilt from while a job reads past versions. Each of them adds small
+/// files, because the deltas do not include compactions.
+const MAX_TIME_TRAVEL_DELTAS_WITH_PIN: u64 = 10;
 
 pub struct NewTableFragmentInfo {
     pub table_ids: HashSet<TableId>,
@@ -244,7 +250,15 @@ impl HummockManager {
             group_id_to_truncate_tables,
         );
 
-        if should_mark_next_time_travel_version_snapshot(&time_travel_delta) {
+        let pinned_table_ids = self
+            .env
+            .time_travel_pins
+            .pinned_table_ids(&tables_to_commit);
+        if should_mark_next_time_travel_version_snapshot(&time_travel_delta)
+            // A version that is rebuilt from an older one has many small files, because the deltas do
+            // not include compactions.
+            || !pinned_table_ids.is_empty()
+        {
             // Unable to invoke mark_next_time_travel_version_snapshot because versioning is already mutable borrowed.
             versioning.time_travel_snapshot_interval_counter = u64::MAX;
         }
@@ -285,10 +299,23 @@ impl HummockManager {
             );
             table_metrics.inc_write_throughput(stats_value as u64);
         }
+        let has_pin = self.env.time_travel_pins.min_epoch().is_some();
+        let saves_time_travel_metadata = has_pin
+            || self
+                .env
+                .system_params_reader()
+                .await
+                .time_travel_retention_ms()
+                > 0;
+        let mut snapshot_interval = self.env.opts.hummock_time_travel_snapshot_interval;
+        if has_pin {
+            snapshot_interval = min(snapshot_interval, MAX_TIME_TRAVEL_DELTAS_WITH_PIN);
+        }
         let mut time_travel_version = None;
-        if versioning.time_travel_snapshot_interval_counter
-            >= self.env.opts.hummock_time_travel_snapshot_interval
-        {
+        if !saves_time_travel_metadata {
+            // The next saved version can not be rebuilt from the last one without this commit.
+            versioning.time_travel_snapshot_interval_counter = u64::MAX;
+        } else if versioning.time_travel_snapshot_interval_counter >= snapshot_interval {
             versioning.time_travel_snapshot_interval_counter = 0;
             time_travel_version = Some(version.latest_version());
         } else {
@@ -304,6 +331,8 @@ impl HummockManager {
                         .get(table_id)
                         .map(|committed_epoch| (table_id, cg_id, *committed_epoch))
                 });
+        // All tables are saved also if only one of them is pinned: later versions may be rebuilt from this
+        // one, and the vacuum relies on it to tell which SSTs are still needed.
         let time_travel_table_ids: HashSet<_> = self
             .metadata_manager
             .catalog_controller
@@ -311,10 +340,11 @@ impl HummockManager {
             .await
             .map_err(|e| Error::Internal(e.into()))?
             .into_iter()
+            .chain(pinned_table_ids)
             .collect();
         let mut txn = self.env.meta_store_ref().conn.begin().await?;
-        let version_snapshot_sst_ids = self
-            .write_time_travel_metadata(
+        let version_snapshot_sst_ids = if saves_time_travel_metadata {
+            self.write_time_travel_metadata(
                 &txn,
                 time_travel_version,
                 time_travel_delta,
@@ -322,7 +352,10 @@ impl HummockManager {
                 &versioning.last_time_travel_snapshot_sst_ids,
                 time_travel_tables_to_commit,
             )
-            .await?;
+            .await?
+        } else {
+            None
+        };
         commit_multi_var_with_provided_txn!(
             txn,
             version,

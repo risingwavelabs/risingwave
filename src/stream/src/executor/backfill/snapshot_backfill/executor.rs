@@ -77,6 +77,8 @@ pub struct SnapshotBackfillExecutor<S: StateStore> {
     metrics: Arc<StreamingMetrics>,
 
     snapshot_epoch: Option<u64>,
+    /// Whether to consume only the changes after the snapshot, see `StreamScanNode.skip_snapshot`.
+    skip_snapshot: bool,
     /// (`eq_prefix`, `range_bounds`) for pk scan range pushdown.
     pk_scan_range: PkScanRange,
 }
@@ -109,6 +111,7 @@ impl<S: StateStore> SnapshotBackfillExecutor<S> {
         rate_limit: RateLimit,
         metrics: Arc<StreamingMetrics>,
         snapshot_epoch: Option<u64>,
+        skip_snapshot: bool,
     ) -> StreamExecutorResult<Self> {
         assert_eq!(&upstream.info.schema, upstream_table.schema());
         let initial_upstream_is_empty = upstream.is_empty();
@@ -150,6 +153,7 @@ impl<S: StateStore> SnapshotBackfillExecutor<S> {
             actor_ctx,
             metrics,
             snapshot_epoch,
+            skip_snapshot,
             pk_scan_range,
         })
     }
@@ -219,6 +223,11 @@ impl<S: StateStore> SnapshotBackfillExecutor<S> {
                         barrier_epoch = ?first_recv_barrier_epoch,
                         "start consuming snapshot"
                     );
+                    if self.skip_snapshot {
+                        for vnode in self.upstream_table.vnodes().iter_vnodes() {
+                            backfill_state.finish_epoch(vnode, snapshot_epoch, 0);
+                        }
+                    }
                     {
                         let consuming_snapshot_row_count = self
                             .metrics
@@ -1101,6 +1110,7 @@ mod tests {
             RateLimit::Disabled,
             Arc::new(StreamingMetrics::unused()),
             Some(test_epoch(3)),
+            false,
         )
         .expect("snapshot backfill executor should be created")
         .boxed()
@@ -1309,6 +1319,7 @@ mod tests {
             RateLimit::Disabled,
             Arc::new(StreamingMetrics::unused()),
             Some(test_epoch(3)),
+            false,
         )
         .expect("snapshot backfill executor should be created")
         .boxed()
