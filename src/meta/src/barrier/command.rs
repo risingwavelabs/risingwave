@@ -64,6 +64,7 @@ use crate::barrier::utils::{collect_new_vector_index_info, collect_resp_info};
 use crate::controller::fragment::{InflightActorInfo, InflightFragmentInfo};
 use crate::controller::scale::LoadedFragmentContext;
 use crate::controller::utils::StreamingJobExtraInfo;
+use crate::error::MetaErrorInner;
 use crate::hummock::NewTableFragmentInfo;
 use crate::manager::{StreamingJob, StreamingJobType};
 use crate::model::{
@@ -609,6 +610,20 @@ pub enum Command {
         task_id: risingwave_pb::id::IcebergCompactionTaskId,
         overwrite: IcebergPkIndexCompactionOverwrite,
     },
+}
+
+/// An [`Command::ApplyIcebergPkIndexCompaction`] rejected before its barrier is injected, because
+/// the sink job has a pending schema switch. The compaction can be retried.
+#[derive(Debug, thiserror::Error)]
+#[error("Iceberg V3 job for sink {sink_id} is switching to a new schema")]
+pub struct IcebergPkIndexCompactionDeferred {
+    pub sink_id: SinkId,
+}
+
+impl IcebergPkIndexCompactionDeferred {
+    pub fn is_cause_of(error: &MetaError) -> bool {
+        matches!(error.inner(), MetaErrorInner::Internal(error) if error.is::<Self>())
+    }
 }
 
 #[derive(Clone, educe::Educe)]
