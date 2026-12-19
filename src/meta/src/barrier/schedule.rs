@@ -911,23 +911,14 @@ mod tests {
             unimplemented!()
         }
 
-        async fn handle_refresh_load_progress(
+        async fn apply_load_update(
             &self,
-            _refresh_load_progress: Vec<crate::barrier::load_progress::LoadReport>,
+            _update: crate::barrier::load_tracker::LoadUpdate,
         ) -> MetaResult<()> {
             unimplemented!()
         }
 
         async fn finish_cdc_table_backfill(&self, _job_id: JobId) -> MetaResult<()> {
-            unimplemented!()
-        }
-
-        async fn handle_refresh_finished_actors(
-            &self,
-            _refresh_finished_actors: Vec<
-                risingwave_pb::stream_service::barrier_complete_response::PbRefreshFinishedActor,
-            >,
-        ) -> MetaResult<()> {
             unimplemented!()
         }
 
