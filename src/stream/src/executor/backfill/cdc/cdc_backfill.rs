@@ -890,24 +890,16 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                                     needs_rebuild_snapshot = true;
                                                 }
                                             }
-                                            mutation if mutation.is_stop(self.actor_ctx.id) => {
-                                                // the actor has been dropped, exit the backfill loop
-                                                tracing::info!(
-                                                    %table_id,
-                                                    upstream_table_name,
-                                                    "CdcBackfill has been dropped due to config change"
-                                                );
-                                                state_impl.commit_state(barrier.epoch).await?;
-                                                yield Message::Barrier(barrier);
-                                                break 'backfill_loop;
-                                            }
                                             _ => (),
                                         }
                                     }
 
-                                    // when processing a barrier, check whether can start a new snapshot
-                                    // if the number of barriers reaches the snapshot interval
-                                    if needs_rebuild_snapshot || needs_reader_rebuild {
+                                    // On reschedule, the source checkpoints the preceding changes. Flush
+                                    // changes for the scanned prefix and persist the cursor before stopping.
+                                    // The replacement actor will snapshot the remaining keys.
+                                    let stopping = barrier.is_stop(self.actor_ctx.id);
+                                    if !stopping && (needs_rebuild_snapshot || needs_reader_rebuild)
+                                    {
                                         // staging the barrier
                                         pending_barrier = Some(barrier);
                                         tracing::debug!(
@@ -964,8 +956,10 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                             )
                                             .await?;
 
-                                        // emit barrier and continue consume the backfill stream
                                         yield Message::Barrier(barrier);
+                                        if stopping {
+                                            break 'backfill_loop;
+                                        }
                                     }
                                 }
                                 Message::Chunk(chunk) => {
@@ -1423,7 +1417,8 @@ mod tests {
     use crate::executor::prelude::StateTable;
     use crate::executor::test_utils::{MessageSender, MockSource};
     use crate::executor::{
-        ActorContext, Barrier, CdcBackfillExecutor, ExternalStorageTable, Message,
+        ActorContext, Barrier, CdcBackfillExecutor, ExternalStorageTable, Message, Mutation,
+        StopMutation,
     };
 
     #[tokio::test]
@@ -2685,6 +2680,20 @@ mod tests {
 
     #[tokio::test]
     async fn test_cdc_backfill_persists_buffered_offset_on_checkpoint() {
+        Box::pin(check_buffered_offset_on_barrier(false, 10)).await;
+    }
+
+    #[tokio::test]
+    async fn test_cdc_backfill_drains_buffer_before_actor_stop() {
+        Box::pin(check_buffered_offset_on_barrier(true, 10)).await;
+    }
+
+    #[tokio::test]
+    async fn test_cdc_backfill_skips_snapshot_rebuild_on_actor_stop() {
+        Box::pin(check_buffered_offset_on_barrier(true, 1)).await;
+    }
+
+    async fn check_buffered_offset_on_barrier(stop: bool, snapshot_barrier_interval: u32) {
         let memory_state_store = MemoryStateStore::new();
         let state_table = create_cdc_state_table(memory_state_store.clone()).await;
 
@@ -2692,10 +2701,11 @@ mod tests {
             create_mock_external_table(),
             state_table,
             CdcScanOptions {
-                snapshot_barrier_interval: 10,
+                snapshot_barrier_interval,
                 ..Default::default()
             },
         );
+        let actor_id = executor.actor_ctx.id;
         let executor = executor.execute_inner();
         pin_mut!(executor);
 
@@ -2726,7 +2736,14 @@ mod tests {
                 r#"{"sourcePartition":{},"sourceOffset":{"file":"1.binlog","pos":4},"isHeartbeat":false}"#,
             ),
         ]));
-        tx.send_barrier(Barrier::new_test_barrier(test_epoch(3)));
+        let mut barrier = Barrier::new_test_barrier(test_epoch(3));
+        if stop {
+            barrier = barrier.with_mutation(Mutation::Stop(StopMutation {
+                dropped_actors: [actor_id].into(),
+                ..Default::default()
+            }));
+        }
+        tx.send_barrier(barrier);
 
         assert!(matches!(
             executor.next().await.unwrap().unwrap(),
@@ -2747,6 +2764,12 @@ mod tests {
             .await
             .unwrap();
         let state = restored_state.restore_state().await.unwrap();
+        // The mock snapshot chunk ends at PK 8. Polling it again would mark backfill finished.
+        assert_eq!(
+            state.current_pk_pos,
+            Some(OwnedRow::new(vec![Some(ScalarImpl::Int64(8))]))
+        );
+        assert!(!state.is_finished);
         assert_eq!(
             state.last_cdc_offset,
             Some(CdcOffset::Mysql(MysqlOffset::new("1.binlog".to_owned(), 4)))
