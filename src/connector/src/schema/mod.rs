@@ -26,7 +26,11 @@ const MESSAGE_NAME_KEY: &str = "message";
 const KEY_MESSAGE_NAME_KEY: &str = "key.message";
 const SCHEMA_LOCATION_KEY: &str = "schema.location";
 const SCHEMA_REGISTRY_KEY: &str = "schema.registry";
-const NAME_STRATEGY_KEY: &str = "schema.registry.name.strategy";
+pub const NAME_STRATEGY_KEY: &str = "schema.registry.name.strategy";
+/// Explicit subject to look up, instead of one derived from `schema.registry.name.strategy`.
+pub const SCHEMA_REGISTRY_SUBJECT_KEY: &str = "schema.registry.subject";
+/// Framing of Protobuf messages when the schema comes from a registry: `confluent` or `none`.
+pub const SCHEMA_REGISTRY_WIRE_FORMAT_KEY: &str = "schema.registry.wire.format";
 pub const AWS_GLUE_SCHEMA_ARN_KEY: &str = "aws.glue.schema_arn";
 
 #[derive(Debug, thiserror::Error, thiserror_ext::Macro)]

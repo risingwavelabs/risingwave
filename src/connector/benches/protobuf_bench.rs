@@ -184,6 +184,7 @@ fn make_parser(rt: &Runtime) -> ByteStreamSourceParserImpl {
         message_name: "all_types.AllTypes".to_owned(),
         key_message_name: None,
         messages_as_jsonb: HashSet::from(["google.protobuf.Any".to_owned()]),
+        wire_format_none: false,
     };
 
     let encoding_props = EncodingProperties::Protobuf(protobuf_properties);

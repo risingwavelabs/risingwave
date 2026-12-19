@@ -221,6 +221,8 @@ pub mod plain_parser;
 mod postgres;
 mod protobuf;
 pub mod scalar_adapter;
+#[cfg(all(test, not(madsim)))]
+mod schema_registry_tests;
 mod sql_server;
 mod unified;
 mod upsert_parser;

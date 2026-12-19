@@ -14,6 +14,9 @@
 
 //! bind columns from external schema
 
+use risingwave_connector::schema::{
+    NAME_STRATEGY_KEY, SCHEMA_REGISTRY_SUBJECT_KEY, SCHEMA_REGISTRY_WIRE_FORMAT_KEY,
+};
 use risingwave_connector::source::ADBC_SNOWFLAKE_CONNECTOR;
 
 use super::*;
@@ -96,7 +99,6 @@ async fn bind_columns_from_source_for_non_cdc(
 ) -> Result<(Option<Vec<ColumnCatalog>>, StreamSourceInfo)> {
     const MESSAGE_NAME_KEY: &str = "message";
     const KEY_MESSAGE_NAME_KEY: &str = "key.message";
-    const NAME_STRATEGY_KEY: &str = "schema.registry.name.strategy";
 
     let options_with_secret = match with_properties {
         Either::Left(options) => {
@@ -152,6 +154,26 @@ async fn bind_columns_from_source_for_non_cdc(
             )));
         }
         Ok(name_strategy)
+    }
+
+    let supports_subject = matches!(
+        (&format_encode.format, &format_encode.row_encode),
+        (
+            Format::Plain | Format::Upsert,
+            Encode::Avro | Encode::Protobuf
+        )
+    );
+    let supports_wire_format = format_encode.row_encode == Encode::Protobuf;
+    for (key, supported) in [
+        (SCHEMA_REGISTRY_SUBJECT_KEY, supports_subject),
+        (SCHEMA_REGISTRY_WIRE_FORMAT_KEY, supports_wire_format),
+    ] {
+        if !supported && format_encode_options_to_consume.contains_key(key) {
+            return Err(RwError::from(ProtocolError(format!(
+                "`{key}` is not supported for FORMAT {} ENCODE {}",
+                format_encode.format, format_encode.row_encode
+            ))));
+        }
     }
 
     let mut stream_source_info = StreamSourceInfo {

@@ -34,6 +34,8 @@ pub enum SchemaLoader {
 pub struct ConfluentSchemaLoader {
     pub client: Client,
     pub name_strategy: PbSchemaRegistryNameStrategy,
+    /// When set, used as the value subject and `name_strategy` is ignored.
+    pub subject: Option<String>,
     pub topic: String,
     pub key_record_name: Option<String>,
     pub val_record_name: Option<String>,
@@ -82,6 +84,8 @@ impl ConfluentSchemaLoader {
         Ok(Self {
             client,
             name_strategy,
+            // Only for sources. `CREATE SINK` rejects `schema.registry.subject`.
+            subject: None,
             topic: topic.into(),
             key_record_name,
             val_record_name,
@@ -95,7 +99,10 @@ impl ConfluentSchemaLoader {
             true => self.key_record_name.as_deref(),
             false => self.val_record_name.as_deref(),
         };
-        let subject = get_subject_by_strategy(&self.name_strategy, &self.topic, record, IS_KEY)?;
+        let subject = match &self.subject {
+            Some(subject) if !IS_KEY => subject.clone(),
+            _ => get_subject_by_strategy(&self.name_strategy, &self.topic, record, IS_KEY)?,
+        };
         let (primary_subject, dependency_subjects) =
             self.client.get_subject_and_references(&subject).await?;
         let schema_id = primary_subject.schema.id;
