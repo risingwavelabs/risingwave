@@ -43,6 +43,14 @@
   logical_plan: |-
     LogicalProject { exprs: [(null:Varchar = null:Varchar) as $expr1] }
     └─LogicalValues { rows: [[]], schema: Schema { fields: [] } }
+- name: typed null eq null in filter is not folded to true
+  sql: |
+    create table t (a int);
+    select a from t where cast(null as int) = cast(null as int);
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchFilter { predicate: null:Boolean }
+      └─BatchScan { table: t, columns: [t.a], distribution: SomeShard }
 - name: null lt null
   sql: |
     SELECT null < null;
