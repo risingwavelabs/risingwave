@@ -1,0 +1,218 @@
+# Recovery of Iceberg sinks with `enable_pk_index = 'true'` around auto schema changes. The sink
+# job is rebuilt from the catalog, which must hold the rewritten plan. At init, the sink
+# coordinator replays its pending epochs with their schema changes, then reconciles the Iceberg
+# schema to the sink columns.
+
+# Clear Iceberg tables left by a failed previous run.
+system ok
+./risedev mc rm --recursive --force hummock-minio/hummock001/iceberg_pk_index_schema_recovery/
+
+statement ok
+create secret pk_index_recovery_secret with (
+  backend = 'meta'
+) as 'hummockadmin';
+
+statement ok
+create connection pk_index_recovery_conn
+with (
+    type = 'iceberg',
+    catalog.type = 'storage',
+    warehouse.path = 's3://hummock001/iceberg_pk_index_schema_recovery',
+    s3.access.key = secret pk_index_recovery_secret,
+    s3.secret.key = secret pk_index_recovery_secret,
+    s3.endpoint = 'http://127.0.0.1:9301',
+    s3.region = 'us-west-2'
+);
+
+statement ok
+set iceberg_engine_connection = 'public.pk_index_recovery_conn';
+
+# 1. Recover after the switch has been applied.
+
+statement ok
+create table t_rec(id int primary key, v int, c int)
+with (
+    commit_checkpoint_interval = 1,
+    format_version = 3,
+    enable_pk_index = 'true'
+) engine = iceberg;
+
+statement ok
+insert into t_rec values (1, 10, 100), (2, 20, 200);
+
+statement ok
+flush;
+
+statement ok
+alter table t_rec add column n varchar;
+
+statement ok
+insert into t_rec values (3, 30, 300, 'three');
+
+statement ok
+flush;
+
+query IIIT rowsort retry 6 backoff 1s
+select * from t_rec;
+----
+1 10 100 NULL
+2 20 200 NULL
+3 30 300 three
+
+statement ok
+recover;
+
+statement ok
+update t_rec set n = 'one' where id = 1;
+
+statement ok
+flush;
+
+query IIIT rowsort retry 10 backoff 1s
+select * from t_rec;
+----
+1 10 100 one
+2 20 200 NULL
+3 30 300 three
+
+statement ok
+alter table t_rec drop column c;
+
+statement ok
+recover;
+
+statement ok
+update t_rec set n = 'two' where id = 2;
+
+statement ok
+delete from t_rec where id = 3;
+
+statement ok
+flush;
+
+query IIT rowsort retry 10 backoff 1s
+select * from t_rec;
+----
+1 10 one
+2 20 two
+
+# The Iceberg table has exactly the columns of the table: `c` has been deleted.
+
+statement ok
+create source src_rec
+with (
+    connector = 'iceberg',
+    connection = pk_index_recovery_conn,
+    database.name = 'public',
+    table.name = 't_rec'
+);
+
+query IIT rowsort
+select * from src_rec;
+----
+1 10 one
+2 20 two
+
+statement ok
+drop source src_rec;
+
+statement ok
+drop table t_rec;
+
+# 2. Recover while the sink lags behind the table with a schema switch waiting. Recovery drops the
+# switch, and the recovered job replays the older change log with the new plan. Coordinator init
+# reconciles the Iceberg schema to the sink columns, which deletes `d`, so the next schema change
+# does not wait for the sink. A zero backfill rate limit at creation holds the engine table's sink
+# in its snapshot phase.
+
+statement ok
+set backfill_rate_limit = 0;
+
+statement ok
+create table t_rec_lag(id int primary key, v int, d int)
+with (
+    commit_checkpoint_interval = 1,
+    format_version = 3,
+    enable_pk_index = 'true'
+) engine = iceberg;
+
+statement ok
+set backfill_rate_limit = default;
+
+statement ok
+insert into t_rec_lag values (1, 10, 100);
+
+statement ok
+insert into t_rec_lag values (2, 20, 200);
+
+statement ok
+alter table t_rec_lag drop column d;
+
+statement ok
+insert into t_rec_lag values (3, 30);
+
+statement ok
+flush;
+
+statement ok
+recover;
+
+statement ok
+alter table t_rec_lag add column c varchar;
+
+statement ok
+insert into t_rec_lag values (4, 40, 'c4');
+
+statement ok
+alter sink __iceberg_sink_t_rec_lag set backfill_rate_limit = default;
+
+statement ok
+update t_rec_lag set c = 'c1' where id = 1;
+
+statement ok
+flush;
+
+statement ok
+set iceberg_query_storage_mode = 'iceberg';
+
+query IIT rowsort retry 10 backoff 1s
+select id, v, c from t_rec_lag;
+----
+1 10 c1
+2 20 NULL
+3 30 NULL
+4 40 c4
+
+statement ok
+set iceberg_query_storage_mode = default;
+
+# The Iceberg table has exactly the columns of the table: `d` has been deleted and `c` added.
+
+statement ok
+create source src_rec_lag
+with (
+    connector = 'iceberg',
+    connection = pk_index_recovery_conn,
+    database.name = 'public',
+    table.name = 't_rec_lag'
+);
+
+query IIT rowsort
+select * from src_rec_lag;
+----
+1 10 c1
+2 20 NULL
+3 30 NULL
+4 40 c4
+
+statement ok
+drop source src_rec_lag;
+
+statement ok
+drop table t_rec_lag;
+
+statement ok
+drop connection pk_index_recovery_conn;
+
+statement ok
+drop secret pk_index_recovery_secret;

@@ -1,0 +1,526 @@
+# Edge cases of auto schema change for Iceberg sinks with `enable_pk_index = 'true'`.
+
+# `DROP SINK` keeps the Iceberg tables of user sinks: clear them from previous runs.
+system ok
+./risedev mc rm --recursive --force hummock-minio/hummock001/iceberg_pk_index_schema_edge_cases/
+
+statement ok
+create secret pk_index_edge_secret with (
+  backend = 'meta'
+) as 'hummockadmin';
+
+statement ok
+create connection pk_index_edge_conn
+with (
+    type = 'iceberg',
+    catalog.type = 'storage',
+    warehouse.path = 's3://hummock001/iceberg_pk_index_schema_edge_cases',
+    s3.access.key = secret pk_index_edge_secret,
+    s3.secret.key = secret pk_index_edge_secret,
+    s3.endpoint = 'http://127.0.0.1:9301',
+    s3.region = 'us-west-2'
+);
+
+statement ok
+set iceberg_engine_connection = 'public.pk_index_edge_conn';
+
+# 1. The primary key is the last column. Dropping a column before it moves the key, the
+# distribution key and the stream key of every fragment.
+
+statement ok
+create table t_pk_last(a int, b varchar, id int primary key)
+with (
+    commit_checkpoint_interval = 1,
+    format_version = 3,
+    enable_pk_index = 'true'
+) engine = iceberg;
+
+statement ok
+insert into t_pk_last values (10, 'x', 1), (20, 'y', 2), (30, 'z', 3);
+
+statement ok
+flush;
+
+query ITI rowsort retry 6 backoff 1s
+select * from t_pk_last;
+----
+10 x 1
+20 y 2
+30 z 3
+
+statement ok
+alter table t_pk_last drop column a;
+
+statement ok
+update t_pk_last set b = 'yy' where id = 2;
+
+statement ok
+delete from t_pk_last where id = 3;
+
+statement ok
+insert into t_pk_last values ('w', 4);
+
+statement ok
+flush;
+
+query TI rowsort retry 6 backoff 1s
+select * from t_pk_last;
+----
+w 4
+x 1
+yy 2
+
+statement ok
+drop table t_pk_last;
+
+# 2. Added columns of nested and parameterized types, and a column with a default value.
+# Rows written before the column was added keep NULL in Iceberg until they are updated: the
+# sink does not backfill old rows.
+
+statement ok
+create table t_types(id int primary key, v int)
+with (
+    commit_checkpoint_interval = 1,
+    format_version = 3,
+    enable_pk_index = 'true'
+) engine = iceberg;
+
+statement ok
+insert into t_types values (1, 10), (2, 20);
+
+statement ok
+flush;
+
+query II rowsort retry 6 backoff 1s
+select * from t_types;
+----
+1 10
+2 20
+
+statement ok
+alter table t_types add column s struct<x int, y varchar>;
+
+statement ok
+alter table t_types add column l int[];
+
+statement ok
+alter table t_types add column d decimal;
+
+statement ok
+alter table t_types add column ts timestamptz;
+
+statement ok
+alter table t_types add column dv int default 7;
+
+statement ok
+insert into t_types values (3, 30, row(1, 'a'), array[1, 2], 1.5, '2024-01-01 00:00:00+00:00', 8);
+
+statement ok
+insert into t_types (id, v) values (4, 40);
+
+statement ok
+update t_types set v = 11 where id = 1;
+
+statement ok
+flush;
+
+query IIITIITI rowsort retry 6 backoff 1s
+select id, v, (s).x, (s).y, l[1], l[2], (d = 1.5)::varchar, dv from t_types;
+----
+1 11 NULL NULL NULL NULL NULL 7
+2 20 NULL NULL NULL NULL NULL NULL
+3 30 1 a 1 2 true 8
+4 40 NULL NULL NULL NULL NULL 7
+
+query T retry 6 backoff 1s
+select ts from t_types where id = 3;
+----
+2024-01-01 00:00:00+00:00
+
+statement ok
+drop table t_types;
+
+# 3. Drop and add back a column with the same name and another type. The Iceberg field of the
+# dropped column must not be reused.
+
+statement ok
+create table t_readd(id int primary key, v int, c int)
+with (
+    commit_checkpoint_interval = 1,
+    format_version = 3,
+    enable_pk_index = 'true'
+) engine = iceberg;
+
+statement ok
+insert into t_readd values (1, 10, 100);
+
+statement ok
+flush;
+
+query III rowsort retry 6 backoff 1s
+select * from t_readd;
+----
+1 10 100
+
+statement ok
+alter table t_readd drop column c;
+
+statement ok
+alter table t_readd add column c varchar;
+
+statement ok
+insert into t_readd values (2, 20, 'two');
+
+statement ok
+flush;
+
+query IIT rowsort retry 6 backoff 1s
+select * from t_readd;
+----
+1 10 NULL
+2 20 two
+
+statement ok
+alter table t_readd drop column c;
+
+statement ok
+alter table t_readd add column c bigint;
+
+statement ok
+update t_readd set c = 3 where id = 1;
+
+statement ok
+flush;
+
+query III rowsort retry 6 backoff 1s
+select * from t_readd;
+----
+1 10 3
+2 20 NULL
+
+statement ok
+drop table t_readd;
+
+# 4. A partition source column of the Iceberg table cannot be dropped. Engine tables partition
+# only by primary-key prefixes, so this needs a sink. The failure leaves the table and the sink
+# usable.
+
+statement ok
+create table t_part(id int primary key, p int, v int);
+
+statement ok
+create sink s_part from t_part
+with (
+    connector = 'iceberg',
+    connection = pk_index_edge_conn,
+    database.name = 'public',
+    table.name = 's_part',
+    type = 'upsert',
+    create_table_if_not_exists = 'true',
+    partition_by = 'p',
+    commit_checkpoint_interval = 1,
+    enable_pk_index = 'true',
+    auto.schema.change = 'true'
+);
+
+statement ok
+insert into t_part values (1, 1, 10);
+
+statement ok
+flush;
+
+statement error partition
+alter table t_part drop column p;
+
+statement ok
+alter table t_part drop column v;
+
+statement ok
+insert into t_part values (2, 2);
+
+statement ok
+flush;
+
+statement ok
+create source src_part
+with (
+    connector = 'iceberg',
+    connection = pk_index_edge_conn,
+    database.name = 'public',
+    table.name = 's_part'
+);
+
+query II rowsort retry 6 backoff 1s
+select id, p from src_part;
+----
+1 1
+2 2
+
+statement ok
+drop source src_part;
+
+statement ok
+drop sink s_part;
+
+statement ok
+drop table t_part;
+
+# 5. The sink lags behind the table, so a schema switch waits for it. Change-log epochs before the
+# switch are read with the old plan. A sink has at most one unfinished schema change: the next one
+# waits for the sink to catch up, and fails after a timeout. A zero backfill rate limit at creation
+# holds the engine table's sink in its snapshot phase. It only throttles the snapshot, so setting
+# it later would not make the sink lag.
+#
+# `c0` is dropped while the sink lags. The DDL does not touch the Iceberg table: the sink deletes
+# `c0` when it commits the last epoch of the old plan, so the old writers still find it.
+
+statement ok
+set backfill_rate_limit = 0;
+
+statement ok
+create table t_lag(id int primary key, v int, c0 int)
+with (
+    commit_checkpoint_interval = 1,
+    format_version = 3,
+    enable_pk_index = 'true'
+) engine = iceberg;
+
+statement ok
+set backfill_rate_limit = default;
+
+statement ok
+insert into t_lag values (1, 10, 100);
+
+statement ok
+alter table t_lag drop column c0;
+
+statement ok
+insert into t_lag values (2, 20);
+
+statement error has not caught up with its previous schema change
+alter table t_lag add column c1 varchar;
+
+statement ok
+alter sink __iceberg_sink_t_lag set backfill_rate_limit = default;
+
+statement ok
+set iceberg_query_storage_mode = 'iceberg';
+
+query II rowsort retry 10 backoff 1s
+select id, v from t_lag;
+----
+1 10
+2 20
+
+# Row 2 was written after the switch, so the sink has caught up and deleted `c0` from the Iceberg
+# table.
+
+statement ok
+create source src_lag
+with (
+    connector = 'iceberg',
+    connection = pk_index_edge_conn,
+    database.name = 'public',
+    table.name = 't_lag'
+);
+
+query II rowsort
+select * from src_lag;
+----
+1 10
+2 20
+
+statement ok
+drop source src_lag;
+
+# `c0` can be added again with another type. Its new Iceberg field reads NULL for older rows.
+
+statement ok
+alter table t_lag add column c0 varchar;
+
+statement ok
+insert into t_lag values (3, 30, 'x3');
+
+query IIT rowsort retry 10 backoff 1s
+select id, v, c0 from t_lag;
+----
+1 10 NULL
+2 20 NULL
+3 30 x3
+
+statement ok
+set iceberg_query_storage_mode = default;
+
+statement ok
+drop table t_lag;
+
+# 6. Alter an engine table right after creating it. Its sink is reported as created before its
+# snapshot backfill commits, so the switch waits while the sink is still in its snapshot phase.
+
+statement ok
+create table t_early(id int primary key, v int, c int)
+with (
+    commit_checkpoint_interval = 1,
+    format_version = 3,
+    enable_pk_index = 'true'
+) engine = iceberg;
+
+statement ok
+insert into t_early values (1, 10, 100);
+
+statement ok
+alter table t_early add column n varchar;
+
+statement ok
+insert into t_early values (2, 20, 200, 'two');
+
+statement ok
+update t_early set n = 'one' where id = 1;
+
+statement ok
+flush;
+
+query IIIT rowsort retry 6 backoff 1s
+select * from t_early;
+----
+1 10 100 one
+2 20 200 two
+
+# 7. Drop the table right after dropping a column, while the sink may not have applied the switch.
+
+statement ok
+alter table t_early drop column c;
+
+statement ok
+drop table t_early;
+
+# 8. A materialized view on the table is replaced in the same barrier as the sink switches. A
+# column type change is still rejected for Iceberg tables.
+
+statement ok
+create table t_mv(id int primary key, v int)
+with (
+    commit_checkpoint_interval = 1,
+    format_version = 3,
+    enable_pk_index = 'true'
+) engine = iceberg;
+
+statement ok
+create materialized view mv_t_mv as select id, v * 2 as v2 from t_mv;
+
+statement ok
+insert into t_mv values (1, 10);
+
+statement ok
+flush;
+
+statement ok
+alter table t_mv add column n varchar;
+
+statement ok
+insert into t_mv values (2, 20, 'two');
+
+statement ok
+flush;
+
+query II rowsort
+select * from mv_t_mv;
+----
+1 20
+2 40
+
+query IIT rowsort retry 6 backoff 1s
+select * from t_mv;
+----
+1 10 NULL
+2 20 two
+
+statement error not supported for iceberg table
+alter table t_mv alter column v type bigint;
+
+statement ok
+drop materialized view mv_t_mv;
+
+statement ok
+drop table t_mv;
+
+# 9. A table without a primary key. The sink keys on the table's hidden row id, which it keeps
+# across schema changes.
+
+statement ok
+create table t_nopk(v int, w int);
+
+statement ok
+create sink s_nopk from t_nopk
+with (
+    connector = 'iceberg',
+    connection = pk_index_edge_conn,
+    database.name = 'public',
+    table.name = 's_nopk',
+    type = 'upsert',
+    create_table_if_not_exists = 'true',
+    commit_checkpoint_interval = 1,
+    enable_pk_index = 'true',
+    auto.schema.change = 'true'
+);
+
+statement ok
+insert into t_nopk values (1, 10), (2, 20);
+
+statement ok
+flush;
+
+statement ok
+alter table t_nopk add column x int;
+
+statement ok
+insert into t_nopk values (3, 30, 300);
+
+statement ok
+flush;
+
+statement ok
+delete from t_nopk where v = 1;
+
+statement ok
+flush;
+
+statement ok
+alter table t_nopk drop column w;
+
+statement ok
+insert into t_nopk values (4, 400);
+
+statement ok
+flush;
+
+statement ok
+create source src_nopk
+with (
+    connector = 'iceberg',
+    connection = pk_index_edge_conn,
+    database.name = 'public',
+    table.name = 's_nopk'
+);
+
+query II rowsort retry 6 backoff 1s
+select v, x from src_nopk;
+----
+2 NULL
+3 300
+4 400
+
+statement ok
+drop source src_nopk;
+
+statement ok
+drop sink s_nopk;
+
+statement ok
+drop table t_nopk;
+
+statement ok
+drop connection pk_index_edge_conn;
+
+statement ok
+drop secret pk_index_edge_secret;
