@@ -6494,12 +6494,36 @@ impl Parser<'_> {
         }
     }
 
+    fn may_start_parenthesized_insert_query(&self) -> bool {
+        if self.peek_token().token != Token::LParen {
+            return false;
+        }
+        match self.peek_nth_token(1).token {
+            Token::Word(w) => matches!(
+                w.keyword,
+                Keyword::SELECT | Keyword::VALUES | Keyword::WITH | Keyword::TABLE
+            ),
+            Token::LParen => true,
+            _ => false,
+        }
+    }
+
     /// Parse an INSERT statement
     pub fn parse_insert(&mut self) -> ModalResult<Statement> {
         self.expect_keyword(Keyword::INTO)?;
 
         let table_name = self.parse_object_name()?;
-        let columns = self.parse_parenthesized_column_list(Optional)?;
+        // SELECT, VALUES and WITH can also be column names. Prefer a complete column list
+        // and rewind for a parenthesized query only if the list fails to parse.
+        let checkpoint = *self;
+        let columns = match self.parse_parenthesized_column_list(Optional) {
+            Ok(columns) => columns,
+            Err(_) if checkpoint.may_start_parenthesized_insert_query() => {
+                *self = checkpoint;
+                vec![]
+            }
+            Err(err) => return Err(err),
+        };
 
         let source = Box::new(self.parse_query()?);
         let returning = self.parse_returning(Optional)?;
