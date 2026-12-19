@@ -81,7 +81,6 @@ RUN npm install --global "$(node -p 'require("/tmp/dashboard-package.json").pack
 
 # Build application
 ARG GIT_SHA
-ENV GIT_SHA=$GIT_SHA
 
 ARG CARGO_PROFILE
 ENV CARGO_PROFILE=$CARGO_PROFILE
@@ -92,7 +91,8 @@ WORKDIR /risingwave
 ENV ENABLE_BUILD_DASHBOARD=1
 ENV OPENSSL_STATIC=1
 
-RUN bash docker/build-with-dashboard.sh -p risingwave_cmd_all --profile "${CARGO_PROFILE}" --features "rw-static-link" --features udf --features datafusion && \
+# Keep GIT_SHA out of risingwave_common. Only the executable reads the image revision.
+RUN env -u GIT_SHA RW_IMAGE_GIT_SHA="$GIT_SHA" bash docker/build-with-dashboard.sh -p risingwave_cmd_all --profile "${CARGO_PROFILE}" --features "rw-static-link" --features udf --features datafusion && \
   mkdir -p /risingwave/bin && \
   mv /risingwave/target/${CARGO_PROFILE}/risingwave /risingwave/bin/ && \
   mv /risingwave/target/${CARGO_PROFILE}/risingwave.dwp /risingwave/bin/ && \
