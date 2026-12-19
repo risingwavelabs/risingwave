@@ -1,0 +1,30 @@
+- id: create_event_table
+  sql: |
+    create table t (id int primary key, v int) include timestamp as event_ts event with (connector = 'kafka', topic = 't', properties.bootstrap.server = 'x:9092') format plain encode json;
+  expected_outputs: []
+- id: event_column_in_changelog
+  before:
+  - create_event_table
+  sql: |
+    with c as changelog from t select id, v, event_ts, changelog_op from c;
+  expected_outputs:
+  - stream_plan
+- id: event_column_in_mv
+  before:
+  - create_event_table
+  sql: |
+    select id, v, event_ts from t;
+  expected_outputs:
+  - stream_error
+- id: event_column_pruned
+  before:
+  - create_event_table
+  sql: |
+    select id, v from t;
+  expected_outputs:
+  - stream_plan
+- id: event_column_on_source
+  sql: |
+    create source s (id int, v int) include timestamp as event_ts event with (connector = 'kafka', topic = 't', properties.bootstrap.server = 'x:9092') format plain encode json;
+  expected_outputs:
+  - planner_error

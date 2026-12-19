@@ -292,7 +292,7 @@ pub(crate) fn gen_create_index_plan(
             .columns()
             .iter()
             .enumerate()
-            .filter(|(_, column)| !column.is_hidden)
+            .filter(|(_, column)| !column.is_hidden && !column.column_desc.event_metadata)
             .map(|(x, column)| {
                 ExprImpl::InputRef(InputRef::new(x, column.column_desc.data_type.clone()).into())
             })
