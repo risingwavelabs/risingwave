@@ -24,6 +24,7 @@ use futures_async_stream::for_await;
 use pgwire::pg_field_descriptor::PgFieldDescriptor;
 use pgwire::pg_response::{PgResponse, StatementType};
 use pgwire::types::Format;
+use risingwave_batch::task::ShutdownToken;
 use risingwave_common::array::DataChunk;
 use risingwave_common::array::arrow::IcebergArrowConvert;
 use risingwave_common::catalog::Schema as RwSchema;
@@ -40,7 +41,7 @@ use crate::error::{Result as RwResult, RwError};
 use crate::handler::RwPgResponse;
 use crate::handler::util::{DataChunkToRowSetAdapter, to_pg_field};
 use crate::optimizer::BatchOptimizedLogicalPlanRoot;
-use crate::scheduler::SchedulerError;
+use crate::scheduler::{LocalQueryStream, SchedulerError};
 use crate::session::SessionImpl;
 use crate::utils::DropGuard;
 
@@ -125,79 +126,76 @@ pub async fn build_datafusion_physical_plan(
     Ok(physical_plan)
 }
 
+/// Start producing chunks on the compute runtime. Cursors enforce cancellation and the
+/// statement timeout during each `FETCH` command, not while the producer waits between commands.
+pub(crate) async fn stream_datafusion_plan(
+    session: &SessionImpl,
+    plan: &DfBatchQueryPlanResult,
+    can_timeout_cancel: bool,
+) -> RwResult<LocalQueryStream> {
+    let ctx = create_datafusion_context(session)?;
+    let physical_plan = build_datafusion_physical_plan(&ctx, plan).await?;
+    let data_stream = execute_stream(physical_plan, ctx.task_ctx())?;
+    let cast_executor = CastExecutor::new(plan.plan.schema().as_ref(), &plan.schema)?;
+
+    let (sender, receiver) = mpsc::channel(10);
+    let output = sender.clone();
+    let mut shutdown_rx = if can_timeout_cancel {
+        session.reset_cancel_query_flag()
+    } else {
+        ShutdownToken::empty()
+    };
+    let timeout = (can_timeout_cancel && !cfg!(madsim)).then(|| session.statement_timeout());
+    let exec = async move {
+        #[for_await]
+        for record in data_stream {
+            let res: Result<DataChunk, BoxedError> = async {
+                let chunk = IcebergArrowConvert.chunk_from_record_batch(&record?)?;
+                let chunk = cast_executor.execute(chunk).await?;
+                Ok(chunk)
+            }
+            .await;
+            let failed = res.is_err();
+            if output.send(res).await.is_err() || failed {
+                return;
+            }
+        }
+    };
+    session.env().compute_runtime().spawn(async move {
+        let reason = tokio::select! {
+            _ = sender.closed() => return,
+            _ = shutdown_rx.cancelled() => "Cancelled by user".to_owned(),
+            timeout = async {
+                match timeout {
+                    Some(timeout) => {
+                        tokio::time::sleep(timeout).await;
+                        timeout
+                    }
+                    None => std::future::pending().await,
+                }
+            } => {
+                tracing::error!("DataFusion query execution timeout after {} seconds", timeout.as_secs());
+                format!("timeout after {} seconds", timeout.as_secs())
+            }
+            _ = exec => return,
+        };
+        let _ = sender.send(Err(Box::new(SchedulerError::QueryCancelled(reason)) as BoxedError)).await;
+    });
+    Ok(receiver.into())
+}
+
 pub async fn execute_datafusion_plan(
     session: Arc<SessionImpl>,
     plan: DfBatchQueryPlanResult,
     formats: Vec<Format>,
 ) -> RwResult<RwPgResponse> {
-    let ctx = create_datafusion_context(session.as_ref())?;
-
     let query_start_time = Instant::now();
-
     let pg_descs: Vec<PgFieldDescriptor> = plan.schema.fields().iter().map(to_pg_field).collect();
     let column_types = plan.schema.fields().iter().map(|f| f.data_type()).collect();
-
-    let physical_plan = build_datafusion_physical_plan(&ctx, &plan).await?;
-    let data_stream = execute_stream(physical_plan, ctx.task_ctx())?;
-
-    let compute_runtime = session.env().compute_runtime();
-    let (sender1, receiver) = mpsc::channel(10);
-    let shutdown_rx = session.reset_cancel_query_flag();
-    let sender2 = sender1.clone();
-    let cast_executor = CastExecutor::new(plan.plan.schema().as_ref(), &plan.schema)?;
-    let exec = async move {
-        #[for_await]
-        for record in data_stream {
-            let res: Result<DataChunk, BoxedError> = async {
-                let record = record?;
-                if shutdown_rx.is_cancelled() {
-                    Err(SchedulerError::QueryCancelled(
-                        "Cancelled by user".to_owned(),
-                    ))?;
-                }
-                let chunk = IcebergArrowConvert.chunk_from_record_batch(&record)?;
-                let chunk = cast_executor.execute(chunk).await?;
-                Ok(chunk)
-            }
-            .await;
-            if sender2.send(res).await.is_err() {
-                tracing::info!("Receiver closed.");
-                return;
-            }
-        }
-    };
-    let timeout = if cfg!(madsim) {
-        None
-    } else {
-        Some(session.statement_timeout())
-    };
-    if let Some(timeout) = timeout {
-        let exec = async move {
-            if tokio::time::timeout(timeout, exec).await.is_ok() {
-                return;
-            }
-            tracing::error!(
-                "DataFusion query execution timeout after {} seconds",
-                timeout.as_secs()
-            );
-            if sender1
-                .send(Err(Box::new(SchedulerError::QueryCancelled(format!(
-                    "timeout after {} seconds",
-                    timeout.as_secs(),
-                ))) as BoxedError))
-                .await
-                .is_err()
-            {
-                tracing::info!("Receiver closed.");
-            }
-        };
-        compute_runtime.spawn(exec);
-    } else {
-        compute_runtime.spawn(exec);
-    }
+    let chunks = stream_datafusion_plan(&session, &plan, true).await?;
 
     let row_stream = PgResponseStream::LocalQuery(DataChunkToRowSetAdapter::new(
-        receiver.into(),
+        chunks,
         column_types,
         formats.clone(),
         session.clone(),
