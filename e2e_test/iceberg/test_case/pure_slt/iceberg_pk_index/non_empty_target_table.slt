@@ -1,0 +1,125 @@
+# A PK-index sink only knows the rows it wrote itself, so creating one on an Iceberg table
+# that already holds data must fail instead of duplicating every key.
+# An existing but empty table is still accepted.
+control substitution on
+
+statement ok
+DROP SOURCE IF EXISTS pk_index_non_empty_source;
+
+statement ok
+DROP SINK IF EXISTS pk_index_non_empty_sink;
+
+statement ok
+DROP TABLE IF EXISTS pk_index_non_empty_input;
+
+statement ok
+DROP CONNECTION IF EXISTS pk_index_non_empty_conn;
+
+# Lakekeeper data persists across local runs; start from a fresh external table.
+system ok
+python3 e2e_test/iceberg/test_case/pure_slt/iceberg_streaming_updates/lakekeeper_drop_table.py --catalog-uri "${RISEDEV_LAKEKEEPER_URL}/catalog" --table rw_pk_index_non_empty
+
+statement ok
+CREATE CONNECTION pk_index_non_empty_conn WITH (
+    type = 'iceberg',
+    catalog.type = 'rest',
+    catalog.uri = '${RISEDEV_LAKEKEEPER_URL}/catalog',
+    warehouse.path = 'risingwave-warehouse',
+    s3.endpoint = '${RISEDEV_MINIO_ENDPOINT}',
+    s3.access.key = '${RISEDEV_MINIO_ACCESS_KEY}',
+    s3.secret.key = '${RISEDEV_MINIO_SECRET_KEY}',
+    s3.region = 'us-east-1',
+    s3.path.style.access = 'true'
+);
+
+statement ok
+CREATE TABLE pk_index_non_empty_input (id int PRIMARY KEY, v int);
+
+# The first sink creates the Iceberg table and writes nothing to it.
+statement ok
+CREATE SINK pk_index_non_empty_sink FROM pk_index_non_empty_input WITH (
+    connector = 'iceberg',
+    connection = pk_index_non_empty_conn,
+    database.name = 'public',
+    table.name = 'rw_pk_index_non_empty',
+    create_table_if_not_exists = 'true',
+    type = 'upsert',
+    write_mode = 'merge-on-read',
+    format_version = '2',
+    enable_pk_index = 'true',
+    commit_checkpoint_interval = '1'
+);
+
+statement ok
+DROP SINK pk_index_non_empty_sink;
+
+# The table exists but holds no data, so a new sink may still use it.
+statement ok
+CREATE SINK pk_index_non_empty_sink FROM pk_index_non_empty_input WITH (
+    connector = 'iceberg',
+    connection = pk_index_non_empty_conn,
+    database.name = 'public',
+    table.name = 'rw_pk_index_non_empty',
+    create_table_if_not_exists = 'true',
+    type = 'upsert',
+    write_mode = 'merge-on-read',
+    format_version = '2',
+    enable_pk_index = 'true',
+    commit_checkpoint_interval = '1'
+);
+
+statement ok
+INSERT INTO pk_index_non_empty_input VALUES (1, 10), (2, 20);
+
+statement ok
+FLUSH;
+
+statement ok
+CREATE SOURCE pk_index_non_empty_source WITH (
+    connector = 'iceberg',
+    connection = pk_index_non_empty_conn,
+    database.name = 'public',
+    table.name = 'rw_pk_index_non_empty'
+);
+
+query II rowsort retry 60 backoff 1s
+SELECT id, v FROM pk_index_non_empty_source;
+----
+1 10
+2 20
+
+statement ok
+DROP SINK pk_index_non_empty_sink;
+
+statement error requires an empty target table
+CREATE SINK pk_index_non_empty_sink FROM pk_index_non_empty_input WITH (
+    connector = 'iceberg',
+    connection = pk_index_non_empty_conn,
+    database.name = 'public',
+    table.name = 'rw_pk_index_non_empty',
+    create_table_if_not_exists = 'true',
+    type = 'upsert',
+    write_mode = 'merge-on-read',
+    format_version = '2',
+    enable_pk_index = 'true',
+    commit_checkpoint_interval = '1'
+);
+
+# The rejected sink left the table unchanged.
+query II rowsort
+SELECT id, v FROM pk_index_non_empty_source;
+----
+1 10
+2 20
+
+statement ok
+DROP SOURCE pk_index_non_empty_source;
+
+statement ok
+DROP TABLE pk_index_non_empty_input;
+
+statement ok
+DROP CONNECTION pk_index_non_empty_conn;
+
+system ok
+python3 e2e_test/iceberg/test_case/pure_slt/iceberg_streaming_updates/lakekeeper_drop_table.py --catalog-uri "${RISEDEV_LAKEKEEPER_URL}/catalog" --table rw_pk_index_non_empty
