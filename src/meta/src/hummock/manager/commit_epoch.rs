@@ -19,6 +19,7 @@ use itertools::Itertools;
 use risingwave_common::bail;
 use risingwave_common::catalog::TableId;
 use risingwave_common::config::meta::default::compaction_config;
+use risingwave_common::system_param::reader::SystemParamsRead;
 use risingwave_hummock_sdk::change_log::EpochNewChangeLog;
 use risingwave_hummock_sdk::compaction_group::group_split::split_sst_with_table_ids;
 use risingwave_hummock_sdk::sstable_info::SstableInfo;
@@ -285,17 +286,15 @@ impl HummockManager {
             );
             table_metrics.inc_write_throughput(stats_value as u64);
         }
-        let mut time_travel_version = None;
-        if versioning.time_travel_snapshot_interval_counter
-            >= self.env.opts.hummock_time_travel_snapshot_interval
-        {
-            versioning.time_travel_snapshot_interval_counter = 0;
-            time_travel_version = Some(version.latest_version());
-        } else {
-            versioning.time_travel_snapshot_interval_counter = versioning
-                .time_travel_snapshot_interval_counter
-                .saturating_add(1);
-        }
+        let saves_time_travel_metadata = self
+            .env
+            .system_params_reader()
+            .await
+            .time_travel_retention_ms()
+            > 0;
+        let time_travel_version = (versioning.time_travel_snapshot_interval_counter
+            >= self.env.opts.hummock_time_travel_snapshot_interval)
+            .then(|| version.latest_version());
         let time_travel_tables_to_commit =
             table_compaction_group_mapping
                 .iter()
@@ -313,8 +312,8 @@ impl HummockManager {
             .into_iter()
             .collect();
         let mut txn = self.env.meta_store_ref().conn.begin().await?;
-        let version_snapshot_sst_ids = self
-            .write_time_travel_metadata(
+        let version_snapshot_sst_ids = if saves_time_travel_metadata {
+            self.write_time_travel_metadata(
                 &txn,
                 time_travel_version,
                 time_travel_delta,
@@ -322,15 +321,25 @@ impl HummockManager {
                 &versioning.last_time_travel_snapshot_sst_ids,
                 time_travel_tables_to_commit,
             )
-            .await?;
+            .await?
+        } else {
+            None
+        };
         commit_multi_var_with_provided_txn!(
+            self.meta_store_ref(),
             txn,
             version,
             version_stats,
             compaction_group_manager_txn
         )?;
         if let Some(version_snapshot_sst_ids) = version_snapshot_sst_ids {
+            versioning.time_travel_snapshot_interval_counter = 0;
             versioning.last_time_travel_snapshot_sst_ids = version_snapshot_sst_ids;
+        } else if saves_time_travel_metadata {
+            versioning.time_travel_snapshot_interval_counter += 1;
+        } else {
+            // Later versions can't be rebuilt from the last snapshot without the delta of this one.
+            versioning.mark_next_time_travel_version_snapshot();
         }
 
         for compaction_group_id in &modified_compaction_groups {

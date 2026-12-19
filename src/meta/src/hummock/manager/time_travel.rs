@@ -17,7 +17,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use anyhow::anyhow;
 use futures::TryStreamExt;
 use risingwave_common::catalog::TableId;
-use risingwave_common::system_param::reader::SystemParamsRead;
 use risingwave_common::util::epoch::Epoch;
 use risingwave_hummock_sdk::compaction_group::StateTableId;
 use risingwave_hummock_sdk::sstable_info::SstableInfo;
@@ -656,15 +655,6 @@ impl HummockManager {
             .metrics
             .time_travel_write_metadata_latency
             .start_timer();
-        if self
-            .env
-            .system_params_reader()
-            .await
-            .time_travel_retention_ms()
-            == 0
-        {
-            return Ok(None);
-        }
         async fn write_sstable_infos(
             mut sst_infos: impl Iterator<Item = &SstableInfo>,
             txn: &DatabaseTransaction,
