@@ -1,0 +1,301 @@
+# Test PostgreSQL TOAST mechanism with CDC inline
+#
+# In Debezium's default behavior with REPLICA IDENTITY DEFAULT, when updating a non-TOAST column,
+# TOAST columns are replaced with placeholders. In RisingWave, when this situation occurs,
+# the materialized operator reads old values from storage to replace the placeholders.
+# This test file verifies this scenario to ensure TOAST columns are not lost after updates.
+
+control substitution on
+
+statement ok
+drop view if exists expected_toast_arrays;
+
+statement ok
+drop materialized view if exists postgres_toast_mv;
+
+statement ok
+drop table if exists test_postgres_toast;
+
+statement ok
+drop source if exists postgres_toast_source;
+
+# Step 1: Create table with TOAST-able columns in PostgreSQL
+system ok retry 10 backoff 1s
+psql -c "
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'rw_slot_toast_test' AND database = current_database();
+    DROP PUBLICATION IF EXISTS rw_publication_toast_test;
+    DROP TABLE IF EXISTS test_postgres_toast CASCADE;
+    CREATE EXTENSION IF NOT EXISTS pgcrypto;
+    CREATE EXTENSION IF NOT EXISTS vector;
+    CREATE TABLE test_postgres_toast (
+        id int PRIMARY KEY,
+        v1 int,
+        v2 jsonb,
+        v3 varchar,
+        v4 text,
+        v5 bytea,
+        v6 jsonb[],
+        v7 varchar[],
+        v8 text[],
+        v9 bytea[],
+        v10 vector(2000),
+        uuids uuid[],
+        ints int[],
+        bigints bigint[],
+        dates date[],
+        v100 int
+    );
+"
+
+# Step 2: Create RisingWave source from PostgreSQL CDC
+statement ok
+create source postgres_toast_source with (
+  username = '${PGUSER:$USER}',
+  connector = 'postgres-cdc',
+  hostname = '${PGHOST:localhost}',
+  port = '${PGPORT:5432}',
+  password = '${PGPASSWORD:}',
+  database.name = '${PGDATABASE:postgres}',
+  schema.name = 'public',
+  publication.name = 'rw_publication_toast_test',
+  slot.name = 'rw_slot_toast_test'
+);
+
+# Step 3: Create table from source
+statement ok
+create table test_postgres_toast(*) from postgres_toast_source table 'public.test_postgres_toast';
+
+# Step 4: Create materialized view to trigger MaterializeExecutor
+statement ok
+create materialized view postgres_toast_mv as select * from test_postgres_toast;
+
+# Step 5: Insert large TOAST data (id=2) - all columns trigger TOAST
+system ok
+psql -c "
+    INSERT INTO test_postgres_toast (
+        id, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10,
+        uuids, ints, bigints, dates, v100
+    )
+    SELECT
+        2,
+        22,
+        jsonb_build_object(
+            'large_data', (
+                SELECT jsonb_agg(jsonb_build_object(
+                    'id', i,
+                    'random_string', encode(gen_random_bytes(20), 'hex'),
+                    'timestamp', now() + (i || ' seconds')::interval
+                ))
+                FROM generate_series(1, 500) i
+            ),
+            'nested_object', jsonb_build_object(
+                'level1', jsonb_build_object(
+                    'level2', jsonb_build_object('data', encode(gen_random_bytes(100), 'hex'))
+                )
+            )
+        ),
+        (SELECT string_agg(encode(gen_random_bytes(10), 'hex'), '') FROM generate_series(1, 1000)),
+        (SELECT string_agg(encode(gen_random_bytes(15), 'hex'), '') FROM generate_series(1, 1000)),
+        (SELECT string_agg(encode(gen_random_bytes(200), 'hex'), '')::bytea FROM generate_series(1, 5000)),
+        (
+            SELECT array_agg(jsonb_build_object(
+                'array_id', gs.i,
+                'nested_data', jsonb_build_object(
+                    'level1', jsonb_build_object(
+                        'level2', jsonb_build_object(
+                            'random_values', (
+                                SELECT jsonb_agg(encode(gen_random_bytes(10), 'hex'))
+                                FROM generate_series(1, 50)
+                            )
+                        )
+                    )
+                ),
+                'metadata', jsonb_build_object(
+                    'timestamp', now() + (gs.i || ' seconds')::interval,
+                    'random_string', encode(gen_random_bytes(20), 'hex')
+                )
+            ))
+            FROM generate_series(1, 300) gs(i)
+        ),
+        ARRAY[
+            'small_string',
+            (SELECT string_agg(encode(gen_random_bytes(10), 'hex'), '') FROM generate_series(1, 2000))
+        ],
+        (
+            SELECT array_agg((
+                SELECT string_agg(encode(gen_random_bytes(8), 'hex'), '')
+                FROM generate_series(1, 150)
+            ))
+            FROM generate_series(1, 400)
+        ),
+        (
+            SELECT array_agg((
+                SELECT string_agg(encode(gen_random_bytes(50), 'hex'), '')::bytea
+                FROM generate_series(1, 100)
+            ))
+            FROM generate_series(1, 200)
+        ),
+        array_fill(0.5::real, ARRAY[2000])::vector(2000),
+        ARRAY(SELECT lpad(i::text, 32, '0')::uuid FROM generate_series(1, 1024) i ORDER BY i),
+        ARRAY(SELECT i FROM generate_series(1, 4096) i ORDER BY i),
+        ARRAY(SELECT 5000000000 + i FROM generate_series(1, 4096) i ORDER BY i),
+        ARRAY(SELECT DATE '2020-01-01' + i FROM generate_series(1, 4096) i ORDER BY i),
+        100;
+"
+
+# Wait for data synchronization
+
+# Step 6: Verify initial TOAST data synchronization
+statement ok
+create view expected_toast_arrays as
+select
+    array_agg('00000000-0000-0000-0000-' || lpad(i::varchar, 12, '0') order by i)
+        filter (where i <= 1024) as uuids,
+    array_agg(i order by i) as ints,
+    array_agg(5000000000 + i order by i) as bigints,
+    array_agg(date '2020-01-01' + i order by i) as dates
+from generate_series(1, 4096) as series(i);
+
+query IITTTTTTTTTTTTTI retry 6 backoff 1s
+select
+    id,
+    v1,
+    case when octet_length(v2::text) > 50000 then 'toast-triggered' else 'small' end as v2_size_check,
+    case when octet_length(v3) > 15000 then 'toast-triggered' else 'small' end as v3_size_check,
+    case when octet_length(v4) > 25000 then 'toast-triggered' else 'small' end as v4_size_check,
+    case when octet_length(v5) > 1500000 then 'toast-triggered' else 'small' end as v5_size_check,
+    case when octet_length(v6::text) > 400000 then 'toast-triggered' else 'small' end as v6_size_check,
+    case when octet_length(v7::text) > 30000 then 'toast-triggered' else 'small' end as v7_size_check,
+    case when octet_length(v8::text) > 900000 then 'toast-triggered' else 'small' end as v8_size_check,
+    case when octet_length(v9::text) > 3000000 then 'toast-triggered' else 'small' end as v9_size_check,
+    case when octet_length(v10::text) > 7000 then 'toast-triggered' else 'small' end as v10_size_check,
+    actual.uuids = expected.uuids,
+    actual.ints = expected.ints,
+    actual.bigints = expected.bigints,
+    actual.dates = expected.dates,
+    v100
+from test_postgres_toast actual cross join expected_toast_arrays expected
+where id = 2;
+----
+2 22 toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered t t t t 100
+
+# Step 7: Insert small data (id=3) - no TOAST triggered
+system ok
+psql -c "
+    INSERT INTO test_postgres_toast (id, v1, v2, v3, v4, v5, v6, v7, v8, v9, v100)
+    VALUES (
+        3,
+        33,
+        jsonb_build_object('small', 'jsonb'),
+        'small_varchar',
+        'small_text',
+        'small_bytea'::bytea,
+        ARRAY[
+            jsonb_build_object('small', 'jsonb1'),
+            jsonb_build_object('small', 'jsonb2')
+        ],
+        ARRAY['small_varchar1', 'small_varchar2'],
+        ARRAY['small_text1', 'small_text2'],
+        ARRAY['small_bytea1'::bytea, 'small_bytea2'::bytea],
+        300
+    );
+"
+
+# Wait for small data synchronization
+
+# Step 8: Verify small data synchronization
+query TTTTTTTTTTTTT retry 4 backoff 1s
+select
+    id,
+    v1,
+    case when octet_length(v2::text) > 50000 then 'toast-triggered' else 'small' end as v2_size_check,
+    case when octet_length(v3) > 15000 then 'toast-triggered' else 'small' end as v3_size_check,
+    case when octet_length(v4) > 25000 then 'toast-triggered' else 'small' end as v4_size_check,
+    case when octet_length(v5) > 1500000 then 'toast-triggered' else 'small' end as v5_size_check,
+    case when octet_length(v6::text) > 400000 then 'toast-triggered' else 'small' end as v6_size_check,
+    case when octet_length(v7::text) > 30000 then 'toast-triggered' else 'small' end as v7_size_check,
+    case when octet_length(v8::text) > 900000 then 'toast-triggered' else 'small' end as v8_size_check,
+    case when octet_length(v9::text) > 3000000 then 'toast-triggered' else 'small' end as v9_size_check,
+    case when v10 is null then 'null' else 'present' end as v10_check,
+    v100
+from test_postgres_toast
+where id = 3;
+----
+3 33 small small small small small small small small null 300
+
+# Step 9: Update non-TOAST column v100 for both rows
+system ok
+psql -c "UPDATE test_postgres_toast SET v100 = 999 WHERE id = 2;"
+
+system ok
+psql -c "UPDATE test_postgres_toast SET v100 = 999 WHERE id = 3;"
+
+# Wait for update propagation
+
+# Step 10: Verify TOAST columns are preserved after UPDATE (id=2)
+# After updating non-TOAST columns, the original TOAST columns should remain unchanged
+# instead of being replaced by placeholders. Check that TOAST column lengths are preserved.
+# Verify TOAST columns have reasonable sizes (not placeholder values).
+# For the vector column, also check that the first element is still `0.5` (the
+# original value), not the sentinel `f32::MAX` that the JSON parser materialises
+# for the Debezium unchanged-TOAST placeholder.
+query IITTTTTTTTTTTTTTI retry 4 backoff 1s
+select
+    id,
+    v1,
+    case when octet_length(v2::text) > 50000 then 'toast-triggered' else 'small' end as v2_size_check,
+    case when octet_length(v3) > 15000 then 'toast-triggered' else 'small' end as v3_size_check,
+    case when octet_length(v4) > 25000 then 'toast-triggered' else 'small' end as v4_size_check,
+    case when octet_length(v5) > 1500000 then 'toast-triggered' else 'small' end as v5_size_check,
+    case when octet_length(v6::text) > 400000 then 'toast-triggered' else 'small' end as v6_size_check,
+    case when octet_length(v7::text) > 30000 then 'toast-triggered' else 'small' end as v7_size_check,
+    case when octet_length(v8::text) > 900000 then 'toast-triggered' else 'small' end as v8_size_check,
+    case when octet_length(v9::text) > 3000000 then 'toast-triggered' else 'small' end as v9_size_check,
+    case when octet_length(v10::text) > 7000 then 'toast-triggered' else 'small' end as v10_size_check,
+    case when left(v10::text, 5) = '[0.5,' then 'preserved' else 'sentinel-leaked' end as v10_content_check,
+    actual.uuids = expected.uuids,
+    actual.ints = expected.ints,
+    actual.bigints = expected.bigints,
+    actual.dates = expected.dates,
+    v100
+from test_postgres_toast actual cross join expected_toast_arrays expected
+where id = 2;
+----
+2 22 toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered toast-triggered preserved t t t t 999
+
+# Step 11: Test DELETE with TOAST columns (id=2)
+system ok
+psql -c "DELETE FROM test_postgres_toast WHERE id = 2;"
+
+# Wait for DELETE to propagate
+
+# Step 12: Verify DELETE was processed correctly
+# The row with id=2 should be removed from RisingWave
+query TTTTT retry 4 backoff 1s
+select count(*) from test_postgres_toast where id = 2;
+----
+0
+
+# Clean up
+statement ok
+drop view expected_toast_arrays;
+
+statement ok
+drop materialized view postgres_toast_mv;
+
+statement ok
+drop table test_postgres_toast;
+
+statement ok
+drop source postgres_toast_source;
+
+system ok retry 10 backoff 1s
+psql -c "
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'rw_slot_toast_test' AND database = current_database();
+    DROP PUBLICATION IF EXISTS rw_publication_toast_test;
+    DROP TABLE IF EXISTS test_postgres_toast;
+"
