@@ -273,6 +273,22 @@ pub struct OpendalConfig {
     pub bucket: String,
 }
 
+/// A single-node HDFS cluster exposing `WebHDFS` to host-side clients.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct WebhdfsConfig {
+    #[serde(rename = "use")]
+    phantom_use: Option<String>,
+    pub id: String,
+    /// Hostname advertised in `WebHDFS` `DataNode` redirects.
+    pub address: String,
+    pub port: u16,
+    pub datanode_port: u16,
+    pub image: String,
+    pub user_managed: bool,
+    pub persist_data: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[serde(deny_unknown_fields)]
@@ -704,6 +720,7 @@ pub enum ServiceConfig {
     Grafana(GrafanaConfig),
     Tempo(TempoConfig),
     Opendal(OpendalConfig),
+    Webhdfs(WebhdfsConfig),
     AwsS3(AwsS3Config),
     Moto(MotoConfig),
     Kafka(KafkaConfig),
@@ -778,6 +795,7 @@ impl ServiceConfig {
             Self::Doris(c) => &c.id,
             Self::Starrocks(c) => &c.id,
             Self::Opendal(c) => &c.id,
+            Self::Webhdfs(c) => &c.id,
             Self::MySql(c) => &c.id,
             Self::MariaDb(c) => &c.id,
             Self::Postgres(c) => &c.id,
@@ -817,6 +835,7 @@ impl ServiceConfig {
             Self::Doris(c) => Some(c.query_port),
             Self::Starrocks(c) => Some(c.query_port),
             Self::Opendal(_) => None,
+            Self::Webhdfs(c) => Some(c.port),
             Self::MySql(c) => Some(c.port),
             Self::MariaDb(c) => Some(c.port),
             Self::Postgres(c) => Some(c.port),
@@ -855,6 +874,7 @@ impl ServiceConfig {
             Self::Doris(c) => c.user_managed,
             Self::Starrocks(c) => c.user_managed,
             Self::Opendal(_c) => false,
+            Self::Webhdfs(c) => c.user_managed,
             Self::MySql(c) => c.user_managed,
             Self::MariaDb(c) => c.user_managed,
             Self::Postgres(c) => c.user_managed,
@@ -884,6 +904,7 @@ impl ServiceConfig {
                 Observability
             }
             ServiceConfig::Opendal(_) | ServiceConfig::AwsS3(_) => RisingWave,
+            ServiceConfig::Webhdfs(_) => RisingWave,
             ServiceConfig::Moto(_) => RisingWave,
             ServiceConfig::Kafka(_) | ServiceConfig::SchemaRegistry(_) => Kafka,
             ServiceConfig::Pubsub(_) => Pubsub,

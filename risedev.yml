@@ -1826,6 +1826,17 @@ template:
 
     max-bytes-per-trace: 5000000
 
+  # Single-node HDFS for local development. Both HTTP ports bind to host loopback.
+  webhdfs:
+    id: webhdfs-${port}
+    # Must be reachable from the host; returned in DataNode redirect URLs.
+    address: "127.0.0.1"
+    port: 9870
+    datanode-port: 9864
+    image: "ghcr.io/apache/hadoop:3.5.0"
+    user-managed: false
+    persist-data: true
+
   opendal:
     id: opendal
 
