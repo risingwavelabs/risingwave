@@ -26,7 +26,7 @@ use risingwave_common::catalog::TableId;
 use risingwave_common::system_param::reader::SystemParamsRead;
 use risingwave_common::util::epoch::Epoch;
 use risingwave_hummock_sdk::{
-    HummockEpoch, HummockObjectId, HummockRawObjectId, VALID_OBJECT_ID_SUFFIXES,
+    HummockEpoch, HummockObjectId, HummockRawObjectId, HummockVersionId, VALID_OBJECT_ID_SUFFIXES,
     get_object_data_path, get_object_id_from_path,
 };
 use risingwave_meta_model::hummock_sequence::HUMMOCK_NOW;
@@ -480,6 +480,7 @@ impl HummockManager {
 
     pub async fn delete_time_travel_metadata(
         &self,
+        max_version_id: HummockVersionId,
         pinned_snapshot_epochs: HashMap<TableId, HashSet<HummockEpoch>>,
     ) -> MetaResult<()> {
         let current_epoch_time = Epoch::now().physical_time();
@@ -492,8 +493,9 @@ impl HummockManager {
             ),
         )
         .0;
-        self.truncate_time_travel_metadata(epoch_watermark, pinned_snapshot_epochs)
+        self.truncate_time_travel_metadata(epoch_watermark, max_version_id, pinned_snapshot_epochs)
             .await?;
+        self.clear_unused_time_travel_metadata().await?;
         Ok(())
     }
 

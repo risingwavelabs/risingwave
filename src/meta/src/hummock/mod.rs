@@ -26,6 +26,7 @@ mod metrics_utils;
 pub mod mock_hummock_meta_client;
 pub mod model;
 pub mod test_utils;
+pub mod time_travel_pins;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -111,14 +112,8 @@ pub fn start_truncate_table_change_log_loop(
                     return;
                 }
             }
-            let Some(truncate_info) = get_truncate_info().await else {
-                tracing::warn!(
-                    "table change log truncation paused because retention metadata is unavailable"
-                );
-                continue;
-            };
             if let Err(err) = hummock_manager
-                .truncate_table_change_log(truncate_info)
+                .truncate_table_change_log(get_truncate_info())
                 .await
             {
                 tracing::warn!(error = %err.as_report(), "Table change log truncation error");
@@ -174,14 +169,32 @@ pub fn start_vacuum_time_travel_metadata_loop(
                     return;
                 }
             }
-            let Some(pinned_snapshot_epochs) = get_pinned_snapshot_epochs().await else {
+            // A snapshot that is committed after this version may be pinned too, so only older ones can
+            // be deleted. See `TimeTravelPins` for the order of the two kinds of pins.
+            let (max_version_id, mut pinned_snapshot_epochs) = hummock_manager
+                .on_current_version(|version| {
+                    let mut pinned_epochs = hummock_manager.env.time_travel_pins.pinned_epochs();
+                    for (table_id, epochs) in &mut pinned_epochs {
+                        let committed_epoch = version.table_committed_epoch(*table_id);
+                        epochs.retain(|epoch| Some(*epoch) <= committed_epoch);
+                    }
+                    (version.id, pinned_epochs)
+                })
+                .await;
+            let Some(recorded_snapshot_epochs) = get_pinned_snapshot_epochs().await else {
                 tracing::warn!(
                     "time travel vacuum paused because pinned snapshots are unavailable"
                 );
                 continue;
             };
+            for (table_id, epochs) in recorded_snapshot_epochs {
+                pinned_snapshot_epochs
+                    .entry(table_id)
+                    .or_default()
+                    .extend(epochs);
+            }
             if let Err(err) = hummock_manager
-                .delete_time_travel_metadata(pinned_snapshot_epochs)
+                .delete_time_travel_metadata(max_version_id, pinned_snapshot_epochs)
                 .await
             {
                 tracing::warn!(error = %err.as_report(), "Vacuum time travel metadata error");

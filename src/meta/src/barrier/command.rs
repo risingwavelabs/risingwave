@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
+use std::sync::Arc;
 
 use chrono::NaiveDateTime;
 use itertools::Itertools;
@@ -51,6 +52,7 @@ use risingwave_pb::stream_plan::{
     SubscriptionUpstreamInfo, ThrottleMutation, UpdateMutation,
 };
 use risingwave_pb::stream_service::BarrierCompleteResponse;
+use tokio::sync::oneshot;
 use tracing::warn;
 
 use super::info::InflightDatabaseInfo;
@@ -64,6 +66,7 @@ use crate::controller::fragment::{InflightActorInfo, InflightFragmentInfo};
 use crate::controller::scale::LoadedFragmentContext;
 use crate::controller::utils::StreamingJobExtraInfo;
 use crate::hummock::NewTableFragmentInfo;
+use crate::hummock::time_travel_pins::{TimeTravelPin, TimeTravelPins};
 use crate::manager::{StreamingJob, StreamingJobType};
 use crate::model::{
     ActorId, ActorUpstreams, DispatcherId, FragmentDownstreamRelation, FragmentId,
@@ -427,12 +430,41 @@ pub type TableLogEpochs = Vec<(Vec<u64>, u64)>;
 pub type UpstreamTableLogEpochs = HashMap<TableId, TableLogEpochs>;
 pub type SinceTimestampResolvedEpoch = (u64, TableLogEpochs);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SnapshotBackfillInfo {
     /// `table_id` -> `Some(snapshot_backfill_epoch)`
     /// The `snapshot_backfill_epoch` should be None at the beginning, and be filled
     /// by global barrier worker when handling the command.
     pub upstream_mv_table_id_to_backfill_epoch: HashMap<TableId, Option<u64>>,
+    /// Keeps the snapshots until the command that has this info has recorded their epochs.
+    snapshots: Vec<Arc<TimeTravelPin>>,
+}
+
+impl SnapshotBackfillInfo {
+    pub fn new(upstream_mv_table_id_to_backfill_epoch: HashMap<TableId, Option<u64>>) -> Self {
+        Self {
+            upstream_mv_table_id_to_backfill_epoch,
+            snapshots: vec![],
+        }
+    }
+
+    /// Lets the job read all upstream tables at `epoch`.
+    pub fn choose_snapshot(&mut self, epoch: u64, pins: &TimeTravelPins) {
+        let table_ids = self.upstream_mv_table_id_to_backfill_epoch.keys();
+        self.set_snapshot(pins.pin(table_ids.copied().collect(), epoch));
+    }
+
+    pub fn set_snapshot(&mut self, snapshot: Arc<TimeTravelPin>) {
+        for table_id in snapshot.table_ids() {
+            assert_eq!(
+                self.upstream_mv_table_id_to_backfill_epoch
+                    .insert(*table_id, Some(snapshot.epoch())),
+                Some(None),
+                "must be an upstream table without a snapshot"
+            );
+        }
+        self.snapshots.push(snapshot);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -540,6 +572,9 @@ pub enum Command {
     CreateSubscription {
         subscription_id: SubscriptionId,
         upstream_mv_table_id: TableId,
+        /// Receives the snapshot that the change log of the table starts after, if the subscription is for
+        /// a job that reads both.
+        snapshot_tx: Option<oneshot::Sender<Arc<TimeTravelPin>>>,
     },
 
     /// `DropSubscription` command generates a `DropSubscriptionsMutation` to notify

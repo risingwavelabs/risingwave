@@ -22,7 +22,7 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use itertools::Itertools;
 use risingwave_common::bail;
-use risingwave_common::catalog::{DatabaseId, TableId};
+use risingwave_common::catalog::{DatabaseId, FragmentTypeFlag, TableId};
 use risingwave_common::id::JobId;
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_cont;
 use risingwave_connector::source::SplitImpl;
@@ -400,6 +400,8 @@ impl GlobalBarrierWorkerContextImpl {
         Ok(committed_epoch)
     }
 
+    /// Marks the jobs as created that had finished their snapshot backfill before the recovery, without
+    /// being marked yet. They do not report it again.
     async fn finish_completed_independent_snapshot_jobs(
         &self,
         recovery_context: &LoadedRecoveryContext,
@@ -422,6 +424,12 @@ impl GlobalBarrierWorkerContextImpl {
                 "batch refresh"
             } else if is_iceberg_v3 {
                 "Iceberg V3"
+            } else if fragments.values().any(|fragment| {
+                fragment
+                    .fragment_type_mask
+                    .contains(FragmentTypeFlag::SnapshotBackfillStreamScan)
+            }) {
+                "snapshot backfill"
             } else {
                 continue;
             };
@@ -435,19 +443,30 @@ impl GlobalBarrierWorkerContextImpl {
             .ok_or_else(|| anyhow!("independent job {} has no snapshot backfill info", job_id))?;
             let committed_epoch =
                 Self::resolve_job_committed_epoch(job_id, fragments, state_table_committed_epochs)?;
-            let snapshot_epoch = snapshot_backfill_info
-                .upstream_mv_table_id_to_backfill_epoch
-                .values()
-                .find_map(|epoch| *epoch)
-                .unwrap_or(committed_epoch);
-            if committed_epoch < snapshot_epoch {
+            let upstream_epochs = snapshot_backfill_info.upstream_mv_table_id_to_backfill_epoch;
+            let finish_epoch = if is_batch_refresh || is_iceberg_v3 {
+                // The job keeps its own graph after the snapshot.
+                upstream_epochs
+                    .values()
+                    .find_map(|epoch| *epoch)
+                    .unwrap_or(committed_epoch)
+            } else {
+                // The job is in the graph of its upstream once it has caught up.
+                let upstream_table_id = upstream_epochs.keys().next().expect("should not be empty");
+                *state_table_committed_epochs
+                    .get(upstream_table_id)
+                    .ok_or_else(|| {
+                        anyhow!("cannot get committed epoch on table {}.", upstream_table_id)
+                    })?
+            };
+            if committed_epoch < finish_epoch {
                 continue;
             }
 
             info!(
                 %job_id,
                 committed_epoch,
-                snapshot_epoch,
+                finish_epoch,
                 job_type,
                 "finish completed independent snapshot job during recovery"
             );
