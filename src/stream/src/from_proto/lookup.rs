@@ -94,6 +94,7 @@ impl ExecutorBuilder for LookupExecutorBuilder {
                     arrangement_col_descs,
                     arrangement_order_rules,
                     use_current_epoch: lookup.use_current_epoch,
+                    receive_first: lookup.receive_first(),
                     stream_join_key_indices: lookup
                         .stream_key
                         .iter()
