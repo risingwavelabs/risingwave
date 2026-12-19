@@ -142,7 +142,10 @@ impl SortExecutor {
                 None
             } else {
                 let Some(backend) = &spill_backend else {
-                    return Err(BatchError::OutOfMemory(mem_context.mem_limit()));
+                    return Err(BatchError::OutOfMemory {
+                        limit: mem_context.mem_limit(),
+                        reason: None,
+                    });
                 };
                 Some(backend)
             };
