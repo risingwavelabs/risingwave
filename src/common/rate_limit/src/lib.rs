@@ -372,6 +372,8 @@ pub struct LeakBucket {
     scale: AtomicU64,
 
     /// Last request's TAT (Theoretical Arrival Time) in nanosecond.
+    ///
+    /// `ltat - now` is the current debt, it may be negative (credit) after an over-sleep.
     ltat: AtomicU64,
 
     /// Zero time instant.
@@ -384,6 +386,21 @@ pub struct LeakBucket {
 }
 
 impl LeakBucket {
+    /// The largest credit (`now - ltat`) kept for the following requests.
+    ///
+    /// A timer fires later than asked, and the over-sleep credits the following requests. The
+    /// credit is capped so an idle limiter cannot accumulate a large burst. The cap must be
+    /// larger than the usual over-sleep of a timer, otherwise the part above it is lost on every
+    /// sleep and the achieved rate stays below the configured one.
+    ///
+    /// Consequently up to `rate * (DEBT_CAP + CREDIT_CAP)` quotas may be allowed in a burst.
+    const CREDIT_CAP: u64 = Duration::from_millis(10).as_nanos() as u64;
+    /// The largest debt (`ltat - now`) a request may leave behind.
+    ///
+    /// A request is allowed as long as the debt after it does not exceed this cap, so that many
+    /// small requests are coalesced into one sleep of at least this duration instead of many
+    /// sub-millisecond sleeps that tokio would each round up to 1 ms.
+    const DEBT_CAP: u64 = Duration::from_millis(5).as_nanos() as u64;
     const NANO: u64 = Duration::from_secs(1).as_nanos() as u64;
 
     /// calculate the weight scale per 1.0 unit quota in nanosecond.
@@ -422,13 +439,13 @@ impl LeakBucket {
         let tat = loop {
             let tat = ltat + weight;
 
-            if tat > tnow {
+            if tat > tnow + Self::DEBT_CAP {
                 self.total_waited_nanos
                     .fetch_add((tat - tnow) as i64, Ordering::Relaxed);
                 return Err(Duration::from_nanos(tat - tnow));
             }
 
-            let ltat_new = std::cmp::max(tat, tnow);
+            let ltat_new = std::cmp::max(tat, tnow.saturating_sub(Self::CREDIT_CAP));
 
             match self
                 .ltat
@@ -442,7 +459,7 @@ impl LeakBucket {
         self.total_allowed_quotas
             .fetch_add(quota, Ordering::Relaxed);
         self.total_waited_nanos
-            .fetch_sub((tnow - tat) as i64, Ordering::Relaxed);
+            .fetch_sub(tnow.saturating_sub(tat) as i64, Ordering::Relaxed);
 
         Ok(())
     }
@@ -613,5 +630,42 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(1000)).await;
         delay.await;
+    }
+
+    /// Many small waits must be coalesced to reach the configured rate, otherwise each
+    /// sub-millisecond sleep is rounded up to 1 ms by tokio and the rate is capped at ~1k/s.
+    ///
+    /// A busy machine can only make a run slower, so a run below the expected rate is retried.
+    #[tokio::test]
+    async fn test_high_rate_small_quota() {
+        const RATE: u64 = 100_000;
+        const QUOTAS: u64 = 20_000;
+        const ATTEMPTS: usize = 5;
+        const MIN_ACHIEVED: f64 = RATE as f64 * 0.9;
+        const MAX_ACHIEVED: f64 = RATE as f64 * 2.0;
+
+        let mut achieved = 0.0;
+        for _ in 0..ATTEMPTS {
+            let l = RateLimiter::new(RateLimit::Fixed(RATE.try_into().unwrap()));
+
+            let start = Instant::now();
+            for _ in 0..QUOTAS {
+                l.wait(1).await;
+            }
+            achieved = QUOTAS as f64 / start.elapsed().as_secs_f64();
+
+            if achieved >= MIN_ACHIEVED {
+                break;
+            }
+        }
+
+        assert!(
+            achieved >= MIN_ACHIEVED,
+            "achieved: {achieved:.0}/s, configured: {RATE}/s"
+        );
+        assert!(
+            achieved <= MAX_ACHIEVED,
+            "achieved: {achieved:.0}/s, configured: {RATE}/s"
+        );
     }
 }
