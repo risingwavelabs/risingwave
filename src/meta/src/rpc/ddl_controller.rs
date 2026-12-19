@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -57,6 +57,7 @@ use risingwave_pb::ddl_service::{
     DdlProgress, TableJobType, WaitVersion, alter_name_request, alter_set_schema_request,
     alter_swap_rename_request, streaming_job_resource_type,
 };
+use risingwave_pb::expr::expr_node::RexNode;
 use risingwave_pb::meta::table_fragments::fragment::FragmentDistributionType as PbFragmentDistributionType;
 use risingwave_pb::plan_common::{PbColumnCatalog, PbExternalTableDesc};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
@@ -75,7 +76,7 @@ use crate::barrier::{BarrierManagerRef, Command, build_sink_schema_change};
 use crate::controller::catalog::{
     CrossDbSubscriptionInfo, DropTableConnectorContext, ReleaseContext,
 };
-use crate::controller::streaming_job::{FinishAutoRefreshSchemaSinkContext, SinkIntoTableContext};
+use crate::controller::streaming_job::FinishAutoRefreshSchemaSinkContext;
 use crate::controller::utils::build_select_node_list;
 use crate::error::{MetaErrorInner, bail_invalid_parameter};
 use crate::manager::iceberg_pk_index_sink::IcebergPkIndexSinkManager;
@@ -1775,7 +1776,6 @@ impl DdlController {
         });
 
         tracing::debug!(id = %job_id, "building replace streaming job");
-        let mut updated_sink_catalogs = vec![];
 
         let mut drop_table_connector_ctx = None;
         let result: MetaResult<_> = try {
@@ -1811,6 +1811,7 @@ impl DdlController {
                     .catalog_controller
                     .get_all_upstream_sink_infos(table, union_fragment.fragment_id as _)
                     .await?;
+                reject_discarded_sink_columns(table, &upstream_infos)?;
                 refill_upstream_sink_union_in_table(&mut union_fragment.nodes, &upstream_infos);
 
                 for upstream_info in &upstream_infos {
@@ -1819,9 +1820,6 @@ impl DdlController {
                         .entry(upstream_fragment_id)
                         .or_default()
                         .push(upstream_info.new_sink_downstream.clone());
-                    if upstream_info.sink_original_target_columns.is_empty() {
-                        updated_sink_catalogs.push(upstream_info.sink_id);
-                    }
                 }
             }
 
@@ -1864,9 +1862,6 @@ impl DdlController {
                         tmp_id,
                         streaming_job,
                         replace_upstream,
-                        SinkIntoTableContext {
-                            updated_sink_catalogs,
-                        },
                         drop_table_connector_ctx.as_ref(),
                         auto_refresh_schema_sink_finish_ctx,
                     )
@@ -2060,6 +2055,12 @@ impl DdlController {
             let target_table = tables
                 .first()
                 .ok_or_else(|| MetaError::catalog_id_not_found("table", *table_id))?;
+            if sink.target_column_ids.is_empty() {
+                return Err(MetaError::invalid_parameter(format!(
+                    "sink \"{}\" writes no column of table \"{}\"",
+                    sink.name, target_table.name
+                )));
+            }
             let sink_fragment = stream_job_fragments
                 .sink_fragment()
                 .ok_or_else(|| anyhow::anyhow!("sink fragment not found for sink {}", sink.id))?;
@@ -2070,11 +2071,25 @@ impl DdlController {
                 .await?;
             let upstream_sink_info = build_upstream_sink_info(
                 sink.id,
+                sink.name.clone(),
+                &sink.target_column_ids,
                 sink.original_target_columns.clone(),
                 sink_fragment.fragment_id as _,
                 target_table,
                 mview_fragment_id,
             )?;
+            if !upstream_sink_info.discarded_columns.is_empty() {
+                bail!(
+                    "column(s) {} of table \"{}\" were dropped or altered while sink \"{}\" was being created, please retry",
+                    upstream_sink_info
+                        .discarded_columns
+                        .iter()
+                        .map(|c| format!("\"{}\"", c.name))
+                        .join(", "),
+                    target_table.name,
+                    sink.name,
+                );
+            }
             Some(upstream_sink_info)
         } else {
             None
@@ -2525,21 +2540,13 @@ fn report_create_object(
 
 pub fn build_upstream_sink_info(
     sink_id: SinkId,
-    original_target_columns: Vec<PbColumnCatalog>,
+    sink_name: String,
+    target_column_ids: &[i32],
+    sink_columns: Vec<PbColumnCatalog>,
     sink_fragment_id: FragmentId,
     target_table: &PbTable,
     target_fragment_id: FragmentId,
 ) -> MetaResult<UpstreamSinkInfo> {
-    let sink_columns = if !original_target_columns.is_empty() {
-        original_target_columns.clone()
-    } else {
-        // This is due to the fact that the value did not exist in earlier versions,
-        // which means no schema changes such as `ADD/DROP COLUMN` have been made to the table.
-        // Therefore the columns of the table at this point are `original_target_columns`.
-        // This value of sink will be filled on the meta.
-        target_table.columns.clone()
-    };
-
     let sink_output_fields = sink_columns
         .iter()
         .map(|col| Field::from(col.column_desc.as_ref().unwrap()).to_prost())
@@ -2583,15 +2590,54 @@ pub fn build_upstream_sink_info(
         output_mapping: PbDispatchOutputMapping::simple(output_indices),
     };
     let current_target_columns = target_table.get_columns();
-    let project_exprs = build_select_node_list(&sink_columns, current_target_columns)?;
+    let project_exprs = build_select_node_list(&sink_columns, current_target_columns);
+    let discarded_columns = sink_columns
+        .into_iter()
+        .map(|c| c.column_desc.unwrap())
+        .enumerate()
+        .filter(|(idx, c)| {
+            target_column_ids.contains(&c.column_id)
+                && !project_exprs
+                    .iter()
+                    .any(|e| e.rex_node == Some(RexNode::InputRef(*idx as _)))
+        })
+        .map(|(_, c)| c)
+        .collect_vec();
     Ok(UpstreamSinkInfo {
         sink_id,
+        sink_name,
+        discarded_columns,
         sink_fragment_id: sink_fragment_id as _,
         sink_output_fields,
-        sink_original_target_columns: original_target_columns,
         project_exprs,
         new_sink_downstream: new_downstream_relation,
     })
+}
+
+/// Rejects a new version of `table` that discards a column written by some incoming sink.
+fn reject_discarded_sink_columns(table: &PbTable, sinks: &[UpstreamSinkInfo]) -> MetaResult<()> {
+    let mut sinks_by_column: BTreeMap<(&str, i32), BTreeSet<&str>> = BTreeMap::new();
+    for sink in sinks {
+        for column in &sink.discarded_columns {
+            sinks_by_column
+                .entry((&column.name, column.column_id))
+                .or_default()
+                .insert(&sink.sink_name);
+        }
+    }
+    if sinks_by_column.is_empty() {
+        return Ok(());
+    }
+    let errors = sinks_by_column.into_iter().map(|((name, id), sinks)| {
+        let exists = table
+            .columns
+            .iter()
+            .any(|c| c.column_desc.as_ref().unwrap().column_id == id);
+        let action = if exists { "change the type of" } else { "drop" };
+        let sinks = sinks.iter().map(|s| format!("\"{s}\"")).join(", ");
+        format!("failed to {action} column \"{name}\" because it's written by sink(s) {sinks}")
+    });
+    Err(MetaError::invalid_parameter(errors.into_iter().join("; ")))
 }
 
 pub fn refill_upstream_sink_union_in_table(
@@ -2620,6 +2666,9 @@ pub fn refill_upstream_sink_union_in_table(
 mod tests {
     use std::num::NonZeroUsize;
 
+    use risingwave_common::catalog::ColumnDesc;
+    use risingwave_common::types::DataType;
+
     use super::*;
 
     #[test]
@@ -2643,6 +2692,58 @@ mod tests {
             result,
             Err(ref e) if matches!(e.inner(), MetaErrorInner::InvalidParameter(_))
         ));
+    }
+
+    #[test]
+    fn test_discarded_sink_columns() {
+        let column = |id: i32, name: &str, ty: DataType| {
+            ColumnCatalog::visible(ColumnDesc::named(name, ColumnId::new(id), ty)).to_protobuf()
+        };
+        let int = || DataType::Int32;
+        let original = vec![
+            column(1, "a", int()),
+            column(2, "b", int()),
+            column(3, "c", int()),
+        ];
+        // The sink writes `a` and `b`, not `c`.
+        let discarded = |columns: Vec<PbColumnCatalog>| {
+            let table = PbTable {
+                columns,
+                ..Default::default()
+            };
+            let info = build_upstream_sink_info(
+                1.into(),
+                "s".to_owned(),
+                &[1, 2],
+                original.clone(),
+                1.into(),
+                &table,
+                2.into(),
+            )
+            .unwrap();
+            assert_eq!(info.project_exprs.len(), table.columns.len());
+            info.discarded_columns
+                .into_iter()
+                .map(|c| c.name)
+                .collect_vec()
+        };
+
+        assert!(discarded(original.clone()).is_empty());
+        // drop
+        assert!(discarded(vec![column(1, "a", int()), column(2, "b", int())]).is_empty());
+        assert_eq!(
+            discarded(vec![column(1, "a", int()), column(3, "c", int())]),
+            vec!["b"]
+        );
+        // drop and add a column with the same name
+        assert_eq!(
+            discarded(vec![column(1, "a", int()), column(4, "b", int())]),
+            vec!["b"]
+        );
+        // change the type
+        let with_types = |b, c| vec![column(1, "a", int()), column(2, "b", b), column(3, "c", c)];
+        assert!(discarded(with_types(int(), DataType::Int64)).is_empty());
+        assert_eq!(discarded(with_types(DataType::Int64, int())), vec!["b"]);
     }
 
     #[test]
