@@ -261,6 +261,9 @@ impl AvroParserConfig {
                     map_handling,
                 })
             }
+            SchemaLocation::Apicurio(_) => {
+                bail!("encode avro from the Apicurio Registry core API is not supported yet")
+            }
             SchemaLocation::Pulsar {
                 client_config,
                 topic,

@@ -305,6 +305,11 @@ impl EncoderBuild for AvroEncoder {
             match schema_version {
                 SchemaVersion::Confluent(x) => AvroHeader::ConfluentSchemaRegistry(x),
                 SchemaVersion::Glue(x) => AvroHeader::GlueSchemaRegistry(x),
+                SchemaVersion::Apicurio(_) => {
+                    return Err(SinkError::Config(anyhow!(
+                        "sinks with Apicurio Registry are not supported"
+                    )));
+                }
             },
         )
     }

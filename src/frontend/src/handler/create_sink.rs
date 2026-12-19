@@ -1062,6 +1062,7 @@ fn bind_sink_format_desc(
     session: &SessionImpl,
     value: FormatEncodeOptions,
 ) -> Result<SinkFormatDesc> {
+    use risingwave_connector::schema::apicurio::uses_apicurio;
     use risingwave_connector::sink::catalog::{SinkEncode, SinkFormat};
     use risingwave_connector::sink::encoder::TimestamptzHandlingMode;
     use risingwave_sqlparser::ast::{Encode as E, Format as F};
@@ -1111,6 +1112,13 @@ fn bind_sink_format_desc(
         &SINK_ALLOWED_CONNECTION_SCHEMA_REGISTRY,
     )?;
     let (mut options, secret_refs) = props.into_parts();
+
+    if uses_apicurio(options.keys().chain(secret_refs.keys())) {
+        return Err(ErrorCode::BindError(
+            "`schema.apicurio.*` options are only supported for sources".to_owned(),
+        )
+        .into());
+    }
 
     options
         .entry(TimestamptzHandlingMode::OPTION_KEY.to_owned())
