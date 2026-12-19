@@ -365,6 +365,30 @@ select x, y, (
 4 2 2
 NULL 1 2
 
+# Conditions on the outer columns must be kept when the outer side is eliminated.
+query II rowsort
+select x, y from correlated_join_t0 where exists (
+  select 1 from correlated_join_t1 join correlated_join_t2 on a = b and a = x where x > 1
+);
+----
+3 2
+
+query II rowsort
+select x, y from correlated_join_t0 where exists (
+  select 1 from correlated_join_t1 right join (select * from correlated_join_t2 where d = y) t2 on a = b where b = x and x > 1
+);
+----
+3 2
+
+query III rowsort
+select x, y, (select count(*) from correlated_join_t1 join correlated_join_t2 on a = b and a = x where b <> x) from correlated_join_t0;
+----
+1 1 0
+2 1 0
+3 2 0
+4 2 0
+NULL 1 0
+
 statement ok
 drop table correlated_join_t0;
 

@@ -2889,3 +2889,15 @@
                 ├─LogicalAgg { group_key: [t0.x, t0.y], aggs: [] }
                 │ └─LogicalScan { table: t0, columns: [t0.x, t0.y] }
                 └─LogicalScan { table: t2, columns: [t2.b, t2.d] }
+- name: conditions on the outer columns are kept when the domain is eliminated
+  sql: |
+    create table t0(x int);
+    create table t1(a int);
+    create table t2(b int);
+    select * from t0 where exists (select 1 from t1 join t2 on a = b and a = x where x > 1);
+  optimized_logical_plan_for_batch: |-
+    LogicalJoin { type: LeftSemi, on: IsNotDistinctFrom(t0.x, t1.a), output: all }
+    ├─LogicalScan { table: t0, columns: [t0.x] }
+    └─LogicalJoin { type: Inner, on: (t1.a = t2.b) AND IsNotDistinctFrom(t1.a, t2.b), output: [t1.a] }
+      ├─LogicalScan { table: t1, columns: [t1.a], predicate: IsNotNull(t1.a) AND (t1.a > 1:Int32) }
+      └─LogicalScan { table: t2, columns: [t2.b], predicate: IsNotNull(t2.b) AND (t2.b > 1:Int32) }

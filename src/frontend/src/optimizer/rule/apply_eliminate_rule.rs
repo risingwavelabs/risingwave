@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use risingwave_common::types::DataType;
 use risingwave_pb::plan_common::JoinType;
@@ -77,13 +78,17 @@ impl Rule<Logical> for ApplyEliminateRule {
         // `InputRef`.
         // TODO: Do some transformation for IN, and try to remove DAG for it.
         let mut column_mapping = HashMap::new();
-        on.conjunctions.iter().for_each(|expr| {
+        let mut other_conjunctions = vec![];
+        for expr in &on.conjunctions {
             if let ExprImpl::FunctionCall(func_call) = expr
                 && let Some((left, right, data_type)) = Self::check(func_call, apply_left_len)
+                && let Entry::Vacant(entry) = column_mapping.entry(left)
             {
-                column_mapping.insert(left, (right, data_type));
+                entry.insert((right, data_type));
+            } else {
+                other_conjunctions.push(expr.clone());
             }
-        });
+        }
         if column_mapping.len() == apply_left_len {
             // Remove DAG.
 
@@ -106,7 +111,8 @@ impl Rule<Logical> for ApplyEliminateRule {
             );
             let project = LogicalProject::create(right, exprs);
 
-            // Null reject for equal
+            // Null reject for equal. The project has the same columns as the apply, so the other
+            // conditions can be kept as they are.
             let filter_exprs: Vec<ExprImpl> = (0..correlated_indices.len())
                 .map(|i| {
                     ExprImpl::FunctionCall(Box::new(FunctionCall::new_unchecked(
@@ -118,6 +124,7 @@ impl Rule<Logical> for ApplyEliminateRule {
                         DataType::Boolean,
                     )))
                 })
+                .chain(other_conjunctions)
                 .collect();
 
             let filter = LogicalFilter::create(

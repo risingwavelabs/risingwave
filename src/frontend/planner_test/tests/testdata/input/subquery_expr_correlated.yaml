@@ -790,3 +790,11 @@
     select x, (select count(*) from t1 full join t2 on a = b and c = y and d = y where a is null or a = x) from t0;
   expected_outputs:
   - optimized_logical_plan_for_batch
+- name: conditions on the outer columns are kept when the domain is eliminated
+  sql: |
+    create table t0(x int);
+    create table t1(a int);
+    create table t2(b int);
+    select * from t0 where exists (select 1 from t1 join t2 on a = b and a = x where x > 1);
+  expected_outputs:
+  - optimized_logical_plan_for_batch
