@@ -82,16 +82,18 @@ pub fn ignored_cdc_table_with_options(
         ) {
             return !plaintext || !support_backfill_v2;
         }
-        !matches!(
+        if matches!(
             key,
             CDC_BACKFILL_ENABLE_KEY
                 | CDC_BACKFILL_SNAPSHOT_INTERVAL_KEY
                 | CDC_BACKFILL_SNAPSHOT_BATCH_SIZE_KEY
                 | CDC_COLUMN_EXCLUDE_LIST
                 | CDC_BYPASS_PK_ORDER_VALIDATION
-                | CDC_TRANSACTIONAL_KEY
                 | RETENTION_SECONDS
-        )
+        ) {
+            return !plaintext;
+        }
+        !matches!(key, CDC_TRANSACTIONAL_KEY)
     };
 
     with_options
@@ -410,6 +412,31 @@ mod tests {
         assert_eq!(
             ignored_cdc_table_with_options(&options, CdcSourceType::Postgres, Engine::Hummock),
             vec![CDC_BACKFILL_PARALLELISM]
+        );
+    }
+
+    #[test]
+    fn ignored_cdc_table_options_include_secret_ref_consumed_only_options() {
+        for key in [
+            CDC_BACKFILL_ENABLE_KEY,
+            CDC_BACKFILL_SNAPSHOT_INTERVAL_KEY,
+            CDC_BACKFILL_SNAPSHOT_BATCH_SIZE_KEY,
+            CDC_COLUMN_EXCLUDE_LIST,
+            CDC_BYPASS_PK_ORDER_VALIDATION,
+            RETENTION_SECONDS,
+        ] {
+            let options = secret_options(key);
+            assert_eq!(
+                ignored_cdc_table_with_options(&options, CdcSourceType::Postgres, Engine::Hummock),
+                vec![key],
+                "secret-reference {key} should be reported as ignored"
+            );
+        }
+
+        let options = secret_options(CDC_TRANSACTIONAL_KEY);
+        assert!(
+            ignored_cdc_table_with_options(&options, CdcSourceType::Postgres, Engine::Hummock)
+                .is_empty()
         );
     }
 
