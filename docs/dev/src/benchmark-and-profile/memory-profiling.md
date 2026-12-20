@@ -148,7 +148,7 @@ Note that the heap profiler dump file must be analyzed along with exactly the sa
 find . -name 'jeprof'
 
 # set execution permission
-chmod +x ./target/release/build/tikv-jemalloc-sys-22f0d47d5c562226/out/build/bin/jeprof
+chmod +x ./target/release/build/tikv-jemalloc-sys/22f0d47d5c562226/out/build/bin/jeprof
 ```
 
 **Faster `jeprof` (recommend)**

@@ -17,7 +17,7 @@ use std::fmt;
 
 use super::{ConfigParam, FormatEncodeOptions, SqlOption};
 use crate::ast::{
-    DataType, Expr, Ident, ObjectName, Query, SecretRefValue, SetVariableValue, Value,
+    DataType, Expr, Ident, ObjectName, Query, SecretRefValue, Sensitive, SetVariableValue, Value,
     display_comma_separated, display_separated,
 };
 use crate::tokenizer::Token;
@@ -378,7 +378,7 @@ pub enum AlterConnectionOperation {
 pub enum AlterSecretOperation {
     ChangeCredential {
         with_options: Vec<SqlOption>,
-        new_credential: Value,
+        new_credential: Sensitive<Value>,
     },
     ChangeOwner {
         new_owner_name: Ident,

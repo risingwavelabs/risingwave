@@ -102,9 +102,7 @@ impl<const N: usize> LocalHitmap<N> {
     }
 
     pub fn reset(&mut self) {
-        for elem in &mut *self.data {
-            *elem = 0;
-        }
+        self.data.fill(0);
     }
 
     pub fn merge(&mut self, other: &mut Self) {

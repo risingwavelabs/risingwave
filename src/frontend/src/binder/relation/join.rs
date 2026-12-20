@@ -221,11 +221,8 @@ impl Binder {
                         &indices_l,
                         column.clone(),
                     )?;
-                    let right_expr = Self::get_identifier_from_indices(
-                        &self.context,
-                        indices_r,
-                        column.clone(),
-                    )?;
+                    let right_expr =
+                        Self::get_identifier_from_indices(&self.context, indices_r, column)?;
                     binary_expr = Expr::BinaryOp {
                         left: Box::new(binary_expr),
                         op: BinaryOperator::And,

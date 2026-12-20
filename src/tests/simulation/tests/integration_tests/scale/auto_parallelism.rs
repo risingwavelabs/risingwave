@@ -29,6 +29,104 @@ use tokio::time::sleep;
 pub const MAX_HEARTBEAT_INTERVAL_SECS_CONFIG_FOR_AUTO_SCALE: u64 = 15;
 
 #[tokio::test]
+async fn test_replace_job_does_not_rescale_on_parallelism_control() -> Result<()> {
+    let mut config = Configuration::for_auto_parallelism(
+        MAX_HEARTBEAT_INTERVAL_SECS_CONFIG_FOR_AUTO_SCALE,
+        true,
+    );
+    config.compute_nodes = 5;
+    config.compute_resource_groups = HashMap::from([
+        (4, "scale_trigger".to_owned()),
+        (5, "scale_trigger".to_owned()),
+    ]);
+    let mut cluster = Cluster::start(config).await?;
+    cluster.simple_kill_nodes(["compute-5"]).await;
+    sleep(Duration::from_secs(
+        MAX_HEARTBEAT_INTERVAL_SECS_CONFIG_FOR_AUTO_SCALE * 2,
+    ))
+    .await;
+
+    // A separate database avoids legitimately rebuilding the replaced job as part of the
+    // sentinel's reschedule batch. Its resource group has no workers used by the replaced job.
+    let mut sentinel_session = cluster.start_session();
+    sentinel_session
+        .run("create database scale_trigger_db with resource_group = 'scale_trigger'")
+        .await?;
+    sentinel_session.run("use scale_trigger_db").await?;
+    sentinel_session
+        .run("set streaming_parallelism_for_table = adaptive")
+        .await?;
+    sentinel_session
+        .run("create table sentinel (v int)")
+        .await?;
+    let sentinel_parallelism_query = "select distinct parallelism \
+        from rw_fragment_parallelism where name = 'sentinel'";
+    sentinel_session
+        .run(sentinel_parallelism_query)
+        .await?
+        .assert_result_eq("2");
+
+    let mut session = cluster.start_session();
+    session.run("set streaming_parallelism = adaptive").await?;
+    session.run("create table t (n varchar, a int)").await?;
+    session
+        .run("create materialized view mv as select n, a from t where a >= 18")
+        .await?;
+    session
+        .run("create materialized view mv_count as select count(*) from mv")
+        .await?;
+    session
+        .run("alter materialized view mv as select n, a from t where a >= 16")
+        .await?;
+
+    // Actor counts alone would miss a reschedule that rebuilds the same parallelism.
+    let actor_query = "select a.actor_id, a.fragment_id, a.worker_id from rw_actors a \
+        join rw_fragments f on a.fragment_id = f.fragment_id \
+        where f.table_id in (select id from rw_tables where name = 't' \
+        union all select id from rw_materialized_views where name in ('mv', 'mv_count')) \
+        order by a.actor_id";
+    let actors_after_replace = session.run(actor_query).await?;
+    assert!(!actors_after_replace.trim().is_empty());
+
+    // Adding a worker outside the job's resource group triggers the real automatic controller
+    // without changing the available workers or parallelism of t, mv, or mv_count.
+    cluster.simple_restart_nodes(["compute-5"]).await;
+    let mut scaled = false;
+    for _ in 0..120 {
+        if sentinel_session
+            .run(sentinel_parallelism_query)
+            .await?
+            .trim()
+            == "4"
+        {
+            scaled = true;
+            break;
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+    assert!(
+        scaled,
+        "automatic parallelism control did not scale the sentinel"
+    );
+    // The sentinel and replaced job run in different databases, so their reschedule commands
+    // can finish independently. Allow both commands to complete before comparing actor IDs.
+    sleep(Duration::from_secs(20)).await;
+    assert_eq!(
+        session.run(actor_query).await?,
+        actors_after_replace,
+        "parallelism control rebuilt actors after replacement with unchanged workers"
+    );
+
+    session.run("insert into t values ('Alice', 17)").await?;
+    session.run("flush").await?;
+    session
+        .run("select * from mv_count")
+        .await?
+        .assert_result_eq("1");
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_passive_online_and_offline() -> Result<()> {
     let config = Configuration::for_auto_parallelism(
         MAX_HEARTBEAT_INTERVAL_SECS_CONFIG_FOR_AUTO_SCALE,

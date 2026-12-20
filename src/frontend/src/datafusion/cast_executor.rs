@@ -59,7 +59,7 @@ impl CastExecutor {
         let mut executors = Vec::new();
         for (i, (source_type, target_type)) in source_types.zip_eq_debug(target_types).enumerate() {
             let source_type =
-                IcebergArrowConvert.type_from_field(&Field::new("", source_type.clone(), true))?;
+                IcebergArrowConvert.type_from_field(&Field::new("", source_type, true))?;
 
             if source_type == target_type {
                 executors.push(None);

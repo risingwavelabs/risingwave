@@ -158,7 +158,7 @@ pub struct MetaNodeOpts {
     /// Remote storage url for storing snapshots.
     #[clap(long, hide = true, env = "RW_BACKUP_STORAGE_URL")]
     #[override_opts(path = system.backup_storage_url)]
-    pub backup_storage_url: Option<String>,
+    pub backup_storage_url: Option<StateStoreUrl>,
 
     /// Remote directory for storing snapshots.
     #[clap(long, hide = true, env = "RW_BACKUP_STORAGE_DIRECTORY")]

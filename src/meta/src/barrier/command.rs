@@ -39,13 +39,14 @@ use risingwave_pb::stream_plan::add_mutation::PbNewUpstreamSink;
 use risingwave_pb::stream_plan::barrier::BarrierKind as PbBarrierKind;
 use risingwave_pb::stream_plan::barrier_mutation::Mutation;
 use risingwave_pb::stream_plan::connector_props_change_mutation::ConnectorPropsInfo;
+use risingwave_pb::stream_plan::load_mutation::Action as PbLoadAction;
 use risingwave_pb::stream_plan::sink_schema_change::Op as PbSinkSchemaChangeOp;
 use risingwave_pb::stream_plan::throttle_mutation::ThrottleConfig;
 use risingwave_pb::stream_plan::update_mutation::{DispatcherUpdate, MergeUpdate};
 use risingwave_pb::stream_plan::{
     AddMutation, ConnectorPropsChangeMutation, Dispatcher, DropSubscriptionsMutation,
-    ListFinishMutation, LoadFinishMutation, PauseMutation, PbSinkAddColumnsOp, PbSinkDropColumnsOp,
-    PbSinkSchemaChange, PbStreamNode, PbUpstreamSinkInfo, ResumeMutation,
+    LoadFinishMutation, LoadId, LoadMutation, PauseMutation, PbSinkAddColumnsOp,
+    PbSinkDropColumnsOp, PbSinkSchemaChange, PbStreamNode, PbUpstreamSinkInfo, ResumeMutation,
     SourceChangeSplitMutation, StartFragmentBackfillMutation, StopMutation,
     SubscriptionUpstreamInfo, ThrottleMutation, UpdateMutation,
 };
@@ -560,9 +561,10 @@ pub enum Command {
         staging_table_id: TableId,
         trigger_time: NaiveDateTime,
     },
+    /// Seals the listing of the load of `source_id`: its readers finish once their assigned
+    /// input is read.
     ListFinish {
-        table_id: TableId,
-        associated_source_id: SourceId,
+        source_id: SourceId,
     },
     LoadFinish {
         table_id: TableId,
@@ -671,14 +673,7 @@ impl std::fmt::Display for Command {
                 "Refresh: {} (source: {}, cycle: {})",
                 table_id, associated_source_id, trigger_time
             ),
-            Command::ListFinish {
-                table_id,
-                associated_source_id,
-            } => write!(
-                f,
-                "ListFinish: {} (source: {})",
-                table_id, associated_source_id
-            ),
+            Command::ListFinish { source_id } => write!(f, "ListFinish: {source_id}"),
             Command::LoadFinish {
                 table_id,
                 associated_source_id,
@@ -854,6 +849,27 @@ impl BarrierKind {
             BarrierKind::Barrier => "Barrier",
             BarrierKind::Checkpoint(_) => "Checkpoint",
         }
+    }
+}
+
+/// Build the same visible-schema transition for preflight and the replacement barrier.
+pub(crate) fn build_sink_schema_change(
+    columns: &[PbColumnCatalog],
+    added_fields: impl IntoIterator<Item = PbField>,
+    removed_column_names: &[String],
+) -> PbSinkSchemaChange {
+    let op = if !removed_column_names.is_empty() {
+        PbSinkSchemaChangeOp::DropColumns(PbSinkDropColumnsOp {
+            column_names: removed_column_names.to_vec(),
+        })
+    } else {
+        PbSinkSchemaChangeOp::AddColumns(PbSinkAddColumnsOp {
+            fields: added_fields.into_iter().collect(),
+        })
+    };
+    PbSinkSchemaChange {
+        original_schema: sink_original_schema_fields(columns),
+        op: Some(op),
     }
 }
 
@@ -1436,21 +1452,20 @@ impl Command {
         }
     }
 
-    /// Build the `RefreshStart` mutation.
-    pub(super) fn refresh_to_mutation(
-        table_id: TableId,
-        associated_source_id: SourceId,
-    ) -> Mutation {
-        Mutation::RefreshStart(risingwave_pb::stream_plan::RefreshStartMutation {
-            table_id,
-            associated_source_id,
-        })
+    /// Build the `Load { Start }` mutation for the load of `source_id`.
+    pub(super) fn start_load_mutation(source_id: SourceId) -> Mutation {
+        Self::load_mutation(source_id, PbLoadAction::Start(Default::default()))
     }
 
-    /// Build the `ListFinish` mutation.
-    pub(super) fn list_finish_to_mutation(associated_source_id: SourceId) -> Mutation {
-        Mutation::ListFinish(ListFinishMutation {
-            associated_source_id,
+    /// Build the `Load { ListFinish }` mutation for the load of `source_id`.
+    pub(super) fn list_finish_mutation(source_id: SourceId) -> Mutation {
+        Self::load_mutation(source_id, PbLoadAction::ListFinish(Default::default()))
+    }
+
+    fn load_mutation(source_id: SourceId, action: PbLoadAction) -> Mutation {
+        Mutation::Load(LoadMutation {
+            load_id: Some(LoadId { source_id }),
+            action: Some(action),
         })
     }
 
@@ -1672,27 +1687,13 @@ impl Command {
                 .into_iter()
                 .flat_map(|sinks| {
                     sinks.iter().map(|sink| {
-                        let op = if !sink.removed_column_names.is_empty() {
-                            PbSinkSchemaChangeOp::DropColumns(PbSinkDropColumnsOp {
-                                column_names: sink.removed_column_names.clone(),
-                            })
-                        } else {
-                            PbSinkSchemaChangeOp::AddColumns(PbSinkAddColumnsOp {
-                                fields: sink
-                                    .newly_add_fields
-                                    .iter()
-                                    .map(|field| field.to_prost())
-                                    .collect(),
-                            })
-                        };
                         (
-                            sink.original_sink.id.as_raw_id(),
-                            PbSinkSchemaChange {
-                                original_schema: sink_original_schema_fields(
-                                    &sink.original_sink.columns,
-                                ),
-                                op: Some(op),
-                            },
+                            sink.original_sink.id,
+                            build_sink_schema_change(
+                                &sink.original_sink.columns,
+                                sink.newly_add_fields.iter().map(|field| field.to_prost()),
+                                &sink.removed_column_names,
+                            ),
                         )
                     })
                 })
@@ -1820,6 +1821,30 @@ mod tests {
             }),
             is_hidden,
         }
+    }
+
+    #[test]
+    fn test_sink_schema_change_builder_matches_visible_schema() {
+        use super::{PbSinkSchemaChangeOp, build_sink_schema_change};
+        let columns = vec![
+            column("k", PbTypeName::Int32, false),
+            column("_row_id", PbTypeName::Serial, true),
+        ];
+        let fields = sink_original_schema_fields(&[column("v", PbTypeName::Varchar, false)]);
+        let change = build_sink_schema_change(&columns, fields.clone(), &[]);
+        assert_eq!(
+            change.original_schema,
+            sink_original_schema_fields(&columns)
+        );
+        let Some(PbSinkSchemaChangeOp::AddColumns(add)) = change.op else {
+            panic!("expected ADD")
+        };
+        assert_eq!(add.fields, fields);
+        let change = build_sink_schema_change(&columns, fields, &["k".to_owned()]);
+        let Some(PbSinkSchemaChangeOp::DropColumns(drop)) = change.op else {
+            panic!("expected DROP")
+        };
+        assert_eq!(drop.column_names, ["k"]);
     }
 
     #[test]
