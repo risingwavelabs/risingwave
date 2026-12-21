@@ -1035,6 +1035,7 @@ pub(super) async fn handle_create_table_plan(
     include_column_options: IncludeOption,
     webhook_info: Option<WebhookSourceInfo>,
     engine: Engine,
+    cdc_notice_engine: Engine,
 ) -> Result<(
     PlanRef,
     Option<SourceCatalog>,
@@ -1208,7 +1209,7 @@ pub(super) async fn handle_create_table_plan(
             let ignored_with_options = ignored_cdc_table_with_options(
                 &handler_args.with_options,
                 cdc_with_options.cdc_source_type(),
-                engine,
+                cdc_notice_engine,
             );
             let context: OptimizerContextRef =
                 OptimizerContext::new(handler_args, explain_options)?.into();
@@ -1336,6 +1337,7 @@ pub async fn handle_create_table(
             with_version_columns,
             include_column_options,
             webhook_info,
+            engine,
             engine,
         ))
         .await?;

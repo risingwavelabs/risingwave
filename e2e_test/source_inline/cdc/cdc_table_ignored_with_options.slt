@@ -153,6 +153,14 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "S
 NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: not.an.option
 
 
+# EXPLAIN uses the declared Iceberg engine when classifying options. Only the unknown option is reported.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "EXPLAIN CREATE TABLE cdc_ignored_pg_iceberg_explain (id INT PRIMARY KEY) WITH (enable_pk_index = 'true', not.an.option = '4') FROM cdc_ignored_pg_source TABLE 'public.cdc_ignored_upstream' ENGINE = ICEBERG;" 2>&1 | grep -F "NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: not.an.option"
+----
+NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: not.an.option
+
+
 # A secret reference cannot configure the plaintext-only Iceberg engine option.
 skipif madsim
 system ok
