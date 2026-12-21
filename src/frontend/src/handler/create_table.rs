@@ -859,6 +859,7 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
     schema_id: SchemaId,
     table_id: TableId,
     engine: Engine,
+    emit_ignored_with_options_notice: bool,
 ) -> Result<(PlanRef, TableCatalog)> {
     let session = context.session_ctx().clone();
 
@@ -995,7 +996,7 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
     table.owner = session.user_id();
     table.cdc_table_id = Some(cdc_table_id);
     table.cdc_table_type = Some(cdc_table_type);
-    if !ignored_with_options.is_empty() {
+    if emit_ignored_with_options_notice && !ignored_with_options.is_empty() {
         session.notice_to_user(format!(
             "Unknown or unsupported options in WITH clause of CDC table will be ignored: {}",
             ignored_with_options.iter().join(", ")
@@ -1231,6 +1232,7 @@ pub(super) async fn handle_create_table_plan(
                 schema_id,
                 TableId::placeholder(),
                 engine,
+                true,
             )?;
 
             (
@@ -2061,6 +2063,7 @@ pub async fn generate_stream_graph_for_replace_table(
                 original_catalog.schema_id,
                 original_catalog.id(),
                 engine,
+                false,
             )?;
 
             ((plan, None, table), TableJobType::SharedCdcSource)
