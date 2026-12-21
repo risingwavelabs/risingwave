@@ -202,6 +202,13 @@ pub struct KafkaConnectionProps {
     #[serde(rename = "properties.bootstrap.server", alias = "kafka.brokers")]
     pub brokers: String,
 
+    /// Whether librdkafka pushes client metrics to Kafka brokers.
+    /// If unset, uses librdkafka's default (`true`).
+    #[serde(rename = "properties.enable.metrics.push")]
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[with_option(allow_alter_on_fly)]
+    enable_metrics_push: Option<bool>,
+
     /// Security protocol used for RisingWave to communicate with Kafka brokers. Could be
     /// PLAINTEXT, SSL, `SASL_PLAINTEXT` or `SASL_SSL`.
     #[serde(rename = "properties.security.protocol")]
@@ -485,6 +492,7 @@ impl KafkaConnectionProps {
     pub fn test_default() -> Self {
         Self {
             brokers: "localhost:9092".to_owned(),
+            enable_metrics_push: None,
             security_protocol: None,
             ssl_ca_location: None,
             ssl_certificate_location: None,
@@ -511,7 +519,14 @@ impl KafkaConnectionProps {
         }
     }
 
-    pub(crate) fn set_security_properties(&self, config: &mut ClientConfig) {
+    pub(crate) fn set_client_properties(&self, config: &mut ClientConfig) {
+        if let Some(enable_metrics_push) = self.enable_metrics_push {
+            config.set("enable.metrics.push", enable_metrics_push.to_string());
+        }
+        self.set_security_properties(config);
+    }
+
+    fn set_security_properties(&self, config: &mut ClientConfig) {
         // AWS_MSK_IAM
         if self.is_aws_msk_iam() {
             config.set("security.protocol", "SASL_SSL");
@@ -1390,6 +1405,86 @@ where
 #[cfg(all(test, not(madsim)))]
 mod tests {
     use super::*;
+    use crate::connector_common::KafkaConnection;
+    use crate::sink::kafka::KafkaConfig;
+    use crate::source::TryFromBTreeMap;
+    use crate::source::kafka::KafkaProperties;
+
+    #[test]
+    fn test_kafka_metrics_push_config() {
+        for value in [None, Some("false"), Some("true")] {
+            let mut options = BTreeMap::from([(
+                "properties.bootstrap.server".to_owned(),
+                "localhost:9092".to_owned(),
+            )]);
+            if let Some(value) = value {
+                options.insert(
+                    "properties.enable.metrics.push".to_owned(),
+                    value.to_owned(),
+                );
+            }
+
+            let connection: KafkaConnection =
+                serde_json::from_value(serde_json::to_value(&options).unwrap()).unwrap();
+            let mut connection_config = ClientConfig::new();
+            connection
+                .inner
+                .set_client_properties(&mut connection_config);
+
+            options.insert("topic".to_owned(), "test".to_owned());
+            let source = KafkaProperties::try_from_btreemap(options.clone(), true).unwrap();
+            let mut source_config = ClientConfig::new();
+            source.connection.set_client_properties(&mut source_config);
+            source.set_client(&mut source_config);
+
+            let sink = KafkaConfig::from_btreemap(options).unwrap();
+            let mut sink_config = ClientConfig::new();
+            sink.connection.set_client_properties(&mut sink_config);
+            sink.set_client(&mut sink_config);
+
+            for config in [connection_config, source_config, sink_config] {
+                // Check librdkafka's parsed configuration, including its default when omitted.
+                assert_eq!(
+                    config
+                        .create_native_config()
+                        .unwrap()
+                        .get("enable.metrics.push")
+                        .unwrap(),
+                    value.unwrap_or("true")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_kafka_metrics_push_validation() {
+        for (key, value) in [
+            ("properties.enable.metrics.push", "not-a-boolean"),
+            ("properties.enable.metrics.pus", "false"),
+        ] {
+            let options = BTreeMap::from([
+                (
+                    "properties.bootstrap.server".to_owned(),
+                    "localhost:9092".to_owned(),
+                ),
+                ("topic".to_owned(), "test".to_owned()),
+                (key.to_owned(), value.to_owned()),
+            ]);
+            assert!(KafkaProperties::try_from_btreemap(options, true).is_err());
+        }
+    }
+
+    #[test]
+    fn test_kafka_metrics_push_with_aws_msk_iam() {
+        let mut props = KafkaConnectionProps::test_default();
+        props.enable_metrics_push = Some(false);
+        props.sasl_mechanism = Some("AWS_MSK_IAM".to_owned());
+        let mut config = ClientConfig::new();
+        props.set_client_properties(&mut config);
+        assert_eq!(config.get("enable.metrics.push"), Some("false"));
+        assert_eq!(config.get("security.protocol"), Some("SASL_SSL"));
+        assert_eq!(config.get("sasl.mechanism"), Some("OAUTHBEARER"));
+    }
 
     #[test]
     fn test_kinit_cmd_quoted_and_args_validated() {

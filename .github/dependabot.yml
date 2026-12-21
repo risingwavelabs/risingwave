@@ -68,6 +68,13 @@ updates:
       patterns:
         - "serde"
         - "serde_derive"
+    RustCrypto:
+      patterns:
+        - "hmac"
+        - "digest"
+        - "sha2"
+        - "sha1"
+        - "md-5"
 
 # Don't update these directories
 - package-ecosystem: cargo

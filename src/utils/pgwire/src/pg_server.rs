@@ -449,6 +449,7 @@ pub(crate) mod tests {
     use risingwave_common::types::DataType;
     use risingwave_common::util::tokio_util::sync::CancellationToken;
     use risingwave_sqlparser::ast::{SqlOptionRedaction, Statement};
+    use thiserror_ext::AsReport;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_postgres::NoTls;
@@ -697,7 +698,7 @@ pub(crate) mod tests {
         // so spawn it off to run on its own.
         tokio::spawn(async move {
             if let Err(e) = connection.await {
-                eprintln!("connection error: {}", e);
+                eprintln!("connection error: {}", e.as_report());
             }
         });
 
@@ -705,8 +706,8 @@ pub(crate) mod tests {
             .simple_query("SELECT ''")
             .await
             .expect("Error executing query");
-        // Row + CommandComplete
-        assert_eq!(rows.len(), 2);
+        // RowDescription + Row + CommandComplete
+        assert_eq!(rows.len(), 3);
 
         let rows = client
             .query("SELECT ''", &[])
@@ -848,7 +849,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
             let connection = tokio::spawn(connection);
-            assert_eq!(client.simple_query("SELECT ''").await.unwrap().len(), 2);
+            assert_eq!(client.simple_query("SELECT ''").await.unwrap().len(), 3);
             drop(client);
             connection.await.unwrap().unwrap();
             // A reader panic must fail the test even without the production panic hook.

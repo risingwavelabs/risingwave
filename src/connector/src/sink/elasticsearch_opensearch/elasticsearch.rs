@@ -65,6 +65,7 @@ impl TryFrom<SinkParam> for ElasticSearchSink {
 impl Sink for ElasticSearchSink {
     type LogSinker = AsyncTruncateLogSinkerOf<ElasticSearchOpenSearchSinkWriter>;
 
+    const AUTO_SCHEMA_CHANGE_REQUIRES_PRECHECK: bool = false;
     const SINK_NAME: &'static str = ES_SINK;
 
     fn validate_unknown_fields(&self) -> Result<()> {
