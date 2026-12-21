@@ -1,0 +1,238 @@
+control substitution on
+
+statement ok
+drop table if exists cdc_ignored_pg_plaintext;
+
+statement ok
+drop table if exists cdc_ignored_pg_wildcard;
+
+statement ok
+drop table if exists cdc_ignored_pg_secret;
+
+statement ok
+drop table if exists cdc_ignored_pg_hummock_enable_pk_index;
+
+statement ok
+drop table if exists cdc_ignored_pg_iceberg_plaintext;
+
+statement ok
+drop table if exists cdc_ignored_pg_iceberg_secret;
+
+statement ok
+drop table if exists cdc_ignored_mysql_parallel;
+
+statement ok
+drop table if exists cdc_ignored_pg_alter;
+
+statement ok
+drop source if exists cdc_ignored_pg_source cascade;
+
+statement ok
+drop source if exists cdc_ignored_mysql_source cascade;
+
+statement ok
+drop connection if exists cdc_ignored_iceberg_conn;
+
+statement ok
+drop secret if exists cdc_ignored_options_secret;
+
+statement ok
+drop secret if exists cdc_ignored_iceberg_secret;
+
+skipif madsim
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'cdc_ignored_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'cdc_ignored_slot';
+    DROP PUBLICATION IF EXISTS cdc_ignored_pub;
+    DROP TABLE IF EXISTS public.cdc_ignored_upstream CASCADE;
+    CREATE TABLE public.cdc_ignored_upstream (id int PRIMARY KEY, payload text, kept int);
+    INSERT INTO public.cdc_ignored_upstream VALUES (1, 'excluded', 1);
+    "
+
+skipif madsim
+system ok
+mysql -h "${MYSQL_HOST:-mysql}" -P "${MYSQL_TCP_PORT:-3306}" -u root "-p${MYSQL_PWD:-123456}" -e "
+    CREATE DATABASE IF NOT EXISTS cdc_ignored_mysql_db;
+    DROP TABLE IF EXISTS cdc_ignored_mysql_db.t;
+    CREATE TABLE cdc_ignored_mysql_db.t (id INT PRIMARY KEY, v INT);
+    "
+
+statement ok
+create source cdc_ignored_pg_source with (
+    connector = 'postgres-cdc',
+    hostname = '${PGHOST:localhost}',
+    port = '${PGPORT:5432}',
+    username = '${PGUSER:$USER}',
+    password = '${PGPASSWORD:}',
+    database.name = '${PGDATABASE:postgres}',
+    schema.name = 'public',
+    publication.name = 'cdc_ignored_pub',
+    slot.name = 'cdc_ignored_slot'
+);
+
+statement ok
+create secret cdc_ignored_options_secret with (backend = 'meta') as 'true';
+
+statement ok
+create secret cdc_ignored_iceberg_secret with (backend = 'meta') as 'hummockadmin';
+
+statement ok
+create connection cdc_ignored_iceberg_conn
+with (
+    type = 'iceberg',
+    warehouse.path = 's3://hummock001/cdc_ignored_with_options',
+    s3.access.key = secret cdc_ignored_iceberg_secret,
+    s3.secret.key = secret cdc_ignored_iceberg_secret,
+    s3.endpoint = 'http://127.0.0.1:9301',
+    s3.region = 'us-west-2',
+    catalog.type = 'storage'
+);
+
+# Plaintext options consumed by the PostgreSQL CDC scan are recognized. Only the unknown option is reported.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "CREATE TABLE cdc_ignored_pg_plaintext (id INT PRIMARY KEY) WITH (snapshot = 'true', snapshot.interval = '1', snapshot.batch_size = '100', backfill.parallelism = '4', backfill.num_rows_per_split = '100', backfill.as_even_splits = 'true', backfill.split_pk_column_index = '0', bypass_pk_order_validation = 'true', retention_seconds = '1', transactional = 'true', not.an.option = '4') FROM cdc_ignored_pg_source TABLE 'public.cdc_ignored_upstream';" 2>&1 | grep -F "NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: not.an.option"
+----
+NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: not.an.option
+
+
+# EXPLAIN CREATE TABLE uses the CREATE TABLE planning path and reports the same notice.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "EXPLAIN CREATE TABLE cdc_ignored_pg_explain (id INT PRIMARY KEY) WITH (not.an.option = '4') FROM cdc_ignored_pg_source TABLE 'public.cdc_ignored_upstream';" 2>&1 | grep -F "NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: not.an.option"
+----
+NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: not.an.option
+
+
+# Plaintext column.exclude.list is consumed when deriving the wildcard schema.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "CREATE TABLE cdc_ignored_pg_wildcard (*) WITH (column.exclude.list = 'payload', not.an.option = '4') FROM cdc_ignored_pg_source TABLE 'public.cdc_ignored_upstream';" 2>&1 | grep -F "NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: not.an.option"
+----
+NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: not.an.option
+
+
+# Secret references cannot configure plaintext-only CDC table options. The recognized transactional key remains exempt.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "CREATE TABLE cdc_ignored_pg_secret (id INT PRIMARY KEY) WITH (backfill.parallelism = secret cdc_ignored_options_secret, snapshot = secret cdc_ignored_options_secret, snapshot.interval = secret cdc_ignored_options_secret, snapshot.batch_size = secret cdc_ignored_options_secret, column.exclude.list = secret cdc_ignored_options_secret, bypass_pk_order_validation = secret cdc_ignored_options_secret, retention_seconds = secret cdc_ignored_options_secret, transactional = secret cdc_ignored_options_secret) FROM cdc_ignored_pg_source TABLE 'public.cdc_ignored_upstream';" 2>&1 | grep -F "NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: backfill.parallelism, bypass_pk_order_validation, column.exclude.list, retention_seconds, snapshot, snapshot.batch_size, snapshot.interval"
+----
+NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: backfill.parallelism, bypass_pk_order_validation, column.exclude.list, retention_seconds, snapshot, snapshot.batch_size, snapshot.interval
+
+
+# enable_pk_index is not a Hummock CDC table option.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "CREATE TABLE cdc_ignored_pg_hummock_enable_pk_index (id INT PRIMARY KEY) WITH (enable_pk_index = 'true') FROM cdc_ignored_pg_source TABLE 'public.cdc_ignored_upstream';" 2>&1 | grep -F "NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: enable_pk_index"
+----
+NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: enable_pk_index
+
+
+# plaintext enable_pk_index is an Iceberg engine option, so only the unknown option is reported.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "SET iceberg_engine_connection = 'public.cdc_ignored_iceberg_conn';" -c "CREATE TABLE cdc_ignored_pg_iceberg_plaintext (id INT PRIMARY KEY) WITH (enable_pk_index = 'true', not.an.option = '4') FROM cdc_ignored_pg_source TABLE 'public.cdc_ignored_upstream' ENGINE = ICEBERG;" 2>&1 | grep -F "NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: not.an.option"
+----
+NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: not.an.option
+
+
+# A secret reference cannot configure the plaintext-only Iceberg engine option.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "SET iceberg_engine_connection = 'public.cdc_ignored_iceberg_conn';" -c "CREATE TABLE cdc_ignored_pg_iceberg_secret (id INT PRIMARY KEY) WITH (enable_pk_index = secret cdc_ignored_options_secret) FROM cdc_ignored_pg_source TABLE 'public.cdc_ignored_upstream' ENGINE = ICEBERG;" 2>&1 | grep -F "NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: enable_pk_index"
+----
+NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: enable_pk_index
+
+
+statement ok
+create source cdc_ignored_mysql_source with (
+    connector = 'mysql-cdc',
+    hostname = '${MYSQL_HOST:mysql}',
+    port = '${MYSQL_TCP_PORT:3306}',
+    username = 'root',
+    password = '${MYSQL_PWD:123456}',
+    database.name = 'cdc_ignored_mysql_db'
+);
+
+# Parallel-backfill options are ignored for connectors without parallel backfill support.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "CREATE TABLE cdc_ignored_mysql_parallel (id INT PRIMARY KEY) WITH (backfill.parallelism = '4', backfill.num_rows_per_split = '100', backfill.as_even_splits = 'true', backfill.split_pk_column_index = '0') FROM cdc_ignored_mysql_source TABLE 'cdc_ignored_mysql_db.t';" 2>&1 | grep -F "NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: backfill.as_even_splits, backfill.num_rows_per_split, backfill.parallelism, backfill.split_pk_column_index"
+----
+NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: backfill.as_even_splits, backfill.num_rows_per_split, backfill.parallelism, backfill.split_pk_column_index
+
+
+statement ok
+create table cdc_ignored_pg_alter (id int primary key) with (not.an.option = '4')
+from cdc_ignored_pg_source table 'public.cdc_ignored_upstream';
+
+# Replanning an existing CDC table for ALTER TABLE must not repeat the notice.
+skipif madsim
+system ok
+bash -c 'set -euo pipefail; out=$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "ALTER TABLE cdc_ignored_pg_alter ADD COLUMN v INT" 2>&1); ! grep -Fq "Unknown or unsupported options in WITH clause of CDC table" <<<"$out"'
+
+statement ok
+drop table cdc_ignored_pg_plaintext;
+
+statement ok
+drop table cdc_ignored_pg_wildcard;
+
+statement ok
+drop table cdc_ignored_pg_secret;
+
+statement ok
+drop table cdc_ignored_pg_hummock_enable_pk_index;
+
+statement ok
+drop table cdc_ignored_pg_iceberg_plaintext;
+
+statement ok
+drop table cdc_ignored_pg_iceberg_secret;
+
+statement ok
+drop table cdc_ignored_mysql_parallel;
+
+statement ok
+drop table cdc_ignored_pg_alter;
+
+statement ok
+drop source cdc_ignored_pg_source cascade;
+
+statement ok
+drop source cdc_ignored_mysql_source cascade;
+
+statement ok
+drop connection cdc_ignored_iceberg_conn;
+
+statement ok
+drop secret cdc_ignored_options_secret;
+
+statement ok
+drop secret cdc_ignored_iceberg_secret;
+
+skipif madsim
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'cdc_ignored_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'cdc_ignored_slot';
+    DROP PUBLICATION IF EXISTS cdc_ignored_pub;
+    DROP TABLE IF EXISTS public.cdc_ignored_upstream CASCADE;
+    "
+
+skipif madsim
+system ok
+mysql -h "${MYSQL_HOST:-mysql}" -P "${MYSQL_TCP_PORT:-3306}" -u root "-p${MYSQL_PWD:-123456}" -e "
+    DROP TABLE IF EXISTS cdc_ignored_mysql_db.t;
+    DROP DATABASE IF EXISTS cdc_ignored_mysql_db;
+    "

@@ -2384,55 +2384,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cdc_table_notice_for_ignored_with_options() {
-        use futures::FutureExt;
-        use pgwire::pg_server::Session as _;
-
-        let frontend = LocalFrontend::new(Default::default()).await;
-        frontend
-            .run_sql(
-                r#"
-                CREATE SOURCE cdc_source_with_notice WITH (
-                    connector = 'postgres-cdc',
-                    hostname = 'localhost',
-                    port = '5432',
-                    username = 'postgres',
-                    password = '',
-                    database.name = 'db'
-                ) FORMAT PLAIN ENCODE JSON
-                "#,
-            )
-            .await
-            .unwrap();
-
-        // Split the intentional misspelling so the repository typo checker does not rewrite it.
-        let misspelled_parallelism = concat!("backfill.parale", "lism");
-        let session = frontend.session_ref();
-        frontend
-            .run_sql_with_session(
-                session.clone(),
-                format!(
-                    "CREATE TABLE cdc_table_unknown_option (id INT PRIMARY KEY) \
-                     WITH ({misspelled_parallelism} = '4') \
-                     FROM cdc_source_with_notice TABLE 'public.t'"
-                ),
-            )
-            .await
-            .unwrap();
-
-        let notice = session
-            .next_notice()
-            .now_or_never()
-            .expect("CREATE TABLE should report the ignored option");
-        assert_eq!(
-            notice,
-            format!(
-                "Unknown or unsupported options in WITH clause of CDC table will be ignored: {misspelled_parallelism}"
-            )
-        );
-    }
-
-    #[tokio::test]
     async fn test_cdc_relations_require_select_privilege_on_source() {
         let frontend = LocalFrontend::new(Default::default()).await;
         // PostgreSQL CDC with an explicit schema avoids querying upstream PK metadata,
