@@ -1,0 +1,64 @@
+control substitution on
+
+system ok
+psql -v ON_ERROR_STOP=1 -c "
+    SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots
+    WHERE slot_name = 'pk_order_validation_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
+    WHERE slot_name = 'pk_order_validation_slot';
+    DROP TABLE IF EXISTS pk_order_validation;
+    CREATE TABLE pk_order_validation (id TEXT COLLATE \"en-x-icu\" PRIMARY KEY, v INT);
+    INSERT INTO pk_order_validation VALUES ('a', 1), ('B', 2);
+"
+
+statement ok
+CREATE SOURCE pk_order_source WITH (
+    connector = 'postgres-cdc',
+    hostname = '${PGHOST:localhost}',
+    port = '${PGPORT:5432}',
+    username = '${PGUSER:$USER}',
+    password = '${PGPASSWORD:}',
+    database.name = '${PGDATABASE:postgres}',
+    schema.name = 'public',
+    slot.name = 'pk_order_validation_slot'
+);
+
+# Singleton backfill must reject the missing binary-order index during CREATE.
+statement error primary-key ordering requires a valid
+CREATE TABLE pk_order_missing_index (id VARCHAR PRIMARY KEY, v INT)
+WITH (backfill.parallelism = '0')
+FROM pk_order_source TABLE 'public.pk_order_validation';
+
+# Snapshot-free sources must not acquire the snapshot index requirement.
+statement ok
+CREATE SOURCE pk_order_events (id VARCHAR PRIMARY KEY, v INT)
+WITH (snapshot = 'false') FROM pk_order_source TABLE 'public.pk_order_validation';
+
+system ok
+psql -v ON_ERROR_STOP=1 -c 'CREATE INDEX ON pk_order_validation (id COLLATE "C");'
+
+# The same table can be created successfully after fixing its prerequisite.
+statement ok
+CREATE TABLE pk_order_valid (id VARCHAR PRIMARY KEY, v INT)
+WITH (backfill.parallelism = '0', snapshot.batch_size = '1')
+FROM pk_order_source TABLE 'public.pk_order_validation';
+
+query TI retry 10 backoff 1s
+SELECT id, v FROM pk_order_valid ORDER BY id;
+----
+B 2
+a 1
+
+statement ok
+DROP SOURCE pk_order_source CASCADE;
+
+system ok
+psql -v ON_ERROR_STOP=1 -c "
+    SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots
+    WHERE slot_name = 'pk_order_validation_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
+    WHERE slot_name = 'pk_order_validation_slot';
+    DROP TABLE pk_order_validation;
+"

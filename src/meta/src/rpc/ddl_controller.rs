@@ -88,7 +88,8 @@ use crate::model::{
     StreamContext, StreamJobFragments, StreamJobFragmentsToCreate,
 };
 use crate::stream::cdc::{
-    parallel_cdc_table_backfill_fragment, try_init_parallel_cdc_table_snapshot_splits,
+    create_cdc_table_reader, parallel_cdc_table_backfill_fragment,
+    try_init_parallel_cdc_table_snapshot_splits,
 };
 use crate::stream::{
     ActorGraphBuildResult, ActorGraphBuilder, AutoRefreshSchemaSinkContext,
@@ -1069,6 +1070,17 @@ impl DdlController {
             && let Some(ref cdc_table_desc) = stream_cdc_scan.cdc_table_desc
         {
             self.validate_cdc_table_desc(cdc_table_desc).await?;
+            let options = stream_cdc_scan
+                .options
+                .as_ref()
+                .map(CdcScanOptions::from_proto)
+                .unwrap_or_default();
+            if !options.disable_backfill && !options.is_parallelized_backfill() {
+                // Parallel backfill initializes its reader during split generation. Check
+                // singleton backfill here as well, so permanent ordering/index errors reach
+                // CREATE instead of being retried indefinitely by the running executor.
+                let _reader = create_cdc_table_reader(table_id, cdc_table_desc).await?;
+            }
             tracing::debug!(?table_id, "validate cdc table success");
             Ok(true)
         } else {
