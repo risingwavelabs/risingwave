@@ -481,10 +481,9 @@ zmij = { git = "https://github.com/risingwavelabs/zmij.git", tag = "1.0.23-ryu" 
 # keep timezone data up to date while upstream is unmaintained
 chrono-tz = { git = "https://github.com/risingwavelabs/chrono-tz.git", tag = "v0.10.4-2026f" }
 
-# Allocate the in-flight table of an MQTT v5 client on demand instead of about 14 MB up front, and keep
-# sending after a reconnect that follows a packet id collision.
-# Remove once a rumqttc release has both fixes.
-rumqttc = { git = "https://github.com/risingwavelabs/rumqtt.git", rev = "e8bb5df6f3ee1c820304f8d4074a63441d89ae7f" }
+# Don't tie the packet ids of an MQTT v5 client to its send window. That took a table of about 14 MB per client,
+# and QoS 1/2 messages could get stuck or lost after a reconnect. Remove once a rumqttc release has the fixes.
+rumqttc = { git = "https://github.com/risingwavelabs/rumqtt.git", rev = "10ee09432fb446d552af002adae11d5b7a365b27" }
 # Keep the relaxed zstd-sys requirement for older Parquet dependencies.
 # The fork bundles librdkafka 2.10.1 with fixes for the termination busy-loop, OIDC token refresh,
 # and a deadlock during offset validation retries.

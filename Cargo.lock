@@ -15021,7 +15021,7 @@ checksum = "fae8ee26b0371a29a77d2b2d6b3ae13aa81def6f9bf1b1b92a32d279a5e709b7"
 [[package]]
 name = "rumqttc"
 version = "0.25.0"
-source = "git+https://github.com/risingwavelabs/rumqtt.git?rev=e8bb5df6f3ee1c820304f8d4074a63441d89ae7f#e8bb5df6f3ee1c820304f8d4074a63441d89ae7f"
+source = "git+https://github.com/risingwavelabs/rumqtt.git?rev=10ee09432fb446d552af002adae11d5b7a365b27#10ee09432fb446d552af002adae11d5b7a365b27"
 dependencies = [
  "bytes",
  "fixedbitset 0.5.7",
