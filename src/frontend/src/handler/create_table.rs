@@ -859,7 +859,7 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
     schema_id: SchemaId,
     table_id: TableId,
     engine: Engine,
-    emit_ignored_with_options_notice: bool,
+    ignored_with_options: Vec<String>,
 ) -> Result<(PlanRef, TableCatalog)> {
     let session = context.session_ctx().clone();
 
@@ -945,12 +945,6 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
         context.with_options(),
         cdc_table_desc.connect_properties.cdc_source_type(),
     )?;
-    let ignored_with_options = ignored_cdc_table_with_options(
-        context.with_options(),
-        cdc_table_desc.connect_properties.cdc_source_type(),
-        engine,
-    );
-
     let logical_scan = LogicalCdcScan::create(
         external_table_name,
         Rc::new(cdc_table_desc),
@@ -996,7 +990,7 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
     table.owner = session.user_id();
     table.cdc_table_id = Some(cdc_table_id);
     table.cdc_table_type = Some(cdc_table_type);
-    if emit_ignored_with_options_notice && !ignored_with_options.is_empty() {
+    if !ignored_with_options.is_empty() {
         session.notice_to_user(format!(
             "Unknown or unsupported options in WITH clause of CDC table will be ignored: {}",
             ignored_with_options.iter().join(", ")
@@ -1209,6 +1203,13 @@ pub(super) async fn handle_create_table_plan(
             // (non-CDC) tables don't hit this check.
             reject_pk_filtered_by_debezium_column_filter(&pk_names, &cdc_with_options)?;
 
+            // Classify the original table options before `OptimizerContext` extracts overwrite
+            // options such as rate limits from them.
+            let ignored_with_options = ignored_cdc_table_with_options(
+                &handler_args.with_options,
+                cdc_with_options.cdc_source_type(),
+                engine,
+            );
             let context: OptimizerContextRef =
                 OptimizerContext::new(handler_args, explain_options)?.into();
             let shared_source_id = source.id;
@@ -1232,7 +1233,7 @@ pub(super) async fn handle_create_table_plan(
                 schema_id,
                 TableId::placeholder(),
                 engine,
-                true,
+                ignored_with_options,
             )?;
 
             (
@@ -2063,7 +2064,7 @@ pub async fn generate_stream_graph_for_replace_table(
                 original_catalog.schema_id,
                 original_catalog.id(),
                 engine,
-                false,
+                vec![],
             )?;
 
             ((plan, None, table), TableJobType::SharedCdcSource)

@@ -7,6 +7,9 @@ statement ok
 drop table if exists cdc_ignored_pg_wildcard;
 
 statement ok
+drop table if exists cdc_ignored_pg_rate_limits;
+
+statement ok
 drop table if exists cdc_ignored_pg_secret;
 
 statement ok
@@ -102,6 +105,14 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "C
 NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: not.an.option
 
 
+# Plaintext backfill and DML rate limits apply to the table, but source and sink rate limits do not.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "CREATE TABLE cdc_ignored_pg_rate_limits (id INT PRIMARY KEY) WITH (source_rate_limit = '100', sink_rate_limit = '100', backfill_rate_limit = '200', dml_rate_limit = '300') FROM cdc_ignored_pg_source TABLE 'public.cdc_ignored_upstream';" 2>&1 | grep -F "NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: sink_rate_limit, source_rate_limit"
+----
+NOTICE:  Unknown or unsupported options in WITH clause of CDC table will be ignored: sink_rate_limit, source_rate_limit
+
+
 # EXPLAIN CREATE TABLE uses the CREATE TABLE planning path and reports the same notice.
 skipif madsim
 system ok
@@ -182,6 +193,9 @@ drop table cdc_ignored_pg_plaintext;
 
 statement ok
 drop table cdc_ignored_pg_wildcard;
+
+statement ok
+drop table cdc_ignored_pg_rate_limits;
 
 statement ok
 drop table cdc_ignored_pg_secret;

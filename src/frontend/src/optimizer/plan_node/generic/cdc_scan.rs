@@ -39,6 +39,7 @@ use crate::error::Result;
 use crate::expr::{ExprRewriter, ExprVisitor};
 use crate::optimizer::optimizer_context::OptimizerContextRef;
 use crate::optimizer::property::{FunctionalDependencySet, MonotonicityMap, WatermarkColumns};
+use crate::utils::OverwriteOptions;
 use crate::utils::options::RETENTION_SECONDS;
 
 /// [`CdcScan`] reads rows of a table from an external upstream database
@@ -90,6 +91,8 @@ pub fn ignored_cdc_table_with_options(
                 | CDC_COLUMN_EXCLUDE_LIST
                 | CDC_BYPASS_PK_ORDER_VALIDATION
                 | RETENTION_SECONDS
+                | OverwriteOptions::BACKFILL_RATE_LIMIT_KEY
+                | OverwriteOptions::DML_RATE_LIMIT_KEY
         ) {
             return !plaintext;
         }
