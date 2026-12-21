@@ -172,9 +172,10 @@ impl EncoderBuild for ProtoEncoder {
     async fn build(b: EncoderParams<'_>, pk_indices: Option<Vec<usize>>) -> Result<Self> {
         // TODO: better to be a compile-time assert
         assert!(pk_indices.is_none());
-        // By passing `None` as `aws_auth_props`, reading from `s3://` not supported yet.
+        // By passing `None` as `aws_auth_props` and `gcs_auth_props`, reading from `s3://` and
+        // `gs://` not supported yet.
         let (descriptor, sid) =
-            crate::schema::protobuf::fetch_descriptor(&b.format_desc.options, b.topic, None)
+            crate::schema::protobuf::fetch_descriptor(&b.format_desc.options, b.topic, None, None)
                 .await
                 .map_err(|e| SinkError::Config(anyhow!(e)))?;
         let header = match sid {

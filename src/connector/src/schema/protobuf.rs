@@ -25,14 +25,16 @@ use super::{
     InvalidOptionError, MESSAGE_NAME_KEY, SCHEMA_LOCATION_KEY, SCHEMA_REGISTRY_KEY,
     SchemaFetchError, invalid_option_error,
 };
-use crate::connector_common::AwsAuthProps;
+use crate::connector_common::{AwsAuthProps, GcsAuthProps};
 use crate::parser::{EncodingProperties, ProtobufParserConfig, ProtobufProperties};
 
-/// `aws_auth_props` is only required when reading `s3://` URL.
+/// `aws_auth_props` is only required when reading `s3://` URL,
+/// and `gcs_auth_props` when reading `gs://` URL.
 pub async fn fetch_descriptor(
     format_options: &BTreeMap<String, String>,
     topic: &str,
     aws_auth_props: Option<&AwsAuthProps>,
+    gcs_auth_props: Option<&GcsAuthProps>,
 ) -> Result<(MessageDescriptor, Option<i32>), SchemaFetchError> {
     let message_name = format_options
         .get(MESSAGE_NAME_KEY)
@@ -60,14 +62,18 @@ pub async fn fetch_descriptor(
         (Some(url), None) => url.clone(),
     };
 
-    if row_schema_location.starts_with("s3") && aws_auth_props.is_none() {
+    if row_schema_location.starts_with("s3://") && aws_auth_props.is_none() {
         return Err(invalid_option_error!("`s3://` schema locations are not supported yet").into());
+    }
+    if row_schema_location.starts_with("gs://") && gcs_auth_props.is_none() {
+        return Err(invalid_option_error!("`gs://` schema locations are not supported yet").into());
     }
 
     let enc = EncodingProperties::Protobuf(ProtobufProperties {
         schema_location: crate::parser::SchemaLocation::File {
             url: row_schema_location,
             aws_auth_props: aws_auth_props.cloned(),
+            gcs_auth_props: gcs_auth_props.cloned(),
         },
         message_name,
         // name_strategy, topic, key_message_name, enable_upsert, client_config

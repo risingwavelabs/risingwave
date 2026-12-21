@@ -144,10 +144,12 @@ impl ProtobufParserConfig {
             SchemaLocation::File {
                 url,
                 aws_auth_props,
+                gcs_auth_props,
             } => {
                 let url = handle_sr_list(url.as_str())?;
                 let url = url.first().unwrap();
-                let schema_bytes = bytes_from_url(url, aws_auth_props.as_ref()).await?;
+                let schema_bytes =
+                    bytes_from_url(url, aws_auth_props.as_ref(), gcs_auth_props.as_ref()).await?;
                 DescriptorPool::decode(schema_bytes.as_slice())
                     .with_context(|| format!("cannot build descriptor pool from schema `{url}`"))?
             }

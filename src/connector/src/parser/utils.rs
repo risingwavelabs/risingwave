@@ -22,7 +22,7 @@ use risingwave_common::types::{Datum, DatumCow, DatumRef, ScalarRefImpl};
 use risingwave_pb::data::DataType as PbDataType;
 
 use crate::aws_utils::load_file_descriptor_from_s3;
-use crate::connector_common::AwsAuthProps;
+use crate::connector_common::{AwsAuthProps, GcsAuthProps};
 use crate::error::ConnectorResult;
 use crate::source::SourceMeta;
 
@@ -98,13 +98,15 @@ macro_rules! only_parse_payload {
 /// * local file, for on-premise or testing.
 /// * http/https, for common usage.
 /// * s3 file location format: <s3://bucket_name/file_name>
+/// * gcs file location format: <gs://bucket_name/file_name>
 pub(super) async fn bytes_from_url(
     url: &Url,
-    config: Option<&AwsAuthProps>,
+    aws_config: Option<&AwsAuthProps>,
+    gcs_config: Option<&GcsAuthProps>,
 ) -> ConnectorResult<Vec<u8>> {
-    match (url.scheme(), config) {
+    match url.scheme() {
         // TODO(Tao): support local file only when it's compiled in debug mode.
-        ("file", _) => {
+        "file" => {
             let path = url
                 .to_file_path()
                 .ok()
@@ -112,10 +114,26 @@ pub(super) async fn bytes_from_url(
             Ok(std::fs::read(&path)
                 .with_context(|| format!("failed to read file from `{}`", path.display()))?)
         }
-        ("https" | "http", _) => Ok(download_from_http(url).await?.into()),
-        ("s3", Some(config)) => load_file_descriptor_from_s3(url, config).await,
-        (scheme, _) => bail!("path scheme `{scheme}` is not supported"),
+        "https" | "http" => Ok(download_from_http(url).await?.into()),
+        "s3" if let Some(aws_config) = aws_config => {
+            load_file_descriptor_from_s3(url, aws_config).await
+        }
+        "gs" if let Some(gcs_config) = gcs_config => load_file_from_gcs(url, gcs_config).await,
+        scheme => bail!("path scheme `{scheme}` is not supported"),
     }
+}
+
+async fn load_file_from_gcs(url: &Url, config: &GcsAuthProps) -> ConnectorResult<Vec<u8>> {
+    let bucket = url
+        .host_str()
+        .with_context(|| format!("illegal file path {url}"))?;
+    let path = url.path();
+    let operator = config.build_operator(bucket)?;
+    let buffer = operator
+        .read(path)
+        .await
+        .with_context(|| format!("failed to read file from gcs at `{url}`"))?;
+    Ok(buffer.to_vec())
 }
 
 pub fn extract_timestamp_from_meta(meta: &SourceMeta) -> DatumRef<'_> {
@@ -170,6 +188,7 @@ pub fn extract_subject_from_meta(meta: &SourceMeta) -> Option<DatumRef<'_>> {
 mod tests {
     use async_nats::HeaderMap;
     use risingwave_common::types::{DataType, ScalarImpl, ToOwnedDatum};
+    use thiserror_ext::AsReport;
 
     use super::*;
     use crate::source::nats::source::NatsMeta;
@@ -202,5 +221,29 @@ mod tests {
             .unwrap()
             .to_owned_datum();
         assert_eq!(result, Some(ScalarImpl::Utf8("abc".into())));
+    }
+
+    #[tokio::test]
+    async fn test_bytes_from_gs_url_requires_gcs_config() {
+        let url = Url::parse("gs://bucket/schema.pb").unwrap();
+        let err = bytes_from_url(&url, None, None).await.unwrap_err();
+        assert!(
+            err.to_report_string()
+                .contains("path scheme `gs` is not supported"),
+            "{err:?}"
+        );
+    }
+
+    /// Set `RW_TEST_GCS_SCHEMA_LOCATION` to a `gs://` URL readable by the ambient Google credentials.
+    #[tokio::test]
+    #[ignore]
+    async fn test_bytes_from_gs_url() {
+        let url = Url::parse(&std::env::var("RW_TEST_GCS_SCHEMA_LOCATION").unwrap()).unwrap();
+        let config = GcsAuthProps {
+            credential: None,
+            service_account: None,
+        };
+        let bytes = bytes_from_url(&url, None, Some(&config)).await.unwrap();
+        assert!(!bytes.is_empty());
     }
 }
