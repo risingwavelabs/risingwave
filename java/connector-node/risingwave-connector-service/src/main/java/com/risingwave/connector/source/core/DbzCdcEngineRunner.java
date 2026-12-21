@@ -21,8 +21,11 @@ import com.risingwave.connector.source.common.DbzConnectorConfig;
 import com.risingwave.java.binding.CdcSourceChannel;
 import com.risingwave.proto.ConnectorServiceProto.GetEventStreamResponse;
 import io.grpc.stub.StreamObserver;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import org.slf4j.Logger;
@@ -33,6 +36,7 @@ public class DbzCdcEngineRunner {
     static final Logger LOG = LoggerFactory.getLogger(DbzCdcEngineRunner.class);
 
     private final ExecutorService executor;
+    private final CompletableFuture<Void> termination = new CompletableFuture<>();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private DbzCdcEngine engine;
     private final DbzConnectorConfig config;
@@ -117,10 +121,21 @@ public class DbzCdcEngineRunner {
 
     // private constructor
     private DbzCdcEngineRunner(DbzConnectorConfig config) {
-        this.executor =
-                Executors.newSingleThreadExecutor(
-                        r -> new Thread(r, "rw-dbz-engine-runner-" + config.getSourceId()));
         this.config = config;
+        long sourceId = config.getSourceId();
+        this.executor =
+                new ThreadPoolExecutor(
+                        1,
+                        1,
+                        0,
+                        TimeUnit.MILLISECONDS,
+                        new LinkedBlockingQueue<>(),
+                        r -> new Thread(r, "rw-dbz-engine-runner-" + sourceId)) {
+                    @Override
+                    protected void terminated() {
+                        DbzCdcEngineRunner.this.termination.complete(null);
+                    }
+                };
     }
 
     private void withEngine(DbzCdcEngine engine) {
@@ -149,7 +164,13 @@ public class DbzCdcEngineRunner {
             return true;
         }
 
-        executor.execute(engine);
+        try {
+            this.executor.execute(this.engine);
+        } catch (RuntimeException | Error e) {
+            this.running.set(false);
+            this.executor.shutdownNow();
+            throw e;
+        }
 
         boolean startOk = true;
         // For backfill source, we need to wait for the streaming source to start before proceeding
@@ -174,6 +195,14 @@ public class DbzCdcEngineRunner {
                 executor.shutdownNow();
             }
         }
+    }
+
+    void onTermination(Runnable action) {
+        this.termination.thenRun(action);
+    }
+
+    boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+        return this.executor.awaitTermination(timeout, unit);
     }
 
     public DbzCdcEngine getEngine() {

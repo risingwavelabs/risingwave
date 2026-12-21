@@ -28,13 +28,18 @@ import com.risingwave.proto.ConnectorServiceProto;
 import com.risingwave.proto.ConnectorServiceProto.GetEventStreamResponse;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** handler for starting a debezium source connectors for jni */
 public class JniDbzSourceHandler {
     static final Logger LOG = LoggerFactory.getLogger(JniDbzSourceHandler.class);
+
+    private static final ConcurrentHashMap<Long, DbzCdcEngineRunner> sourceOwners =
+            new ConcurrentHashMap<>();
 
     private final DbzConnectorConfig config;
     private final DbzCdcEngineRunner runner;
@@ -100,16 +105,30 @@ public class JniDbzSourceHandler {
 
     public void start() {
         try {
-            // register handler to the registry
-            JniDbzSourceRegistry.register(this);
-
-            // Start the engine
             // A null send only probes receiver liveness; it does not enqueue a message.
-            var startOk = this.runner.startJNI(() -> this.channel.send(null));
-            if (!sendHandshakeMessage(channel, startOk)) {
+            BooleanSupplier receiverOpen = () -> this.channel.send(null);
+            boolean ownershipAcquired =
+                    awaitSourceOwnership(
+                            this.getSourceId(),
+                            this.config.getWaitStreamingStartTimeout(),
+                            this.runner,
+                            receiverOpen);
+            if (!ownershipAcquired) {
+                return;
+            }
+
+            try {
+                JniDbzSourceRegistry.register(this);
+            } catch (RuntimeException | Error e) {
+                sourceOwners.remove(this.getSourceId(), this.runner);
+                throw e;
+            }
+
+            var startOk = this.runner.startJNI(receiverOpen);
+            if (!this.sendHandshakeMessage(this.channel, startOk)) {
                 LOG.error(
                         "Failed to send handshake message to channel. sourceId={}",
-                        config.getSourceId());
+                        this.config.getSourceId());
                 return;
             }
             if (!startOk) {
@@ -162,6 +181,36 @@ public class JniDbzSourceHandler {
                 JniDbzSourceRegistry.unregister(this);
             }
         }
+    }
+
+    static boolean awaitSourceOwnership(
+            long sourceId,
+            int timeoutSeconds,
+            DbzCdcEngineRunner runner,
+            BooleanSupplier receiverOpen)
+            throws InterruptedException {
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
+
+        while (receiverOpen.getAsBoolean()) {
+            var previous = sourceOwners.putIfAbsent(sourceId, runner);
+
+            if (previous == null) {
+                runner.onTermination(() -> sourceOwners.remove(sourceId, runner));
+
+                return true;
+            }
+
+            long remainingNanos = deadlineNanos - System.nanoTime();
+
+            if (remainingNanos <= 0) {
+                throw new IllegalStateException(
+                        "Timed out waiting for previous CDC engine for source " + sourceId);
+            }
+
+            previous.awaitTermination(100, TimeUnit.MILLISECONDS);
+        }
+
+        return false;
     }
 
     private boolean sendHandshakeMessage(CdcSourceChannel channel, boolean startOk) {

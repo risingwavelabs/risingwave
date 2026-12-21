@@ -16,6 +16,7 @@
 
 package com.risingwave.connector.source.core;
 
+import static com.risingwave.connector.source.core.JniDbzSourceHandler.awaitSourceOwnership;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
@@ -62,6 +63,8 @@ public class DbzCdcEngineRunnerTest {
     public void cancelledReplacementDoesNotBypassPreviousEngineCleanup() throws Exception {
         var source = source("no_data");
         var config = source.getConfig();
+        long sourceId = config.getSourceId();
+        int timeoutSeconds = config.getWaitStreamingStartTimeout();
         var allowCleanupToFinish = new CompletableFuture<Void>();
 
         var first = new WaitingEngine(source, config);
@@ -82,26 +85,33 @@ public class DbzCdcEngineRunnerTest {
         var c = new DbzCdcEngineRunner(config, last);
 
         try {
+            assertTrue(awaitSourceOwnership(sourceId, timeoutSeconds, a, () -> true));
             assertTrue(a.startJNI(() -> true));
             assertTrue(first.started.await(5, TimeUnit.SECONDS));
             a.stop();
             assertEquals(1, first.terminated.getCount());
 
             var receiverOpen = new AtomicBoolean(true);
-            assertFalse(b.startJNI(() -> receiverOpen.getAndSet(false)));
+            assertFalse(
+                    awaitSourceOwnership(
+                            sourceId, timeoutSeconds, b, () -> receiverOpen.getAndSet(false)));
             b.stop();
             assertEquals(1, cancelled.started.getCount());
 
-            var waiting = new CountDownLatch(1);
+            var waiting = new CountDownLatch(2);
             try (var executor = Executors.newSingleThreadExecutor()) {
                 var startup =
                         executor.submit(
                                 () ->
-                                        c.startJNI(
-                                                () -> {
-                                                    waiting.countDown();
-                                                    return true;
-                                                }));
+                                        awaitSourceOwnership(
+                                                        sourceId,
+                                                        timeoutSeconds,
+                                                        c,
+                                                        () -> {
+                                                            waiting.countDown();
+                                                            return true;
+                                                        })
+                                                && c.startJNI(() -> true));
 
                 try {
                     assertTrue(waiting.await(5, TimeUnit.SECONDS));
