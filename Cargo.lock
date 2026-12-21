@@ -15021,8 +15021,7 @@ checksum = "fae8ee26b0371a29a77d2b2d6b3ae13aa81def6f9bf1b1b92a32d279a5e709b7"
 [[package]]
 name = "rumqttc"
 version = "0.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "128f632072dc89ced3359668399026d90eadc06c65c807c298d15ff3d1eacf63"
+source = "git+https://github.com/risingwavelabs/rumqtt.git?rev=e8bb5df6f3ee1c820304f8d4074a63441d89ae7f#e8bb5df6f3ee1c820304f8d4074a63441d89ae7f"
 dependencies = [
  "bytes",
  "fixedbitset 0.5.7",
