@@ -22,6 +22,41 @@ services:
     command:
       ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=50", "-c", "max_wal_senders=20", "-c", "ssl=on", "-c", "ssl_cert_file=/etc/postgresql/server.crt", "-c", "ssl_key_file=/etc/postgresql/server.key"]
 
+  # Logical decoding on a physical standby requires PostgreSQL 16 or newer.
+  pg-cdc-primary:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+    command: ["postgres", "-c", "wal_level=logical", "-c", "hba_file=/etc/postgresql/pg_hba.conf"]
+    volumes:
+      - ./postgres-conf/standby-primary-hba.conf:/etc/postgresql/pg_hba.conf:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      retries: 30
+
+  pg-cdc-standby:
+    image: postgres:16-alpine
+    depends_on:
+      pg-cdc-primary:
+        condition: service_healthy
+    user: postgres
+    environment:
+      PGPASSWORD: postgres
+    command:
+      - sh
+      - -ec
+      - |
+        chmod 700 "$$PGDATA"
+        if [ ! -s "$$PGDATA/PG_VERSION" ]; then
+          pg_basebackup -h pg-cdc-primary -U postgres -D "$$PGDATA" -R -C -S cdc_standby
+        fi
+        exec postgres -c wal_level=logical -c hot_standby_feedback=on
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      retries: 30
+
   mysql:
     image: mysql:8.0
     command: --character-set-server=utf8 --collation-server=utf8_general_ci
@@ -256,6 +291,8 @@ services:
   source-cdc-test-env:
     image: public.ecr.aws/w1p7b4n3/rw-build-env:${BUILD_ENV_VERSION:?}
     depends_on:
+      pg-cdc-standby:
+        condition: service_healthy
       oracle:
         condition: service_started
       mysql:
