@@ -12,5 +12,5 @@ case "$1" in
     *) exit 1 ;;
 esac
 shift
-export PGPASSWORD=postgres
-exec psql -XAt -v ON_ERROR_STOP=1 -U postgres -d postgres "$@"
+export PGPASSWORD=postgres PGDATABASE=rw_standby_test
+exec psql -XAt -v ON_ERROR_STOP=1 -U postgres "$@"

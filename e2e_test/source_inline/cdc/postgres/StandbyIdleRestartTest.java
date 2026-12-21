@@ -14,15 +14,34 @@
  * limitations under the License.
  */
 
+import com.risingwave.connector.cdc.debezium.internal.ConfigurableOffsetBackingStore;
 import com.risingwave.connector.source.common.CdcSourceFactory;
 import com.risingwave.connector.source.core.DbzCdcEngineRunner;
+import com.risingwave.proto.ConnectorServiceProto.CdcMessage.CdcMessageType;
 import com.risingwave.proto.ConnectorServiceProto.GetEventStreamRequest;
 import com.risingwave.proto.ConnectorServiceProto.GetEventStreamResponse;
 import com.risingwave.proto.ConnectorServiceProto.SourceType;
 import io.grpc.stub.StreamObserver;
+import java.util.concurrent.TimeUnit;
+import org.apache.kafka.connect.runtime.WorkerConfig;
 
 /** Run in a fresh JVM so a previous reader's Connected MBean cannot satisfy the startup check. */
 public final class StandbyIdleRestartTest {
+    // Debezium can emit heartbeats even when the action query fails. The offset store receives
+    // the running engine's configuration, so we can check it without a separate standby probe.
+    public static final class StandbyOffsetStore extends ConfigurableOffsetBackingStore {
+        private static volatile boolean readOnlyHeartbeats;
+
+        @Override
+        public void configure(WorkerConfig config) {
+            var props = config.originals();
+            readOnlyHeartbeats =
+                    !props.containsKey("heartbeat.action.query")
+                            && "1000".equals(props.get("heartbeat.interval.ms"));
+            super.configure(config);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         var env = System.getenv();
         var request =
@@ -34,9 +53,9 @@ public final class StandbyIdleRestartTest {
                         .putProperties(
                                 "hostname", env.getOrDefault("PG_CDC_STANDBY_HOST", "pg-cdc-standby"))
                         .putProperties("port", env.getOrDefault("PG_CDC_STANDBY_PORT", "5432"))
-                        .putProperties("username", "postgres")
-                        .putProperties("password", "postgres")
-                        .putProperties("database.name", "postgres")
+                        .putProperties("username", "rw_standby_reader")
+                        .putProperties("password", "standby_test")
+                        .putProperties("database.name", "rw_standby_test")
                         .putProperties("schema.name", "public")
                         .putProperties("publication.name", "rw_standby_pub")
                         .putProperties("publication.create.enable", "false")
@@ -52,6 +71,24 @@ public final class StandbyIdleRestartTest {
         if (!config.isBackfillSource()) {
             throw new AssertionError("The reader must wait for streaming readiness");
         }
+
+        var primaryRequest =
+                request.toBuilder()
+                        .putProperties(
+                                "hostname", env.getOrDefault("PG_CDC_PRIMARY_HOST", "pg-cdc-primary"))
+                        .putProperties("port", env.getOrDefault("PG_CDC_PRIMARY_PORT", "5432"))
+                        .build();
+        var primary =
+                CdcSourceFactory.createSource(primaryRequest).getConfig().prepareForStreaming();
+        if (!primary.getProperty("heartbeat.action.query", "").contains("pg_logical_emit_message")
+                || !"1000".equals(primary.getProperty("heartbeat.interval.ms"))) {
+            throw new AssertionError("Primary heartbeats must still emit WAL");
+        }
+
+        // Java's source-file launcher loads this class outside the application class path.
+        Thread.currentThread().setContextClassLoader(StandbyOffsetStore.class.getClassLoader());
+        config.getResolvedDebeziumProps()
+                .setProperty("offset.storage", StandbyOffsetStore.class.getName());
         var runner =
                 DbzCdcEngineRunner.newCdcEngineRunner(
                         source,
@@ -75,6 +112,20 @@ public final class StandbyIdleRestartTest {
             if (!runner.start()) {
                 throw new AssertionError("Standby reader failed to start without new WAL");
             }
+            if (!StandbyOffsetStore.readOnlyHeartbeats) {
+                throw new AssertionError("Standby heartbeats must remain enabled without SQL");
+            }
+            var output = runner.getEngine().getOutputChannel();
+            var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (System.nanoTime() < deadline) {
+                var response = output.poll(1, TimeUnit.SECONDS);
+                if (response != null
+                        && response.getEventsList().stream()
+                                .anyMatch(event -> event.getMsgType() == CdcMessageType.HEARTBEAT)) {
+                    return;
+                }
+            }
+            throw new AssertionError("Idle standby reader did not emit a heartbeat");
         } finally {
             runner.stop();
         }

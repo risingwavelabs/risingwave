@@ -6,31 +6,46 @@ statement ok
 DROP SOURCE IF EXISTS standby_cdc CASCADE;
 
 system ok retry 20 backoff 1s
-bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby -d postgres \
     -c "SELECT pg_wal_replay_resume()" \
     -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = 'rw_standby_slot'"
 
+# Scope the PUBLIC privilege change to a disposable database on the dedicated pair.
 system ok
-bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary -c "
-    DROP PUBLICATION IF EXISTS rw_standby_pub;
-    DROP TABLE IF EXISTS standby_items, standby_excluded, standby_filtered;
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary -d postgres \
+    -c "DROP DATABASE IF EXISTS rw_standby_test" \
+    -c "DROP ROLE IF EXISTS rw_standby_reader" \
+    -c "CREATE ROLE rw_standby_reader LOGIN REPLICATION PASSWORD 'standby_test'" \
+    -c "CREATE DATABASE rw_standby_test"
+
+system ok
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary <<'SQL'
+    BEGIN;
+    -- Revoke every overload, including the variants with a flush argument on PG 17+.
+    SELECT format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', oid::regprocedure)
+    FROM pg_proc WHERE pronamespace = 'pg_catalog'::regnamespace AND proname = 'pg_logical_emit_message'
+    \gexec
     CREATE TABLE standby_items (id int PRIMARY KEY, v int);
     CREATE TABLE standby_excluded (id int PRIMARY KEY);
     CREATE TABLE standby_filtered (id int PRIMARY KEY);
+    GRANT SELECT ON standby_items, standby_excluded, standby_filtered TO rw_standby_reader;
     INSERT INTO standby_items VALUES (1, 10), (2, 20), (3, 30);
     INSERT INTO standby_items SELECT i, 10 * i FROM generate_series(6, 1002) i;
     CREATE PUBLICATION rw_standby_pub FOR TABLE standby_items, standby_filtered WHERE (id > 1);
-"
+    COMMIT;
+SQL
 
 system ok retry 30 backoff 1s
 bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
-    -c "SELECT pg_is_in_recovery() AND count(*) = 1000 FROM standby_items" | grep -qx t
+    -c "SELECT pg_is_in_recovery() AND (SELECT count(*) FROM standby_items) = 1000
+        AND bool_and(NOT has_function_privilege('rw_standby_reader', oid, 'EXECUTE'))
+        FROM pg_proc WHERE pronamespace = 'pg_catalog'::regnamespace AND proname = 'pg_logical_emit_message'" | grep -qx t
 
 statement error Create the publication on the primary
 CREATE SOURCE standby_missing WITH (
     connector = 'postgres-cdc',
     hostname = '${PG_CDC_STANDBY_HOST:pg-cdc-standby}', port = '${PG_CDC_STANDBY_PORT:5432}',
-    username = 'postgres', password = 'postgres', database.name = 'postgres',
+    username = 'rw_standby_reader', password = 'standby_test', database.name = 'rw_standby_test',
     publication.name = 'rw_missing_pub'
 );
 
@@ -74,7 +89,7 @@ statement ok
 CREATE SOURCE standby_cdc WITH (
     connector = 'postgres-cdc',
     hostname = '${PG_CDC_STANDBY_HOST:pg-cdc-standby}', port = '${PG_CDC_STANDBY_PORT:5432}',
-    username = 'postgres', password = 'postgres', database.name = 'postgres',
+    username = 'rw_standby_reader', password = 'standby_test', database.name = 'rw_standby_test',
     publication.name = 'rw_standby_pub', publication.create.enable = 'false',
     slot.name = 'rw_standby_slot', debezium.heartbeat.interval.ms = '1000'
 );
@@ -225,7 +240,6 @@ bash e2e_test/source_inline/cdc/postgres/standby_psql.sh standby \
     -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = 'rw_standby_slot'"
 
 system ok
-bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary -c "
-    DROP PUBLICATION rw_standby_pub;
-    DROP TABLE standby_items, standby_excluded, standby_filtered;
-"
+bash e2e_test/source_inline/cdc/postgres/standby_psql.sh primary -d postgres \
+    -c "DROP DATABASE rw_standby_test" \
+    -c "DROP ROLE rw_standby_reader"

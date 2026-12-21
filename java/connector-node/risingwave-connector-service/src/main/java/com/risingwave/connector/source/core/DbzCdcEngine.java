@@ -39,7 +39,7 @@ public class DbzCdcEngine implements Runnable {
             CdcSource source,
             DbzConnectorConfig config,
             DebeziumEngine.CompletionCallback completionCallback) {
-        var dbzProps = config.getResolvedDebeziumProps();
+        var dbzProps = config.prepareForStreaming();
         var heartbeatTopicPrefix = dbzProps.getProperty(TOPIC_HEARTBEAT_PREFIX.name());
         var topicPrefix = dbzProps.getProperty(TOPIC_PREFIX.name());
         var transactionTopic = String.format("%s.%s", topicPrefix, DEFAULT_TRANSACTION_TOPIC);

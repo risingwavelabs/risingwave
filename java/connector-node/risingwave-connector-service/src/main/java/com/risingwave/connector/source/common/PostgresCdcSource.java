@@ -20,7 +20,6 @@ import com.risingwave.connector.api.source.SourceTypeE;
 import com.risingwave.proto.ConnectorServiceProto.GetEventStreamRequest;
 import io.debezium.connector.postgresql.PostgresOffsetContext;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.Map;
 import java.util.Optional;
@@ -87,69 +86,49 @@ public class PostgresCdcSource extends CdcSource {
         }
     }
 
-    /**
-     * Creates the publication named in the WITH options if it does not exist, unless the options
-     * disable automatic creation. Validation of a shared source and the reader, before the Debezium
-     * engine starts, both call it.
-     */
-    public static void createPublication(PostgresDbzConnectorConfig config) throws SQLException {
+    static void createPublication(Connection jdbcConnection, PostgresDbzConnectorConfig config)
+            throws SQLException {
         var pubName = config.getPubName();
-        if (!config.isPubAutoCreate()) {
-            LOG.info(
-                    "Postgres publication auto creation is disabled, skip creation for publication {}.",
-                    pubName);
-            return;
+        var schemaName = config.getSchemaName();
+        var tableName = config.getTableName();
+        Optional<String> schemaTableName;
+        if (StringUtils.isBlank(schemaName) || StringUtils.isBlank(tableName)) {
+            schemaTableName = Optional.empty();
+        } else {
+            schemaTableName =
+                    Optional.of(quoteIdentifier(schemaName) + "." + quoteIdentifier(tableName));
         }
 
-        try (var jdbcConnection =
-                DriverManager.getConnection(
-                        config.getJdbcUrl(), config.getUser(), config.getPassword())) {
-            if (!checkPublication(jdbcConnection, pubName).exists()) {
-                var schemaName = config.getSchemaName();
-                var tableName = config.getTableName();
-                Optional<String> schemaTableName;
-                if (StringUtils.isBlank(schemaName) || StringUtils.isBlank(tableName)) {
-                    schemaTableName = Optional.empty();
-                } else {
-                    schemaTableName =
-                            Optional.of(
-                                    quoteIdentifier(schemaName) + "." + quoteIdentifier(tableName));
-                }
-
-                String withClause = "";
-                try {
-                    // Always create with `WITH ( publish_via_partition_root = true )` to ensure the
-                    // CDC of partitioned tables can work correctly.
-                    // `publish_via_partition_root` is not supported before v13. Luckily, before
-                    // v13, user cannot add a partitioned table into a publication either.
-                    if (jdbcConnection.getMetaData().getDatabaseMajorVersion() >= 13) {
-                        withClause = " WITH ( publish_via_partition_root = true )";
-                    }
-                } catch (SQLException e) {
-                    throw ValidatorUtils.internalError(e.getMessage());
-                }
-
-                // create the publication if it doesn't exist
-                String createPublicationSql;
-                if (schemaTableName.isPresent()) {
-                    createPublicationSql =
-                            String.format(
-                                    "CREATE PUBLICATION %s FOR TABLE %s%s;",
-                                    quoteIdentifier(pubName), schemaTableName.get(), withClause);
-                } else {
-                    createPublicationSql =
-                            String.format(
-                                    "CREATE PUBLICATION %s%s;",
-                                    quoteIdentifier(pubName), withClause);
-                }
-                try (var stmt = jdbcConnection.createStatement()) {
-                    LOG.info(
-                            "Publication '{}' doesn't exist, created publication with statement: {}",
-                            pubName,
-                            createPublicationSql);
-                    stmt.execute(createPublicationSql);
-                }
+        String withClause = "";
+        try {
+            // Always create with `WITH ( publish_via_partition_root = true )` to ensure the
+            // CDC of partitioned tables can work correctly.
+            // `publish_via_partition_root` is not supported before v13. Luckily, before
+            // v13, user cannot add a partitioned table into a publication either.
+            if (jdbcConnection.getMetaData().getDatabaseMajorVersion() >= 13) {
+                withClause = " WITH ( publish_via_partition_root = true )";
             }
+        } catch (SQLException e) {
+            throw ValidatorUtils.internalError(e.getMessage());
+        }
+
+        // create the publication if it doesn't exist
+        String createPublicationSql;
+        if (schemaTableName.isPresent()) {
+            createPublicationSql =
+                    String.format(
+                            "CREATE PUBLICATION %s FOR TABLE %s%s;",
+                            quoteIdentifier(pubName), schemaTableName.get(), withClause);
+        } else {
+            createPublicationSql =
+                    String.format("CREATE PUBLICATION %s%s;", quoteIdentifier(pubName), withClause);
+        }
+        try (var stmt = jdbcConnection.createStatement()) {
+            LOG.info(
+                    "Publication '{}' doesn't exist, created publication with statement: {}",
+                    pubName,
+                    createPublicationSql);
+            stmt.execute(createPublicationSql);
         }
     }
 

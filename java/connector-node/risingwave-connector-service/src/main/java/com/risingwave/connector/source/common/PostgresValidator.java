@@ -21,7 +21,6 @@ import com.risingwave.java.binding.Binding;
 import com.risingwave.proto.Catalog;
 import com.risingwave.proto.Data;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.*;
 import org.slf4j.Logger;
@@ -71,8 +70,7 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
         this.config = config;
         this.tableSchema = tableSchema;
         this.user = config.getUser();
-        this.jdbcConnection =
-                DriverManager.getConnection(config.getJdbcUrl(), user, config.getPassword());
+        this.jdbcConnection = config.openJdbcConnection();
         this.isAwsRds = config.isAwsRds();
         this.dbName = config.getDbName();
         this.schemaName = config.getSchemaName();
@@ -388,7 +386,7 @@ public class PostgresValidator extends CdcSourceValidator implements AutoCloseab
                 LOG.info(
                         "creating cdc source job: publication '{}' doesn't exist, creating...",
                         pubName);
-                PostgresCdcSource.createPublication(config);
+                PostgresCdcSource.createPublication(jdbcConnection, config);
                 LOG.info("creating cdc source job: publication '{}' created successfully", pubName);
             }
             return;

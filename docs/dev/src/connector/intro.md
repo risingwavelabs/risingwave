@@ -368,7 +368,8 @@ both servers and slot conflicts on the standby.
 
 On both primaries and standbys, RisingWave ignores Debezium heartbeats until
 their offsets include a processed LSN (`lsn_proc`). A transaction ID alone does
-not establish a resume position. On a standby, heartbeats do not write WAL.
+not establish a resume position. On a standby, Debezium sends heartbeats without
+running SQL, so the CDC user needs no `EXECUTE` privilege on `pg_logical_emit_message`.
 On recovery, a standby reader can report a live replication connection while
 it waits for the next transaction to locate the resume point. Slot feedback
 remains disabled during that search.

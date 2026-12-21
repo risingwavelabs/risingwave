@@ -36,10 +36,11 @@ import org.junit.Test;
 
 public class DbzCdcEngineRunnerTest {
     private static CdcSource source() {
+        // Use a connector that can prepare the fake engine without an upstream connection.
         return CdcSourceFactory.createSource(
                 GetEventStreamRequest.newBuilder()
                         .setSourceId(27413)
-                        .setSourceType(SourceType.POSTGRES)
+                        .setSourceType(SourceType.MYSQL)
                         .putAllProperties(
                                 Map.of(
                                         "hostname", "localhost",
@@ -47,7 +48,7 @@ public class DbzCdcEngineRunnerTest {
                                         "database.name", "test",
                                         "schema.name", "public",
                                         "table.name", "test",
-                                        "slot.name", "startup_test",
+                                        "server.id", "12345",
                                         "username", "postgres",
                                         "password", "postgres",
                                         "debezium.snapshot.mode", "rw_cdc_backfill",
