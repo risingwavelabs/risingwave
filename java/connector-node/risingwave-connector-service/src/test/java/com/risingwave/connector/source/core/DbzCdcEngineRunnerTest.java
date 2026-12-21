@@ -70,7 +70,7 @@ public class DbzCdcEngineRunnerTest {
                     executor.submit(
                             () -> {
                                 try {
-                                    return runner.start(
+                                    return runner.startJNI(
                                             () -> {
                                                 polling.countDown();
                                                 return receiverOpen.get();
@@ -105,7 +105,7 @@ public class DbzCdcEngineRunnerTest {
         var engine = new WaitingEngine(source, config);
         var runner = new DbzCdcEngineRunner(config, engine);
         try (var executor = Executors.newSingleThreadExecutor()) {
-            var startup = executor.submit(() -> runner.start());
+            var startup = executor.submit(() -> runner.startGRPC());
             try {
                 assertTrue(engine.started.await(5, TimeUnit.SECONDS));
                 runner.stop();
@@ -128,7 +128,7 @@ public class DbzCdcEngineRunnerTest {
         engine.failStop = true;
         var runner = new DbzCdcEngineRunner(config, engine);
         try {
-            assertFalse(runner.start(() -> false));
+            assertFalse(runner.startJNI(() -> false));
             assertTrue(engine.started.await(5, TimeUnit.SECONDS));
             assertThrows(IllegalStateException.class, runner::stop);
             assertTrue(engine.terminated.await(5, TimeUnit.SECONDS));

@@ -105,7 +105,7 @@ public class JniDbzSourceHandler {
 
             // Start the engine
             // A null send only probes receiver liveness; it does not enqueue a message.
-            var startOk = runner.start(() -> channel.send(null));
+            var startOk = this.runner.startJNI(() -> this.channel.send(null));
             if (!sendHandshakeMessage(channel, startOk)) {
                 LOG.error(
                         "Failed to send handshake message to channel. sourceId={}",

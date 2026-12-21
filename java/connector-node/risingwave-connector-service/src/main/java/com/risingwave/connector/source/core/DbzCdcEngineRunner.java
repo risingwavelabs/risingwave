@@ -133,11 +133,15 @@ public class DbzCdcEngineRunner {
     }
 
     /** Start to run the cdc engine */
-    public boolean start() throws InterruptedException {
-        return start(() -> true);
+    public boolean startGRPC() throws InterruptedException {
+        return this.startEngine(() -> true);
     }
 
-    public boolean start(BooleanSupplier shouldContinue) throws InterruptedException {
+    public boolean startJNI(BooleanSupplier shouldContinue) throws InterruptedException {
+        return this.startEngine(shouldContinue);
+    }
+
+    private boolean startEngine(BooleanSupplier shouldContinue) throws InterruptedException {
         // The engine must be stoppable as soon as it is submitted, including while waiting
         // for streaming readiness. A completion callback may also stop it during startup.
         if (!running.compareAndSet(false, true)) {
