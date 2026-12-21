@@ -37,7 +37,7 @@ use risingwave_connector::WithOptionsSecResolved;
 use risingwave_connector::connector_common::validate_connection;
 use risingwave_connector::sink::SinkParam;
 use risingwave_connector::sink::iceberg::IcebergSink;
-use risingwave_connector::source::cdc::CdcScanOptions;
+use risingwave_connector::source::cdc::{CdcScanOptions, RW_TABLE_BACKFILL_ENABLE_KEY};
 use risingwave_connector::source::{
     ConnectorProperties, SourceEnumeratorContext, UPSTREAM_SOURCE_KEY,
 };
@@ -71,7 +71,7 @@ use tokio::sync::Semaphore;
 use tokio::time::sleep;
 use tracing::Instrument;
 
-use crate::barrier::{BarrierManagerRef, Command};
+use crate::barrier::{BarrierManagerRef, Command, build_sink_schema_change};
 use crate::controller::catalog::{
     CrossDbSubscriptionInfo, DropTableConnectorContext, ReleaseContext,
 };
@@ -96,8 +96,8 @@ use crate::stream::{
     FragmentGraphDownstreamContext, FragmentGraphUpstreamContext, GlobalStreamManagerRef,
     ParallelismPolicy, ReplaceStreamJobContext, ReschedulePolicy, SourceChange, SourceManagerRef,
     StreamFragmentGraph, UpstreamSinkInfo, check_sink_fragments_support_refresh_schema,
-    create_source_worker, first_variant_column, rewrite_refresh_schema_sink_fragment, state_match,
-    validate_sink,
+    check_sink_schema_change, create_source_worker, first_variant_column,
+    rewrite_refresh_schema_sink_fragment, state_match, validate_sink,
 };
 use crate::telemetry::report_event;
 use crate::{MetaError, MetaResult};
@@ -692,7 +692,8 @@ impl DdlController {
             // A CDC table source has no streaming job, so validate the declared schema against
             // the upstream table here, the same way `CREATE TABLE ... FROM <cdc source>` does
             // while creating its job.
-            self.validate_cdc_table_desc(cdc_table_desc).await?;
+            // CDC table sources require snapshot = 'false'.
+            self.validate_cdc_table_desc(cdc_table_desc, false).await?;
             let (_, version) = self
                 .metadata_manager
                 .catalog_controller
@@ -1068,7 +1069,12 @@ impl DdlController {
         if let Some(NodeBody::StreamCdcScan(stream_cdc_scan)) = node_body
             && let Some(ref cdc_table_desc) = stream_cdc_scan.cdc_table_desc
         {
-            self.validate_cdc_table_desc(cdc_table_desc).await?;
+            let disable_backfill = stream_cdc_scan
+                .options
+                .as_ref()
+                .map_or(stream_cdc_scan.disable_backfill, |o| o.disable_backfill);
+            self.validate_cdc_table_desc(cdc_table_desc, !disable_backfill)
+                .await?;
             tracing::debug!(?table_id, "validate cdc table success");
             Ok(true)
         } else {
@@ -1082,6 +1088,7 @@ impl DdlController {
     pub(crate) async fn validate_cdc_table_desc(
         &self,
         cdc_table_desc: &PbExternalTableDesc,
+        table_backfill_enabled: bool,
     ) -> MetaResult<()> {
         let options_with_secret = WithOptionsSecResolved::new(
             cdc_table_desc.connect_properties.clone(),
@@ -1090,6 +1097,14 @@ impl DdlController {
 
         let mut props = ConnectorProperties::extract(options_with_secret, true)?;
         props.init_from_pb_cdc_table_desc(cdc_table_desc);
+        // PostgreSQL publication coverage depends on the table's scan options, which
+        // are separate from the shared source's connection properties.
+        if let ConnectorProperties::PostgresCdc(pg) = &mut props {
+            pg.properties.insert(
+                RW_TABLE_BACKFILL_ENABLE_KEY.into(),
+                table_backfill_enabled.to_string(),
+            );
+        }
 
         let _enumerator = props
             .create_split_enumerator(SourceEnumeratorContext::dummy().into())
@@ -1671,6 +1686,24 @@ impl DdlController {
                         variant_column.name_with_hidden(),
                         sink_names,
                     )));
+                }
+                // Reject before creating any temporary replacement catalogs or scheduling a barrier.
+                for sink in &auto_refresh_schema_sinks {
+                    let change = build_sink_schema_change(
+                        &sink.columns,
+                        newly_added_columns
+                            .iter()
+                            .map(|column| Field::from(&column.column_desc).to_prost()),
+                        &removed_columns
+                            .iter()
+                            .map(|column| column.name().to_owned())
+                            .collect_vec(),
+                    );
+                    check_sink_schema_change(&self.stream_manager.sink_manager, sink, &change)
+                        .await.with_context(|| format!(
+                            "schema change rejected before barrier scheduling for table {}: sink {} ({}) failed precheck",
+                            table.name, sink.name, sink.id
+                        ))?;
                 }
                 let mut sinks = Vec::with_capacity(auto_refresh_schema_sinks.len());
                 for sink in auto_refresh_schema_sinks {

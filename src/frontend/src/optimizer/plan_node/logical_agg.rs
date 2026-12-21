@@ -18,6 +18,7 @@ use risingwave_common::types::{DataType, ScalarImpl};
 use risingwave_common::util::sort_util::{ColumnOrder, OrderType};
 use risingwave_common::{bail, bail_not_implemented, not_implemented};
 use risingwave_expr::aggregate::{AggType, PbAggKind, agg_types};
+use risingwave_pb::plan_common::JoinType;
 
 use super::generic::{self, Agg, GenericPlanRef, PlanAggCall, ProjectBuilder};
 use super::utils::impl_distill_by_unit;
@@ -1610,6 +1611,24 @@ impl ToStream for LogicalAgg {
         let input = self.input();
 
         let stream_input = input.to_stream(ctx)?;
+
+        // A left anti join emits each left row at most once, so its output rows are
+        // unique by its stream key. Grouping by every column of that output is then a
+        // no-op, as in EXCEPT or `SELECT DISTINCT ... WHERE NOT EXISTS`. Check the
+        // physical input: a projected-away primary key or a UNION ALL source column stays
+        // as a hidden stream key column, so the group key no longer covers every column.
+        if !ctx.emit_on_window_close()
+            && self.agg_calls().is_empty()
+            && self.grouping_sets().is_empty()
+            && !self.group_key().is_empty()
+            && self.group_key().len() == stream_input.schema().len()
+            && stream_input
+                .as_stream_hash_join()
+                .is_some_and(|join| join.join_type() == JoinType::LeftAnti)
+            && stream_input.stream_key().is_some()
+        {
+            return Ok(stream_input);
+        }
 
         // Use Dedup operator, if possible.
         if stream_input.append_only() && self.agg_calls().is_empty() && !self.group_key().is_empty()

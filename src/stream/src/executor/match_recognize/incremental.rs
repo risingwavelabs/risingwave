@@ -61,7 +61,7 @@ use risingwave_common::row::OwnedRow;
 
 use crate::executor::error::StreamExecutorResult;
 use crate::executor::match_recognize::nfa::{
-    CandidateMatcher, LabeledMatch, MatchScan, Nfa, ScanBudget, SkipMode, VarId,
+    CandidateMatcher, LabeledMatch, MatchScan, Nfa, ScanBudget, SkipMode, VarId, WalkScratch,
 };
 
 /// A row's stable sequence number: the buffer-table PK tiebreaker minted at ingest, unique for the
@@ -81,6 +81,20 @@ pub struct SeqMatch {
     pub start_seq: Seq,
     pub end_seq: Seq,
     pub labels: Vec<String>,
+}
+
+/// A snapshot of the matcher's resumable state, compared across one visit to tell progress from
+/// none. See [`IncrementalMatcher::progress_marker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressMarker {
+    next_pos: usize,
+    matchless_upto: usize,
+    dead_upto: usize,
+    scan_cursor: usize,
+    frozen_count: usize,
+    matched: usize,
+    incomplete: bool,
+    freeze_truncated: bool,
 }
 
 /// Outcome of [`IncrementalMatcher::finalize_evicted_prefix`]: whether the matcher could finalize the
@@ -363,6 +377,23 @@ impl IncrementalMatcher {
         self.next_pos
     }
 
+    /// Everything a visit can move: the frozen boundary, the verdict cursors, the match list and
+    /// the truncation flags. Two equal markers around a visit mean the visit decided nothing the
+    /// next one will not have to decide again — which, under a spent budget, is a stuck partition
+    /// rather than a starved one (see the executor's stuck-visit counter).
+    pub fn progress_marker(&self) -> ProgressMarker {
+        ProgressMarker {
+            next_pos: self.next_pos,
+            matchless_upto: self.matchless_upto,
+            dead_upto: self.dead_upto,
+            scan_cursor: self.scan_cursor,
+            frozen_count: self.frozen_count,
+            matched: self.matched.len(),
+            incomplete: self.incomplete,
+            freeze_truncated: self.freeze_truncated,
+        }
+    }
+
     /// End of the prefix of fed positions proven dead at the boundary — every position below it
     /// can never again start a match (see the `dead_upto` field). The executor's own liveness
     /// walks (the dead-prefix prune, the emission gate's gap check) skip these positions instead
@@ -600,6 +631,7 @@ impl IncrementalMatcher {
             "dead_upto {} < next_pos {cursor}",
             self.dead_upto
         );
+        let mut scratch = WalkScratch::default();
         'freeze: for m in &tail_abs {
             // The skip-degradation diagnostic is dropped here for the same reason
             // `Nfa::find_matches_dynamic` drops it: this is freeze-cursor bookkeeping, not an
@@ -613,7 +645,7 @@ impl IncrementalMatcher {
             for p in self.dead_upto..resume {
                 let alive = self
                     .nfa
-                    .reaches_boundary_alive(p, n_rows, matcher, budget, memoize)
+                    .reaches_boundary_alive_with(p, n_rows, matcher, budget, memoize, &mut scratch)
                     .await?;
                 // A spent budget is NOT a deadness verdict: the liveness walk returns `false`
                 // when it stops early, and freezing on that fabricated answer advances the cursor
@@ -699,6 +731,7 @@ impl IncrementalMatcher {
 
         let mut kept = 0usize;
         let mut cursor = 0usize;
+        let mut scratch = WalkScratch::default();
         'keep: for m in &self.matched[..self.frozen_count] {
             // Frozen matches are stored in scan order, so each start is at or after the cursor; search
             // forward from there to recover its buffer position (seqs are not positions).
@@ -720,7 +753,14 @@ impl IncrementalMatcher {
             for p in cursor..resume {
                 let alive = self
                     .nfa
-                    .reaches_boundary_alive(p, trunc_pos, matcher, budget, memoize)
+                    .reaches_boundary_alive_with(
+                        p,
+                        trunc_pos,
+                        matcher,
+                        budget,
+                        memoize,
+                        &mut scratch,
+                    )
                     .await?;
                 // As in `rescan`'s freeze loop: a spent budget is not a deadness verdict — keep
                 // fewer matches frozen rather than freeze on a fabricated "dead".

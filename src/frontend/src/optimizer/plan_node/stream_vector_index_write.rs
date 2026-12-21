@@ -147,7 +147,8 @@ impl StreamVectorIndexWrite {
         // We will record the watermark group information in `TableCatalog` in the future. For now, let's flatten the watermark columns.
         let watermark_columns = input.watermark_columns().indices().collect();
 
-        let (table_pk, stream_key) = derive_pk(input, user_distributed_by, user_order_by, &columns);
+        let (table_pk, _, stream_key) =
+            derive_pk(input, user_distributed_by, user_order_by, &columns);
         // assert: `stream_key` is a subset of `table_pk`
 
         // Vector index writes go through vector writer APIs instead of StateTable

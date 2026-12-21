@@ -93,3 +93,13 @@
   expected_outputs:
     - stream_plan
     - eowc_stream_plan
+- name: eowc agg grouped by columns derived from both keys of an as-of join, whose conditions share columns
+  sql: |
+    create table t (ts timestamp, watermark for ts as ts - interval '5 minutes') append only;
+    select
+      date_trunc('minute', t1.ts) as m1, date_trunc('minute', t2.ts) as m2, count(*) as cnt
+    from t as t1 asof join (select ts, ts + interval '1 minute' as ts2 from t) as t2
+      on t1.ts = t2.ts and t1.ts = t2.ts2 and t1.ts <= t2.ts
+    group by 1, 2;
+  expected_outputs:
+    - eowc_stream_plan

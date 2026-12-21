@@ -21,6 +21,7 @@ pub mod asof_join;
 pub mod builder;
 pub mod hash_join;
 pub mod join_row_set;
+pub mod output_watermarks;
 pub mod row;
 
 pub(crate) type JoinOpPrimitive = bool;
@@ -73,6 +74,12 @@ pub enum AsOfInequalityType {
     Lt,
     Ge,
     Gt,
+}
+
+impl AsOfInequalityType {
+    pub fn left_side_is_larger(&self) -> bool {
+        matches!(self, Self::Ge | Self::Gt)
+    }
 }
 
 pub struct AsOfDesc {

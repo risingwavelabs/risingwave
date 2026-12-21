@@ -18,6 +18,7 @@ use anyhow::anyhow;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use pg_interval::Interval;
 use rust_decimal::Decimal;
+use thiserror_ext::AsReport;
 use tokio::select;
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, NoTls};
@@ -99,7 +100,7 @@ impl TestSuite {
         // so spawn it off to run on its own.
         tokio::spawn(async move {
             if let Err(e) = connection.await {
-                eprintln!("connection error: {}", e);
+                eprintln!("connection error: {}", e.as_report());
             }
         });
 
