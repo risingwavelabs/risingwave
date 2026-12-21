@@ -483,7 +483,7 @@ chrono-tz = { git = "https://github.com/risingwavelabs/chrono-tz.git", tag = "v0
 
 # Don't tie the packet ids of an MQTT v5 client to its send window. That took a table of about 14 MB per client,
 # and QoS 1/2 messages could get stuck or lost after a reconnect. Remove once a rumqttc release has the fixes.
-rumqttc = { git = "https://github.com/risingwavelabs/rumqtt.git", rev = "10ee09432fb446d552af002adae11d5b7a365b27" }
+rumqttc = { git = "https://github.com/risingwavelabs/rumqtt.git", rev = "21ce5313943555a066f05ac697ed2fd36248c170" }
 # Keep the relaxed zstd-sys requirement for older Parquet dependencies.
 # The fork bundles librdkafka 2.10.1 with fixes for the termination busy-loop, OIDC token refresh,
 # and a deadlock during offset validation retries.
