@@ -2166,6 +2166,27 @@ pub mod tests {
         drop(catalog_reader);
 
         let sql =
+            "CREATE SOURCE s_pubsub (v1 int) include key as ordering_key include message_id as message_id include delivery_attempt as delivery_attempt with (connector = 'google_pubsub') format plain encode json".to_owned();
+        frontend.run_sql(sql).await.unwrap();
+        let catalog_reader = session.env().catalog_reader().read_guard();
+        let (source, _) = catalog_reader
+            .get_source_by_name(
+                DEFAULT_DATABASE_NAME,
+                SchemaPath::Name(DEFAULT_SCHEMA_NAME),
+                "s_pubsub",
+            )
+            .unwrap();
+        let columns = source
+            .columns
+            .iter()
+            .map(|col| (col.name(), col.data_type().clone()))
+            .collect::<HashMap<&str, DataType>>();
+        assert_eq!(columns["ordering_key"], DataType::Bytea);
+        assert_eq!(columns["message_id"], DataType::Varchar);
+        assert_eq!(columns["delivery_attempt"], DataType::Int32);
+        drop(catalog_reader);
+
+        let sql =
             "CREATE SOURCE s3 (v1 int) include timestamp 'header1' as header_col with (connector = 'kafka') format plain encode json".to_owned();
         match frontend.run_sql(sql).await {
             Err(e) => {

@@ -20,19 +20,19 @@ use risingwave_common::catalog::{ColumnCatalog, ColumnDesc, ColumnId, max_column
 use risingwave_common::types::{DataType, StructType};
 use risingwave_pb::plan_common::additional_column::ColumnType as AdditionalColumnType;
 use risingwave_pb::plan_common::{
-    AdditionalCollectionName, AdditionalColumn, AdditionalColumnFilename, AdditionalColumnHeader,
-    AdditionalColumnHeaders, AdditionalColumnKey, AdditionalColumnOffset,
-    AdditionalColumnPartition, AdditionalColumnPayload, AdditionalColumnPulsarMessageIdData,
-    AdditionalColumnTimestamp, AdditionalDatabaseName, AdditionalSchemaName, AdditionalSubject,
-    AdditionalTableName,
+    AdditionalCollectionName, AdditionalColumn, AdditionalColumnDeliveryAttempt,
+    AdditionalColumnFilename, AdditionalColumnHeader, AdditionalColumnHeaders, AdditionalColumnKey,
+    AdditionalColumnMessageId, AdditionalColumnOffset, AdditionalColumnPartition,
+    AdditionalColumnPayload, AdditionalColumnPulsarMessageIdData, AdditionalColumnTimestamp,
+    AdditionalDatabaseName, AdditionalSchemaName, AdditionalSubject, AdditionalTableName,
 };
 
 use crate::dispatch_cdc_source_type;
 use crate::error::ConnectorResult;
 use crate::source::cdc::{CdcSourceDdlValidator, CdcSourceType};
 use crate::source::{
-    AZBLOB_CONNECTOR, GCS_CONNECTOR, KAFKA_CONNECTOR, KINESIS_CONNECTOR, MQTT_CONNECTOR,
-    NATS_CONNECTOR, OPENDAL_S3_CONNECTOR, POSIX_FS_CONNECTOR, PULSAR_CONNECTOR,
+    AZBLOB_CONNECTOR, GCS_CONNECTOR, GOOGLE_PUBSUB_CONNECTOR, KAFKA_CONNECTOR, KINESIS_CONNECTOR,
+    MQTT_CONNECTOR, NATS_CONNECTOR, OPENDAL_S3_CONNECTOR, POSIX_FS_CONNECTOR, PULSAR_CONNECTOR,
 };
 
 // Hidden additional columns connectors which do not support `include` syntax.
@@ -71,6 +71,18 @@ pub static COMPATIBLE_ADDITIONAL_COLUMNS: LazyLock<HashMap<&'static str, HashSet
             (
                 NATS_CONNECTOR,
                 HashSet::from(["partition", "offset", "payload", "subject", "header"]),
+            ),
+            (
+                GOOGLE_PUBSUB_CONNECTOR,
+                HashSet::from([
+                    "key",
+                    "timestamp",
+                    "partition",
+                    "offset",
+                    "header",
+                    "message_id",
+                    "delivery_attempt",
+                ]),
             ),
             (
                 OPENDAL_S3_CONNECTOR,
@@ -289,6 +301,26 @@ pub fn build_additional_column_desc(
                 )),
             },
         ),
+        "message_id" => ColumnDesc::named_with_additional_column(
+            column_name,
+            column_id,
+            DataType::Varchar,
+            AdditionalColumn {
+                column_type: Some(AdditionalColumnType::MessageId(
+                    AdditionalColumnMessageId {},
+                )),
+            },
+        ),
+        "delivery_attempt" => ColumnDesc::named_with_additional_column(
+            column_name,
+            column_id,
+            DataType::Int32,
+            AdditionalColumn {
+                column_type: Some(AdditionalColumnType::DeliveryAttempt(
+                    AdditionalColumnDeliveryAttempt {},
+                )),
+            },
+        ),
         _ => unreachable!(),
     };
 
@@ -493,5 +525,52 @@ mod test {
             Some(AdditionalColumnType::HeaderInner(ref header))
                 if header.inner_field == "tenant"
         );
+    }
+
+    #[test]
+    fn test_build_google_pubsub_additional_columns() {
+        let build = |col_type: &str| {
+            build_additional_column_desc(
+                ColumnId::new(1),
+                GOOGLE_PUBSUB_CONNECTOR,
+                col_type,
+                None,
+                None,
+                None,
+                true,
+                false,
+            )
+        };
+
+        for (col_type, data_type) in [
+            ("key", DataType::Bytea),
+            ("timestamp", DataType::Timestamptz),
+            ("partition", DataType::Varchar),
+            ("offset", DataType::Varchar),
+            ("header", DataType::list(get_kafka_header_item_datatype())),
+            ("message_id", DataType::Varchar),
+            ("delivery_attempt", DataType::Int32),
+        ] {
+            let col = build(col_type).unwrap();
+            assert_eq!(col.name, format!("_rw_google_pubsub_{col_type}"));
+            assert_eq!(col.data_type, data_type);
+        }
+
+        let err = build("payload").unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "additional column type payload is not supported for connector google_pubsub"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_google_pubsub_hidden_columns() {
+        let (columns_exist, columns) =
+            source_add_partition_offset_cols(&[], GOOGLE_PUBSUB_CONNECTOR, false);
+        assert_eq!(columns_exist, vec![false, false]);
+        assert_eq!(columns[0].name, "_rw_google_pubsub_partition");
+        assert_eq!(columns[1].name, "_rw_google_pubsub_offset");
     }
 }

@@ -38,6 +38,24 @@ CREATE TABLE s (v1 int, v2 varchar) WITH (
     pubsub.start_snapshot = 'snapshot-that-doesnt-exist'
 ) FORMAT PLAIN ENCODE JSON;
 
+# `payload` is not a metadata column of Pub/Sub
+statement error additional column type payload is not supported for connector google_pubsub
+CREATE TABLE s (v1 int)
+INCLUDE payload
+WITH (
+    ${RISEDEV_PUBSUB_WITH_OPTIONS_COMMON},
+    pubsub.subscription = 'test-subscription-1',
+) FORMAT PLAIN ENCODE JSON;
+
+# only `header` can have an inner field
+statement error Only header column can have inner field
+CREATE TABLE s (v1 int)
+INCLUDE message_id 'id'
+WITH (
+    ${RISEDEV_PUBSUB_WITH_OPTIONS_COMMON},
+    pubsub.subscription = 'test-subscription-1',
+) FORMAT PLAIN ENCODE JSON;
+
 statement ok
 CREATE DATABASE pubsub_input_db WITH CHECKPOINT_FREQUENCY = 114514;
 
@@ -148,3 +166,84 @@ DROP DATABASE pubsub_input_db;
 
 statement ok
 DROP DATABASE pubsub_observer_db;
+
+# test begin: include metadata columns
+
+statement ok
+CREATE TABLE s_metadata (v1 int)
+INCLUDE header AS attributes
+INCLUDE header 'source' AS source_bytes
+INCLUDE header 'source' VARCHAR AS source_app
+INCLUDE header 'unknown' VARCHAR AS unknown
+INCLUDE timestamp AS publish_time
+INCLUDE key AS ordering_key
+INCLUDE message_id AS message_id
+INCLUDE delivery_attempt AS delivery_attempt
+INCLUDE partition AS split
+INCLUDE offset AS ack_id
+WITH (
+    ${RISEDEV_PUBSUB_WITH_OPTIONS_COMMON},
+    pubsub.subscription = 'test-metadata-subscription'
+) FORMAT PLAIN ENCODE JSON;
+
+query TT
+select c.name, c.data_type from rw_catalog.rw_columns c join rw_catalog.rw_tables t on c.relation_id = t.id
+where t.name = 's_metadata' and not c.is_hidden order by c.position;
+----
+v1 integer
+ack_id character varying
+split character varying
+delivery_attempt integer
+message_id character varying
+ordering_key bytea
+publish_time timestamp with time zone
+unknown character varying
+source_app character varying
+source_bytes bytea
+attributes struct<"key" character varying, "value" bytea>[]
+
+system ok
+e2e_test/source_inline/pubsub/prepare-data.rs publish-metadata
+
+# The emulator may redeliver messages, so only assert the distinct rows.
+query ITTTTT retry 60 backoff 1s
+select distinct v1, attributes, source_bytes, source_app, unknown, ordering_key from s_metadata order by v1;
+----
+1 {"(lang,\"\\\\x656e\")","(source,\"\\\\x617070\")"} \x617070 app NULL \x6f726465722d31
+2 NULL NULL NULL NULL NULL
+3 {"(source,\"\\\\x\")"} \x (empty) NULL NULL
+
+# The subscription has a dead-letter policy, so `delivery_attempt` starts from 1.
+query IBBBBB
+select
+    count(distinct v1),
+    count(distinct message_id) = 3,
+    bool_and(publish_time between now() - interval '1 hour' and now() + interval '1 hour'),
+    min(delivery_attempt) >= 1,
+    bool_and(split is not null),
+    bool_and(ack_id <> '')
+from s_metadata;
+----
+3 t t t t t
+
+statement ok
+DROP TABLE s_metadata;
+
+# `test-subscription-2` has the messages published above, but no dead-letter policy.
+statement ok
+CREATE TABLE s_no_dead_letter (v1 int)
+INCLUDE delivery_attempt AS delivery_attempt
+WITH (
+    ${RISEDEV_PUBSUB_WITH_OPTIONS_COMMON},
+    pubsub.subscription = 'test-subscription-2'
+) FORMAT PLAIN ENCODE JSON;
+
+query II retry 60 backoff 1s
+select count(distinct v1), count(delivery_attempt) from s_no_dead_letter;
+----
+10 0
+
+statement ok
+DROP TABLE s_no_dead_letter;
+
+# test end
