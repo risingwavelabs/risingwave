@@ -13,30 +13,28 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
-use std::iter;
 use std::iter::empty;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use bytes::Bytes;
+use futures::StreamExt;
+use futures::stream::{self, BoxStream};
 use futures_async_stream::try_stream;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use prometheus::core::Atomic;
-use risingwave_common::array::{Array, DataChunk, RowRef};
-use risingwave_common::bitmap::{Bitmap, BitmapBuilder, FilterByBitmap};
+use risingwave_common::array::{Array, BoolArray, DataChunk, RowRef};
+use risingwave_common::bitmap::{Bitmap, FilterByBitmap};
 use risingwave_common::catalog::Schema;
 use risingwave_common::hash::{HashKey, HashKeyDispatcher, PrecomputedBuildHasher};
 use risingwave_common::memory::{MemoryContext, MonitoredGlobalAlloc};
 use risingwave_common::metrics::TrAdderAtomic;
-use risingwave_common::row::{Row, RowExt, repeat_n};
-use risingwave_common::types::{DataType, Datum, DefaultOrd};
+use risingwave_common::row::Row;
+use risingwave_common::types::{DataType, DefaultOrd};
 use risingwave_common::util::chunk_coalesce::DataChunkBuilder;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common_estimate_size::EstimateSize;
 use risingwave_expr::expr::{BoxedExpression, build_from_prost};
-use risingwave_pb::Message;
 use risingwave_pb::batch_plan::plan_node::NodeBody;
-use risingwave_pb::data::DataChunk as PbDataChunk;
 
 use super::{AsOfDesc, AsOfInequalityType, ChunkedData, JoinType, RowId};
 use crate::error::{BatchError, Result};
@@ -45,11 +43,13 @@ use crate::executor::{
     WrapStreamExecutor,
 };
 use crate::monitor::BatchSpillMetrics;
-use crate::risingwave_common::hash::NullBitmap;
-use crate::spill::spill_op::SpillBackend::Disk;
-use crate::spill::spill_op::{
-    DEFAULT_SPILL_PARTITION_NUM, SPILL_AT_LEAST_MEMORY, SpillBackend, SpillBuildHasher, SpillOp,
+use crate::spill::partition::{
+    PARTITION_NUM, PartitionWriter, key_hash, partition_of, read_coalesced,
 };
+use crate::spill::spill_file::{SpillDir, SpillFile, SpillFileWriter};
+use crate::spill::spill_op::SpillBackend;
+use crate::spill::spill_op::SpillBackend::Disk;
+use crate::spill::{MIN_WORKING_SET_BYTES, Reservation, admission_limit, hash_table_bytes};
 use crate::task::ShutdownToken;
 
 /// Hash Join Executor
@@ -62,42 +62,16 @@ use crate::task::ShutdownToken;
 ///    it into the data chunk builder.
 /// 4. Yield chunks from the builder.
 pub struct HashJoinExecutor<K> {
-    /// Join type e.g. inner, left outer, ...
-    join_type: JoinType,
+    join: PartitionedJoin<K>,
     /// Output schema without applying `output_indices`
     #[expect(dead_code)]
     original_schema: Schema,
     /// Output schema after applying `output_indices`
     schema: Schema,
-    /// `output_indices` are the indices of the columns that we needed.
-    output_indices: Vec<usize>,
     /// Left child executor
     probe_side_source: BoxedExecutor,
     /// Right child executor
     build_side_source: BoxedExecutor,
-    /// Column indices of left keys in equi join
-    probe_key_idxs: Vec<usize>,
-    /// Column indices of right keys in equi join
-    build_key_idxs: Vec<usize>,
-    /// Non-equi join condition (optional)
-    cond: Option<Arc<BoxedExpression>>,
-    /// Whether or not to enable 'IS NOT DISTINCT FROM' semantics for a specific probe/build key
-    /// column
-    null_matched: Vec<bool>,
-    identity: String,
-    chunk_size: usize,
-    /// Whether the join is an as-of join
-    asof_desc: Option<AsOfDesc>,
-
-    spill_backend: Option<SpillBackend>,
-    spill_metrics: Arc<BatchSpillMetrics>,
-    /// The upper bound of memory usage for this executor.
-    memory_upper_bound: Option<u64>,
-
-    shutdown_rx: ShutdownToken,
-
-    mem_ctx: MemoryContext,
-    _phantom: PhantomData<K>,
 }
 
 impl<K: HashKey> Executor for HashJoinExecutor<K> {
@@ -106,7 +80,7 @@ impl<K: HashKey> Executor for HashJoinExecutor<K> {
     }
 
     fn identity(&self) -> &str {
-        &self.identity
+        &self.join.identity
     }
 
     fn execute(self: Box<Self>) -> BoxedDataChunkStream {
@@ -222,1722 +196,502 @@ impl<K> EquiJoinParams<K> {
     }
 }
 
-/// State variables used in left outer/semi/anti join and full outer join.
+/// What a join type outputs for probe or build rows, besides matched pairs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowOutput {
+    /// Nothing.
+    Omit,
+    /// Each matched row, once (semi join).
+    Matched,
+    /// Each unmatched row (anti join).
+    Unmatched,
+    /// Each unmatched row, padded with NULLs for the other side (outer join).
+    UnmatchedWithNulls,
+}
+
+impl RowOutput {
+    fn emits(self, matched: bool) -> bool {
+        match self {
+            RowOutput::Omit => false,
+            RowOutput::Matched => matched,
+            RowOutput::Unmatched | RowOutput::UnmatchedWithNulls => !matched,
+        }
+    }
+}
+
+/// What a join type outputs. See [`HashJoinExecutor::do_probe`].
+#[derive(Clone, Copy)]
+struct JoinOutput {
+    /// Whether to output each matched pair of a probe row and a build row.
+    pairs: bool,
+    probe_rows: RowOutput,
+    build_rows: RowOutput,
+}
+
+impl JoinOutput {
+    fn new(join_type: JoinType) -> Self {
+        use RowOutput::*;
+        let (pairs, probe_rows, build_rows) = match join_type {
+            JoinType::Inner | JoinType::AsOfInner => (true, Omit, Omit),
+            JoinType::LeftOuter | JoinType::AsOfLeftOuter => (true, UnmatchedWithNulls, Omit),
+            JoinType::LeftSemi => (false, Matched, Omit),
+            JoinType::LeftAnti => (false, Unmatched, Omit),
+            JoinType::RightOuter => (true, Omit, UnmatchedWithNulls),
+            JoinType::RightSemi => (false, Omit, Matched),
+            JoinType::RightAnti => (false, Omit, Unmatched),
+            JoinType::FullOuter => (true, UnmatchedWithNulls, UnmatchedWithNulls),
+        };
+        Self {
+            pairs,
+            probe_rows,
+            build_rows,
+        }
+    }
+
+    /// What to output for the rows of `side`, [`BUILD`] or [`PROBE`].
+    fn rows(self, side: usize) -> RowOutput {
+        [self.build_rows, self.probe_rows][side]
+    }
+
+    /// Whether all candidates of a probe row are needed. If not, only whether the probe row
+    /// matched matters, and its remaining candidates are skipped once it has.
+    fn needs_every_candidate(self) -> bool {
+        self.pairs || self.build_rows != RowOutput::Omit
+    }
+
+    /// Data types of the rows output for probe or build rows.
+    fn row_data_types(
+        self,
+        probe_data_types: &[DataType],
+        build_data_types: &[DataType],
+        full_data_types: &[DataType],
+    ) -> Vec<DataType> {
+        use RowOutput::*;
+        match (self.probe_rows, self.build_rows) {
+            (Matched | Unmatched, _) => probe_data_types.to_vec(),
+            (_, Matched | Unmatched) => build_data_types.to_vec(),
+            _ => full_data_types.to_vec(),
+        }
+    }
+}
+
+/// Whether each probe row of the current probe chunk and each build row has matched. Each side
+/// is only tracked if the join outputs rows of that side.
+struct MatchState {
+    probe: Option<Vec<bool>>,
+    build: Option<ChunkedData<bool>>,
+}
+
+impl MatchState {
+    fn mark(&mut self, probe_row_id: usize, build_row_id: RowId) {
+        self.mark_probe(probe_row_id);
+        if let Some(build) = &mut self.build {
+            build[build_row_id] = true;
+        }
+    }
+
+    fn mark_probe(&mut self, probe_row_id: usize) {
+        if let Some(probe) = &mut self.probe {
+            probe[probe_row_id] = true;
+        }
+    }
+
+    fn probe_matched(&self, probe_row_id: usize) -> bool {
+        self.probe.as_ref().is_some_and(|probe| probe[probe_row_id])
+    }
+}
+
+/// The probe and build row ids of the candidate pairs buffered for evaluating the non-equi
+/// condition, in the order of the buffered rows. Only the ids of the sides whose match state is
+/// tracked are kept.
 #[derive(Default)]
-struct LeftNonEquiJoinState {
-    /// The number of columns in probe side.
-    probe_column_count: usize,
-    /// The offset of the first output row in **current** chunk for each probe side row that has
-    /// been processed.
-    first_output_row_id: Vec<usize>,
-    /// Whether the probe row being processed currently has output rows in **next** output chunk.
-    has_more_output_rows: bool,
-    /// Whether the probe row being processed currently has matched non-NULL build rows in **last**
-    /// output chunk.
-    found_matched: bool,
+struct PairRowIds {
+    probe: Vec<usize>,
+    build: Vec<RowId>,
 }
 
-/// State variables used in right outer/semi/anti join and full outer join.
-#[derive(Default)]
-struct RightNonEquiJoinState {
-    /// Corresponding build row id for each row in **current** output chunk.
-    build_row_ids: Vec<RowId>,
-    /// Whether a build row has been matched.
-    build_row_matched: ChunkedData<bool>,
+impl PairRowIds {
+    fn push(&mut self, matched: &MatchState, probe_row_id: usize, build_row_id: RowId) {
+        if matched.probe.is_some() {
+            self.probe.push(probe_row_id);
+        }
+        if matched.build.is_some() {
+            self.build.push(build_row_id);
+        }
+    }
+
+    /// Evaluates `cond` on `pairs`, the buffered candidate pairs, and marks the rows of each pair
+    /// that satisfies it as matched. Returns the matched pairs if the join outputs them.
+    async fn evaluate(
+        &mut self,
+        mut pairs: DataChunk,
+        cond: &BoxedExpression,
+        matched: &mut MatchState,
+        output_pairs: bool,
+    ) -> Result<Option<DataChunk>> {
+        let satisfied: Bitmap = cond.eval(&pairs).await?.as_bool().iter().collect();
+        for pair in satisfied.iter_ones() {
+            if let Some(probe) = &mut matched.probe {
+                probe[self.probe[pair]] = true;
+            }
+            if let Some(build) = &mut matched.build {
+                build[self.build[pair]] = true;
+            }
+        }
+        self.probe.clear();
+        self.build.clear();
+        Ok(output_pairs.then(|| {
+            pairs.set_visibility(satisfied);
+            pairs
+        }))
+    }
 }
 
-pub struct JoinSpillManager {
-    op: SpillOp,
-    partition_num: usize,
-    probe_side_writers: Vec<opendal::Writer>,
-    build_side_writers: Vec<opendal::Writer>,
-    probe_side_chunk_builders: Vec<DataChunkBuilder>,
-    build_side_chunk_builders: Vec<DataChunkBuilder>,
-    spill_build_hasher: SpillBuildHasher,
-    probe_side_data_types: Vec<DataType>,
-    build_side_data_types: Vec<DataType>,
-    spill_chunk_size: usize,
-    spill_metrics: Arc<BatchSpillMetrics>,
+/// The build rows read into memory for a hash table, with the memory charged for them.
+struct BuildRows {
+    /// The rows to build a hash table of.
+    chunks: Vec<DataChunk, MonitoredGlobalAlloc>,
+    /// The chunk that did not fit and ended the reading, if the input did not end.
+    rejected: Option<DataChunk>,
+    /// Charged for `chunks` and `rejected`.
+    rows: Reservation,
+    /// Reserved for the hash table of `chunks`: until it is built, all of it; then what its
+    /// allocator does not see.
+    table: Reservation,
+    /// The rows of `chunks` whose keys enter the table.
+    in_table_rows: usize,
 }
 
-/// `JoinSpillManager` is used to manage how to write spill data file and read them back.
-/// The spill data first need to be partitioned. Each partition contains 2 files: `join_probe_side_file` and `join_build_side_file`.
-/// The spill file consume a data chunk and serialize the chunk into a protobuf bytes.
-/// Finally, spill file content will look like the below.
-/// The file write pattern is append-only and the read pattern is sequential scan.
-/// This can maximize the disk IO performance.
-///
-/// ```text
-/// [proto_len]
-/// [proto_bytes]
-/// ...
-/// [proto_len]
-/// [proto_bytes]
-/// ```
-impl JoinSpillManager {
-    pub fn new(
-        spill_backend: SpillBackend,
-        join_identity: &String,
-        partition_num: usize,
-        probe_side_data_types: Vec<DataType>,
-        build_side_data_types: Vec<DataType>,
-        spill_chunk_size: usize,
-        spill_metrics: Arc<BatchSpillMetrics>,
-    ) -> Result<Self> {
-        let suffix_uuid = uuid::Uuid::new_v4();
-        let dir = format!("{}-{}/", join_identity, suffix_uuid);
-        let op = SpillOp::create(dir, spill_backend)?;
-        let probe_side_writers = Vec::with_capacity(partition_num);
-        let build_side_writers = Vec::with_capacity(partition_num);
-        let probe_side_chunk_builders = Vec::with_capacity(partition_num);
-        let build_side_chunk_builders = Vec::with_capacity(partition_num);
-        let spill_build_hasher = SpillBuildHasher(suffix_uuid.as_u64_pair().1);
-        Ok(Self {
-            op,
-            partition_num,
-            probe_side_writers,
-            build_side_writers,
-            probe_side_chunk_builders,
-            build_side_chunk_builders,
-            spill_build_hasher,
-            probe_side_data_types,
-            build_side_data_types,
-            spill_chunk_size,
-            spill_metrics,
-        })
-    }
-
-    pub async fn init_writers(&mut self) -> Result<()> {
-        for i in 0..self.partition_num {
-            let join_probe_side_partition_file_name = format!("join-probe-side-p{}", i);
-            let w = self
-                .op
-                .writer_with(&join_probe_side_partition_file_name)
-                .await?;
-            self.probe_side_writers.push(w);
-
-            let join_build_side_partition_file_name = format!("join-build-side-p{}", i);
-            let w = self
-                .op
-                .writer_with(&join_build_side_partition_file_name)
-                .await?;
-            self.build_side_writers.push(w);
-            self.probe_side_chunk_builders.push(DataChunkBuilder::new(
-                self.probe_side_data_types.clone(),
-                self.spill_chunk_size,
-            ));
-            self.build_side_chunk_builders.push(DataChunkBuilder::new(
-                self.build_side_data_types.clone(),
-                self.spill_chunk_size,
-            ));
+/// The visible rows of `chunk` whose keys can match: those without a NULL in a key column that does
+/// not match NULLs.
+fn matchable_rows(chunk: &DataChunk, key_idxs: &[usize], null_matched: &[bool]) -> Bitmap {
+    let mut matchable = chunk.visibility().clone();
+    for (key_idx, null_matched) in key_idxs.iter().zip_eq_fast(null_matched) {
+        if !null_matched {
+            matchable = &matchable & chunk.column_at(*key_idx).null_bitmap();
         }
-        Ok(())
     }
-
-    pub async fn write_probe_side_chunk(
-        &mut self,
-        chunk: DataChunk,
-        hash_codes: Vec<u64>,
-    ) -> Result<()> {
-        let (columns, vis) = chunk.into_parts_v2();
-        for partition in 0..self.partition_num {
-            let new_vis = vis.clone()
-                & Bitmap::from_iter(
-                    hash_codes
-                        .iter()
-                        .map(|hash_code| (*hash_code as usize % self.partition_num) == partition),
-                );
-            let new_chunk = DataChunk::from_parts(columns.clone(), new_vis);
-            for output_chunk in self.probe_side_chunk_builders[partition].append_chunk(new_chunk) {
-                let chunk_pb: PbDataChunk = output_chunk.to_protobuf();
-                let buf = Message::encode_to_vec(&chunk_pb);
-                let len_bytes = Bytes::copy_from_slice(&(buf.len() as u32).to_le_bytes());
-                self.spill_metrics
-                    .batch_spill_write_bytes
-                    .inc_by((buf.len() + len_bytes.len()) as u64);
-                self.probe_side_writers[partition].write(len_bytes).await?;
-                self.probe_side_writers[partition].write(buf).await?;
-            }
-        }
-        Ok(())
-    }
-
-    pub async fn write_build_side_chunk(
-        &mut self,
-        chunk: DataChunk,
-        hash_codes: Vec<u64>,
-    ) -> Result<()> {
-        let (columns, vis) = chunk.into_parts_v2();
-        for partition in 0..self.partition_num {
-            let new_vis = vis.clone()
-                & Bitmap::from_iter(
-                    hash_codes
-                        .iter()
-                        .map(|hash_code| (*hash_code as usize % self.partition_num) == partition),
-                );
-            let new_chunk = DataChunk::from_parts(columns.clone(), new_vis);
-            for output_chunk in self.build_side_chunk_builders[partition].append_chunk(new_chunk) {
-                let chunk_pb: PbDataChunk = output_chunk.to_protobuf();
-                let buf = Message::encode_to_vec(&chunk_pb);
-                let len_bytes = Bytes::copy_from_slice(&(buf.len() as u32).to_le_bytes());
-                self.spill_metrics
-                    .batch_spill_write_bytes
-                    .inc_by((buf.len() + len_bytes.len()) as u64);
-                self.build_side_writers[partition].write(len_bytes).await?;
-                self.build_side_writers[partition].write(buf).await?;
-            }
-        }
-        Ok(())
-    }
-
-    pub async fn close_writers(&mut self) -> Result<()> {
-        for partition in 0..self.partition_num {
-            if let Some(output_chunk) = self.probe_side_chunk_builders[partition].consume_all() {
-                let chunk_pb: PbDataChunk = output_chunk.to_protobuf();
-                let buf = Message::encode_to_vec(&chunk_pb);
-                let len_bytes = Bytes::copy_from_slice(&(buf.len() as u32).to_le_bytes());
-                self.spill_metrics
-                    .batch_spill_write_bytes
-                    .inc_by((buf.len() + len_bytes.len()) as u64);
-                self.probe_side_writers[partition].write(len_bytes).await?;
-                self.probe_side_writers[partition].write(buf).await?;
-            }
-
-            if let Some(output_chunk) = self.build_side_chunk_builders[partition].consume_all() {
-                let chunk_pb: PbDataChunk = output_chunk.to_protobuf();
-                let buf = Message::encode_to_vec(&chunk_pb);
-                let len_bytes = Bytes::copy_from_slice(&(buf.len() as u32).to_le_bytes());
-                self.spill_metrics
-                    .batch_spill_write_bytes
-                    .inc_by((buf.len() + len_bytes.len()) as u64);
-                self.build_side_writers[partition].write(len_bytes).await?;
-                self.build_side_writers[partition].write(buf).await?;
-            }
-        }
-
-        for mut w in self.probe_side_writers.drain(..) {
-            w.close().await?;
-        }
-        for mut w in self.build_side_writers.drain(..) {
-            w.close().await?;
-        }
-        Ok(())
-    }
-
-    async fn read_probe_side_partition(
-        &mut self,
-        partition: usize,
-    ) -> Result<BoxedDataChunkStream> {
-        let join_probe_side_partition_file_name = format!("join-probe-side-p{}", partition);
-        let r = self
-            .op
-            .reader_with(&join_probe_side_partition_file_name)
-            .await?;
-        Ok(SpillOp::read_stream(r, self.spill_metrics.clone()))
-    }
-
-    async fn read_build_side_partition(
-        &mut self,
-        partition: usize,
-    ) -> Result<BoxedDataChunkStream> {
-        let join_build_side_partition_file_name = format!("join-build-side-p{}", partition);
-        let r = self
-            .op
-            .reader_with(&join_build_side_partition_file_name)
-            .await?;
-        Ok(SpillOp::read_stream(r, self.spill_metrics.clone()))
-    }
-
-    pub async fn estimate_partition_size(&self, partition: usize) -> Result<u64> {
-        let join_probe_side_partition_file_name = format!("join-probe-side-p{}", partition);
-        let probe_size = self
-            .op
-            .stat(&join_probe_side_partition_file_name)
-            .await?
-            .content_length();
-        let join_build_side_partition_file_name = format!("join-build-side-p{}", partition);
-        let build_size = self
-            .op
-            .stat(&join_build_side_partition_file_name)
-            .await?
-            .content_length();
-        Ok(probe_size + build_size)
-    }
-
-    async fn clear_partition(&mut self, partition: usize) -> Result<()> {
-        let join_probe_side_partition_file_name = format!("join-probe-side-p{}", partition);
-        self.op.delete(&join_probe_side_partition_file_name).await?;
-        let join_build_side_partition_file_name = format!("join-build-side-p{}", partition);
-        self.op.delete(&join_build_side_partition_file_name).await?;
-        Ok(())
-    }
+    matchable
 }
 
 impl<K: HashKey> HashJoinExecutor<K> {
     #[try_stream(boxed, ok = DataChunk, error = BatchError)]
     async fn do_execute(self: Box<Self>) {
-        // This invocation owns its accounting. Its private context releases remaining charges
-        // on completion, errors, or cancellation, even if the shared parent stays alive.
-        let mem_ctx = MemoryContext::new(Some(self.mem_ctx.clone()), TrAdderAtomic::new(0));
-        let mut need_to_spill = false;
-        // If the memory upper bound is less than 1MB, we don't need to check memory usage.
-        let check_memory = match self.memory_upper_bound {
-            Some(upper_bound) => upper_bound > SPILL_AT_LEAST_MEMORY,
-            None => true,
-        };
-
-        let probe_schema = self.probe_side_source.schema().clone();
-        let build_schema = self.build_side_source.schema().clone();
-        let probe_data_types = self.probe_side_source.schema().data_types();
-        let build_data_types = self.build_side_source.schema().data_types();
-        let full_data_types = [probe_data_types.clone(), build_data_types.clone()].concat();
-
-        let mut build_side = Vec::new_in(mem_ctx.global_allocator());
-        let mut build_row_count = 0;
-        let mut build_side_stream = self.build_side_source.execute();
+        let Self {
+            join,
+            probe_side_source,
+            build_side_source,
+            ..
+        } = *self;
+        let mut partitions = vec![];
         #[for_await]
-        for build_chunk in &mut build_side_stream {
-            let build_chunk = build_chunk?;
-            if build_chunk.cardinality() > 0 {
-                build_row_count += build_chunk.cardinality();
-                let chunk_estimated_heap_size = build_chunk.estimated_heap_size();
-                // push build_chunk to build_side before checking memory limit, otherwise we will lose that chunk when spilling.
-                build_side.push(build_chunk);
-                mem_ctx.add_unchecked(chunk_estimated_heap_size as i64);
-                if check_memory && !mem_ctx.check_memory_usage() {
-                    if self.spill_backend.is_some() {
-                        need_to_spill = true;
-                        break;
-                    } else {
-                        Err(BatchError::OutOfMemory(self.mem_ctx.mem_limit()))?;
-                    }
-                }
-            }
+        for chunk in join
+            .join(
+                build_side_source.execute(),
+                probe_side_source,
+                None,
+                &mut partitions,
+            )
+            .await?
+        {
+            yield chunk?;
         }
-        let mut hash_map = JoinHashMap::with_capacity_and_hasher_in(
-            build_row_count,
-            PrecomputedBuildHasher,
-            mem_ctx.global_allocator(),
-        );
-        let mut next_build_row_with_same_key =
-            ChunkedData::with_chunk_sizes(build_side.iter().map(|c| c.capacity()))?;
-
-        let null_matched = K::Bitmap::from_bool_vec(self.null_matched.clone());
-
-        let mut mem_added_by_hash_table = 0;
-        if !need_to_spill {
-            // Build hash map
-            'build: for (build_chunk_id, build_chunk) in build_side.iter().enumerate() {
-                let build_keys = K::build_many(&self.build_key_idxs, build_chunk);
-
-                for (build_row_id, build_key) in build_keys
-                    .into_iter()
-                    .enumerate()
-                    .filter_by_bitmap(build_chunk.visibility())
-                {
-                    self.shutdown_rx.check()?;
-                    // Only insert key to hash map if it is consistent with the null safe restriction.
-                    if build_key.null_bitmap().is_subset(&null_matched) {
-                        let row_id = RowId::new(build_chunk_id, build_row_id);
-                        let build_key_size = build_key.estimated_heap_size() as i64;
-                        next_build_row_with_same_key[row_id] = hash_map.insert(build_key, row_id);
-                        // Retain and charge the key before deciding whether to spill the table.
-                        mem_added_by_hash_table += build_key_size;
-                        mem_ctx.add_unchecked(build_key_size);
-                        if check_memory && !mem_ctx.check_memory_usage() {
-                            if self.spill_backend.is_some() {
-                                need_to_spill = true;
-                                break 'build;
-                            } else {
-                                Err(BatchError::OutOfMemory(self.mem_ctx.mem_limit()))?;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if need_to_spill {
-            // A spilling version of hash join based on the RFC: Spill Hash Join https://github.com/risingwavelabs/rfcs/pull/91
-            // When HashJoinExecutor told memory is insufficient, JoinSpillManager will start to partition the hash table and spill to disk.
-            // After spilling the hash table, JoinSpillManager will consume all chunks from its build side input executor and probe side input executor.
-            // Finally, we would get e.g. 20 partitions. Each partition should contain a portion of the original build side input and probr side input data.
-            // A sub HashJoinExecutor would be used to consume each partition one by one.
-            // If memory is still not enough in the sub HashJoinExecutor, it will spill its inputs recursively.
-            info!(
-                "batch hash join executor {} starts to spill out",
-                &self.identity
-            );
-            let mut join_spill_manager = JoinSpillManager::new(
-                self.spill_backend.clone().unwrap(),
-                &self.identity,
-                DEFAULT_SPILL_PARTITION_NUM,
-                probe_data_types.clone(),
-                build_data_types.clone(),
-                self.chunk_size,
-                self.spill_metrics.clone(),
-            )?;
-            join_spill_manager.init_writers().await?;
-
-            // Release memory occupied by the hash map
-            drop(hash_map);
-            drop(next_build_row_with_same_key);
-            mem_ctx.add_unchecked(-mem_added_by_hash_table);
-
-            // Spill buffered build side chunks
-            for chunk in build_side {
-                // Release the memory occupied by the buffered chunks
-                let chunk_size = chunk.estimated_heap_size() as i64;
-                let hash_codes = chunk.get_hash_values(
-                    self.build_key_idxs.as_slice(),
-                    join_spill_manager.spill_build_hasher,
-                );
-                join_spill_manager
-                    .write_build_side_chunk(
-                        chunk,
-                        hash_codes
-                            .into_iter()
-                            .map(|hash_code| hash_code.value())
-                            .collect(),
-                    )
-                    .await?;
-                mem_ctx.add_unchecked(-chunk_size);
-            }
-
-            // Spill build side chunks
+        while let Some(partition) = partitions.pop() {
+            let (build, probe) = (join.read(&partition, BUILD), join.probe_input(&partition));
             #[for_await]
-            for chunk in build_side_stream {
-                let chunk = chunk?;
-                let hash_codes = chunk.get_hash_values(
-                    self.build_key_idxs.as_slice(),
-                    join_spill_manager.spill_build_hasher,
-                );
-                join_spill_manager
-                    .write_build_side_chunk(
-                        chunk,
-                        hash_codes
-                            .into_iter()
-                            .map(|hash_code| hash_code.value())
-                            .collect(),
-                    )
-                    .await?;
-            }
-
-            // Spill probe side chunks
-            #[for_await]
-            for chunk in self.probe_side_source.execute() {
-                let chunk = chunk?;
-                let hash_codes = chunk.get_hash_values(
-                    self.probe_key_idxs.as_slice(),
-                    join_spill_manager.spill_build_hasher,
-                );
-                join_spill_manager
-                    .write_probe_side_chunk(
-                        chunk,
-                        hash_codes
-                            .into_iter()
-                            .map(|hash_code| hash_code.value())
-                            .collect(),
-                    )
-                    .await?;
-            }
-
-            join_spill_manager.close_writers().await?;
-
-            // Process each partition one by one.
-            for i in 0..join_spill_manager.partition_num {
-                let partition_size = join_spill_manager.estimate_partition_size(i).await?;
-                let probe_side_stream = join_spill_manager.read_probe_side_partition(i).await?;
-                let build_side_stream = join_spill_manager.read_build_side_partition(i).await?;
-
-                let sub_hash_join_executor: HashJoinExecutor<K> = HashJoinExecutor::new_inner(
-                    self.join_type,
-                    self.output_indices.clone(),
-                    Box::new(WrapStreamExecutor::new(
-                        probe_schema.clone(),
-                        probe_side_stream,
-                    )),
-                    Box::new(WrapStreamExecutor::new(
-                        build_schema.clone(),
-                        build_side_stream,
-                    )),
-                    self.probe_key_idxs.clone(),
-                    self.build_key_idxs.clone(),
-                    self.null_matched.clone(),
-                    self.cond.clone(),
-                    format!("{}-sub{}", self.identity.clone(), i),
-                    self.chunk_size,
-                    self.asof_desc.clone(),
-                    self.spill_backend.clone(),
-                    self.spill_metrics.clone(),
-                    Some(partition_size),
-                    self.shutdown_rx.clone(),
-                    self.mem_ctx.clone(),
-                );
-
-                debug!(
-                    "create sub_hash_join {} for hash_join {} to spill",
-                    sub_hash_join_executor.identity, self.identity
-                );
-
-                let sub_hash_join_executor = Box::new(sub_hash_join_executor).execute();
-
-                #[for_await]
-                for chunk in sub_hash_join_executor {
-                    let chunk = chunk?;
-                    yield chunk;
-                }
-
-                // Clear files of the current partition.
-                join_spill_manager.clear_partition(i).await?;
-            }
-        } else {
-            let params = EquiJoinParams::new(
-                self.probe_side_source,
-                probe_data_types,
-                self.probe_key_idxs,
-                build_side,
-                build_data_types,
-                full_data_types,
-                hash_map,
-                next_build_row_with_same_key,
-                self.chunk_size,
-                self.shutdown_rx.clone(),
-                self.asof_desc,
-            );
-
-            if let Some(cond) = self.cond.as_ref()
-                && !params.is_asof_join()
+            for chunk in join
+                .join(build, probe, Some(&partition), &mut partitions)
+                .await?
             {
-                let stream = match self.join_type {
-                    JoinType::Inner => Self::do_inner_join_with_non_equi_condition(params, cond),
-                    JoinType::LeftOuter => {
-                        Self::do_left_outer_join_with_non_equi_condition(params, cond)
-                    }
-                    JoinType::LeftSemi => {
-                        Self::do_left_semi_join_with_non_equi_condition(params, cond)
-                    }
-                    JoinType::LeftAnti => {
-                        Self::do_left_anti_join_with_non_equi_condition(params, cond)
-                    }
-                    JoinType::RightOuter => {
-                        Self::do_right_outer_join_with_non_equi_condition(params, cond)
-                    }
-                    JoinType::RightSemi => {
-                        Self::do_right_semi_anti_join_with_non_equi_condition::<false>(params, cond)
-                    }
-                    JoinType::RightAnti => {
-                        Self::do_right_semi_anti_join_with_non_equi_condition::<true>(params, cond)
-                    }
-                    JoinType::FullOuter => {
-                        Self::do_full_outer_join_with_non_equi_condition(params, cond)
-                    }
-                    JoinType::AsOfInner | JoinType::AsOfLeftOuter => {
-                        unreachable!("AsOf join should not reach here")
-                    }
-                };
-                // For non-equi join, we need an output chunk builder to align the output chunks.
-                let mut output_chunk_builder =
-                    DataChunkBuilder::new(self.schema.data_types(), self.chunk_size);
-                #[for_await]
-                for chunk in stream {
-                    for output_chunk in
-                        output_chunk_builder.append_chunk(chunk?.project(&self.output_indices))
-                    {
-                        yield output_chunk
-                    }
-                }
-                if let Some(output_chunk) = output_chunk_builder.consume_all() {
-                    yield output_chunk
-                }
-            } else {
-                let stream = match self.join_type {
-                    JoinType::Inner | JoinType::AsOfInner => Self::do_inner_join(params),
-                    JoinType::LeftOuter | JoinType::AsOfLeftOuter => {
-                        Self::do_left_outer_join(params)
-                    }
-                    JoinType::LeftSemi => Self::do_left_semi_anti_join::<false>(params),
-                    JoinType::LeftAnti => Self::do_left_semi_anti_join::<true>(params),
-                    JoinType::RightOuter => Self::do_right_outer_join(params),
-                    JoinType::RightSemi => Self::do_right_semi_anti_join::<false>(params),
-                    JoinType::RightAnti => Self::do_right_semi_anti_join::<true>(params),
-                    JoinType::FullOuter => Self::do_full_outer_join(params),
-                };
-                #[for_await]
-                for chunk in stream {
-                    yield chunk?.project(&self.output_indices)
-                }
+                yield chunk?;
             }
-            // Build data can be reused throughout the join. The private context releases its
-            // remaining charges when this invocation exits.
         }
     }
 
+    /// Probes the hash table, projects the output to `output_indices`, and yields chunks of
+    /// `params.chunk_size` rows. See [`Self::do_probe`] for `block_matched`.
+    ///
+    /// AS OF joins apply their condition through `asof_desc`, so `cond` is ignored for them.
     #[try_stream(boxed, ok = DataChunk, error = BatchError)]
-    pub async fn do_inner_join(
+    pub(super) async fn probe_and_project<'a>(
+        params: EquiJoinParams<K>,
+        join_type: JoinType,
+        cond: Option<&'a BoxedExpression>,
+        output_indices: &'a [usize],
+        output_data_types: Vec<DataType>,
+        block_matched: Option<&'a mut ProbeMatched>,
+    ) {
+        let cond = cond.filter(|_| !params.is_asof_join());
+        let chunk_size = params.chunk_size;
+        let stream = Self::do_probe(params, join_type, cond, block_matched);
+        if cond.is_some() {
+            // Evaluating the condition hides rows and leaves partial chunks behind, so realign
+            // the output chunks.
+            let mut output_chunk_builder = DataChunkBuilder::new(output_data_types, chunk_size);
+            #[for_await]
+            for chunk in stream {
+                for output_chunk in
+                    output_chunk_builder.append_chunk(chunk?.project(output_indices))
+                {
+                    yield output_chunk
+                }
+            }
+            if let Some(output_chunk) = output_chunk_builder.consume_all() {
+                yield output_chunk
+            }
+        } else {
+            #[for_await]
+            for chunk in stream {
+                yield chunk?.project(output_indices)
+            }
+        }
+    }
+
+    /// Probes the hash table with each probe row and produces the join output.
+    ///
+    /// The candidates of a probe row are the build rows with the same key, or for an AS OF join,
+    /// the closest of them. A candidate pair matches if it satisfies the non-equi condition
+    /// `cond`, or always if there is none. A probe or build row is matched if it is part of a
+    /// matched pair. [`JoinOutput`] gives what each join type outputs:
+    ///
+    /// | join type         | matched pairs | probe rows            | build rows            |
+    /// |-------------------|---------------|-----------------------|-----------------------|
+    /// | inner             | yes           |                       |                       |
+    /// | left outer        | yes           | unmatched, with NULLs |                       |
+    /// | left semi / anti  |               | matched / unmatched   |                       |
+    /// | right outer       | yes           |                       | unmatched, with NULLs |
+    /// | right semi / anti |               |                       | matched / unmatched   |
+    /// | full outer        | yes           | unmatched, with NULLs | unmatched, with NULLs |
+    ///
+    /// With a condition, candidate pairs are buffered and the condition is evaluated on a whole
+    /// chunk of them at a time. Probe rows are output per probe chunk: if the join outputs them,
+    /// all candidates of a probe chunk are evaluated before moving on to the next one, so that
+    /// they have their final match state. Build rows are output after the last probe chunk.
+    ///
+    /// With `block_matched`, the probe input is one of several passes over the same probe rows, each
+    /// against a different part of the build side. Probe rows then are not output: their match
+    /// state is read from and written to `block_matched` in the order of the probe input, and the
+    /// caller outputs them after the last pass.
+    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
+    async fn do_probe<'a>(
         EquiJoinParams {
             probe_side,
+            probe_data_types,
             probe_key_idxs,
             build_side,
+            build_data_types,
             full_data_types,
             hash_map,
             next_build_row_with_same_key,
             chunk_size,
             shutdown_rx,
             asof_desc,
-            ..
         }: EquiJoinParams<K>,
+        join_type: JoinType,
+        cond: Option<&'a BoxedExpression>,
+        mut block_matched: Option<&'a mut ProbeMatched>,
     ) {
-        let mut chunk_builder = DataChunkBuilder::new(full_data_types, chunk_size);
+        let output = JoinOutput::new(join_type);
+        let mut pair_builder = DataChunkBuilder::new(full_data_types.clone(), chunk_size);
+        let mut pair_row_ids = PairRowIds::default();
+        let mut row_builder = DataChunkBuilder::new(
+            output.row_data_types(&probe_data_types, &build_data_types, &full_data_types),
+            chunk_size,
+        );
+        // One row of NULLs for each side, to pad the unmatched rows of the other side.
+        let null_probe_row = Self::null_row(&probe_data_types);
+        let null_build_row = Self::null_row(&build_data_types);
+        let mut matched = MatchState {
+            probe: (output.probe_rows != RowOutput::Omit).then(Vec::new),
+            build: (output.build_rows != RowOutput::Omit)
+                .then(|| ChunkedData::with_chunk_sizes(build_side.iter().map(|c| c.capacity())))
+                .transpose()?,
+        };
+
         #[for_await]
         for probe_chunk in probe_side.execute() {
+            shutdown_rx.check()?;
             let probe_chunk = probe_chunk?;
             let probe_keys = K::build_many(&probe_key_idxs, &probe_chunk);
+            if let Some(probe_matched) = &mut matched.probe {
+                *probe_matched = match &mut block_matched {
+                    Some(block_matched) => block_matched.load(probe_chunk.capacity()).await?,
+                    None => vec![false; probe_chunk.capacity()],
+                };
+            }
+
             for (probe_row_id, probe_key) in probe_keys
                 .iter()
                 .enumerate()
                 .filter_by_bitmap(probe_chunk.visibility())
             {
-                let build_side_row_iter =
-                    next_build_row_with_same_key.row_id_iter(hash_map.get(probe_key).copied());
-                if let Some(asof_desc) = &asof_desc {
-                    if let Some(build_row_id) = Self::find_asof_matched_rows(
-                        probe_chunk.row_at_unchecked_vis(probe_row_id),
-                        &build_side,
-                        build_side_row_iter,
-                        asof_desc,
-                    ) {
-                        shutdown_rx.check()?;
-                        if let Some(spilled) = Self::append_one_row(
-                            &mut chunk_builder,
+                let first_same_key_row = hash_map.get(probe_key).copied();
+                if cond.is_none() && !output.pairs {
+                    // Semi and anti joins without a condition: every candidate matches, and only
+                    // which rows matched is needed.
+                    if first_same_key_row.is_some() {
+                        matched.mark_probe(probe_row_id);
+                    }
+                    if let Some(build_matched) = &mut matched.build {
+                        for build_row_id in
+                            next_build_row_with_same_key.row_id_iter(first_same_key_row)
+                        {
+                            shutdown_rx.check()?;
+                            build_matched[build_row_id] = true;
+                        }
+                    }
+                    continue;
+                }
+                let same_key_rows = next_build_row_with_same_key.row_id_iter(first_same_key_row);
+                let candidates = match &asof_desc {
+                    Some(asof_desc) => Either::Right(
+                        Self::find_asof_matched_rows(
+                            probe_chunk.row_at_unchecked_vis(probe_row_id),
+                            &build_side,
+                            same_key_rows,
+                            asof_desc,
+                        )
+                        .into_iter(),
+                    ),
+                    None => Either::Left(same_key_rows),
+                };
+                for build_row_id in candidates {
+                    shutdown_rx.check()?;
+                    if !output.needs_every_candidate() && matched.probe_matched(probe_row_id) {
+                        break;
+                    }
+                    if let Some(cond) = cond {
+                        pair_row_ids.push(&matched, probe_row_id, build_row_id);
+                        if let Some(pairs) = Self::append_one_row(
+                            &mut pair_builder,
                             &probe_chunk,
                             probe_row_id,
                             &build_side[build_row_id.chunk_id()],
                             build_row_id.row_id(),
-                        ) {
-                            yield spilled
+                        ) && let Some(chunk) = pair_row_ids
+                            .evaluate(pairs, cond, &mut matched, output.pairs)
+                            .await?
+                        {
+                            yield chunk
                         }
-                    }
-                } else {
-                    for build_row_id in build_side_row_iter {
-                        shutdown_rx.check()?;
-                        let build_chunk = &build_side[build_row_id.chunk_id()];
-                        if let Some(spilled) = Self::append_one_row(
-                            &mut chunk_builder,
-                            &probe_chunk,
-                            probe_row_id,
-                            build_chunk,
-                            build_row_id.row_id(),
-                        ) {
-                            yield spilled
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(spilled) = chunk_builder.consume_all() {
-            yield spilled
-        }
-    }
-
-    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
-    pub async fn do_inner_join_with_non_equi_condition(
-        params: EquiJoinParams<K>,
-        cond: &BoxedExpression,
-    ) {
-        #[for_await]
-        for chunk in Self::do_inner_join(params) {
-            let mut chunk = chunk?;
-            chunk.set_visibility(cond.eval(&chunk).await?.as_bool().iter().collect());
-            yield chunk
-        }
-    }
-
-    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
-    pub async fn do_left_outer_join(
-        EquiJoinParams {
-            probe_side,
-            probe_key_idxs,
-            build_side,
-            build_data_types,
-            full_data_types,
-            hash_map,
-            next_build_row_with_same_key,
-            chunk_size,
-            shutdown_rx,
-            asof_desc,
-            ..
-        }: EquiJoinParams<K>,
-    ) {
-        let mut chunk_builder = DataChunkBuilder::new(full_data_types, chunk_size);
-        #[for_await]
-        for probe_chunk in probe_side.execute() {
-            let probe_chunk = probe_chunk?;
-            let probe_keys = K::build_many(&probe_key_idxs, &probe_chunk);
-            for (probe_row_id, probe_key) in probe_keys
-                .iter()
-                .enumerate()
-                .filter_by_bitmap(probe_chunk.visibility())
-            {
-                if let Some(first_matched_build_row_id) = hash_map.get(probe_key) {
-                    let build_side_row_iter =
-                        next_build_row_with_same_key.row_id_iter(Some(*first_matched_build_row_id));
-                    if let Some(asof_desc) = &asof_desc {
-                        if let Some(build_row_id) = Self::find_asof_matched_rows(
-                            probe_chunk.row_at_unchecked_vis(probe_row_id),
-                            &build_side,
-                            build_side_row_iter,
-                            asof_desc,
-                        ) {
-                            shutdown_rx.check()?;
-                            if let Some(spilled) = Self::append_one_row(
-                                &mut chunk_builder,
+                    } else {
+                        matched.mark(probe_row_id, build_row_id);
+                        if output.pairs
+                            && let Some(chunk) = Self::append_one_row(
+                                &mut pair_builder,
                                 &probe_chunk,
                                 probe_row_id,
                                 &build_side[build_row_id.chunk_id()],
                                 build_row_id.row_id(),
-                            ) {
-                                yield spilled
-                            }
-                        } else {
-                            shutdown_rx.check()?;
-                            let probe_row = probe_chunk.row_at_unchecked_vis(probe_row_id);
-                            if let Some(spilled) = Self::append_one_row_with_null_build_side(
-                                &mut chunk_builder,
-                                probe_row,
-                                build_data_types.len(),
-                            ) {
-                                yield spilled
-                            }
-                        }
-                    } else {
-                        for build_row_id in build_side_row_iter {
-                            shutdown_rx.check()?;
-                            let build_chunk = &build_side[build_row_id.chunk_id()];
-                            if let Some(spilled) = Self::append_one_row(
-                                &mut chunk_builder,
-                                &probe_chunk,
-                                probe_row_id,
-                                build_chunk,
-                                build_row_id.row_id(),
-                            ) {
-                                yield spilled
-                            }
-                        }
-                    }
-                } else {
-                    shutdown_rx.check()?;
-                    let probe_row = probe_chunk.row_at_unchecked_vis(probe_row_id);
-                    if let Some(spilled) = Self::append_one_row_with_null_build_side(
-                        &mut chunk_builder,
-                        probe_row,
-                        build_data_types.len(),
-                    ) {
-                        yield spilled
-                    }
-                }
-            }
-        }
-        if let Some(spilled) = chunk_builder.consume_all() {
-            yield spilled
-        }
-    }
-
-    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
-    pub async fn do_left_outer_join_with_non_equi_condition(
-        EquiJoinParams {
-            probe_side,
-            probe_data_types,
-            probe_key_idxs,
-            build_side,
-            build_data_types,
-            full_data_types,
-            hash_map,
-            next_build_row_with_same_key,
-            chunk_size,
-            shutdown_rx,
-            ..
-        }: EquiJoinParams<K>,
-        cond: &BoxedExpression,
-    ) {
-        let mut chunk_builder = DataChunkBuilder::new(full_data_types.clone(), chunk_size);
-        let mut remaining_chunk_builder = DataChunkBuilder::new(full_data_types, chunk_size);
-        let mut non_equi_state = LeftNonEquiJoinState {
-            probe_column_count: probe_data_types.len(),
-            ..Default::default()
-        };
-
-        #[for_await]
-        for probe_chunk in probe_side.execute() {
-            let probe_chunk = probe_chunk?;
-            let probe_keys = K::build_many(&probe_key_idxs, &probe_chunk);
-            for (probe_row_id, probe_key) in probe_keys
-                .iter()
-                .enumerate()
-                .filter_by_bitmap(probe_chunk.visibility())
-            {
-                if let Some(first_matched_build_row_id) = hash_map.get(probe_key) {
-                    non_equi_state
-                        .first_output_row_id
-                        .push(chunk_builder.buffered_count());
-
-                    let mut build_row_id_iter = next_build_row_with_same_key
-                        .row_id_iter(Some(*first_matched_build_row_id))
-                        .peekable();
-                    while let Some(build_row_id) = build_row_id_iter.next() {
-                        shutdown_rx.check()?;
-                        let build_chunk = &build_side[build_row_id.chunk_id()];
-                        if let Some(spilled) = Self::append_one_row(
-                            &mut chunk_builder,
-                            &probe_chunk,
-                            probe_row_id,
-                            build_chunk,
-                            build_row_id.row_id(),
-                        ) {
-                            non_equi_state.has_more_output_rows =
-                                build_row_id_iter.peek().is_some();
-                            yield Self::process_left_outer_join_non_equi_condition(
-                                spilled,
-                                cond,
-                                &mut non_equi_state,
                             )
-                            .await?
+                        {
+                            yield chunk
                         }
-                    }
-                } else {
-                    shutdown_rx.check()?;
-                    let probe_row = probe_chunk.row_at_unchecked_vis(probe_row_id);
-                    if let Some(spilled) = Self::append_one_row_with_null_build_side(
-                        &mut remaining_chunk_builder,
-                        probe_row,
-                        build_data_types.len(),
-                    ) {
-                        yield spilled
                     }
                 }
             }
-        }
-        non_equi_state.has_more_output_rows = false;
-        if let Some(spilled) = chunk_builder.consume_all() {
-            yield Self::process_left_outer_join_non_equi_condition(
-                spilled,
-                cond,
-                &mut non_equi_state,
-            )
-            .await?
-        }
 
-        if let Some(spilled) = remaining_chunk_builder.consume_all() {
-            yield spilled
-        }
-    }
-
-    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
-    pub async fn do_left_semi_anti_join<const ANTI_JOIN: bool>(
-        EquiJoinParams {
-            probe_side,
-            probe_data_types,
-            probe_key_idxs,
-            hash_map,
-            chunk_size,
-            shutdown_rx,
-            ..
-        }: EquiJoinParams<K>,
-    ) {
-        let mut chunk_builder = DataChunkBuilder::new(probe_data_types, chunk_size);
-        #[for_await]
-        for probe_chunk in probe_side.execute() {
-            let probe_chunk = probe_chunk?;
-            let probe_keys = K::build_many(&probe_key_idxs, &probe_chunk);
-            for (probe_row_id, probe_key) in probe_keys
-                .iter()
-                .enumerate()
-                .filter_by_bitmap(probe_chunk.visibility())
+            // Evaluate the remaining candidates of this probe chunk, so that its probe rows have
+            // their final match state before they are output.
+            if let Some(cond) = cond
+                && output.probe_rows != RowOutput::Omit
+                && let Some(pairs) = pair_builder.consume_all()
+                && let Some(chunk) = pair_row_ids
+                    .evaluate(pairs, cond, &mut matched, output.pairs)
+                    .await?
             {
-                shutdown_rx.check()?;
-                if !ANTI_JOIN {
-                    if hash_map.contains_key(probe_key)
-                        && let Some(spilled) = Self::append_one_probe_row(
-                            &mut chunk_builder,
+                yield chunk
+            }
+            if let Some(probe_matched) = &matched.probe {
+                if let Some(block_matched) = &mut block_matched {
+                    block_matched.store(probe_matched).await?;
+                    continue;
+                }
+                for probe_row_id in probe_chunk.visibility().iter_ones() {
+                    if output.probe_rows.emits(probe_matched[probe_row_id])
+                        && let Some(chunk) = Self::append_probe_row_output(
+                            &mut row_builder,
+                            output.probe_rows,
                             &probe_chunk,
                             probe_row_id,
+                            &null_build_row,
                         )
                     {
-                        yield spilled
+                        yield chunk
                     }
-                } else if hash_map.get(probe_key).is_none()
-                    && let Some(spilled) =
-                        Self::append_one_probe_row(&mut chunk_builder, &probe_chunk, probe_row_id)
+                }
+            }
+        }
+
+        if let Some(pairs) = pair_builder.consume_all() {
+            if let Some(cond) = cond {
+                if let Some(chunk) = pair_row_ids
+                    .evaluate(pairs, cond, &mut matched, output.pairs)
+                    .await?
                 {
-                    yield spilled
+                    yield chunk
                 }
-            }
-        }
-        if let Some(spilled) = chunk_builder.consume_all() {
-            yield spilled
-        }
-    }
-
-    /// High-level idea:
-    /// 1. For each `probe_row`, append candidate rows to buffer.
-    ///    Candidate rows: Those satisfying `equi_predicate` (==).
-    /// 2. If buffer becomes full, process it.
-    ///    Apply `non_equi_join` predicates e.g. `>=`, `<=` to filter rows.
-    ///    Track if `probe_row` is matched to avoid duplicates.
-    /// 3. If we matched `probe_row` in spilled chunk,
-    ///    stop appending its candidate rows,
-    ///    to avoid matching it again in next spilled chunk.
-    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
-    pub async fn do_left_semi_join_with_non_equi_condition<'a>(
-        EquiJoinParams {
-            probe_side,
-            probe_key_idxs,
-            build_side,
-            full_data_types,
-            hash_map,
-            next_build_row_with_same_key,
-            chunk_size,
-            shutdown_rx,
-            ..
-        }: EquiJoinParams<K>,
-        cond: &'a BoxedExpression,
-    ) {
-        let mut chunk_builder = DataChunkBuilder::new(full_data_types, chunk_size);
-        let mut non_equi_state = LeftNonEquiJoinState::default();
-
-        #[for_await]
-        for probe_chunk in probe_side.execute() {
-            let probe_chunk = probe_chunk?;
-            let probe_keys = K::build_many(&probe_key_idxs, &probe_chunk);
-            for (probe_row_id, probe_key) in probe_keys
-                .iter()
-                .enumerate()
-                .filter_by_bitmap(probe_chunk.visibility())
-            {
-                non_equi_state.found_matched = false;
-                if let Some(first_matched_build_row_id) = hash_map.get(probe_key) {
-                    non_equi_state
-                        .first_output_row_id
-                        .push(chunk_builder.buffered_count());
-
-                    for build_row_id in
-                        next_build_row_with_same_key.row_id_iter(Some(*first_matched_build_row_id))
-                    {
-                        shutdown_rx.check()?;
-                        if non_equi_state.found_matched {
-                            break;
-                        }
-                        let build_chunk = &build_side[build_row_id.chunk_id()];
-                        if let Some(spilled) = Self::append_one_row(
-                            &mut chunk_builder,
-                            &probe_chunk,
-                            probe_row_id,
-                            build_chunk,
-                            build_row_id.row_id(),
-                        ) {
-                            yield Self::process_left_semi_anti_join_non_equi_condition::<false>(
-                                spilled,
-                                cond,
-                                &mut non_equi_state,
-                            )
-                            .await?
-                        }
-                    }
-                }
-            }
-        }
-
-        // Process remaining rows in buffer
-        if let Some(spilled) = chunk_builder.consume_all() {
-            yield Self::process_left_semi_anti_join_non_equi_condition::<false>(
-                spilled,
-                cond,
-                &mut non_equi_state,
-            )
-            .await?
-        }
-    }
-
-    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
-    pub async fn do_left_anti_join_with_non_equi_condition(
-        EquiJoinParams {
-            probe_side,
-            probe_data_types,
-            probe_key_idxs,
-            build_side,
-            full_data_types,
-            hash_map,
-            next_build_row_with_same_key,
-            chunk_size,
-            shutdown_rx,
-            ..
-        }: EquiJoinParams<K>,
-        cond: &BoxedExpression,
-    ) {
-        let mut chunk_builder = DataChunkBuilder::new(full_data_types, chunk_size);
-        let mut remaining_chunk_builder = DataChunkBuilder::new(probe_data_types, chunk_size);
-        let mut non_equi_state = LeftNonEquiJoinState::default();
-
-        #[for_await]
-        for probe_chunk in probe_side.execute() {
-            let probe_chunk = probe_chunk?;
-            let probe_keys = K::build_many(&probe_key_idxs, &probe_chunk);
-            for (probe_row_id, probe_key) in probe_keys
-                .iter()
-                .enumerate()
-                .filter_by_bitmap(probe_chunk.visibility())
-            {
-                if let Some(first_matched_build_row_id) = hash_map.get(probe_key) {
-                    non_equi_state
-                        .first_output_row_id
-                        .push(chunk_builder.buffered_count());
-                    let mut build_row_id_iter = next_build_row_with_same_key
-                        .row_id_iter(Some(*first_matched_build_row_id))
-                        .peekable();
-                    while let Some(build_row_id) = build_row_id_iter.next() {
-                        shutdown_rx.check()?;
-                        let build_chunk = &build_side[build_row_id.chunk_id()];
-                        if let Some(spilled) = Self::append_one_row(
-                            &mut chunk_builder,
-                            &probe_chunk,
-                            probe_row_id,
-                            build_chunk,
-                            build_row_id.row_id(),
-                        ) {
-                            non_equi_state.has_more_output_rows =
-                                build_row_id_iter.peek().is_some();
-                            yield Self::process_left_semi_anti_join_non_equi_condition::<true>(
-                                spilled,
-                                cond,
-                                &mut non_equi_state,
-                            )
-                            .await?
-                        }
-                    }
-                } else if let Some(spilled) = Self::append_one_probe_row(
-                    &mut remaining_chunk_builder,
-                    &probe_chunk,
-                    probe_row_id,
-                ) {
-                    yield spilled
-                }
-            }
-        }
-        non_equi_state.has_more_output_rows = false;
-        if let Some(spilled) = chunk_builder.consume_all() {
-            yield Self::process_left_semi_anti_join_non_equi_condition::<true>(
-                spilled,
-                cond,
-                &mut non_equi_state,
-            )
-            .await?
-        }
-        if let Some(spilled) = remaining_chunk_builder.consume_all() {
-            yield spilled
-        }
-    }
-
-    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
-    pub async fn do_right_outer_join(
-        EquiJoinParams {
-            probe_side,
-            probe_data_types,
-            probe_key_idxs,
-            build_side,
-            full_data_types,
-            hash_map,
-            next_build_row_with_same_key,
-            chunk_size,
-            shutdown_rx,
-            ..
-        }: EquiJoinParams<K>,
-    ) {
-        let mut chunk_builder = DataChunkBuilder::new(full_data_types, chunk_size);
-        let mut build_row_matched =
-            ChunkedData::with_chunk_sizes(build_side.iter().map(|c| c.capacity()))?;
-
-        #[for_await]
-        for probe_chunk in probe_side.execute() {
-            let probe_chunk = probe_chunk?;
-            let probe_keys = K::build_many(&probe_key_idxs, &probe_chunk);
-            for (probe_row_id, probe_key) in probe_keys
-                .iter()
-                .enumerate()
-                .filter_by_bitmap(probe_chunk.visibility())
-            {
-                for build_row_id in
-                    next_build_row_with_same_key.row_id_iter(hash_map.get(probe_key).copied())
-                {
-                    shutdown_rx.check()?;
-                    build_row_matched[build_row_id] = true;
-                    let build_chunk = &build_side[build_row_id.chunk_id()];
-                    if let Some(spilled) = Self::append_one_row(
-                        &mut chunk_builder,
-                        &probe_chunk,
-                        probe_row_id,
-                        build_chunk,
-                        build_row_id.row_id(),
-                    ) {
-                        yield spilled
-                    }
-                }
-            }
-        }
-        #[for_await]
-        for spilled in Self::handle_remaining_build_rows_for_right_outer_join(
-            &mut chunk_builder,
-            &build_side,
-            &build_row_matched,
-            probe_data_types.len(),
-        ) {
-            yield spilled?
-        }
-    }
-
-    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
-    pub async fn do_right_outer_join_with_non_equi_condition(
-        EquiJoinParams {
-            probe_side,
-            probe_data_types,
-            probe_key_idxs,
-            build_side,
-            full_data_types,
-            hash_map,
-            next_build_row_with_same_key,
-            chunk_size,
-            shutdown_rx,
-            ..
-        }: EquiJoinParams<K>,
-        cond: &BoxedExpression,
-    ) {
-        let mut chunk_builder = DataChunkBuilder::new(full_data_types, chunk_size);
-        let build_row_matched =
-            ChunkedData::with_chunk_sizes(build_side.iter().map(|c| c.capacity()))?;
-        let mut non_equi_state = RightNonEquiJoinState {
-            build_row_matched,
-            ..Default::default()
-        };
-
-        #[for_await]
-        for probe_chunk in probe_side.execute() {
-            let probe_chunk = probe_chunk?;
-            let probe_keys = K::build_many(&probe_key_idxs, &probe_chunk);
-            for (probe_row_id, probe_key) in probe_keys
-                .iter()
-                .enumerate()
-                .filter_by_bitmap(probe_chunk.visibility())
-            {
-                for build_row_id in
-                    next_build_row_with_same_key.row_id_iter(hash_map.get(probe_key).copied())
-                {
-                    shutdown_rx.check()?;
-                    non_equi_state.build_row_ids.push(build_row_id);
-                    let build_chunk = &build_side[build_row_id.chunk_id()];
-                    if let Some(spilled) = Self::append_one_row(
-                        &mut chunk_builder,
-                        &probe_chunk,
-                        probe_row_id,
-                        build_chunk,
-                        build_row_id.row_id(),
-                    ) {
-                        yield Self::process_right_outer_join_non_equi_condition(
-                            spilled,
-                            cond,
-                            &mut non_equi_state,
-                        )
-                        .await?
-                    }
-                }
-            }
-        }
-        if let Some(spilled) = chunk_builder.consume_all() {
-            yield Self::process_right_outer_join_non_equi_condition(
-                spilled,
-                cond,
-                &mut non_equi_state,
-            )
-            .await?
-        }
-        #[for_await]
-        for spilled in Self::handle_remaining_build_rows_for_right_outer_join(
-            &mut chunk_builder,
-            &build_side,
-            &non_equi_state.build_row_matched,
-            probe_data_types.len(),
-        ) {
-            yield spilled?
-        }
-    }
-
-    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
-    pub async fn do_right_semi_anti_join<const ANTI_JOIN: bool>(
-        EquiJoinParams {
-            probe_side,
-            probe_key_idxs,
-            build_side,
-            build_data_types,
-            hash_map,
-            next_build_row_with_same_key,
-            chunk_size,
-            shutdown_rx,
-            ..
-        }: EquiJoinParams<K>,
-    ) {
-        let mut chunk_builder = DataChunkBuilder::new(build_data_types, chunk_size);
-        let mut build_row_matched =
-            ChunkedData::with_chunk_sizes(build_side.iter().map(|c| c.capacity()))?;
-
-        #[for_await]
-        for probe_chunk in probe_side.execute() {
-            let probe_chunk = probe_chunk?;
-            let probe_keys = K::build_many(&probe_key_idxs, &probe_chunk);
-            for probe_key in probe_keys.iter().filter_by_bitmap(probe_chunk.visibility()) {
-                for build_row_id in
-                    next_build_row_with_same_key.row_id_iter(hash_map.get(probe_key).copied())
-                {
-                    shutdown_rx.check()?;
-                    build_row_matched[build_row_id] = true;
-                }
-            }
-        }
-        #[for_await]
-        for spilled in Self::handle_remaining_build_rows_for_right_semi_anti_join::<ANTI_JOIN>(
-            &mut chunk_builder,
-            &build_side,
-            &build_row_matched,
-        ) {
-            yield spilled?
-        }
-    }
-
-    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
-    pub async fn do_right_semi_anti_join_with_non_equi_condition<const ANTI_JOIN: bool>(
-        EquiJoinParams {
-            probe_side,
-            probe_key_idxs,
-            build_side,
-            build_data_types,
-            full_data_types,
-            hash_map,
-            next_build_row_with_same_key,
-            chunk_size,
-            shutdown_rx,
-            ..
-        }: EquiJoinParams<K>,
-        cond: &BoxedExpression,
-    ) {
-        let mut chunk_builder = DataChunkBuilder::new(full_data_types, chunk_size);
-        let mut remaining_chunk_builder = DataChunkBuilder::new(build_data_types, chunk_size);
-        let build_row_matched =
-            ChunkedData::with_chunk_sizes(build_side.iter().map(|c| c.capacity()))?;
-        let mut non_equi_state = RightNonEquiJoinState {
-            build_row_matched,
-            ..Default::default()
-        };
-
-        #[for_await]
-        for probe_chunk in probe_side.execute() {
-            let probe_chunk = probe_chunk?;
-            let probe_keys = K::build_many(&probe_key_idxs, &probe_chunk);
-            for (probe_row_id, probe_key) in probe_keys
-                .iter()
-                .enumerate()
-                .filter_by_bitmap(probe_chunk.visibility())
-            {
-                for build_row_id in
-                    next_build_row_with_same_key.row_id_iter(hash_map.get(probe_key).copied())
-                {
-                    shutdown_rx.check()?;
-                    non_equi_state.build_row_ids.push(build_row_id);
-                    let build_chunk = &build_side[build_row_id.chunk_id()];
-                    if let Some(spilled) = Self::append_one_row(
-                        &mut chunk_builder,
-                        &probe_chunk,
-                        probe_row_id,
-                        build_chunk,
-                        build_row_id.row_id(),
-                    ) {
-                        Self::process_right_semi_anti_join_non_equi_condition(
-                            spilled,
-                            cond,
-                            &mut non_equi_state,
-                        )
-                        .await?
-                    }
-                }
-            }
-        }
-        if let Some(spilled) = chunk_builder.consume_all() {
-            Self::process_right_semi_anti_join_non_equi_condition(
-                spilled,
-                cond,
-                &mut non_equi_state,
-            )
-            .await?
-        }
-        #[for_await]
-        for spilled in Self::handle_remaining_build_rows_for_right_semi_anti_join::<ANTI_JOIN>(
-            &mut remaining_chunk_builder,
-            &build_side,
-            &non_equi_state.build_row_matched,
-        ) {
-            yield spilled?
-        }
-    }
-
-    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
-    pub async fn do_full_outer_join(
-        EquiJoinParams {
-            probe_side,
-            probe_data_types,
-            probe_key_idxs,
-            build_side,
-            build_data_types,
-            full_data_types,
-            hash_map,
-            next_build_row_with_same_key,
-            chunk_size,
-            shutdown_rx,
-            ..
-        }: EquiJoinParams<K>,
-    ) {
-        let mut chunk_builder = DataChunkBuilder::new(full_data_types, chunk_size);
-        let mut build_row_matched =
-            ChunkedData::with_chunk_sizes(build_side.iter().map(|c| c.capacity()))?;
-
-        #[for_await]
-        for probe_chunk in probe_side.execute() {
-            let probe_chunk = probe_chunk?;
-            let probe_keys = K::build_many(&probe_key_idxs, &probe_chunk);
-            for (probe_row_id, probe_key) in probe_keys
-                .iter()
-                .enumerate()
-                .filter_by_bitmap(probe_chunk.visibility())
-            {
-                if let Some(first_matched_build_row_id) = hash_map.get(probe_key) {
-                    for build_row_id in
-                        next_build_row_with_same_key.row_id_iter(Some(*first_matched_build_row_id))
-                    {
-                        shutdown_rx.check()?;
-                        build_row_matched[build_row_id] = true;
-                        let build_chunk = &build_side[build_row_id.chunk_id()];
-                        if let Some(spilled) = Self::append_one_row(
-                            &mut chunk_builder,
-                            &probe_chunk,
-                            probe_row_id,
-                            build_chunk,
-                            build_row_id.row_id(),
-                        ) {
-                            yield spilled
-                        }
-                    }
-                } else {
-                    let probe_row = probe_chunk.row_at_unchecked_vis(probe_row_id);
-                    if let Some(spilled) = Self::append_one_row_with_null_build_side(
-                        &mut chunk_builder,
-                        probe_row,
-                        build_data_types.len(),
-                    ) {
-                        yield spilled
-                    }
-                }
-            }
-        }
-        #[for_await]
-        for spilled in Self::handle_remaining_build_rows_for_right_outer_join(
-            &mut chunk_builder,
-            &build_side,
-            &build_row_matched,
-            probe_data_types.len(),
-        ) {
-            yield spilled?
-        }
-    }
-
-    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
-    pub async fn do_full_outer_join_with_non_equi_condition(
-        EquiJoinParams {
-            probe_side,
-            probe_data_types,
-            probe_key_idxs,
-            build_side,
-            build_data_types,
-            full_data_types,
-            hash_map,
-            next_build_row_with_same_key,
-            chunk_size,
-            shutdown_rx,
-            ..
-        }: EquiJoinParams<K>,
-        cond: &BoxedExpression,
-    ) {
-        let mut chunk_builder = DataChunkBuilder::new(full_data_types.clone(), chunk_size);
-        let mut remaining_chunk_builder = DataChunkBuilder::new(full_data_types, chunk_size);
-        let mut left_non_equi_state = LeftNonEquiJoinState {
-            probe_column_count: probe_data_types.len(),
-            ..Default::default()
-        };
-        let build_row_matched =
-            ChunkedData::with_chunk_sizes(build_side.iter().map(|c| c.capacity()))?;
-        let mut right_non_equi_state = RightNonEquiJoinState {
-            build_row_matched,
-            ..Default::default()
-        };
-
-        #[for_await]
-        for probe_chunk in probe_side.execute() {
-            let probe_chunk = probe_chunk?;
-            let probe_keys = K::build_many(&probe_key_idxs, &probe_chunk);
-            for (probe_row_id, probe_key) in probe_keys
-                .iter()
-                .enumerate()
-                .filter_by_bitmap(probe_chunk.visibility())
-            {
-                left_non_equi_state.found_matched = false;
-                if let Some(first_matched_build_row_id) = hash_map.get(probe_key) {
-                    left_non_equi_state
-                        .first_output_row_id
-                        .push(chunk_builder.buffered_count());
-                    let mut build_row_id_iter = next_build_row_with_same_key
-                        .row_id_iter(Some(*first_matched_build_row_id))
-                        .peekable();
-                    while let Some(build_row_id) = build_row_id_iter.next() {
-                        shutdown_rx.check()?;
-                        right_non_equi_state.build_row_ids.push(build_row_id);
-                        let build_chunk = &build_side[build_row_id.chunk_id()];
-                        if let Some(spilled) = Self::append_one_row(
-                            &mut chunk_builder,
-                            &probe_chunk,
-                            probe_row_id,
-                            build_chunk,
-                            build_row_id.row_id(),
-                        ) {
-                            left_non_equi_state.has_more_output_rows =
-                                build_row_id_iter.peek().is_some();
-                            yield Self::process_full_outer_join_non_equi_condition(
-                                spilled,
-                                cond,
-                                &mut left_non_equi_state,
-                                &mut right_non_equi_state,
-                            )
-                            .await?
-                        }
-                    }
-                } else {
-                    shutdown_rx.check()?;
-                    let probe_row = probe_chunk.row_at_unchecked_vis(probe_row_id);
-                    if let Some(spilled) = Self::append_one_row_with_null_build_side(
-                        &mut remaining_chunk_builder,
-                        probe_row,
-                        build_data_types.len(),
-                    ) {
-                        yield spilled
-                    }
-                }
-            }
-        }
-        left_non_equi_state.has_more_output_rows = false;
-        if let Some(spilled) = chunk_builder.consume_all() {
-            yield Self::process_full_outer_join_non_equi_condition(
-                spilled,
-                cond,
-                &mut left_non_equi_state,
-                &mut right_non_equi_state,
-            )
-            .await?
-        }
-        #[for_await]
-        for spilled in Self::handle_remaining_build_rows_for_right_outer_join(
-            &mut remaining_chunk_builder,
-            &build_side,
-            &right_non_equi_state.build_row_matched,
-            probe_data_types.len(),
-        ) {
-            yield spilled?
-        }
-    }
-
-    /// Process output chunk for left outer join when non-equi condition is presented.
-    ///
-    /// # Arguments
-    /// * `chunk` - Output chunk from `do_left_outer_join_with_non_equi_condition`, containing:
-    ///     - Concatenation of probe row and its corresponding build row according to the hash map.
-    ///     - Concatenation of probe row and `NULL` build row, if there is no matched build row
-    ///       found for the probe row.
-    /// * `cond` - Non-equi join condition.
-    /// * `probe_column_count` - The number of columns in the probe side.
-    /// * `first_output_row_id` - The offset of the first output row in `chunk` for each probe side
-    ///   row that has been processed.
-    /// * `has_more_output_rows` - Whether the probe row being processed currently has output rows
-    ///   in next output chunk.
-    /// * `found_matched` - Whether the probe row being processed currently has matched non-NULL
-    ///   build rows in last output chunk.
-    ///
-    /// # Examples
-    /// Assume we have two tables `t1` and `t2` as probe side and build side, respectively.
-    /// ```sql
-    /// CREATE TABLE t1 (v1 int, v2 int);
-    /// CREATE TABLE t2 (v3 int);
-    /// ```
-    ///
-    /// Now we de left outer join on `t1` and `t2`, as the following query shows:
-    /// ```sql
-    /// SELECT * FROM t1 LEFT JOIN t2 ON t1.v1 = t2.v3 AND t1.v2 <> t2.v3;
-    /// ```
-    ///
-    /// Assume the chunk builder in `do_left_outer_join_with_non_equi_condition` has buffer size 5,
-    /// and we have the following chunk as the first output ('-' represents NULL).
-    ///
-    /// | offset | v1 | v2 | v3 |
-    /// |---|---|---|---|
-    /// | 0 | 1 | 2 | 1 |
-    /// | 1 | 1 | 1 | 1 |
-    /// | 2 | 2 | 3 | - |
-    /// | 3 | 3 | 3 | 3 |
-    /// | 4 | 3 | 3 | 3 |
-    ///
-    /// We have the following precondition:
-    /// ```ignore
-    /// assert_eq!(probe_column_count, 2);
-    /// assert_eq!(first_out_row_id, vec![0, 1, 2, 3]);
-    /// assert_eq!(has_more_output_rows);
-    /// assert_eq!(!found_matched);
-    /// ```
-    ///
-    /// In `process_left_outer_join_non_equi_condition`, we transform the chunk in following steps.
-    ///
-    /// 1. Evaluate the non-equi condition on the chunk. Here the condition is `t1.v2 <> t2.v3`.
-    ///
-    /// We get the result array:
-    ///
-    /// | offset | value |
-    /// | --- | --- |
-    /// | 0 | true |
-    /// | 1 | false |
-    /// | 2 | false |
-    /// | 3 | false |
-    /// | 4 | false |
-    ///
-    /// 2. Set the build side columns to NULL if the corresponding result value is false.
-    ///
-    /// The chunk is changed to:
-    ///
-    /// | offset | v1 | v2 | v3 |
-    /// |---|---|---|---|
-    /// | 0 | 1 | 2 | 1 |
-    /// | 1 | 1 | 1 | - |
-    /// | 2 | 2 | 3 | - |
-    /// | 3 | 3 | 3 | - |
-    /// | 4 | 3 | 3 | - |
-    ///
-    /// 3. Remove duplicate rows with NULL build side. This is done by setting the visibility bitmap
-    ///    of the chunk.
-    ///
-    /// | offset | v1 | v2 | v3 |
-    /// |---|---|---|---|
-    /// | 0 | 1 | 2 | 1 |
-    /// | 1 | 1 | 1 | - |
-    /// | 2 | 2 | 3 | - |
-    /// | 3 | ~~3~~ | ~~3~~ | ~~-~~ |
-    /// | 4 | ~~3~~ | ~~3~~ | ~~-~~ |
-    ///
-    /// For the probe row being processed currently (`(3, 3)` here), we don't have output rows with
-    /// non-NULL build side, so we set `found_matched` to false.
-    ///
-    /// In `do_left_outer_join_with_non_equi_condition`, we have next output chunk as follows:
-    ///
-    /// | offset | v1 | v2 | v3 |
-    /// |---|---|---|---|
-    /// | 0 | 3 | 3 | 3 |
-    /// | 1 | 3 | 3 | 3 |
-    /// | 2 | 5 | 5 | - |
-    /// | 3 | 5 | 3 | - |
-    /// | 4 | 5 | 3 | - |
-    ///
-    /// This time We have the following precondition:
-    /// ```ignore
-    /// assert_eq!(probe_column_count, 2);
-    /// assert_eq!(first_out_row_id, vec![2, 3]);
-    /// assert_eq!(!has_more_output_rows);
-    /// assert_eq!(!found_matched);
-    /// ```
-    ///
-    /// The transformed chunk is as follows after the same steps.
-    ///
-    /// | offset | v1 | v2 | v3 |
-    /// |---|---|---|---|
-    /// | 0 | ~~3~~ | ~~3~~ | ~~3~~ |
-    /// | 1 | 3 | 3 | - |
-    /// | 2 | 5 | 5 | - |
-    /// | 3 | 5 | 3 | - |
-    /// | 4 | ~~5~~ | ~~3~~ | ~~-~~ |
-    ///
-    /// After we add these chunks to output chunk builder in `do_execute`, we get the final output:
-    ///
-    /// Chunk 1
-    ///
-    /// | offset | v1 | v2 | v3 |
-    /// |---|---|---|---|
-    /// | 0 | 1 | 2 | 1 |
-    /// | 1 | 1 | 1 | - |
-    /// | 2 | 2 | 3 | - |
-    /// | 3 | 3 | 3 | - |
-    /// | 4 | 5 | 5 | - |
-    ///
-    /// Chunk 2
-    ///
-    /// | offset | v1 | v2 | v3 |
-    /// |---|---|---|---|
-    /// | 0 | 5 | 3 | - |
-    ///
-    ///
-    /// For more information about how `process_*_join_non_equi_condition` work, see their unit
-    /// tests.
-    async fn process_left_outer_join_non_equi_condition(
-        chunk: DataChunk,
-        cond: &BoxedExpression,
-        LeftNonEquiJoinState {
-            probe_column_count,
-            first_output_row_id,
-            has_more_output_rows,
-            found_matched,
-        }: &mut LeftNonEquiJoinState,
-    ) -> Result<DataChunk> {
-        let filter = cond.eval(&chunk).await?.as_bool().iter().collect();
-        Ok(DataChunkMutator(chunk)
-            .nullify_build_side_for_non_equi_condition(&filter, *probe_column_count)
-            .remove_duplicate_rows_for_left_outer_join(
-                &filter,
-                first_output_row_id,
-                *has_more_output_rows,
-                found_matched,
-            )
-            .take())
-    }
-
-    /// Filters for candidate rows which satisfy `non_equi` predicate.
-    /// Removes duplicate rows.
-    async fn process_left_semi_anti_join_non_equi_condition<const ANTI_JOIN: bool>(
-        chunk: DataChunk,
-        cond: &BoxedExpression,
-        LeftNonEquiJoinState {
-            first_output_row_id,
-            found_matched,
-            has_more_output_rows,
-            ..
-        }: &mut LeftNonEquiJoinState,
-    ) -> Result<DataChunk> {
-        let filter = cond.eval(&chunk).await?.as_bool().iter().collect();
-        Ok(DataChunkMutator(chunk)
-            .remove_duplicate_rows_for_left_semi_anti_join::<ANTI_JOIN>(
-                &filter,
-                first_output_row_id,
-                *has_more_output_rows,
-                found_matched,
-            )
-            .take())
-    }
-
-    async fn process_right_outer_join_non_equi_condition(
-        chunk: DataChunk,
-        cond: &BoxedExpression,
-        RightNonEquiJoinState {
-            build_row_ids,
-            build_row_matched,
-        }: &mut RightNonEquiJoinState,
-    ) -> Result<DataChunk> {
-        let filter = cond.eval(&chunk).await?.as_bool().iter().collect();
-        Ok(DataChunkMutator(chunk)
-            .remove_duplicate_rows_for_right_outer_join(&filter, build_row_ids, build_row_matched)
-            .take())
-    }
-
-    async fn process_right_semi_anti_join_non_equi_condition(
-        chunk: DataChunk,
-        cond: &BoxedExpression,
-        RightNonEquiJoinState {
-            build_row_ids,
-            build_row_matched,
-        }: &mut RightNonEquiJoinState,
-    ) -> Result<()> {
-        let filter = cond.eval(&chunk).await?.as_bool().iter().collect();
-        DataChunkMutator(chunk).remove_duplicate_rows_for_right_semi_anti_join(
-            &filter,
-            build_row_ids,
-            build_row_matched,
-        );
-        Ok(())
-    }
-
-    async fn process_full_outer_join_non_equi_condition(
-        chunk: DataChunk,
-        cond: &BoxedExpression,
-        left_non_equi_state: &mut LeftNonEquiJoinState,
-        right_non_equi_state: &mut RightNonEquiJoinState,
-    ) -> Result<DataChunk> {
-        let filter = cond.eval(&chunk).await?.as_bool().iter().collect();
-        Ok(DataChunkMutator(chunk)
-            .nullify_build_side_for_non_equi_condition(
-                &filter,
-                left_non_equi_state.probe_column_count,
-            )
-            .remove_duplicate_rows_for_full_outer_join(
-                &filter,
-                left_non_equi_state,
-                right_non_equi_state,
-            )
-            .take())
-    }
-
-    #[try_stream(ok = DataChunk, error = BatchError)]
-    async fn handle_remaining_build_rows_for_right_outer_join<'a>(
-        chunk_builder: &'a mut DataChunkBuilder,
-        build_side: &'a [DataChunk],
-        build_row_matched: &'a ChunkedData<bool>,
-        probe_column_count: usize,
-    ) {
-        for build_row_id in build_row_matched
-            .all_row_ids()
-            .filter(|build_row_id| !build_row_matched[*build_row_id])
-        {
-            let build_row =
-                build_side[build_row_id.chunk_id()].row_at_unchecked_vis(build_row_id.row_id());
-            if let Some(spilled) = Self::append_one_row_with_null_probe_side(
-                chunk_builder,
-                build_row,
-                probe_column_count,
-            ) {
-                yield spilled
-            }
-        }
-        if let Some(spilled) = chunk_builder.consume_all() {
-            yield spilled
-        }
-    }
-
-    #[try_stream(ok = DataChunk, error = BatchError)]
-    async fn handle_remaining_build_rows_for_right_semi_anti_join<'a, const ANTI_JOIN: bool>(
-        chunk_builder: &'a mut DataChunkBuilder,
-        build_side: &'a [DataChunk],
-        build_row_matched: &'a ChunkedData<bool>,
-    ) {
-        for build_row_id in build_row_matched.all_row_ids().filter(|build_row_id| {
-            if !ANTI_JOIN {
-                build_row_matched[*build_row_id]
             } else {
-                !build_row_matched[*build_row_id]
-            }
-        }) {
-            if let Some(spilled) = Self::append_one_build_row(
-                chunk_builder,
-                &build_side[build_row_id.chunk_id()],
-                build_row_id.row_id(),
-            ) {
-                yield spilled
+                yield pairs
             }
         }
-        if let Some(spilled) = chunk_builder.consume_all() {
-            yield spilled
+        if let Some(build_matched) = &matched.build {
+            for build_row_id in build_matched.all_row_ids() {
+                if output.build_rows.emits(build_matched[build_row_id])
+                    && let Some(chunk) = Self::append_build_row_output(
+                        &mut row_builder,
+                        output.build_rows,
+                        &build_side[build_row_id.chunk_id()],
+                        build_row_id.row_id(),
+                        &null_probe_row,
+                    )
+                {
+                    yield chunk
+                }
+            }
+        }
+        if let Some(chunk) = row_builder.consume_all() {
+            yield chunk
+        }
+    }
+
+    fn null_row(data_types: &[DataType]) -> DataChunk {
+        let columns = data_types
+            .iter()
+            .map(|data_type| {
+                let mut builder = data_type.create_array_builder(1);
+                builder.append_null();
+                builder.finish().into()
+            })
+            .collect();
+        DataChunk::new(columns, 1)
+    }
+
+    fn append_probe_row_output(
+        chunk_builder: &mut DataChunkBuilder,
+        output: RowOutput,
+        probe_chunk: &DataChunk,
+        probe_row_id: usize,
+        null_build_row: &DataChunk,
+    ) -> Option<DataChunk> {
+        if output == RowOutput::UnmatchedWithNulls {
+            Self::append_one_row(chunk_builder, probe_chunk, probe_row_id, null_build_row, 0)
+        } else {
+            Self::append_one_probe_row(chunk_builder, probe_chunk, probe_row_id)
+        }
+    }
+
+    fn append_build_row_output(
+        chunk_builder: &mut DataChunkBuilder,
+        output: RowOutput,
+        build_chunk: &DataChunk,
+        build_row_id: usize,
+        null_probe_row: &DataChunk,
+    ) -> Option<DataChunk> {
+        if output == RowOutput::UnmatchedWithNulls {
+            Self::append_one_row(chunk_builder, null_probe_row, 0, build_chunk, build_row_id)
+        } else {
+            Self::append_one_build_row(chunk_builder, build_chunk, build_row_id)
         }
     }
 
@@ -1980,22 +734,6 @@ impl<K: HashKey> HashJoinExecutor<K> {
             build_chunk.columns().iter().map(|c| c.as_ref()),
             build_row_id,
         )
-    }
-
-    fn append_one_row_with_null_build_side(
-        chunk_builder: &mut DataChunkBuilder,
-        probe_row_ref: RowRef<'_>,
-        build_column_count: usize,
-    ) -> Option<DataChunk> {
-        chunk_builder.append_one_row(probe_row_ref.chain(repeat_n(Datum::None, build_column_count)))
-    }
-
-    fn append_one_row_with_null_probe_side(
-        chunk_builder: &mut DataChunkBuilder,
-        build_row_ref: RowRef<'_>,
-        probe_column_count: usize,
-    ) -> Option<DataChunk> {
-        chunk_builder.append_one_row(repeat_n(Datum::None, probe_column_count).chain(build_row_ref))
     }
 
     fn find_asof_matched_rows(
@@ -2057,234 +795,469 @@ impl<K: HashKey> HashJoinExecutor<K> {
     }
 }
 
-/// `DataChunkMutator` transforms the given data chunk for non-equi join.
-#[repr(transparent)]
-struct DataChunkMutator(DataChunk);
+/// The sides of a join, as indexes of what is kept for each.
+const BUILD: usize = 0;
+const PROBE: usize = 1;
 
-impl DataChunkMutator {
-    fn nullify_build_side_for_non_equi_condition(
-        self,
-        filter: &Bitmap,
-        probe_column_count: usize,
-    ) -> Self {
-        let (mut columns, vis) = self.0.into_parts();
+/// A partition at this level is not split again even if its build rows have several keys, so that the
+/// join ends whatever they are. Two keys share a partition up to here with a probability of 1 in 20^8.
+const MAX_LEVEL: u32 = 8;
 
-        for build_column in columns.split_off(probe_column_count) {
-            // Is it really safe to use Arc::try_unwrap here?
-            let mut array = Arc::try_unwrap(build_column).unwrap();
-            array.set_bitmap(array.null_bitmap() & filter);
-            columns.push(array.into());
-        }
+/// A spilled partition: its build and probe files.
+struct JoinPartition {
+    dir: SpillDir,
+    files: [SpillFile; 2],
+    /// Spills that produced the partition.
+    level: u32,
+    /// Whether to partition it again if it does not fit in memory: its build rows have several keys,
+    /// and it is below [`MAX_LEVEL`].
+    splittable: bool,
+}
 
-        Self(DataChunk::new(columns, vis))
+/// The key hashes of the build rows written to one partition: the first, and whether others differ.
+#[derive(Clone, Copy, Default)]
+struct KeyHashes {
+    first: Option<u64>,
+    several: bool,
+}
+
+/// The match state of the probe rows of a partition joined in blocks: whether each has matched a
+/// build row of an earlier block. Each block reads it along with the probe rows, in a chunk of flags
+/// per probe chunk, and writes it anew, so that it takes a chunk of memory rather than a flag for
+/// every probe row.
+pub(super) struct ProbeMatched {
+    /// Written by the last block. In the first, no probe row has matched.
+    previous: Option<BoxedDataChunkStream>,
+    next: SpillFileWriter,
+}
+
+impl ProbeMatched {
+    /// The match state of the next probe chunk, of `rows` rows.
+    async fn load(&mut self, rows: usize) -> Result<Vec<bool>> {
+        let Some(previous) = &mut self.previous else {
+            return Ok(vec![false; rows]);
+        };
+        let flags = previous.next().await.expect("one per probe chunk")?;
+        assert_eq!(flags.capacity(), rows);
+        Ok(Self::flags(&flags).collect())
     }
 
-    fn remove_duplicate_rows_for_left_outer_join(
-        mut self,
-        filter: &Bitmap,
-        first_output_row_ids: &mut Vec<usize>,
-        has_more_output_rows: bool,
-        found_non_null: &mut bool,
-    ) -> Self {
-        let mut new_visibility = BitmapBuilder::zeroed(self.0.capacity());
-
-        for (&start_row_id, &end_row_id) in iter::once(&0)
-            .chain(first_output_row_ids.iter())
-            .tuple_windows()
-            .filter(|(start_row_id, end_row_id)| start_row_id < end_row_id)
-        {
-            for row_id in start_row_id..end_row_id {
-                if filter.is_set(row_id) {
-                    *found_non_null = true;
-                    new_visibility.set(row_id, true);
-                }
-            }
-            if !*found_non_null {
-                new_visibility.set(start_row_id, true);
-            }
-            *found_non_null = false;
-        }
-
-        let start_row_id = first_output_row_ids.last().copied().unwrap_or_default();
-        for row_id in start_row_id..filter.len() {
-            if filter.is_set(row_id) {
-                *found_non_null = true;
-                new_visibility.set(row_id, true);
-            }
-        }
-        if !has_more_output_rows {
-            if !*found_non_null {
-                new_visibility.set(start_row_id, true);
-            }
-            *found_non_null = false;
-        }
-
-        first_output_row_ids.clear();
-
-        self.0
-            .set_visibility(new_visibility.finish() & self.0.visibility());
-        self
+    async fn store(&mut self, matched: &[bool]) -> Result<()> {
+        let flags = BoolArray::from_iter(matched.iter().map(|matched| Some(*matched)));
+        self.next
+            .write_chunk(&DataChunk::new(vec![flags.into_ref()], matched.len()))
+            .await
     }
 
-    /// Removes duplicate rows using `filter`
-    /// and only returns the first match for each window.
-    /// Windows are indicated by `first_output_row_ids`.
-    fn remove_duplicate_rows_for_left_semi_anti_join<const ANTI_JOIN: bool>(
-        mut self,
-        filter: &Bitmap,
-        first_output_row_ids: &mut Vec<usize>,
-        has_more_output_rows: bool,
-        found_matched: &mut bool,
-    ) -> Self {
-        let mut new_visibility = BitmapBuilder::zeroed(self.0.capacity());
+    fn flags(chunk: &DataChunk) -> impl Iterator<Item = bool> + '_ {
+        let flags = chunk.column_at(0).as_bool();
+        flags.iter().map(|flag| flag == Some(true))
+    }
+}
 
-        for (&start_row_id, &end_row_id) in iter::once(&0)
-            .chain(first_output_row_ids.iter())
-            .tuple_windows()
-            .filter(|(start_row_id, end_row_id)| start_row_id < end_row_id)
-        {
-            for row_id in start_row_id..end_row_id {
-                if filter.is_set(row_id) {
-                    if !ANTI_JOIN && !*found_matched {
-                        new_visibility.set(row_id, true);
-                    }
-                    *found_matched = true;
-                    break;
-                }
-            }
-            if ANTI_JOIN && !*found_matched {
-                new_visibility.set(start_row_id, true);
-            }
-            *found_matched = false;
+/// A hash join of the inputs of a [`HashJoinExecutor`], and of the partitions it splits them into.
+///
+/// Inputs whose build side fits in memory with its hash table are joined there. Others are
+/// partitioned by the join key into spill files, so that rows that can match meet in the same
+/// partition, and the partitions are joined the same way, one at a time (a Grace hash join). Rows
+/// with a NULL in a key column that does not match NULLs can match nothing, so they are output (if
+/// the join outputs unmatched rows of their side) or dropped instead.
+///
+/// A partition that does not fit and is not to be split, see [`JoinPartition::splittable`], is joined
+/// in blocks: each block of build rows that fits in memory with its hash table is joined with all its
+/// probe rows. An AS OF join cannot be joined in blocks, and fails.
+struct PartitionedJoin<K> {
+    identity: String,
+    /// Join type e.g. inner, left outer, ...
+    join_type: JoinType,
+    output: JoinOutput,
+    /// `output_indices` are the indices of the columns that we needed.
+    output_indices: Vec<usize>,
+    output_data_types: Vec<DataType>,
+    /// Of the probe and build columns.
+    full_data_types: Vec<DataType>,
+    /// The input schema of each side.
+    schemas: [Schema; 2],
+    /// Column indices of the keys of each side in equi join
+    key_idxs: [Vec<usize>; 2],
+    /// Whether or not to enable 'IS NOT DISTINCT FROM' semantics for a specific probe/build key
+    /// column
+    null_matched: Vec<bool>,
+    /// Non-equi join condition (optional)
+    cond: Option<Arc<BoxedExpression>>,
+    /// Whether the join is an as-of join
+    asof_desc: Option<AsOfDesc>,
+    chunk_size: usize,
+    spill_backend: Option<SpillBackend>,
+    spill_metrics: Arc<BatchSpillMetrics>,
+    shutdown_rx: ShutdownToken,
+    mem_ctx: MemoryContext,
+    _phantom: PhantomData<K>,
+}
+
+impl<K: HashKey> PartitionedJoin<K> {
+    /// Joins `probe` with the rows of `build_stream`: the inputs of the executor, or those of
+    /// `partition`. The partitions they are split into, if any, are added to `partitions`.
+    async fn join<'a>(
+        &'a self,
+        mut build_stream: BoxedDataChunkStream,
+        probe: BoxedExecutor,
+        partition: Option<&'a JoinPartition>,
+        partitions: &'a mut Vec<JoinPartition>,
+    ) -> Result<BoxStream<'a, Result<DataChunk>>> {
+        let build = self
+            .read_rows(&mut build_stream, None, partition.is_some())
+            .await?;
+        if build.rejected.is_none() {
+            return Ok(self.join_in_memory(build, probe, None));
         }
+        Ok(match partition {
+            Some(partition) if !partition.splittable => self.join_in_blocks(partition),
+            _ => self.split(build, build_stream, probe.execute(), partition, partitions),
+        })
+    }
 
-        let start_row_id = first_output_row_ids.last().copied().unwrap_or_default();
-        for row_id in start_row_id..filter.len() {
-            if filter.is_set(row_id) {
-                if !ANTI_JOIN && !*found_matched {
-                    new_visibility.set(row_id, true);
-                }
-                *found_matched = true;
+    /// Reads rows from `first` and then `build_stream` while they fit in memory with their hash
+    /// table, until the stream ends. The chunk that does not fit is read too and ends the reading,
+    /// apart from the rows. Once the join has `spilled`, the first chunk is taken regardless, and
+    /// others within the minimum working set.
+    async fn read_rows(
+        &self,
+        build_stream: &mut BoxedDataChunkStream,
+        mut first: Option<DataChunk>,
+        spilled: bool,
+    ) -> Result<BuildRows> {
+        let mut rows = BuildRows {
+            chunks: Vec::new_in(self.mem_ctx.global_allocator()),
+            rejected: None,
+            rows: Reservation::new(self.mem_ctx.clone()),
+            table: Reservation::new(self.mem_ctx.clone()),
+            in_table_rows: 0,
+        };
+        loop {
+            let chunk = match first.take() {
+                Some(chunk) => chunk,
+                // Unmatched build rows are emitted by walking all physical rows, so drop invisible
+                // rows here to keep them out of right outer/anti and full outer join results.
+                None => match build_stream.next().await {
+                    Some(chunk) => chunk?.compact_vis(),
+                    None => break,
+                },
+            };
+            if chunk.cardinality() == 0 {
+                continue;
+            }
+            let floor = match (spilled, rows.chunks.is_empty()) {
+                (false, _) => 0,
+                (true, true) => u64::MAX,
+                (true, false) => MIN_WORKING_SET_BYTES,
+            };
+            let held = rows.rows.bytes() + rows.table.bytes();
+            let limit = admission_limit(&self.mem_ctx, held, floor);
+            rows.rows.grow(chunk.estimated_heap_size());
+
+            let in_table = matchable_rows(&chunk, &self.key_idxs[BUILD], &self.null_matched);
+            let in_table_rows = rows.in_table_rows + in_table.count_ones();
+            let table_growth = hash_table_bytes::<(K, RowId)>(in_table_rows)
+                - hash_table_bytes::<(K, RowId)>(rows.in_table_rows)
+                + self.rows_table_bytes(&chunk, &in_table);
+            if (rows.rows.bytes() + rows.table.bytes() + table_growth) as u64 > limit {
+                rows.rejected = Some(chunk);
                 break;
             }
+            rows.chunks.push(chunk);
+            rows.in_table_rows = in_table_rows;
+            rows.table.grow(table_growth);
         }
-        if !has_more_output_rows && ANTI_JOIN {
-            if !*found_matched {
-                new_visibility.set(start_row_id, true);
-            }
-            *found_matched = false;
-        }
-
-        first_output_row_ids.clear();
-
-        self.0
-            .set_visibility(new_visibility.finish() & self.0.visibility());
-        self
+        Ok(rows)
     }
 
-    fn remove_duplicate_rows_for_right_outer_join(
-        mut self,
-        filter: &Bitmap,
-        build_row_ids: &mut Vec<RowId>,
-        build_row_matched: &mut ChunkedData<bool>,
-    ) -> Self {
-        let mut new_visibility = BitmapBuilder::zeroed(self.0.capacity());
-        for (output_row_id, (output_row_non_null, &build_row_id)) in
-            filter.iter().zip_eq_fast(build_row_ids.iter()).enumerate()
-        {
-            if output_row_non_null {
-                build_row_matched[build_row_id] = true;
-                new_visibility.set(output_row_id, true);
-            }
+    /// The bytes that the hash table takes besides its buckets for the rows of `chunk`: a link in
+    /// the same-key chain for each, a match flag if the join outputs build rows by it, and the heap
+    /// of the keys of the rows `in_table`. Keys that need no dropping own no heap, so only the
+    /// others are built here, to size it.
+    fn rows_table_bytes(&self, chunk: &DataChunk, in_table: &Bitmap) -> usize {
+        let match_flag = usize::from(self.output.build_rows != RowOutput::Omit);
+        let mut bytes = chunk.capacity() * (size_of::<Option<RowId>>() + match_flag);
+        if std::mem::needs_drop::<K>() {
+            bytes += K::build_many(&self.key_idxs[BUILD], chunk)
+                .iter()
+                .enumerate()
+                .filter_by_bitmap(in_table)
+                .map(|(_, key)| key.estimated_heap_size())
+                .sum::<usize>();
         }
-
-        build_row_ids.clear();
-
-        self.0
-            .set_visibility(new_visibility.finish() & self.0.visibility());
-        self
+        bytes
     }
 
-    fn remove_duplicate_rows_for_right_semi_anti_join(
-        self,
-        filter: &Bitmap,
-        build_row_ids: &mut Vec<RowId>,
-        build_row_matched: &mut ChunkedData<bool>,
+    /// Builds the hash table of `rows.chunks`. Its allocator charges the buckets.
+    fn build_table(
+        &self,
+        rows: &mut BuildRows,
+    ) -> Result<(JoinHashMap<K>, ChunkedData<Option<RowId>>)> {
+        (rows.table).shrink(hash_table_bytes::<(K, RowId)>(rows.in_table_rows));
+        let mut hash_map = JoinHashMap::with_capacity_and_hasher_in(
+            rows.in_table_rows,
+            PrecomputedBuildHasher,
+            self.mem_ctx.global_allocator(),
+        );
+        let mut next_build_row_with_same_key =
+            ChunkedData::with_chunk_sizes(rows.chunks.iter().map(|chunk| chunk.capacity()))?;
+        for (chunk_id, chunk) in rows.chunks.iter().enumerate() {
+            self.shutdown_rx.check()?;
+            let in_table = matchable_rows(chunk, &self.key_idxs[BUILD], &self.null_matched);
+            for (row_id, key) in K::build_many(&self.key_idxs[BUILD], chunk)
+                .into_iter()
+                .enumerate()
+                .filter_by_bitmap(&in_table)
+            {
+                self.shutdown_rx.check()?;
+                let row_id = RowId::new(chunk_id, row_id);
+                next_build_row_with_same_key[row_id] = hash_map.insert(key, row_id);
+            }
+        }
+        Ok((hash_map, next_build_row_with_same_key))
+    }
+
+    /// Joins `probe` with the rows of `build` through their hash table. See
+    /// [`HashJoinExecutor::do_probe`] for `block_matched`.
+    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
+    async fn join_in_memory<'a>(
+        &'a self,
+        mut build: BuildRows,
+        probe: BoxedExecutor,
+        block_matched: Option<&'a mut ProbeMatched>,
     ) {
-        for (output_row_non_null, &build_row_id) in filter.iter().zip_eq_fast(build_row_ids.iter())
+        let (hash_map, next_build_row_with_same_key) = self.build_table(&mut build)?;
+        let BuildRows {
+            chunks,
+            rows: _rows,
+            table: _table,
+            ..
+        } = build;
+        let params = EquiJoinParams::new(
+            probe,
+            self.schemas[PROBE].data_types(),
+            self.key_idxs[PROBE].clone(),
+            chunks,
+            self.schemas[BUILD].data_types(),
+            self.full_data_types.clone(),
+            hash_map,
+            next_build_row_with_same_key,
+            self.chunk_size,
+            self.shutdown_rx.clone(),
+            self.asof_desc.clone(),
+        );
+        #[for_await]
+        for chunk in HashJoinExecutor::<K>::probe_and_project(
+            params,
+            self.join_type,
+            self.cond.as_deref(),
+            &self.output_indices,
+            self.output_data_types.clone(),
+            block_matched,
+        ) {
+            yield chunk?;
+        }
+    }
+
+    /// Splits the build rows that `build` holds, the rest of `build_stream` and `probe_stream`, the
+    /// rows of `parent` if any, into `partitions` by the hash of their keys. Yields the output for the
+    /// rows that can match nothing.
+    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
+    async fn split<'a>(
+        &'a self,
+        build: BuildRows,
+        build_stream: BoxedDataChunkStream,
+        probe_stream: BoxedDataChunkStream,
+        parent: Option<&'a JoinPartition>,
+        partitions: &'a mut Vec<JoinPartition>,
+    ) {
+        let dir = match (parent, &self.spill_backend) {
+            (Some(parent), _) => parent.dir.clone(),
+            (None, Some(spill_backend)) => {
+                info!(
+                    identity = self.identity,
+                    "batch hash join executor starts to spill"
+                );
+                SpillDir::create(spill_backend.clone(), self.spill_metrics.clone())?
+            }
+            (None, None) => {
+                return Err(BatchError::OutOfMemory {
+                    limit: self.mem_ctx.mem_limit(),
+                    reason: None,
+                });
+            }
+        };
+        let level = parent.map_or(0, |parent| parent.level);
+        let data_types = [BUILD, PROBE].map(|side| self.schemas[side].data_types());
+        let mut writer = PartitionWriter::new(&dir, data_types, self.chunk_size, &self.mem_ctx)?;
+        let mut build_hashes = [KeyHashes::default(); PARTITION_NUM];
+        let BuildRows {
+            chunks,
+            rejected,
+            mut rows,
+            table,
+            ..
+        } = build;
+        drop(table);
+        let held = chunks.into_iter().chain(rejected).map(move |chunk| {
+            // From here only the partition writer charges these rows.
+            rows.shrink(chunk.estimated_heap_size());
+            Ok(chunk)
+        });
+        let build_stream = stream::iter(held).chain(build_stream);
+        #[for_await]
+        for (side, chunk) in (build_stream.map(|chunk| (BUILD, chunk)))
+            .chain(probe_stream.map(|chunk| (PROBE, chunk)))
         {
-            if output_row_non_null {
-                build_row_matched[build_row_id] = true;
+            if let Some(output) = self
+                .write_rows(&mut writer, &mut build_hashes, level, chunk?, side)
+                .await?
+            {
+                yield output;
             }
         }
 
-        build_row_ids.clear();
+        for (files, hashes) in writer.finish().await?.into_iter().zip_eq_fast(build_hashes) {
+            // The rows of a side alone only give the output for unmatched rows.
+            let has_output = |side: usize| {
+                files[side].rows() > 0
+                    && (files[1 - side].rows() > 0 || self.output.rows(side).emits(false))
+            };
+            if has_output(BUILD) || has_output(PROBE) {
+                partitions.push(JoinPartition {
+                    dir: dir.clone(),
+                    files,
+                    level: level + 1,
+                    splittable: hashes.several && level + 1 < MAX_LEVEL,
+                });
+            }
+        }
     }
 
-    fn remove_duplicate_rows_for_full_outer_join(
-        mut self,
-        filter: &Bitmap,
-        LeftNonEquiJoinState {
-            first_output_row_id,
-            has_more_output_rows,
-            found_matched,
-            ..
-        }: &mut LeftNonEquiJoinState,
-        RightNonEquiJoinState {
-            build_row_ids,
-            build_row_matched,
-        }: &mut RightNonEquiJoinState,
-    ) -> Self {
-        let mut new_visibility = BitmapBuilder::zeroed(self.0.capacity());
+    /// Writes the rows of `chunk` from `side` that can match to their partitions, and returns the
+    /// output for the others.
+    async fn write_rows(
+        &self,
+        writer: &mut PartitionWriter,
+        build_hashes: &mut [KeyHashes],
+        level: u32,
+        chunk: DataChunk,
+        side: usize,
+    ) -> Result<Option<DataChunk>> {
+        self.shutdown_rx.check()?;
+        let matchable = matchable_rows(&chunk, &self.key_idxs[side], &self.null_matched);
+        let output = (self.output.rows(side).emits(false))
+            .then(|| self.rows_output(&chunk, chunk.visibility() & &!&matchable, side))
+            .flatten();
+        let chunk = chunk.with_visibility(matchable).compact_vis();
+        let partitions = K::build_many(&self.key_idxs[side], &chunk)
+            .iter()
+            .map(|key| {
+                let hash = key_hash(level, key);
+                let partition = partition_of(hash);
+                if side == BUILD {
+                    let hashes = &mut build_hashes[usize::from(partition)];
+                    hashes.several |= *hashes.first.get_or_insert(hash) != hash;
+                }
+                partition
+            })
+            .collect();
+        writer.write(side, chunk, partitions).await?;
+        Ok(output)
+    }
 
-        for (&start_row_id, &end_row_id) in iter::once(&0)
-            .chain(first_output_row_id.iter())
-            .tuple_windows()
-            .filter(|(start_row_id, end_row_id)| start_row_id < end_row_id)
-        {
-            for row_id in start_row_id..end_row_id {
-                if filter.is_set(row_id) {
-                    *found_matched = true;
-                    new_visibility.set(row_id, true);
+    /// The output for `rows` of `chunk` from `side`, if there are any, as [`RowOutput`] says.
+    fn rows_output(&self, chunk: &DataChunk, rows: Bitmap, side: usize) -> Option<DataChunk> {
+        if !rows.any() {
+            return None;
+        }
+        let rows = chunk.with_visibility(rows).compact_vis();
+        let mut columns = rows.columns().to_vec();
+        if self.output.rows(side) == RowOutput::UnmatchedWithNulls {
+            let nulls = self.schemas[1 - side].fields().iter().map(|field| {
+                let mut builder = field.data_type.create_array_builder(rows.capacity());
+                builder.append_n_null(rows.capacity());
+                builder.finish().into()
+            });
+            // The probe columns come first.
+            let position = if side == PROBE { columns.len() } else { 0 };
+            columns.splice(position..position, nulls);
+        }
+        Some(DataChunk::new(columns, rows.capacity()).project(&self.output_indices))
+    }
+
+    fn read(&self, partition: &JoinPartition, side: usize) -> BoxedDataChunkStream {
+        read_coalesced(
+            partition.files[side].clone(),
+            self.schemas[side].data_types(),
+            self.chunk_size,
+            self.mem_ctx.clone(),
+        )
+    }
+
+    fn probe_input(&self, partition: &JoinPartition) -> BoxedExecutor {
+        Box::new(WrapStreamExecutor::new(
+            self.schemas[PROBE].clone(),
+            self.read(partition, PROBE),
+        ))
+    }
+
+    /// Joins a partition whose build side does not fit in memory in blocks: each block of build rows
+    /// that fits with its hash table is joined with all probe rows. Probe rows are output after the
+    /// last block, by their match state across all blocks.
+    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
+    async fn join_in_blocks<'a>(&'a self, partition: &'a JoinPartition) {
+        if self.asof_desc.is_some() {
+            return Err(BatchError::OutOfMemory {
+                limit: self.mem_ctx.mem_limit(),
+                reason: Some("the rows of one AS OF join key need more on their own"),
+            });
+        }
+        // The match state of the probe rows after the blocks joined so far, if the join outputs them.
+        let mut matched_file: Option<SpillFile> = None;
+        let mut build_stream = self.read(partition, BUILD);
+        // The chunk that did not fit in the last block, which starts the next.
+        let mut next = None;
+        loop {
+            let mut block = self.read_rows(&mut build_stream, next, true).await?;
+            if block.chunks.is_empty() {
+                break;
+            }
+            next = block.rejected.take();
+            let mut block_matched = None;
+            if self.output.probe_rows != RowOutput::Omit {
+                block_matched = Some(ProbeMatched {
+                    previous: matched_file.as_ref().map(|file| file.read(&self.mem_ctx)),
+                    next: partition.dir.create_file(&self.mem_ctx)?,
+                });
+            }
+            #[for_await]
+            for chunk in
+                self.join_in_memory(block, self.probe_input(partition), block_matched.as_mut())
+            {
+                yield chunk?;
+            }
+            if let Some(block_matched) = block_matched {
+                matched_file = Some(block_matched.next.finish().await?);
+            }
+        }
+
+        if let Some(matched_file) = matched_file {
+            #[for_await]
+            for (chunk, flags) in self
+                .read(partition, PROBE)
+                .zip(matched_file.read(&self.mem_ctx))
+            {
+                let rows = ProbeMatched::flags(&flags?)
+                    .map(|matched| self.output.probe_rows.emits(matched))
+                    .collect();
+                if let Some(output) = self.rows_output(&chunk?, rows, PROBE) {
+                    yield output;
                 }
             }
-            if !*found_matched {
-                new_visibility.set(start_row_id, true);
-            }
-            *found_matched = false;
         }
-
-        let start_row_id = first_output_row_id.last().copied().unwrap_or_default();
-        for row_id in start_row_id..filter.len() {
-            if filter.is_set(row_id) {
-                *found_matched = true;
-                new_visibility.set(row_id, true);
-            }
-        }
-        if !*has_more_output_rows && !*found_matched {
-            new_visibility.set(start_row_id, true);
-        }
-
-        first_output_row_id.clear();
-
-        for (output_row_id, (output_row_non_null, &build_row_id)) in
-            filter.iter().zip_eq_fast(build_row_ids.iter()).enumerate()
-        {
-            if output_row_non_null {
-                build_row_matched[build_row_id] = true;
-                new_visibility.set(output_row_id, true);
-            }
-        }
-
-        build_row_ids.clear();
-
-        self.0
-            .set_visibility(new_visibility.finish() & self.0.visibility());
-        self
-    }
-
-    fn take(self) -> DataChunk {
-        self.0
     }
 }
 
@@ -2431,45 +1404,6 @@ impl<K> HashJoinExecutor<K> {
         shutdown_rx: ShutdownToken,
         mem_ctx: MemoryContext,
     ) -> Self {
-        Self::new_inner(
-            join_type,
-            output_indices,
-            probe_side_source,
-            build_side_source,
-            probe_key_idxs,
-            build_key_idxs,
-            null_matched,
-            cond,
-            identity,
-            chunk_size,
-            asof_desc,
-            spill_backend,
-            spill_metrics,
-            None,
-            shutdown_rx,
-            mem_ctx,
-        )
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    fn new_inner(
-        join_type: JoinType,
-        output_indices: Vec<usize>,
-        probe_side_source: BoxedExecutor,
-        build_side_source: BoxedExecutor,
-        probe_key_idxs: Vec<usize>,
-        build_key_idxs: Vec<usize>,
-        null_matched: Vec<bool>,
-        cond: Option<Arc<BoxedExpression>>,
-        identity: String,
-        chunk_size: usize,
-        asof_desc: Option<AsOfDesc>,
-        spill_backend: Option<SpillBackend>,
-        spill_metrics: Arc<BatchSpillMetrics>,
-        memory_upper_bound: Option<u64>,
-        shutdown_rx: ShutdownToken,
-        mem_ctx: MemoryContext,
-    ) -> Self {
         assert_eq!(probe_key_idxs.len(), build_key_idxs.len());
         assert_eq!(probe_key_idxs.len(), null_matched.len());
         let original_schema = match join_type {
@@ -2489,55 +1423,73 @@ impl<K> HashJoinExecutor<K> {
                 .iter()
                 .map(|&idx| original_schema[idx].clone()),
         );
-        Self {
+        let schemas = [&build_side_source, &probe_side_source].map(|input| input.schema().clone());
+        let join = PartitionedJoin {
+            identity,
             join_type,
-            original_schema,
-            schema,
+            output: JoinOutput::new(join_type),
             output_indices,
-            probe_side_source,
-            build_side_source,
-            probe_key_idxs,
-            build_key_idxs,
+            output_data_types: schema.data_types(),
+            full_data_types: [schemas[PROBE].data_types(), schemas[BUILD].data_types()].concat(),
+            schemas,
+            key_idxs: [build_key_idxs, probe_key_idxs],
             null_matched,
             cond,
-            identity,
-            chunk_size,
             asof_desc,
-            shutdown_rx,
+            chunk_size,
             spill_backend,
             spill_metrics,
-            memory_upper_bound,
-            mem_ctx,
+            shutdown_rx,
+            // The join owns its accounting. Its private context releases remaining charges on
+            // completion, errors, or cancellation, even if the shared parent stays alive.
+            mem_ctx: MemoryContext::new(Some(mem_ctx), TrAdderAtomic::new(0)),
             _phantom: PhantomData,
+        };
+        Self {
+            join,
+            original_schema,
+            schema,
+            probe_side_source,
+            build_side_source,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use futures::StreamExt;
     use futures_async_stream::for_await;
     use itertools::Itertools;
-    use risingwave_common::array::{ArrayBuilderImpl, DataChunk};
+    use prometheus::IntCounter;
+    use risingwave_common::array::{
+        Array, ArrayBuilderImpl, DataChunk, I32Array, I64Array, Utf8Array,
+    };
     use risingwave_common::catalog::{Field, Schema};
-    use risingwave_common::hash::Key32;
+    use risingwave_common::hash::{
+        HashKey, Key32, PrecomputedBuildHasher, SerializedKey, StackNullBitmap,
+    };
     use risingwave_common::memory::MemoryContext;
     use risingwave_common::metrics::LabelGuardedIntGauge;
+    use risingwave_common::row::Row;
     use risingwave_common::test_prelude::DataChunkTestExt;
     use risingwave_common::types::DataType;
     use risingwave_common::util::iter_util::ZipEqDebug;
     use risingwave_common::util::memcmp_encoding::encode_chunk;
     use risingwave_common::util::sort_util::{ColumnOrder, OrderType};
+    use risingwave_common_estimate_size::EstimateSize;
     use risingwave_expr::expr::{BoxedExpression, build_from_pretty};
 
     use super::{
-        AsOfDesc, AsOfInequalityType, ChunkedData, HashJoinExecutor, JoinType,
-        LeftNonEquiJoinState, RightNonEquiJoinState, RowId,
+        AsOfDesc, AsOfInequalityType, ChunkedData, HashJoinExecutor, JoinHashMap, JoinType, RowId,
     };
-    use crate::error::Result;
-    use crate::executor::test_utils::MockExecutor;
+    use crate::error::{BatchError, Result};
+    use crate::executor::test_utils::{MockExecutor, PeakCounter};
     use crate::executor::{BoxedExecutor, Executor};
     use crate::monitor::BatchSpillMetrics;
+    use crate::spill::hash_table_bytes;
+    use crate::spill::partition::{CHUNK_BYTES, PARTITION_NUM};
     use crate::spill::spill_op::SpillBackend;
     use crate::task::ShutdownToken;
 
@@ -3421,589 +2373,63 @@ mod tests {
         test_fixture.do_test(expected_chunk, true, false).await;
     }
 
+    /// Build rows hidden by visibility must not be emitted as unmatched build rows.
     #[tokio::test]
-    async fn test_process_left_outer_join_non_equi_condition() {
-        let chunk = DataChunk::from_pretty(
-            "i   f   i   F
-             1   3.5 1   5.5
-             1   3.5 1   2.5
-             2   4.0 .   .
-             3   5.0 3   4.0
-             3   5.0 3   3.0
-             3   5.0 3   4.0
-             3   5.0 3   3.0
-             4   1.0 4   0
-             4   1.0 4   9.0",
-        );
-        let expect = DataChunk::from_pretty(
-            "i   f   i   F
-             1   3.5 1   5.5
-             2   4.0 .   .
-             3   5.0 .   .
-             3   5.0 .   .
-             4   1.0 4   9.0",
-        );
-        let cond = TestFixture::create_cond();
-        let mut state = LeftNonEquiJoinState {
-            probe_column_count: 2,
-            first_output_row_id: vec![0, 2, 3, 5, 7],
-            has_more_output_rows: true,
-            found_matched: false,
-        };
-        assert!(compare_data_chunk_with_rowsort(
-            &HashJoinExecutor::<Key32>::process_left_outer_join_non_equi_condition(
-                chunk, &cond, &mut state
-            )
-            .await
-            .unwrap()
-            .compact_vis(),
-            &expect
-        ));
-        assert_eq!(state.first_output_row_id, Vec::<usize>::new());
-        assert!(state.found_matched);
-
-        let chunk = DataChunk::from_pretty(
-            "i   f   i   F
-             4   1.0 4   0.6
-             4   1.0 4   2.0
-             5   4.0 5   .
-             6   7.0 6   .
-             6   7.0 6   5.0",
-        );
-        let expect = DataChunk::from_pretty(
-            "i   f   i   F
-             4   1.0 4   2.0
-             5   4.0 .   .
-             6   7.0 .   .",
-        );
-        state.first_output_row_id = vec![2, 3];
-        state.has_more_output_rows = false;
-        assert!(compare_data_chunk_with_rowsort(
-            &HashJoinExecutor::<Key32>::process_left_outer_join_non_equi_condition(
-                chunk, &cond, &mut state
-            )
-            .await
-            .unwrap()
-            .compact_vis(),
-            &expect
-        ));
-        assert_eq!(state.first_output_row_id, Vec::<usize>::new());
-        assert!(!state.found_matched);
-
-        let chunk = DataChunk::from_pretty(
-            "i   f   i   F
-             4   1.0 4   0.6
-             4   1.0 4   1.0
-             5   4.0 5   .
-             6   7.0 6   .
-             6   7.0 6   8.0",
-        );
-        let expect = DataChunk::from_pretty(
-            "i   f   i   F
-             4   1.0 .   .
-             5   4.0 .   .
-             6   7.0 6   8.0",
-        );
-        state.first_output_row_id = vec![2, 3];
-        state.has_more_output_rows = false;
-        assert!(compare_data_chunk_with_rowsort(
-            &HashJoinExecutor::<Key32>::process_left_outer_join_non_equi_condition(
-                chunk, &cond, &mut state
-            )
-            .await
-            .unwrap()
-            .compact_vis(),
-            &expect
-        ));
-        assert_eq!(state.first_output_row_id, Vec::<usize>::new());
-        assert!(!state.found_matched);
-    }
-
-    #[tokio::test]
-    async fn test_process_left_semi_join_non_equi_condition() {
-        let chunk = DataChunk::from_pretty(
-            "i   f   i   F
-             1   3.5 1   5.5
-             1   3.5 1   2.5
-             2   4.0 .   .
-             3   5.0 3   4.0
-             3   5.0 3   3.0
-             3   5.0 3   4.0
-             3   5.0 3   3.0
-             4   1.0 4   0
-             4   1.0 4   0.5",
-        );
-        let expect = DataChunk::from_pretty(
-            "i   f   i   F
-             1   3.5 1   5.5",
-        );
-        let cond = TestFixture::create_cond();
-        let mut state = LeftNonEquiJoinState {
-            probe_column_count: 2,
-            first_output_row_id: vec![0, 2, 3, 5, 7],
-            found_matched: false,
-            ..Default::default()
-        };
-        assert!(compare_data_chunk_with_rowsort(
-            &HashJoinExecutor::<Key32>::process_left_semi_anti_join_non_equi_condition::<false>(
-                chunk, &cond, &mut state
-            )
-            .await
-            .unwrap()
-            .compact_vis(),
-            &expect
-        ));
-        assert_eq!(state.first_output_row_id, Vec::<usize>::new());
-        assert!(!state.found_matched);
-
-        let chunk = DataChunk::from_pretty(
-            "i   f   i   F
-             4   1.0 4   0.6
-             4   1.0 4   2.0
-             5   4.0 5   .
-             6   7.0 6   .
-             6   7.0 6   5.0",
-        );
-        let expect = DataChunk::from_pretty(
-            "i   f   i   F
-             4   1.0 4   2.0",
-        );
-        state.first_output_row_id = vec![2, 3];
-        assert!(compare_data_chunk_with_rowsort(
-            &HashJoinExecutor::<Key32>::process_left_semi_anti_join_non_equi_condition::<false>(
-                chunk, &cond, &mut state
-            )
-            .await
-            .unwrap()
-            .compact_vis(),
-            &expect
-        ));
-        assert_eq!(state.first_output_row_id, Vec::<usize>::new());
-        assert!(!state.found_matched);
-
-        let chunk = DataChunk::from_pretty(
-            "i   f   i   F
-             4   1.0 4   0.6
-             4   1.0 4   1.0
-             5   4.0 5   .
-             6   7.0 6   .
-             6   7.0 6   8.0",
-        );
-        let expect = DataChunk::from_pretty(
-            "i   f   i   F
-             6   7.0 6   8.0",
-        );
-        state.first_output_row_id = vec![2, 3];
-        assert!(compare_data_chunk_with_rowsort(
-            &HashJoinExecutor::<Key32>::process_left_semi_anti_join_non_equi_condition::<false>(
-                chunk, &cond, &mut state
-            )
-            .await
-            .unwrap()
-            .compact_vis(),
-            &expect
-        ));
-        assert_eq!(state.first_output_row_id, Vec::<usize>::new());
-    }
-
-    #[tokio::test]
-    async fn test_process_left_anti_join_non_equi_condition() {
-        let chunk = DataChunk::from_pretty(
-            "i   f   i   F
-             1   3.5 1   5.5
-             1   3.5 1   2.5
-             2   4.0 .   .
-             3   5.0 3   4.0
-             3   5.0 3   3.0
-             3   5.0 3   4.0
-             3   5.0 3   3.0
-             4   1.0 4   0
-             4   1.0 4   0.5",
-        );
-        let expect = DataChunk::from_pretty(
-            "i   f   i   F
-             2   4.0 .   .
-             3   5.0 3   4.0
-             3   5.0 3   4.0",
-        );
-        let cond = TestFixture::create_cond();
-        let mut state = LeftNonEquiJoinState {
-            probe_column_count: 2,
-            first_output_row_id: vec![0, 2, 3, 5, 7],
-            has_more_output_rows: true,
-            found_matched: false,
-        };
-        assert!(compare_data_chunk_with_rowsort(
-            &HashJoinExecutor::<Key32>::process_left_semi_anti_join_non_equi_condition::<true>(
-                chunk, &cond, &mut state
-            )
-            .await
-            .unwrap()
-            .compact_vis(),
-            &expect
-        ));
-        assert_eq!(state.first_output_row_id, Vec::<usize>::new());
-        assert!(!state.found_matched);
-
-        let chunk = DataChunk::from_pretty(
-            "i   f   i   F
-             4   1.0 4   0.6
-             4   1.0 4   2.0
-             5   4.0 5   .
-             6   7.0 6   .
-             6   7.0 6   5.0",
-        );
-        let expect = DataChunk::from_pretty(
-            "i   f   i   F
-             5   4.0 5   .
-             6   7.0 6   .",
-        );
-        state.first_output_row_id = vec![2, 3];
-        state.has_more_output_rows = false;
-        assert!(compare_data_chunk_with_rowsort(
-            &HashJoinExecutor::<Key32>::process_left_semi_anti_join_non_equi_condition::<true>(
-                chunk, &cond, &mut state
-            )
-            .await
-            .unwrap()
-            .compact_vis(),
-            &expect
-        ));
-        assert_eq!(state.first_output_row_id, Vec::<usize>::new());
-        assert!(!state.found_matched);
-
-        let chunk = DataChunk::from_pretty(
-            "i   f   i   F
-             4   1.0 4   0.6
-             4   1.0 4   1.0
-             5   4.0 5   .
-             6   7.0 6   .
-             6   7.0 6   8.0",
-        );
-        let expect = DataChunk::from_pretty(
-            "i   f   i   F
-             4   1.0 4   0.6
-             5   4.0 5   .",
-        );
-        state.first_output_row_id = vec![2, 3];
-        state.has_more_output_rows = false;
-        assert!(compare_data_chunk_with_rowsort(
-            &HashJoinExecutor::<Key32>::process_left_semi_anti_join_non_equi_condition::<true>(
-                chunk, &cond, &mut state
-            )
-            .await
-            .unwrap()
-            .compact_vis(),
-            &expect
-        ));
-        assert_eq!(state.first_output_row_id, Vec::<usize>::new());
-    }
-
-    #[tokio::test]
-    async fn test_process_right_outer_join_non_equi_condition() {
-        let chunk = DataChunk::from_pretty(
-            "i   f   i   F
-             1   3.5 1   5.5
-             1   3.5 1   2.5
-             3   5.0 3   4.0
-             3   5.0 3   3.0
-             3   5.0 3   4.0
-             3   5.0 3   3.0
-             4   1.0 4   0
-             4   1.0 4   0.5",
-        );
-        let expect = DataChunk::from_pretty(
-            "i   f   i   F
-             1   3.5 1   5.5",
-        );
-        let cond = TestFixture::create_cond();
-        // For simplicity, all rows are in one chunk.
-        // Build side table
-        // 0  - (1, 5.5)
-        // 1  - (1, 2.5)
-        // 2  - ?
-        // 3  - (3, 4.0)
-        // 4  - (3, 3.0)
-        // 5  - (4, 0)
-        // 6  - ?
-        // 7  - (4, 0.5)
-        // 8  - (4, 0.6)
-        // 9  - (4, 2.0)
-        // 10 - (5, .)
-        // 11 - ?
-        // 12 - (6, .)
-        // 13 - (6, 5.0)
-        // Rows with '?' are never matched here.
-        let build_row_matched = ChunkedData::with_chunk_sizes([14].into_iter()).unwrap();
-        let mut state = RightNonEquiJoinState {
-            build_row_ids: vec![
-                RowId::new(0, 0),
-                RowId::new(0, 1),
-                RowId::new(0, 3),
-                RowId::new(0, 4),
-                RowId::new(0, 3),
-                RowId::new(0, 4),
-                RowId::new(0, 5),
-                RowId::new(0, 7),
-            ],
-            build_row_matched,
-        };
-        assert!(compare_data_chunk_with_rowsort(
-            &HashJoinExecutor::<Key32>::process_right_outer_join_non_equi_condition(
-                chunk, &cond, &mut state
-            )
-            .await
-            .unwrap()
-            .compact_vis(),
-            &expect
-        ));
-        assert_eq!(state.build_row_ids, Vec::new());
-        assert_eq!(
-            state.build_row_matched,
-            ChunkedData::try_from(vec![{
-                let mut v = vec![false; 14];
-                v[0] = true;
-                v
-            }])
-            .unwrap()
-        );
-
-        let chunk = DataChunk::from_pretty(
-            "i   f   i   F
-             4   1.0 4   0.6
-             4   1.0 4   2.0
-             5   4.0 5   .
-             6   7.0 6   .
-             6   7.0 6   5.0",
-        );
-        let expect = DataChunk::from_pretty(
-            "i   f   i   F
-             4   1.0 4   2.0",
-        );
-        state.build_row_ids = vec![
-            RowId::new(0, 8),
-            RowId::new(0, 9),
-            RowId::new(0, 10),
-            RowId::new(0, 12),
-            RowId::new(0, 13),
+    async fn test_invisible_build_rows_are_not_emitted() {
+        let cases = [
+            (
+                JoinType::RightOuter,
+                "i f   i F
+                 1 1.0 1 2.0
+                 . .   3 4.0",
+            ),
+            (
+                JoinType::FullOuter,
+                "i f   i F
+                 1 1.0 1 2.0
+                 . .   3 4.0",
+            ),
+            (
+                JoinType::RightAnti,
+                "i F
+                 3 4.0",
+            ),
         ];
-        assert!(compare_data_chunk_with_rowsort(
-            &HashJoinExecutor::<Key32>::process_right_outer_join_non_equi_condition(
-                chunk, &cond, &mut state
-            )
-            .await
-            .unwrap()
-            .compact_vis(),
-            &expect
-        ));
-        assert_eq!(state.build_row_ids, Vec::new());
-        assert_eq!(
-            state.build_row_matched,
-            ChunkedData::try_from(vec![{
-                let mut v = vec![false; 14];
-                v[0] = true;
-                v[9] = true;
-                v
-            }])
-            .unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_process_right_semi_anti_join_non_equi_condition() {
-        let chunk = DataChunk::from_pretty(
-            "i   f   i   F
-             1   3.5 1   5.5
-             1   3.5 1   2.5
-             3   5.0 3   4.0
-             3   5.0 3   3.0
-             3   5.0 3   4.0
-             3   5.0 3   3.0
-             4   1.0 4   0
-             4   1.0 4   0.5",
-        );
-        let cond = TestFixture::create_cond();
-        let build_row_matched = ChunkedData::with_chunk_sizes([14].into_iter()).unwrap();
-        let mut state = RightNonEquiJoinState {
-            build_row_ids: vec![
-                RowId::new(0, 0),
-                RowId::new(0, 1),
-                RowId::new(0, 3),
-                RowId::new(0, 4),
-                RowId::new(0, 3),
-                RowId::new(0, 4),
-                RowId::new(0, 5),
-                RowId::new(0, 7),
-            ],
-            build_row_matched,
-        };
-
-        assert!(
-            HashJoinExecutor::<Key32>::process_right_semi_anti_join_non_equi_condition(
-                chunk, &cond, &mut state
-            )
-            .await
-            .is_ok()
-        );
-        assert_eq!(state.build_row_ids, Vec::new());
-        assert_eq!(
-            state.build_row_matched,
-            ChunkedData::try_from(vec![{
-                let mut v = vec![false; 14];
-                v[0] = true;
-                v
-            }])
-            .unwrap()
-        );
-
-        let chunk = DataChunk::from_pretty(
-            "i   f   i   F
-             4   1.0 4   0.6
-             4   1.0 4   2.0
-             5   4.0 5   .
-             6   7.0 6   .
-             6   7.0 6   5.0",
-        );
-        state.build_row_ids = vec![
-            RowId::new(0, 8),
-            RowId::new(0, 9),
-            RowId::new(0, 10),
-            RowId::new(0, 12),
-            RowId::new(0, 13),
-        ];
-        assert!(
-            HashJoinExecutor::<Key32>::process_right_semi_anti_join_non_equi_condition(
-                chunk, &cond, &mut state
-            )
-            .await
-            .is_ok()
-        );
-        assert_eq!(state.build_row_ids, Vec::new());
-        assert_eq!(
-            state.build_row_matched,
-            ChunkedData::try_from(vec![{
-                let mut v = vec![false; 14];
-                v[0] = true;
-                v[9] = true;
-                v
-            }])
-            .unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_process_full_outer_join_non_equi_condition() {
-        let chunk = DataChunk::from_pretty(
-            "i   f   i   F
-             1   3.5 1   5.5
-             1   3.5 1   2.5
-             3   5.0 3   4.0
-             3   5.0 3   3.0
-             3   5.0 3   4.0
-             3   5.0 3   3.0
-             4   1.0 4   0
-             4   1.0 4   0.5",
-        );
-        let expect = DataChunk::from_pretty(
-            "i   f   i   F
-             1   3.5 1   5.5
-             3   5.0 .   .
-             3   5.0 .   .",
-        );
-        let cond = TestFixture::create_cond();
-        let mut left_state = LeftNonEquiJoinState {
-            probe_column_count: 2,
-            first_output_row_id: vec![0, 2, 4, 6],
-            has_more_output_rows: true,
-            found_matched: false,
-        };
-        let mut right_state = RightNonEquiJoinState {
-            build_row_ids: vec![
-                RowId::new(0, 0),
-                RowId::new(0, 1),
-                RowId::new(0, 3),
-                RowId::new(0, 4),
-                RowId::new(0, 3),
-                RowId::new(0, 4),
-                RowId::new(0, 5),
-                RowId::new(0, 7),
-            ],
-            build_row_matched: ChunkedData::with_chunk_sizes([14].into_iter()).unwrap(),
-        };
-        assert!(compare_data_chunk_with_rowsort(
-            &HashJoinExecutor::<Key32>::process_full_outer_join_non_equi_condition(
-                chunk,
-                &cond,
-                &mut left_state,
-                &mut right_state,
-            )
-            .await
-            .unwrap()
-            .compact_vis(),
-            &expect
-        ));
-        assert_eq!(left_state.first_output_row_id, Vec::<usize>::new());
-        assert!(!left_state.found_matched);
-        assert_eq!(right_state.build_row_ids, Vec::new());
-        assert_eq!(
-            right_state.build_row_matched,
-            ChunkedData::try_from(vec![{
-                let mut v = vec![false; 14];
-                v[0] = true;
-                v
-            }])
-            .unwrap()
-        );
-
-        let chunk = DataChunk::from_pretty(
-            "i   f   i   F
-             4   1.0 4   0.6
-             4   1.0 4   2.0
-             5   4.0 5   .
-             6   7.0 6   .
-             6   7.0 6   8.0",
-        );
-        let expect = DataChunk::from_pretty(
-            "i   f   i   F
-             4   1.0 4   2.0
-             5   4.0 .   .
-             6   7.0 6   8.0",
-        );
-        left_state.first_output_row_id = vec![2, 3];
-        left_state.has_more_output_rows = false;
-        right_state.build_row_ids = vec![
-            RowId::new(0, 8),
-            RowId::new(0, 9),
-            RowId::new(0, 10),
-            RowId::new(0, 12),
-            RowId::new(0, 13),
-        ];
-        assert!(compare_data_chunk_with_rowsort(
-            &HashJoinExecutor::<Key32>::process_full_outer_join_non_equi_condition(
-                chunk,
-                &cond,
-                &mut left_state,
-                &mut right_state,
-            )
-            .await
-            .unwrap()
-            .compact_vis(),
-            &expect
-        ));
-        assert_eq!(left_state.first_output_row_id, Vec::<usize>::new());
-        assert!(left_state.found_matched);
-        assert_eq!(right_state.build_row_ids, Vec::new());
-        assert_eq!(
-            right_state.build_row_matched,
-            ChunkedData::try_from(vec![{
-                let mut v = vec![false; 14];
-                v[0] = true;
-                v[9] = true;
-                v[13] = true;
-                v
-            }])
-            .unwrap()
-        );
+        for (join_type, expected) in cases {
+            for has_non_equi_cond in [false, true] {
+                for test_spill in [false, true] {
+                    let mut left = MockExecutor::new(Schema::new(vec![
+                        Field::unnamed(DataType::Int32),
+                        Field::unnamed(DataType::Float32),
+                    ]));
+                    left.add(DataChunk::from_pretty(
+                        "i f
+                         1 1.0",
+                    ));
+                    let mut right = MockExecutor::new(Schema::new(vec![
+                        Field::unnamed(DataType::Int32),
+                        Field::unnamed(DataType::Float64),
+                    ]));
+                    right.add(DataChunk::from_pretty(
+                        "i F
+                         1 2.0
+                         2 3.0 D
+                         3 4.0",
+                    ));
+                    TestFixture::with_join_type(join_type)
+                        .do_test_with_chunk_size_and_executors(
+                            DataChunk::from_pretty(expected),
+                            has_non_equi_cond,
+                            false,
+                            CHUNK_SIZE,
+                            Box::new(left),
+                            Box::new(right),
+                            test_spill,
+                        )
+                        .await;
+                }
+            }
+        }
     }
 
     #[test]
@@ -4172,5 +2598,332 @@ mod tests {
         let test_fixture = TestFixture::with_join_type(JoinType::RightSemi);
         test_fixture.do_test_shutdown(false).await;
         test_fixture.do_test_shutdown(true).await;
+    }
+
+    /// The probe value is less than the build value.
+    const LESS_THAN: &str = "(less_than:boolean $1:int8 $4:int8)";
+
+    /// Rows of a key and a value.
+    fn spill_probe_chunks(rows: impl IntoIterator<Item = (Option<i32>, i64)>) -> Vec<DataChunk> {
+        let rows = rows.into_iter().collect_vec();
+        rows.chunks(CHUNK_SIZE)
+            .map(|rows| {
+                let keys = I32Array::from_iter(rows.iter().map(|(key, _)| *key));
+                let values = I64Array::from_iter(rows.iter().map(|(_, value)| Some(*value)));
+                DataChunk::new(vec![keys.into_ref(), values.into_ref()], rows.len())
+            })
+            .collect()
+    }
+
+    /// Rows of a text of `width(key)` bytes, a key and a value.
+    fn spill_build_chunks(
+        width: impl Fn(Option<i32>) -> usize,
+        rows: impl IntoIterator<Item = (Option<i32>, i64)>,
+    ) -> Vec<DataChunk> {
+        spill_probe_chunks(rows)
+            .into_iter()
+            .map(|chunk| {
+                let keys = chunk.column_at(0).as_int32().iter();
+                let texts = keys.map(|key| "x".repeat(width(key))).collect_vec();
+                let texts = Utf8Array::from_iter(texts.iter().map(String::as_str));
+                let mut columns = vec![texts.into_ref()];
+                columns.extend_from_slice(chunk.columns());
+                DataChunk::new(columns, chunk.capacity())
+            })
+            .collect()
+    }
+
+    /// The join of `probe` and `build` by their keys, `null_safe` or not, or with `asof` their AS OF
+    /// join by it on their values, in chunks of 64 rows. Without `mem_context` it cannot spill.
+    fn spill_test_join<K: HashKey>(
+        join_type: JoinType,
+        probe: &[DataChunk],
+        build: &[DataChunk],
+        null_safe: bool,
+        cond: Option<&str>,
+        asof: Option<AsOfInequalityType>,
+        mem_context: Option<MemoryContext>,
+    ) -> HashJoinExecutor<K> {
+        let mock = |chunks: &[DataChunk]| {
+            let data_types = chunks[0].data_types();
+            let fields = data_types.into_iter().map(Field::unnamed).collect();
+            let mut executor = MockExecutor::new(Schema::new(fields));
+            for chunk in chunks {
+                executor.add(chunk.clone());
+            }
+            Box::new(executor)
+        };
+        // All columns but the text.
+        let output_indices = match join_type {
+            JoinType::LeftSemi | JoinType::LeftAnti => vec![0, 1],
+            JoinType::RightSemi | JoinType::RightAnti => vec![1, 2],
+            _ => vec![0, 1, 3, 4],
+        };
+        HashJoinExecutor::new(
+            join_type,
+            output_indices,
+            mock(probe),
+            mock(build),
+            vec![0],
+            vec![1],
+            vec![null_safe],
+            cond.map(|cond| Arc::new(build_from_pretty(cond))),
+            "HashJoinExecutor".to_owned(),
+            64,
+            asof.map(|inequality_type| AsOfDesc {
+                left_idx: 1,
+                right_idx: 2,
+                inequality_type,
+            }),
+            mem_context.is_some().then_some(SpillBackend::Memory),
+            Arc::new(BatchSpillMetrics {
+                batch_spill_read_bytes: IntCounter::new("read", "read").unwrap(),
+                batch_spill_write_bytes: IntCounter::new("written", "written").unwrap(),
+            }),
+            ShutdownToken::empty(),
+            mem_context.unwrap_or_else(MemoryContext::none),
+        )
+    }
+
+    /// Output rows of `join`, sorted. It has the key type that production picks for an int4 key.
+    async fn run_spill_test(join: HashJoinExecutor<Key32<StackNullBitmap>>) -> Result<Vec<String>> {
+        let mut rows = vec![];
+        let mut stream = Box::new(join).execute();
+        while let Some(chunk) = stream.next().await {
+            rows.extend(chunk?.rows().map(|row| format!("{:?}", row.to_owned_row())));
+        }
+        rows.sort();
+        Ok(rows)
+    }
+
+    /// Checks that a join gives the same rows as in memory when it spills and splits every partition
+    /// larger than the minimum working set again: for all join types, or with `asof` for both AS OF
+    /// joins.
+    async fn check_spilled_join(
+        probe: &[DataChunk],
+        build: &[DataChunk],
+        null_safe: bool,
+        cond: Option<&str>,
+        asof: Option<AsOfInequalityType>,
+    ) {
+        let join_types = [
+            JoinType::Inner,
+            JoinType::LeftOuter,
+            JoinType::RightOuter,
+            JoinType::FullOuter,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+            JoinType::RightSemi,
+            JoinType::RightAnti,
+        ];
+        for join_type in join_types.into_iter().take(asof.as_ref().map_or(8, |_| 2)) {
+            let run = |mem_context| {
+                let asof = asof.clone();
+                let join =
+                    spill_test_join(join_type, probe, build, null_safe, cond, asof, mem_context);
+                run_spill_test(join)
+            };
+            let expected = run(None).await.unwrap();
+            let actual = run(Some(MemoryContext::for_spill_test())).await.unwrap();
+            assert!(
+                actual == expected,
+                "{join_type:?} with {cond:?} {asof:?}: {} rows spilled, {} in memory",
+                actual.len(),
+                expected.len()
+            );
+        }
+    }
+
+    /// Each build row of key 1 takes more than the minimum working set. Its partition is split until
+    /// it has no other key, and is then joined in blocks of one row, each with several chunks of probe
+    /// rows. The second block has the largest value, so some probe rows match there only. An AS OF
+    /// join cannot be joined in blocks.
+    #[tokio::test]
+    async fn test_spill_skewed_key() {
+        let width = |key: Option<i32>| if key == Some(1) { 1 << 20 } else { 0 };
+        let skewed = [5, 15, 10].map(|value| (Some(1), value));
+        let others = |n: i64| (0..n).map(|i| (Some(i as i32 + 2), i));
+        let build = spill_build_chunks(width, skewed.into_iter().chain(others(3000)));
+        let probe = spill_probe_chunks(
+            (0..150)
+                .map(|i| (Some(1), i % 20))
+                .chain([(None, 1), (Some(-1), 1)])
+                .chain(others(500)),
+        );
+        check_spilled_join(&probe, &build, false, None, None).await;
+        check_spilled_join(&probe, &build, false, Some(LESS_THAN), None).await;
+
+        let join = spill_test_join(
+            JoinType::Inner,
+            &probe,
+            &build,
+            false,
+            None,
+            Some(AsOfInequalityType::Ge),
+            Some(MemoryContext::for_spill_test()),
+        );
+        let result = run_spill_test(join).await;
+        assert!(matches!(result, Err(BatchError::OutOfMemory { .. })));
+    }
+
+    /// Rows with NULL keys do not match unless the key is null-safe.
+    #[tokio::test]
+    async fn test_spill_null_keys() {
+        let side = |seed: i64| {
+            (0..2000).map(move |i| {
+                let key = ((i * 7 + seed) % 20 != 0).then_some(((i * 13 + seed) % 300) as i32);
+                (key, i)
+            })
+        };
+        let (probe, build) = (
+            spill_probe_chunks(side(1)),
+            spill_build_chunks(|_| 0, side(2)),
+        );
+        for (null_safe, cond) in [(false, None), (false, Some(LESS_THAN)), (true, None)] {
+            check_spilled_join(&probe, &build, null_safe, cond, None).await;
+        }
+    }
+
+    /// A partition joined in blocks stays within the memory limit, its hash tables included. As its
+    /// build rows have a single key, it is not split again, and they are written once.
+    #[tokio::test]
+    async fn test_spill_blocks_fit_in_memory() {
+        let limit = 8 << 20;
+        let build = spill_build_chunks(|_| 0, (0..400_000).map(|i| (Some(1), i)));
+        let probe = spill_probe_chunks([(Some(1), 0)]);
+        let counter = PeakCounter::default();
+        let ctx = MemoryContext::root(counter.clone(), limit);
+        let join = spill_test_join(
+            JoinType::Inner,
+            &probe,
+            &build,
+            false,
+            None,
+            None,
+            Some(ctx),
+        );
+        let metrics = join.join.spill_metrics.clone();
+        assert_eq!(run_spill_test(join).await.unwrap().len(), 400_000);
+        let written = metrics.batch_spill_write_bytes.get() as usize;
+        let rows: usize = build.iter().map(DataChunk::estimated_heap_size).sum();
+        assert!(written < 2 * rows, "{written} bytes written for {rows}");
+        // The limit, one input chunk, and the rows a partition writer holds and a chunk it writes.
+        let bound = limit as i64 + build[0].estimated_heap_size() as i64 + 2 * CHUNK_BYTES as i64;
+        let peak = counter.peak();
+        assert!(peak <= bound, "peak {peak} bytes, bound {bound}");
+    }
+
+    /// Before it spills, a join holds no more than the free memory: with another query holding the
+    /// whole limit, it spills rather than keep a minimum working set of build rows in memory.
+    #[tokio::test]
+    async fn test_spill_first_build_without_free_memory() {
+        let limit = 4 << 20;
+        let counter = PeakCounter::default();
+        let ctx = MemoryContext::root(counter.clone(), limit);
+        let other = MemoryContext::new(Some(ctx.clone()), PeakCounter::default());
+        other.add_unchecked(limit as i64);
+        let rows = (0..20_000).map(|i| (Some(i % 100), i64::from(i)));
+        let build = spill_build_chunks(|_| 0, rows);
+        let probe = spill_probe_chunks((0..100).map(|i| (Some(i), 0)));
+        let join = spill_test_join(
+            JoinType::Inner,
+            &probe,
+            &build,
+            false,
+            None,
+            None,
+            Some(ctx),
+        );
+        assert_eq!(run_spill_test(join).await.unwrap().len(), 20_000);
+        // The rows a partition writer holds and a chunk it writes.
+        let held = counter.peak() - limit as i64;
+        assert!(held <= 2 * CHUNK_BYTES as i64, "held {held} bytes");
+    }
+
+    /// Building a table allocates no more than it is charged in advance, and from 15 rows on, where
+    /// hashbrown sizes its buckets by the load factor alone, at most a group of control bytes less.
+    #[test]
+    fn test_hash_table_bytes() {
+        for rows in [1, 14, 15, 1000, 1 << 20] {
+            let mem_ctx = MemoryContext::root(PeakCounter::default(), u64::MAX);
+            let table = JoinHashMap::<Key32>::with_capacity_and_hasher_in(
+                rows,
+                PrecomputedBuildHasher,
+                mem_ctx.global_allocator(),
+            );
+            let (allocated, charged) = (
+                mem_ctx.get_bytes_used(),
+                hash_table_bytes::<(Key32, RowId)>(rows) as i64,
+            );
+            assert!(
+                allocated <= charged && (rows < 15 || charged - allocated <= 16),
+                "{rows} rows: allocated {allocated} bytes, charged {charged}"
+            );
+            drop(table);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_spill_asof_join() {
+        let side = |seed: i64, n: i64| {
+            (0..n).map(move |i| {
+                let key = ((i * 7 + seed) % 11 != 0).then_some(((i * 13 + seed) % 500) as i32);
+                (key, (i * 31 + seed) % 1000)
+            })
+        };
+        let probe = spill_probe_chunks(side(1, 5000));
+        let build = spill_build_chunks(|_| 0, side(2, 15_000));
+        for inequality_type in [
+            AsOfInequalityType::Le,
+            AsOfInequalityType::Lt,
+            AsOfInequalityType::Ge,
+            AsOfInequalityType::Gt,
+        ] {
+            check_spilled_join(&probe, &build, false, None, Some(inequality_type)).await;
+        }
+    }
+
+    /// The build rows of an AS OF join are split until each partition fits in the minimum working set.
+    /// The row of one key fits in it here and those of two do not, and there are more keys than
+    /// partitions, so some keys share a partition and have to be separated at a later level.
+    #[tokio::test]
+    async fn test_spill_asof_keys_separated() {
+        let keys = || 0..PARTITION_NUM as i32 + 1;
+        let build = spill_build_chunks(|_| 600 << 10, keys().map(|key| (Some(key), 0)));
+        let probe = spill_probe_chunks(keys().map(|key| (Some(key), 1)));
+        check_spilled_join(&probe, &build, false, None, Some(AsOfInequalityType::Ge)).await;
+    }
+
+    /// A hash table is charged before it is built for what it allocates: buckets for the rows whose
+    /// keys can match, a link and a match flag for every row, and the heap of the keys in it. Here 90%
+    /// of the keys have a NULL that the join does not match, so the rows fit under a limit that
+    /// buckets for all of them would exceed.
+    #[tokio::test]
+    async fn test_table_charged_before_build() {
+        let rows = (0..102_400).map(|i| ((i % 10 == 0).then_some(i), i64::from(i)));
+        let build = spill_build_chunks(|_| 0, rows);
+        let mem_ctx = MemoryContext::root(PeakCounter::default(), 4 << 20);
+        let join = spill_test_join::<SerializedKey>(
+            JoinType::RightOuter,
+            &spill_probe_chunks([(Some(0), 0)]),
+            &build,
+            false,
+            None,
+            None,
+            Some(mem_ctx.clone()),
+        );
+        let mut build = join.build_side_source.execute();
+        let join = join.join;
+        let mut rows = join.read_rows(&mut build, None, false).await.unwrap();
+        assert!(rows.rejected.is_none());
+        assert_eq!(rows.in_table_rows, 10_240);
+        let charged = mem_ctx.get_bytes_used();
+        let (hash_map, _) = join.build_table(&mut rows).unwrap();
+        let keys_heap: usize = hash_map.keys().map(|key| key.estimated_heap_size()).sum();
+        assert!(keys_heap > 0);
+        assert_eq!(hash_map.len(), 10_240);
+        let row_bytes = size_of::<Option<RowId>>() + size_of::<bool>();
+        assert_eq!(rows.table.bytes(), 102_400 * row_bytes + keys_heap);
+        assert!(mem_ctx.get_bytes_used() <= charged);
     }
 }

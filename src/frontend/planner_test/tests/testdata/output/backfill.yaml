@@ -262,7 +262,13 @@
         └── BatchPlanNode { output: [ a, b ], stream key: [] }
 
     Table 0
-    ├── columns: [ vnode: smallint, a: integer, backfill_finished: boolean, row_count: bigint, _rw_timestamp: timestamp with time zone ]
+    ├── columns:
+    │   ┌── vnode: smallint
+    │   ├── a: integer
+    │   ├── backfill_finished: boolean
+    │   ├── row_count: bigint
+    │   ├── _rw_timestamp: timestamp with time zone
+    │   └── _rw_vnode: smallint
     ├── primary key: [ $0 ASC ]
     ├── value indices: [ 1, 2, 3 ]
     ├── distribution key: [ 0 ]
@@ -270,11 +276,11 @@
     └── vnode column idx: 0
 
     Table 4294967294
-    ├── columns: [ b: integer, a: integer, _rw_timestamp: timestamp with time zone ]
+    ├── columns: [ b: integer, a: integer, _rw_timestamp: timestamp with time zone, _rw_vnode: smallint ]
     ├── primary key: [ $0 ASC, $1 ASC ]
     ├── value indices: [ 0, 1 ]
     ├── distribution key: [ 0 ]
-    └── read pk prefix len hint: 2
+    └── read pk prefix len hint: 1
 
 - name: deprecated arrangement backfill switch is ignored for sink
   sql: |
@@ -300,7 +306,8 @@
     │   ├── kv_log_store_row_op: smallint
     │   ├── t_a: integer
     │   ├── t_b: integer
-    │   └── _rw_timestamp: timestamp with time zone
+    │   ├── _rw_timestamp: timestamp with time zone
+    │   └── _rw_vnode: smallint
     ├── primary key: [ $0 ASC, $1 ASC, $2 ASC ]
     ├── value indices: [ 0, 1, 2, 3, 4, 5 ]
     ├── distribution key: [ 4 ]
@@ -308,7 +315,13 @@
     └── vnode column idx: 2
 
     Table 1
-    ├── columns: [ vnode: smallint, a: integer, backfill_finished: boolean, row_count: bigint, _rw_timestamp: timestamp with time zone ]
+    ├── columns:
+    │   ┌── vnode: smallint
+    │   ├── a: integer
+    │   ├── backfill_finished: boolean
+    │   ├── row_count: bigint
+    │   ├── _rw_timestamp: timestamp with time zone
+    │   └── _rw_vnode: smallint
     ├── primary key: [ $0 ASC ]
     ├── value indices: [ 1, 2, 3 ]
     ├── distribution key: [ 0 ]
@@ -379,6 +392,36 @@
         └─StreamProject { exprs: [t.a, t.b, t.c, 2:Int32] }
           └─StreamFilter { predicate: (t.a = 5:Int32) }
             └─StreamTableScan { table: t, columns: [t.a, t.b, t.c], pk_scan_range: a = Some(Int32(5)), stream_scan_type: SnapshotBackfill, stream_key: [t.a, t.b], pk: [a, b], dist: UpstreamHashShard(t.a, t.b) }
+- name: snapshot backfill IS NULL in an OR predicate produces an IS NULL branch
+  sql: |
+    create table t(a int, b int, c int, primary key(a, b));
+    select * from t where a is null or a = 1;
+  stream_plan: |-
+    StreamMaterialize { columns: [a, b, c, $src(hidden)], stream_key: [a, b, $src], pk_columns: [a, b, $src], pk_conflict: NoCheck }
+    └─StreamUnion { all: true }
+      ├─StreamExchange { dist: HashShard(t.a, t.b, 0:Int32) }
+      │ └─StreamProject { exprs: [t.a, t.b, t.c, 0:Int32] }
+      │   └─StreamFilter { predicate: IsNull(t.a) }
+      │     └─StreamTableScan { table: t, columns: [t.a, t.b, t.c], pk_scan_range: a = None, stream_scan_type: SnapshotBackfill, stream_key: [t.a, t.b], pk: [a, b], dist: UpstreamHashShard(t.a, t.b) }
+      └─StreamExchange { dist: HashShard(t.a, t.b, 1:Int32) }
+        └─StreamProject { exprs: [t.a, t.b, t.c, 1:Int32] }
+          └─StreamFilter { predicate: (t.a = 1:Int32) }
+            └─StreamTableScan { table: t, columns: [t.a, t.b, t.c], pk_scan_range: a = Some(Int32(1)), stream_scan_type: SnapshotBackfill, stream_key: [t.a, t.b], pk: [a, b], dist: UpstreamHashShard(t.a, t.b) }
+- name: snapshot backfill merged eq ranges produce an IS NULL branch
+  sql: |
+    create table t(a int, b int, c int, d int, primary key(a, b, c));
+    select * from t where a is null or a = 1 or (a is null and b = 2 and c > 3);
+  stream_plan: |-
+    StreamMaterialize { columns: [a, b, c, d, $src(hidden)], stream_key: [a, b, c, $src], pk_columns: [a, b, c, $src], pk_conflict: NoCheck }
+    └─StreamUnion { all: true }
+      ├─StreamExchange { dist: HashShard(t.a, t.b, t.c, 0:Int32) }
+      │ └─StreamProject { exprs: [t.a, t.b, t.c, t.d, 0:Int32] }
+      │   └─StreamFilter { predicate: (t.a = 1:Int32) AND ((IsNull(t.a) OR (t.a = 1:Int32)) OR ((IsNull(t.a) AND (t.b = 2:Int32)) AND (t.c > 3:Int32))) }
+      │     └─StreamTableScan { table: t, columns: [t.a, t.b, t.c, t.d], pk_scan_range: a = Some(Int32(1)), stream_scan_type: SnapshotBackfill, stream_key: [t.a, t.b, t.c], pk: [a, b, c], dist: UpstreamHashShard(t.a, t.b, t.c) }
+      └─StreamExchange { dist: HashShard(t.a, t.b, t.c, 1:Int32) }
+        └─StreamProject { exprs: [t.a, t.b, t.c, t.d, 1:Int32] }
+          └─StreamFilter { predicate: IsNull(t.a) AND ((IsNull(t.a) OR (t.a = 1:Int32)) OR ((IsNull(t.a) AND (t.b = 2:Int32)) AND (t.c > 3:Int32))) }
+            └─StreamTableScan { table: t, columns: [t.a, t.b, t.c, t.d], pk_scan_range: a = None, stream_scan_type: SnapshotBackfill, stream_key: [t.a, t.b, t.c], pk: [a, b, c], dist: UpstreamHashShard(t.a, t.b, t.c) }
 - name: snapshot backfill covering index selection
   sql: |
     create table t(a int, b int, c int, primary key(a));
@@ -428,6 +471,159 @@
     as
       select count(*)
       from fact join dim on fact.v1 = dim.v1
+      group by fact.v1;
+  explain_output: |
+    digraph G {
+      "public.fact" -> "public.idx_dim_v1";
+    }
+- name: fixed backfill order with view joining a table and a shared source
+  sql: |
+    create table dim(v1 int);
+    create source src(v1 int) with (
+      connector = 'kafka', topic = 'mytopic', properties.bootstrap.server = '6',
+      scan.startup.mode = 'earliest'
+    ) format plain encode json;
+    create table fact(v1 int);
+    create view v as select dim.v1 from dim join src on dim.v1 = src.v1;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> fact))
+    as
+      select count(*)
+      from v join fact on v.v1 = fact.v1
+      group by fact.v1;
+  explain_output: |
+    digraph G {
+      "public.dim" -> "public.fact";
+      "public.src" -> "public.fact";
+    }
+  with_config_map:
+    streaming_use_shared_source: 'true'
+- name: fixed backfill order with nested view
+  sql: |
+    create table t1(v1 int);
+    create table fact(v1 int);
+    create view v0 as select v1 from t1;
+    create view v as select v1 from v0;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> fact))
+    as
+      select count(*)
+      from v join fact on v.v1 = fact.v1
+      group by fact.v1;
+  explain_output: |
+    digraph G {
+      "public.t1" -> "public.fact";
+    }
+- name: fixed backfill order drops self edges from view expansion
+  sql: |
+    create table t1(v1 int);
+    create table fact(v1 int);
+    create view v as select v1 from t1 where v1 in (select v1 from fact);
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> fact))
+    as
+      select count(*)
+      from v join fact on v.v1 = fact.v1
+      group by fact.v1;
+  explain_output: |
+    digraph G {
+      "public.t1" -> "public.fact";
+    }
+- name: fixed backfill order with nested views sharing two tables
+  sql: |
+    create table orders(id int primary key, cust int, amt int);
+    create table customers(id int primary key, name varchar);
+    create table payments(id int primary key, order_id int, paid int);
+    create view stg_orders as
+      select o.id, o.amt, c.name from orders o join customers c on o.cust = c.id;
+    create view int_paid_orders as
+      select s.id, s.name, p.paid from stg_orders s join payments p on p.order_id = s.id;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(stg_orders -> int_paid_orders))
+    as
+      select s.id, s.amt, i.paid
+      from stg_orders s left join int_paid_orders i on s.id = i.id;
+  explain_output: |
+    digraph G {
+      "public.customers" -> "public.payments";
+      "public.orders" -> "public.payments";
+    }
+- name: fixed backfill order rejects an edge without any order even if other edges are valid
+  sql: |
+    create table a(v1 int);
+    create table fact(v1 int);
+    create view v as select v1 from a;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> fact, v -> a))
+    as
+      select count(*)
+      from v join a on v.v1 = a.v1 join fact on v.v1 = fact.v1
+      group by fact.v1;
+  planner_error: backfill_order edge v -> a specifies no order, because both sides read the same tables or sources
+- name: fixed backfill order rejects a view not used in the query
+  sql: |
+    create table t1(v1 int);
+    create table fact(v1 int);
+    create view v as select v1 from t1;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> fact))
+    as
+      select count(*)
+      from t1 join fact on t1.v1 = fact.v1
+      group by fact.v1;
+  planner_error: View 'v' specified in backfill_order is not used in the query
+- name: fixed backfill order rejects a used view that reads only constants
+  sql: |
+    create table fact(v1 int);
+    create view v as select * from (values (1), (2)) as c(v1);
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> fact))
+    as
+      select count(*)
+      from v join fact on v.v1 = fact.v1
+      group by fact.v1;
+  planner_error: View 'v' specified in backfill_order reads no table or shared source in the query
+- name: fixed backfill order ignores unused CTEs in a view
+  sql: |
+    create table t1(v1 int);
+    create table t2(v1 int);
+    create table fact(v1 int);
+    create view v as with unused as (select v1 from t2) select v1 from t1;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> fact, fact -> t2))
+    as
+      select count(*)
+      from v join fact on v.v1 = fact.v1 join t2 on fact.v1 = t2.v1
+      group by fact.v1;
+  explain_output: |
+    digraph G {
+      "public.fact" -> "public.t2";
+      "public.t1" -> "public.fact";
+    }
+- name: fixed backfill order rejects explicit self edge on a view
+  sql: |
+    create table t1(v1 int);
+    create table fact(v1 int);
+    create view v as select v1 from t1;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(v -> v))
+    as
+      select count(*)
+      from v join fact on v.v1 = fact.v1
+      group by fact.v1;
+  planner_error: Backfill order strategy has a cycle
+- name: fixed backfill order with view over a selected index
+  sql: |
+    set enable_index_selection = true;
+    create table fact(v1 int);
+    create table dim(v1 int, v2 int);
+    create index idx_dim_v1 on dim(v1);
+    create view v as select v1 from dim;
+    explain (backfill, format dot) create materialized view mv
+    with (backfill_order = FIXED(fact -> v))
+    as
+      select count(*)
+      from fact join v on fact.v1 = v.v1
       group by fact.v1;
   explain_output: |
     digraph G {

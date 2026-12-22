@@ -36,10 +36,10 @@ pub mod prelude {
         OpendalEnumerator<crate::source::filesystem::opendal_source::OpendalPosixFs>;
     pub use crate::source::cdc::enumerator::DebeziumSplitEnumerator;
     pub use crate::source::filesystem::opendal_source::BatchPosixFsEnumerator as BatchPosixFsSplitEnumerator;
-    pub type CitusCdcSplitEnumerator = DebeziumSplitEnumerator<crate::source::cdc::Citus>;
     pub type MongodbCdcSplitEnumerator = DebeziumSplitEnumerator<crate::source::cdc::Mongodb>;
     pub type PostgresCdcSplitEnumerator = DebeziumSplitEnumerator<crate::source::cdc::Postgres>;
     pub type MysqlCdcSplitEnumerator = DebeziumSplitEnumerator<crate::source::cdc::Mysql>;
+    pub type MariadbCdcSplitEnumerator = DebeziumSplitEnumerator<crate::source::cdc::Mariadb>;
     pub type SqlServerCdcSplitEnumerator = DebeziumSplitEnumerator<crate::source::cdc::SqlServer>;
     pub type OracleCdcSplitEnumerator = DebeziumSplitEnumerator<crate::source::cdc::Oracle>;
 }
@@ -62,13 +62,12 @@ pub mod utils;
 
 mod util;
 use std::collections::HashMap;
-use std::future::IntoFuture;
 use std::time::Duration;
 
 pub use base::{UPSTREAM_SOURCE_KEY, WEBHOOK_CONNECTOR, *};
 pub use batch::BatchSourceSplitImpl;
 pub(crate) use common::*;
-use google_cloud_pubsub::subscription::Subscription;
+use gcloud_pubsub::subscription::Subscription;
 pub use google_pubsub::GOOGLE_PUBSUB_CONNECTOR;
 pub use kafka::KAFKA_CONNECTOR;
 pub use kinesis::KINESIS_CONNECTOR;
@@ -80,6 +79,7 @@ use utils::feature_gated_source_mod;
 pub use self::adbc_snowflake::ADBC_SNOWFLAKE_CONNECTOR;
 mod common;
 pub mod iceberg;
+pub mod ingest_mode;
 mod manager;
 pub mod reader;
 pub mod test_source;
@@ -320,7 +320,8 @@ impl WaitCheckpointTask {
                 reply_subjects_arrs,
                 ref ack_policy,
             ) => {
-                const ACK_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+                // Same as the JetStream context timeout that the old `context.publish` path used.
+                const ACK_RPC_TIMEOUT: Duration = Duration::from_secs(5);
                 async fn ack(
                     context: &JetStreamContext,
                     reply_subject: String,
@@ -328,12 +329,22 @@ impl WaitCheckpointTask {
                     source_name: &str,
                 ) {
                     let fut = async {
-                        let ack_future = context
-                            .publish(reply_subject.clone(), "+ACK".into())
-                            .await
-                            .map_err(|e| e.to_report_string())?;
-                        ack_future
-                            .into_future()
+                        // Send the ack as a core NATS request, not `jetstream::Context::publish`.
+                        // The server confirms an ack with an empty reply, not a `PubAck`, so
+                        // waiting on a `PublishAckFuture` fails to parse it (see #20447). Any
+                        // reply means the ack was received.
+                        //
+                        // `timeout(None)` turns off the client's own request timeout (10 s by
+                        // default), so `ACK_RPC_TIMEOUT` is the only limit and a stuck ack is
+                        // counted as `Timeout`, not `Error`.
+                        context
+                            .client()
+                            .send_request(
+                                reply_subject.clone(),
+                                async_nats::Request::new()
+                                    .payload("+ACK".into())
+                                    .timeout(None),
+                            )
                             .await
                             .map_err(|e| e.to_report_string())?;
                         Ok::<(), String>(())

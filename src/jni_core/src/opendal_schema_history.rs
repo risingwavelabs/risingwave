@@ -99,7 +99,10 @@ async fn get_object_store() -> Arc<ObjectStoreImpl> {
         .get_or_init(|| async {
             let hummock_url = STATE_STORE_URL.get().unwrap();
             let object_store = build_remote_object_store(
-                hummock_url.strip_prefix("hummock+").unwrap_or("memory"),
+                hummock_url
+                    .expose()
+                    .strip_prefix("hummock+")
+                    .unwrap_or("memory"),
                 Arc::new(GLOBAL_OBJECT_STORE_METRICS.clone()),
                 "rw-cdc-schema-history",
                 Arc::new(ObjectStoreConfig::default()),
@@ -127,7 +130,7 @@ pub extern "system" fn Java_com_risingwave_java_binding_Binding_initObjectStoreF
         let data_directory_str: Cow<'_, str> = (&data_directory_str).into();
 
         // Set the global variables (only if not already set)
-        let _ = STATE_STORE_URL.set(state_store_url_str.to_string());
+        let _ = STATE_STORE_URL.set(state_store_url_str.to_string().into());
         let _ = DATA_DIRECTORY.set(data_directory_str.to_string());
 
         Ok(())
@@ -243,10 +246,7 @@ pub extern "system" fn Java_com_risingwave_java_binding_Binding_listObject<'a>(
         let files: Vec<String> = JAVA_BINDING_ASYNC_RUNTIME.block_on(async {
             let object_store = get_object_store().await;
             let mut prefix_stripped_paths = Vec::new();
-            let mut stream = object_store
-                .list(&dir, None, None)
-                .await
-                .map_err(|e| anyhow!(e))?;
+            let mut stream = object_store.list(&dir).await.map_err(|e| anyhow!(e))?;
             use futures::StreamExt;
             while let Some(obj) = stream.next().await {
                 let obj = obj.map_err(|e| anyhow!(e))?;
@@ -292,10 +292,7 @@ pub extern "system" fn Java_com_risingwave_java_binding_Binding_deleteObjects<'a
         JAVA_BINDING_ASYNC_RUNTIME.block_on(async {
             let object_store = get_object_store().await;
             let mut keys = Vec::new();
-            let mut stream = object_store
-                .list(&dir, None, None)
-                .await
-                .map_err(|e| anyhow!(e))?;
+            let mut stream = object_store.list(&dir).await.map_err(|e| anyhow!(e))?;
             use futures::StreamExt;
             while let Some(obj) = stream.next().await {
                 let obj = obj.map_err(|e| anyhow!(e))?;

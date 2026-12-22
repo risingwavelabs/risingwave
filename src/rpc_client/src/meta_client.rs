@@ -828,12 +828,14 @@ impl MetaClient {
             .ok_or_else(|| anyhow!("wait version not set"))?)
     }
 
-    pub async fn auto_schema_change(&self, schema_change: SchemaChangeEnvelope) -> Result<()> {
+    pub async fn auto_schema_change(
+        &self,
+        schema_change: SchemaChangeEnvelope,
+    ) -> Result<AutoSchemaChangeResponse> {
         let request = AutoSchemaChangeRequest {
             schema_change: Some(schema_change),
         };
-        let _ = self.inner.auto_schema_change(request).await?;
-        Ok(())
+        self.inner.auto_schema_change(request).await
     }
 
     /// Block until the pk-index sink `sink_id`'s database has committed through `epoch`, returning
@@ -1773,12 +1775,14 @@ impl MetaClient {
         &self,
         table_id: TableId,
         concurrency: u32,
+        user_id: UserId,
     ) -> Result<(u64, u32)> {
         let response = self
             .inner
             .warm_up_table_cache(WarmUpTableCacheRequest {
                 table_id,
                 concurrency,
+                user_id: Some(user_id),
             })
             .await?;
         Ok((response.key_count, response.worker_count))
@@ -2343,14 +2347,20 @@ impl GrpcMetaClientCore {
             DdlServiceClient::new(channel.clone()).max_decoding_message_size(usize::MAX);
         let hummock_client =
             HummockManagerServiceClient::new(channel.clone()).max_decoding_message_size(usize::MAX);
-        let notification_client =
-            NotificationServiceClient::new(channel.clone()).max_decoding_message_size(usize::MAX);
+        // Accept zstd-compressed notifications: the initial `MetaSnapshot` on `Subscribe`
+        // carries the full hummock version, and a single uncompressed gRPC message larger
+        // than `i32::MAX` bytes is silently reset by hyper/h2 and can never be delivered.
+        let notification_client = NotificationServiceClient::new(channel.clone())
+            .accept_compressed(tonic::codec::CompressionEncoding::Zstd)
+            .max_decoding_message_size(usize::MAX);
         let stream_client =
             StreamManagerServiceClient::new(channel.clone()).max_decoding_message_size(usize::MAX);
         let user_client = UserServiceClient::new(channel.clone());
         let scale_client =
             ScaleServiceClient::new(channel.clone()).max_decoding_message_size(usize::MAX);
-        let backup_client = BackupServiceClient::new(channel.clone());
+        let backup_client = BackupServiceClient::new(channel.clone())
+            .accept_compressed(tonic::codec::CompressionEncoding::Zstd)
+            .max_decoding_message_size(usize::MAX);
         let telemetry_client =
             TelemetryInfoServiceClient::new(channel.clone()).max_decoding_message_size(usize::MAX);
         let system_params_client = SystemParamsServiceClient::new(channel.clone());

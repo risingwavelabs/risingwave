@@ -38,10 +38,14 @@ use risingwave_connector::connector_common::validate_connection;
 use risingwave_connector::error::ConnectorError;
 use risingwave_connector::sink::file_sink::fs::FsSink;
 use risingwave_connector::sink::{CONNECTOR_TYPE_KEY, SinkError};
+use risingwave_connector::source::cdc::{CdcSourceDdlValidator, CdcSourceType};
+use risingwave_connector::source::ingest_mode::IngestMode;
 use risingwave_connector::source::{
     ConnectorProperties, UPSTREAM_SOURCE_KEY, pb_connection_type_to_connection_type,
 };
-use risingwave_connector::{WithOptionsSecResolved, WithPropertiesExt, match_sink_name_str};
+use risingwave_connector::{
+    WithOptionsSecResolved, WithPropertiesExt, dispatch_cdc_source_type, match_sink_name_str,
+};
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::prelude::{StreamingJob as StreamingJobModel, *};
 use risingwave_meta_model::refresh_job::RefreshState;
@@ -60,9 +64,6 @@ use risingwave_pb::meta::subscribe_response::{
 };
 use risingwave_pb::meta::{ObjectDependency as PbObjectDependency, PbObject, PbObjectGroup};
 use risingwave_pb::plan_common::PbColumnCatalog;
-use risingwave_pb::plan_common::source_refresh_mode::{
-    RefreshMode, SourceRefreshModeFullReload, SourceRefreshModeStreaming,
-};
 use risingwave_pb::secret::PbSecretRef;
 use risingwave_pb::stream_plan::stream_fragment_graph::Parallelism;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
@@ -82,7 +83,8 @@ use super::rename::IndexItemRewriter;
 use crate::barrier::Command;
 use crate::controller::ObjectModel;
 use crate::controller::catalog::{
-    CatalogController, DropTableConnectorContext, load_object_models,
+    CatalogController, CrossDbSubscriptionInfo, DropTableConnectorContext, load_object_models,
+    resolve_cross_db_subscriptions,
 };
 use crate::controller::fragment::FragmentTypeMaskExt;
 use crate::controller::utils::{
@@ -114,6 +116,8 @@ pub struct AbortCreatingJobResult {
     /// Runtime and state cleanup information captured before deleting the catalog rows.
     /// This is returned only when handling an explicit cancellation.
     pub cancel_info: Option<CancelStreamingJobInfo>,
+    /// Internal subscriptions to drop from upstream databases after downstream cleanup.
+    pub cross_db_subscriptions: Vec<CrossDbSubscriptionInfo>,
 }
 
 /// Runtime and state cleanup information for canceling a creating streaming job.
@@ -146,7 +150,6 @@ pub struct ProgressTableChangeLogSubscriber {
     pub upstream_table_id: TableId,
     pub progress_table_id: TableId,
 }
-
 fn serverless_backfill_resource_group_placeholder(job_id: JobId) -> String {
     format!("SERVERLESS_BACKFILL_RESOURCE_GROUP_TBD_FOR_{job_id}")
 }
@@ -233,6 +236,30 @@ impl From<streaming_job::Model> for ReplaceOriginalJobInfo {
     }
 }
 
+fn update_source_node_rate_limit(
+    node: &mut PbNodeBody,
+    rate_limit: Option<u32>,
+) -> MetaResult<bool> {
+    let (properties, current_limit) = match node {
+        PbNodeBody::Source(node) => match &mut node.source_inner {
+            Some(inner) => (&inner.with_properties, &mut inner.rate_limit),
+            None => return Ok(false),
+        },
+        PbNodeBody::StreamFsFetch(node) => match &mut node.node_inner {
+            Some(inner) => (&inner.with_properties, &mut inner.rate_limit),
+            None => return Ok(false),
+        },
+        _ => return Ok(false),
+    };
+    if properties.is_iceberg_update_source() {
+        return Err(MetaError::invalid_parameter(
+            "Iceberg streaming_updates does not support rate limiting",
+        ));
+    }
+    *current_limit = rate_limit;
+    Ok(true)
+}
+
 fn update_sink_node_rate_limit(node: &mut PbNodeBody, rate_limit: Option<u32>) -> MetaResult<bool> {
     let PbNodeBody::Sink(node) = node else {
         return Ok(false);
@@ -252,17 +279,27 @@ impl CatalogController {
     ) -> MetaResult<TableChangeLogTruncateInfo> {
         let inner = self.inner.read().await;
 
-        let subscriptions: Vec<(TableId, i64)> = Subscription::find()
+        let subscriptions: Vec<(SubscriptionId, TableId, Option<i64>)> = Subscription::find()
             .select_only()
             .columns([
+                subscription::Column::SubscriptionId,
                 subscription::Column::DependentTableId,
                 subscription::Column::RetentionSeconds,
             ])
+            .filter(subscription::Column::CrossDbDownstreamJobId.is_null())
             .into_tuple()
             .all(&inner.db)
             .await?;
         let mut subscription_retention_seconds = HashMap::new();
-        for (table_id, retention_seconds) in subscriptions {
+        for (subscription_id, table_id, retention_seconds) in subscriptions {
+            let Some(retention_seconds) = retention_seconds else {
+                return Err(anyhow!(
+                    "user subscription {} on table {} has no retention",
+                    subscription_id,
+                    table_id
+                )
+                .into());
+            };
             let retention_seconds = u64::try_from(retention_seconds).map_err(|_| {
                 anyhow!(
                     "subscription on table {} has invalid retention seconds {}",
@@ -301,6 +338,7 @@ impl CatalogController {
             .filter(FragmentTypeMask::intersects_any([
                 FragmentTypeFlag::IcebergWithPkIndexWriter,
                 FragmentTypeFlag::SnapshotBackfillStreamScan,
+                FragmentTypeFlag::CrossDbSnapshotBackfillStreamScan,
             ]))
             .into_tuple()
             .all(&inner.db)
@@ -328,12 +366,89 @@ impl CatalogController {
             })
             .collect();
         let mut progress_table_subscribers = Vec::new();
+        // Progress-table subscribers come from Iceberg snapshot backfills and cross-database
+        // snapshot backfills. Process cross-database fragments independently because one job may
+        // also participate in the local committed-epoch truncation path.
         for (fragment_id, job_id, fragment_type_mask, stream_node, state_table_ids) in fragments {
             let fragment_type_mask = FragmentTypeMask::from(fragment_type_mask);
-            if iceberg_job_ids.contains(&job_id) {
-                if !fragment_type_mask.contains(FragmentTypeFlag::SnapshotBackfillStreamScan) {
-                    continue;
+            if fragment_type_mask.contains(FragmentTypeFlag::SnapshotBackfillStreamScan) {
+                if iceberg_job_ids.contains(&job_id) {
+                    let mut collection_error = None;
+                    visit_stream_node_stream_scan(&stream_node.to_protobuf(), |stream_scan| {
+                        let scan_type = match StreamScanType::try_from(stream_scan.stream_scan_type)
+                        {
+                            Ok(scan_type) => scan_type,
+                            Err(err) => {
+                                collection_error = Some(anyhow::Error::new(err).context(format!(
+                                    "invalid persisted stream scan type {} in job {} fragment {}",
+                                    stream_scan.stream_scan_type, job_id, fragment_id
+                                )));
+                                return;
+                            }
+                        };
+                        if scan_type != StreamScanType::SnapshotBackfill {
+                            return;
+                        }
+                        let Some(progress_table) = stream_scan.state_table.as_ref() else {
+                            collection_error = Some(anyhow!(
+                                "snapshot backfill in Iceberg V3 job {} has no progress table",
+                                job_id
+                            ));
+                            return;
+                        };
+                        progress_table_subscribers.push(ProgressTableChangeLogSubscriber {
+                            subscriber_job_id: job_id,
+                            upstream_table_id: stream_scan.table_id,
+                            progress_table_id: progress_table.id,
+                        });
+                    });
+                    if let Some(err) = collection_error {
+                        return Err(err.into());
+                    }
+                } else if let Some(info) = committed_epoch_truncate_job_info.get_mut(&job_id) {
+                    info.state_table_ids
+                        .extend(state_table_ids.inner_ref().iter().copied());
+                    let mut collection_error = None;
+                    visit_stream_node_stream_scan(&stream_node.to_protobuf(), |stream_scan| {
+                        let scan_type = match StreamScanType::try_from(stream_scan.stream_scan_type)
+                        {
+                            Ok(scan_type) => scan_type,
+                            Err(err) => {
+                                collection_error = Some(anyhow::Error::new(err).context(format!(
+                                    "invalid persisted stream scan type {} in job {} fragment {}",
+                                    stream_scan.stream_scan_type, job_id, fragment_id
+                                )));
+                                return;
+                            }
+                        };
+                        if scan_type != StreamScanType::SnapshotBackfill {
+                            return;
+                        }
+                        match info
+                            .upstream_table_snapshot_epochs
+                            .entry(stream_scan.table_id)
+                        {
+                            std::collections::hash_map::Entry::Occupied(entry) => {
+                                if entry.get() != &stream_scan.snapshot_backfill_epoch {
+                                    collection_error = Some(anyhow!(
+                                        "job {} has inconsistent snapshot epochs for upstream table {}",
+                                        job_id,
+                                        stream_scan.table_id
+                                    ));
+                                }
+                            }
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                entry.insert(stream_scan.snapshot_backfill_epoch);
+                            }
+                        }
+                    });
+                    if let Some(err) = collection_error {
+                        return Err(err.into());
+                    }
                 }
+            }
+
+            if fragment_type_mask.contains(FragmentTypeFlag::CrossDbSnapshotBackfillStreamScan) {
                 let mut collection_error = None;
                 visit_stream_node_stream_scan(&stream_node.to_protobuf(), |stream_scan| {
                     let scan_type = match StreamScanType::try_from(stream_scan.stream_scan_type) {
@@ -346,12 +461,12 @@ impl CatalogController {
                             return;
                         }
                     };
-                    if scan_type != StreamScanType::SnapshotBackfill {
+                    if scan_type != StreamScanType::CrossDbSnapshotBackfill {
                         return;
                     }
                     let Some(progress_table) = stream_scan.state_table.as_ref() else {
                         collection_error = Some(anyhow!(
-                            "snapshot backfill in Iceberg V3 job {} has no progress table",
+                            "cross-database backfill in job {} has no progress table",
                             job_id
                         ));
                         return;
@@ -361,45 +476,6 @@ impl CatalogController {
                         upstream_table_id: stream_scan.table_id,
                         progress_table_id: progress_table.id,
                     });
-                });
-                if let Some(err) = collection_error {
-                    return Err(err.into());
-                }
-            } else if let Some(info) = committed_epoch_truncate_job_info.get_mut(&job_id) {
-                info.state_table_ids
-                    .extend(state_table_ids.inner_ref().iter().copied());
-                let mut collection_error = None;
-                visit_stream_node_stream_scan(&stream_node.to_protobuf(), |stream_scan| {
-                    let scan_type = match StreamScanType::try_from(stream_scan.stream_scan_type) {
-                        Ok(scan_type) => scan_type,
-                        Err(err) => {
-                            collection_error = Some(anyhow::Error::new(err).context(format!(
-                                "invalid persisted stream scan type {} in job {} fragment {}",
-                                stream_scan.stream_scan_type, job_id, fragment_id
-                            )));
-                            return;
-                        }
-                    };
-                    if scan_type != StreamScanType::SnapshotBackfill {
-                        return;
-                    }
-                    match info
-                        .upstream_table_snapshot_epochs
-                        .entry(stream_scan.table_id)
-                    {
-                        std::collections::hash_map::Entry::Occupied(entry) => {
-                            if entry.get() != &stream_scan.snapshot_backfill_epoch {
-                                collection_error = Some(anyhow!(
-                                    "job {} has inconsistent snapshot epochs for upstream table {}",
-                                    job_id,
-                                    stream_scan.table_id
-                                ));
-                            }
-                        }
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(stream_scan.snapshot_backfill_epoch);
-                        }
-                    }
                 });
                 if let Some(err) = collection_error {
                     return Err(err.into());
@@ -765,18 +841,11 @@ impl CatalogController {
                 Table::insert(table_model).exec(&txn).await?;
 
                 if table.refreshable {
-                    let trigger_interval_secs = src
-                        .as_ref()
-                        .and_then(|source_catalog| source_catalog.refresh_mode)
-                        .and_then(
-                            |source_refresh_mode| match source_refresh_mode.refresh_mode {
-                                Some(RefreshMode::FullReload(SourceRefreshModeFullReload {
-                                    refresh_interval_sec,
-                                })) => refresh_interval_sec,
-                                Some(RefreshMode::Streaming(SourceRefreshModeStreaming {})) => None,
-                                None => None,
-                            },
-                        );
+                    let trigger_interval_secs = IngestMode::from_proto(
+                        src.as_ref()
+                            .and_then(|source_catalog| source_catalog.ingest_mode.as_ref()),
+                    )?
+                    .refresh_interval_sec();
 
                     RefreshJob::insert(refresh_job::ActiveModel {
                         table_id: Set(table.id),
@@ -1104,6 +1173,7 @@ impl CatalogController {
                 database_id: None,
                 aborted_sink_ids: vec![],
                 cancel_info: None,
+                cross_db_subscriptions: vec![],
             });
         };
         let database_id = obj
@@ -1119,6 +1189,7 @@ impl CatalogController {
                     database_id: Some(database_id),
                     aborted_sink_ids: vec![],
                     cancel_info: None,
+                    cross_db_subscriptions: vec![],
                 });
             }
 
@@ -1139,6 +1210,7 @@ impl CatalogController {
                         database_id: Some(database_id),
                         aborted_sink_ids: vec![],
                         cancel_info: None,
+                        cross_db_subscriptions: vec![],
                     });
                 }
             }
@@ -1158,6 +1230,7 @@ impl CatalogController {
             .all(&txn)
             .await?;
         let object_models = load_object_models(&txn, &objects_to_abort).await?;
+        let cross_db_subscriptions = resolve_cross_db_subscriptions(&txn, &object_models).await?;
 
         let fragments: Vec<(FragmentId, i32, TableIdArray)> = Fragment::find()
             .select_only()
@@ -1292,6 +1365,7 @@ impl CatalogController {
             database_id: Some(database_id),
             aborted_sink_ids,
             cancel_info,
+            cross_db_subscriptions,
         })
     }
 
@@ -2576,6 +2650,15 @@ impl CatalogController {
                 MetaError::catalog_id_not_found(ObjectType::Source.as_str(), source_id)
             })?;
 
+        if source
+            .with_properties
+            .inner_ref()
+            .is_iceberg_update_source()
+        {
+            return Err(MetaError::invalid_parameter(
+                "Iceberg streaming_updates does not support rate limiting",
+            ));
+        }
         let streaming_job_ids: Vec<JobId> =
             if let Some(table_id) = source.optional_associated_table_id {
                 vec![table_id.as_job_id()]
@@ -2971,14 +3054,21 @@ impl CatalogController {
 
         // Only check alter-on-fly restrictions for SQL ALTER SOURCE, not for admin risectl operations
         if !skip_alter_on_fly_check {
-            let prop_keys: Vec<String> = alter_props
-                .keys()
-                .chain(alter_secret_refs.keys())
-                .cloned()
-                .collect();
-            risingwave_connector::allow_alter_on_fly_fields::check_source_allow_alter_on_fly_fields(
-                &connector, &prop_keys,
-            )?;
+            dispatch_cdc_source_type!(
+                CdcSourceType::from(connector.as_str()),
+                T,
+                T::check_alter_with_options(&alter_props, &alter_secret_refs)?,
+                {
+                    let prop_keys: Vec<String> = alter_props
+                        .keys()
+                        .chain(alter_secret_refs.keys())
+                        .cloned()
+                        .collect();
+                    risingwave_connector::allow_alter_on_fly_fields::check_source_allow_alter_on_fly_fields(
+                        &connector, &prop_keys,
+                    )?
+                }
+            );
         }
 
         let mut options_with_secret = WithOptionsSecResolved::new(
@@ -3670,7 +3760,7 @@ impl CatalogController {
 
                 validate_sink_props(&sink, &alter_props, &prop_keys)?;
 
-                let mut new_sink_props = sink.properties.0.clone();
+                let mut new_sink_props = sink.properties.0;
                 new_sink_props.extend(alter_props.clone());
 
                 // Prepare sink update
@@ -3802,20 +3892,15 @@ impl CatalogController {
             let mut found = Ok(false);
             match throttle_type {
                 ThrottleType::Source => {
-                    visit_stream_node_mut(stream_node, |node| match node {
-                        PbNodeBody::Source(node) => {
-                            if let Some(node_inner) = &mut node.source_inner {
-                                node_inner.rate_limit = rate_limit;
-                                found = Ok(true);
-                            }
+                    visit_stream_node_mut(stream_node, |node| {
+                        if found.is_err() {
+                            return;
                         }
-                        PbNodeBody::StreamFsFetch(node) => {
-                            if let Some(node_inner) = &mut node.node_inner {
-                                node_inner.rate_limit = rate_limit;
-                                found = Ok(true);
-                            }
+                        match update_source_node_rate_limit(node, rate_limit) {
+                            Ok(true) => found = Ok(true),
+                            Ok(false) => {}
+                            Err(err) => found = Err(err),
                         }
-                        _ => {}
                     });
                 }
                 ThrottleType::Backfill => {

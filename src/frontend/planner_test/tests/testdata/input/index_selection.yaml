@@ -199,7 +199,8 @@
     delete from t1 where b = 2;
   expected_outputs:
   - batch_plan
-  - batch_local_plan
+  # Local lookup joins cannot feed a compute write; SQL execution uses distributed mode.
+  - batch_error
 - sql: |
     create table t1 (a int, b numeric, c bigint);
     create index idx1 on t1(a) include(a);
@@ -207,7 +208,7 @@
     create index idx3 on t1(c) include(c);
     update t1 set c = 3 where a = 1 and b = 2;
   expected_outputs:
-  - batch_local_plan
+  - batch_error
   - batch_plan
 - sql: |
     create table t1 (a int, b numeric, c bigint, p int);
@@ -415,6 +416,20 @@
     select * from t1 where a like 'ABC%'
   expected_outputs:
   - batch_plan
+- name: trailing underscore LIKE keeps residual filter with index range
+  sql: |
+    create table t1 (a varchar);
+    create index idx on t1(a);
+    select * from t1 where a like 'ABC_'
+  expected_outputs:
+  - batch_plan
+- name: escaped underscore prefix LIKE uses index range without residual filter
+  sql: |
+    create table t1 (a varchar);
+    create index idx on t1(a);
+    select * from t1 where a like 'ABC\_%'
+  expected_outputs:
+  - batch_plan
 - sql: |
     create table t1 (a varchar, b int, c int, d int);
     create index idx on t1(a);
@@ -614,6 +629,13 @@
     INNER JOIN t3 ON t3.id=t2.t3_id;
   expected_outputs:
     - stream_plan
+- name: read the primary table if the predicate covers its primary key, although an index matches more columns
+  sql: |
+    create table t (a int, b int primary key, c int);
+    create index idx on t(a);
+    select c from t where a = 1 and b = 2;
+  expected_outputs:
+    - batch_plan
 - name: stream index selection with casted group key
   sql: |
     create table t (transacttime timestamp, mark_price double precision);

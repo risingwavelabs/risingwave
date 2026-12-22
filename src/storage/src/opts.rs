@@ -18,7 +18,7 @@ use risingwave_common::config::{
     EvictionConfig, ObjectStoreConfig, RwConfig, StorageMemoryConfig, extract_storage_memory_config,
 };
 use risingwave_common::system_param::reader::{SystemParamsRead, SystemParamsReader};
-use risingwave_common::system_param::system_params_for_test;
+use risingwave_common::system_param::{StateStoreUrl, system_params_for_test};
 
 #[derive(Clone, Debug)]
 pub struct StorageOpts {
@@ -62,12 +62,16 @@ pub struct StorageOpts {
     pub meta_cache_shard_num: usize,
     /// Eviction config for meta cache.
     pub meta_cache_eviction_config: EvictionConfig,
+    /// Number of lifecycle lock shards in the Pin Cache.
+    pub pin_cache_shard_num: usize,
     /// max memory usage for large query.
     pub prefetch_buffer_capacity_mb: usize,
 
     pub max_cached_recent_versions_number: usize,
 
     pub max_prefetch_block_number: usize,
+
+    pub sstable_meta_fetch_concurrency: usize,
 
     pub disable_remote_compactor: bool,
     /// Number of tasks shared buffer can upload in parallel.
@@ -145,7 +149,7 @@ pub struct StorageOpts {
     pub vector_meta_cache_eviction_config: EvictionConfig,
 
     /// The storage url for storing backups.
-    pub backup_storage_url: String,
+    pub backup_storage_url: StateStoreUrl,
     /// The storage directory for storing backups.
     pub backup_storage_directory: String,
     /// max time which wait for preload. 0 represent do not do any preload.
@@ -247,9 +251,11 @@ impl From<(&RwConfig, &SystemParamsReader, &StorageMemoryConfig)> for StorageOpt
             meta_cache_capacity_mb: s.meta_cache_capacity_mb,
             meta_cache_shard_num: s.meta_cache_shard_num,
             meta_cache_eviction_config: s.meta_cache_eviction_config.clone(),
+            pin_cache_shard_num: c.storage.cache.pin_cache_shard_num,
             prefetch_buffer_capacity_mb: s.prefetch_buffer_capacity_mb,
             max_cached_recent_versions_number: c.storage.max_cached_recent_versions_number,
             max_prefetch_block_number: c.storage.max_prefetch_block_number,
+            sstable_meta_fetch_concurrency: c.storage.sstable_meta_fetch_concurrency,
             disable_remote_compactor: c.storage.disable_remote_compactor,
             share_buffer_upload_concurrency: c.storage.share_buffer_upload_concurrency,
             compactor_memory_limit_mb: s.compactor_memory_limit_mb,
@@ -317,7 +323,7 @@ impl From<(&RwConfig, &SystemParamsReader, &StorageMemoryConfig)> for StorageOpt
             max_preload_wait_time_mill: c.storage.max_preload_wait_time_mill,
             compact_iter_recreate_timeout_ms: c.storage.compact_iter_recreate_timeout_ms,
 
-            backup_storage_url: p.backup_storage_url().to_owned(),
+            backup_storage_url: p.backup_storage_url().into(),
             backup_storage_directory: p.backup_storage_directory().to_owned(),
             compactor_max_sst_key_count: c.storage.compactor_max_sst_key_count,
             compactor_max_task_multiplier: c.storage.compactor_max_task_multiplier,

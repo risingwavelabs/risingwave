@@ -29,7 +29,7 @@ use thiserror_ext::AsReport;
 
 use super::MessageMeta;
 use crate::parser::utils::{
-    extract_cdc_meta_column, extract_header_inner_from_meta, extract_headers_from_meta,
+    extract_header_inner_from_meta, extract_headers_from_meta,
     extract_pulsar_message_id_data_from_meta, extract_subject_from_meta,
     extract_timestamp_from_meta,
 };
@@ -38,6 +38,13 @@ use crate::source::{SourceColumnDesc, SourceColumnType, SourceCtrlOpts, SourceMe
 /// Maximum number of rows in a transaction. If a transaction is larger than this, it will be force
 /// committed to avoid potential OOM.
 const MAX_TRANSACTION_SIZE: usize = 4096;
+
+/// Maximum bytes written to a jsonb array in one chunk, including jsonb nested in structs, lists and
+/// maps. If a chunk (or transaction) reaches this, it will be force committed. This is half of the
+/// `2^29 - 1` bytes allowed by jsonbb's internal offsets, as all values of a jsonb array are encoded
+/// as a single jsonbb array value. The size is checked after each record, so the other half leaves
+/// room for the last record and finishing.
+const MAX_JSONB_ARRAY_BYTES: usize = 256 << 20;
 
 /// Represents an ongoing transaction.
 struct Transaction {
@@ -206,16 +213,21 @@ impl SourceStreamChunkBuilder {
 
         let curr_chunk_size = self.current_chunk_len();
         let max_chunk_size = self.source_ctrl_opts.chunk_size;
+        let jsonb_limit_reached = self
+            .builders
+            .iter()
+            .any(|builder| builder.jsonb_limit_reached(MAX_JSONB_ARRAY_BYTES));
 
         if let Some(ref mut txn) = self.ongoing_txn {
             txn.len += 1;
 
             if txn.len >= MAX_TRANSACTION_SIZE
+                || jsonb_limit_reached
                 || (self.source_ctrl_opts.split_txn && curr_chunk_size >= max_chunk_size)
             {
                 self.finish_current_chunk();
             }
-        } else if curr_chunk_size >= max_chunk_size {
+        } else if curr_chunk_size >= max_chunk_size || jsonb_limit_reached {
             self.finish_current_chunk();
         }
     }
@@ -228,7 +240,8 @@ impl SourceStreamChunkBuilder {
 /// providing a closure that produces one or two [`Datum`]s by corresponding [`SourceColumnDesc`].
 /// Specifically,
 /// - only columns with [`SourceColumnType::Normal`] need to be handled;
-/// - errors for non-primary key columns will be ignored and filled with default value instead;
+/// - missing non-primary key columns are filled with their default value, or `NULL` if none is set;
+/// - other access errors for non-primary key columns are ignored and filled with `NULL`;
 /// - other errors will be propagated.
 pub struct SourceStreamChunkRowWriter<'a> {
     builder: &'a mut SourceStreamChunkBuilder,
@@ -283,9 +296,13 @@ impl SourceStreamChunkRowWriter<'_> {
 
                 // Throw error for failed access to primary key columns.
                 Err(e) if desc.is_pk => Err(e),
+                // Buffered CDC events may predate ADD COLUMN. Fill missing fields with the
+                // same default used when reading older rows from storage.
+                Err(AccessError::Undefined { .. }) if desc.default_value.is_some() => {
+                    Ok(A::output_for(desc.default_value.clone()))
+                }
                 // Ignore error for other columns and fill in `NULL` instead.
                 Err(error) => {
-                    // TODO: figure out a way to fill in not-null default value if user specifies one
                     // TODO: decide whether the error should not be ignored (e.g., even not a valid Debezium message)
                     // TODO: not using tracing span to provide `split_id` and `offset` due to performance concern,
                     //       see #13105
@@ -331,41 +348,10 @@ impl SourceStreamChunkRowWriter<'_> {
                 }
 
                 (
-                    _, // for cdc tables
-                    &Some(ref col @ AdditionalColumnType::DatabaseName(_))
-                    | &Some(ref col @ AdditionalColumnType::TableName(_)),
-                ) => {
-                    // For MongoDB CDC, both database_name and collection_name should be parsed from payload
-                    // Check if this is MongoDB CDC by looking for CollectionName column in schema
-                    let is_mongodb_cdc = self.builder.column_descs.iter().any(|d| {
-                        matches!(
-                            d.additional_column.column_type,
-                            Some(AdditionalColumnType::CollectionName(_))
-                        )
-                    });
-
-                    if matches!(col, AdditionalColumnType::DatabaseName(_)) && is_mongodb_cdc {
-                        // MongoDB CDC database_name should be parsed from payload.source.db
-                        parse_field(desc)
-                    } else {
-                        match self.row_meta {
-                            Some(row_meta) => {
-                                if let SourceMeta::DebeziumCdc(cdc_meta) = row_meta.source_meta {
-                                    Ok(A::output_for(extract_cdc_meta_column(
-                                        cdc_meta,
-                                        col,
-                                        desc.name.as_str(),
-                                    )?))
-                                } else {
-                                    Err(AccessError::Uncategorized {
-                                        message: "CDC metadata not found in the message".to_owned(),
-                                    })
-                                }
-                            }
-                            None => parse_field(desc), // parse from payload
-                        }
-                    }
-                }
+                    _,
+                    &Some(AdditionalColumnType::DatabaseName(_))
+                    | &Some(AdditionalColumnType::TableName(_)),
+                ) => parse_field(desc),
                 (_, &Some(AdditionalColumnType::Timestamp(_))) => match self.row_meta {
                     Some(row_meta) => Ok(A::output_for(extract_timestamp_from_meta(
                         row_meta.source_meta,
@@ -471,8 +457,8 @@ impl SourceStreamChunkRowWriter<'_> {
                 Ok(())
             }
             Err(e) => {
-                for i in 0..applied_columns {
-                    A::rollback(&mut self.builder.builders[i]);
+                for builder in &mut self.builder.builders[..applied_columns] {
+                    A::rollback(builder);
                 }
                 Err(e)
             }
@@ -648,5 +634,49 @@ impl RowWriterAction for UpdateAction {
     fn rollback(builder: &mut ArrayBuilderImpl) {
         builder.pop().unwrap();
         builder.pop().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::array::{JsonbArray, ListValue, MapValue};
+    use risingwave_common::catalog::ColumnId;
+    use risingwave_common::types::{DataType, JsonbVal, MapType, ScalarImpl};
+
+    use super::*;
+
+    #[test]
+    fn test_jsonb_bytes_split_transaction() {
+        // Jsonb nested in a map is checked through the map's list, struct and jsonb builders.
+        let ty = DataType::Map(MapType::from_kv(DataType::Varchar, DataType::Jsonb));
+        let columns = vec![SourceColumnDesc::simple("payload", ty, ColumnId::from(0))];
+        let mut builder = SourceStreamChunkBuilder::new(columns, SourceCtrlOpts::for_test());
+
+        // Each value takes exactly 1 MiB in the jsonbb buffer: a 4-byte length plus the string.
+        let jsonb = JsonbVal::from(serde_json::Value::String("a".repeat((1 << 20) - 4)));
+        let keys = ListValue::from_iter(["k"]);
+        let values = ListValue::new(JsonbArray::from_iter([jsonb]).into());
+        let value: Datum = Some(ScalarImpl::Map(
+            MapValue::try_from_kv(keys, values).unwrap(),
+        ));
+
+        // 520 rows in one transaction.
+        builder.begin_transaction("txn".into());
+        let mut chunk_lens = vec![];
+        for _ in 0..520 {
+            builder
+                .row_writer()
+                .do_insert(|_| Ok(value.clone()))
+                .unwrap();
+            let chunks = builder.consume_ready_chunks();
+            chunk_lens.extend(chunks.map(|c| c.cardinality()));
+        }
+        builder.commit_transaction("txn".into());
+        builder.finish_current_chunk();
+        let chunks = builder.consume_ready_chunks();
+        chunk_lens.extend(chunks.map(|c| c.cardinality()));
+
+        // 256 rows of 1 MiB reach `MAX_JSONB_ARRAY_BYTES`.
+        assert_eq!(chunk_lens, vec![256, 256, 8]);
     }
 }

@@ -123,6 +123,7 @@ impl HummockManager {
             &mut versioning.current_version,
             &mut versioning.hummock_version_deltas,
             &mut versioning.table_change_log,
+            &self.gc_manager.change_log_retention,
             self.env.notification_manager(),
             Some(&self.table_committed_epoch_notifiers),
             &self.metrics,
@@ -547,11 +548,9 @@ fn rewrite_commit_sstables_to_sub_level(
             accumulated_size += sst.sst_size;
             ssts.push(sst);
             if accumulated_size > sub_level_size_limit {
-                level.push(ssts);
+                level.push(std::mem::take(&mut ssts));
 
-                // reset the accumulated size and ssts
                 accumulated_size = 0;
-                ssts = vec![];
             }
         }
 

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -39,14 +39,13 @@ use thiserror_ext::AsReport;
 use crate::TableCatalog;
 use crate::binder::{
     BoundBaseTable, BoundGapFill, BoundIcebergMetadataTable, BoundJoin, BoundMatchRecognize,
-    BoundShare, BoundShareInput, BoundSource, BoundSystemTable, BoundWatermark,
-    BoundWindowTableFunction, Relation, WindowTableFunctionKind,
+    BoundQuery, BoundShare, BoundShareInput, BoundSource, BoundSystemTable, BoundWatermark,
+    BoundWindowTableFunction, Relation, ShareId, WindowTableFunctionKind,
 };
 use crate::catalog::source_catalog::SourceCatalog;
 use crate::error::{ErrorCode, Result};
 use crate::expr::{CastContext, Expr, ExprImpl, ExprType, FunctionCall, InputRef, Literal};
-use crate::handler::cdc::derive_with_options_for_cdc_table;
-use crate::optimizer::IcebergSnapshotInfo;
+use crate::handler::cdc::derive_connect_properties_for_cdc_table;
 use crate::optimizer::plan_node::generic::{self, GenericPlanRef, SourceNodeKind};
 use crate::optimizer::plan_node::utils::to_iceberg_time_travel_as_of;
 use crate::optimizer::plan_node::{
@@ -56,7 +55,9 @@ use crate::optimizer::plan_node::{
     LogicalUnion, LogicalValues,
 };
 use crate::optimizer::property::Cardinality;
+use crate::optimizer::{IcebergSnapshotInfo, RelationCollectorVisitor};
 use crate::planner::{PlanFor, Planner};
+use crate::scheduler::ReadSnapshot;
 use crate::utils::{ColIndexMapping, Condition};
 
 const ERROR_WINDOW_SIZE_ARG: &str =
@@ -333,11 +334,15 @@ impl Planner {
         // Pin Hummock before loading the latest Iceberg snapshot. If a sink commit races with
         // planning, this ordering guarantees that the Iceberg snapshot plus the filtered log
         // store still represents a coherent prefix of the table.
-        let read_pending_log_store =
-            matches!(self.plan_for(), PlanFor::BatchDql) && is_append_only && as_of.is_none();
-        if read_pending_log_store {
-            drop(self.ctx().session_ctx().pinned_snapshot());
-        }
+        // Unpinned reads can resolve after the sink has committed and truncated the log store,
+        // leaving a gap after the Iceberg snapshot. Use Iceberg alone for those reads.
+        let read_pending_log_store = matches!(self.plan_for(), PlanFor::BatchDql)
+            && is_append_only
+            && as_of.is_none()
+            && matches!(
+                self.ctx().session_ctx().pinned_snapshot(),
+                ReadSnapshot::FrontendPinned { .. }
+            );
 
         let mut logical_iceberg_intermediate_scan = self.plan_iceberg_intermediate_scan(
             &logical_source,
@@ -513,7 +518,7 @@ source: {:?}",
         let correlated_id = self.ctx.next_correlated_id();
         let correlated_indices = join
             .right
-            .collect_correlated_indices_by_depth_and_assign_id(0, correlated_id);
+            .collect_correlated_indices_by_scope_and_assign_id(join.left_scope, correlated_id);
         let left = self.plan_relation(join.left)?;
         let right = self.plan_relation(join.right)?;
 
@@ -587,28 +592,41 @@ source: {:?}",
 
     pub(super) fn plan_share(&mut self, share: BoundShare) -> Result<PlanRef> {
         match share.input {
-            BoundShareInput::Query(query) => {
-                let id = share.share_id;
-                match self.share_cache.get(&id) {
-                    None => {
-                        let result = self.plan_query(query)?.into_unordered_subplan();
-                        let logical_share = LogicalShare::create(result);
-                        self.share_cache.insert(id, logical_share.clone());
-                        Ok(logical_share)
-                    }
-                    Some(result) => Ok(result.clone()),
-                }
+            BoundShareInput::Query(query) => self.plan_shared_query(share.share_id, query),
+            BoundShareInput::View { query, view_id } => {
+                let plan = self.plan_shared_query(share.share_id, query)?;
+
+                let scanned_relations =
+                    RelationCollectorVisitor::collect_with(HashSet::new(), plan.clone());
+                self.ctx
+                    .add_view_scanned_relations(view_id, scanned_relations);
+
+                Ok(plan)
             }
             BoundShareInput::ChangeLog {
                 relation,
                 key_indices,
+                distribution_key_indices,
             } => {
                 let id = share.share_id;
-                let result = self.plan_changelog(relation, key_indices)?;
+                let result =
+                    self.plan_changelog(relation, key_indices, distribution_key_indices)?;
                 let logical_share = LogicalShare::create(result);
                 self.share_cache.insert(id, logical_share.clone());
                 Ok(logical_share)
             }
+        }
+    }
+
+    fn plan_shared_query(&mut self, id: ShareId, query: BoundQuery) -> Result<PlanRef> {
+        match self.share_cache.get(&id) {
+            None => {
+                let result = self.plan_query(query)?.into_unordered_subplan();
+                let logical_share = LogicalShare::create(result);
+                self.share_cache.insert(id, logical_share.clone());
+                Ok(logical_share)
+            }
+            Some(result) => Ok(result.clone()),
         }
     }
 
@@ -977,7 +995,11 @@ source: {:?}",
             predicate = predicate.and(Condition::with_expr(epoch_predicate));
         }
 
-        let log_store_scan: PlanRef = LogicalScan::from(generic::TableScan::new(
+        // The internal log catalog does not declare a logical key. Its physical key
+        // (epoch, sequence ID, vnode) is excluded from the payload projection, so the
+        // batch constructor must keep the scan key unknown rather than infer uniqueness
+        // from the catalog's empty key or its distribution columns.
+        let log_store_scan: PlanRef = LogicalScan::from(generic::TableScan::new_for_batch(
             payload_col_idx,
             log_store_table,
             vec![],
@@ -1053,10 +1075,10 @@ fn resolve_current_cdc_table_desc(
     mut desc: CdcTableDesc,
     upstream_properties: &WithOptionsSecResolved,
 ) -> Result<CdcTableDesc> {
-    let (current_properties, normalized_external_table_name) =
-        derive_with_options_for_cdc_table(upstream_properties, desc.external_table_name)?;
+    let (current_properties, external_table_name) =
+        derive_connect_properties_for_cdc_table(upstream_properties, desc.external_table_name)?;
     let (connect_properties, secret_refs) = current_properties.into_parts();
-    desc.external_table_name = normalized_external_table_name;
+    desc.external_table_name = external_table_name;
     desc.connect_properties = connect_properties;
     desc.secret_refs = secret_refs;
     Ok(desc)

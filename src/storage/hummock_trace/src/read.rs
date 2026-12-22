@@ -172,7 +172,7 @@ mod test {
             let op = Operation::insert(key, value, None);
             let record = Record::new_local_none(i, op);
             records.push(record.clone());
-            let record_bytes = encode_to_vec(record.clone(), config::standard()).unwrap();
+            let record_bytes = encode_to_vec(record, config::standard()).unwrap();
             let _ = buf.write(&record_bytes).unwrap();
         }
 

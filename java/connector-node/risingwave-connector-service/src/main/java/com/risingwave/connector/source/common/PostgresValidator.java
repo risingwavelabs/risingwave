@@ -17,22 +17,20 @@
 package com.risingwave.connector.source.common;
 
 import com.risingwave.connector.api.TableSchema;
-import com.risingwave.connector.api.source.SourceTypeE;
 import com.risingwave.java.binding.Binding;
 import com.risingwave.proto.Catalog;
 import com.risingwave.proto.Data;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-public class PostgresValidator extends DatabaseValidator implements AutoCloseable {
+public class PostgresValidator extends CdcSourceValidator implements AutoCloseable {
     static final Logger LOG = LoggerFactory.getLogger(PostgresValidator.class);
     private static final int CDC_TABLE_TYPE =
             Catalog.Table.CdcTableType.CDC_TABLE_TYPE_POSTGRES.getNumber();
-    private final Map<String, String> userProps;
+    private final PostgresDbzConnectorConfig config;
 
     private final TableSchema tableSchema;
 
@@ -46,8 +44,6 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
     private final String slotName;
 
     private final boolean pubAutoCreate;
-
-    private static final String AWS_RDS_HOST = "amazonaws.com";
     private final boolean isAwsRds;
 
     // Whether the properties to validate is shared by multiple tables.
@@ -69,42 +65,20 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
         }
     }
 
-    public PostgresValidator(
-            Map<String, String> userProps, TableSchema tableSchema, boolean isCdcSourceJob)
+    public PostgresValidator(PostgresDbzConnectorConfig config, TableSchema tableSchema)
             throws SQLException {
-        this.userProps = userProps;
+        this.config = config;
         this.tableSchema = tableSchema;
-
-        var dbHost = userProps.get(DbzConnectorConfig.HOST);
-        var dbPort = userProps.get(DbzConnectorConfig.PORT);
-        var dbName = userProps.get(DbzConnectorConfig.DB_NAME);
-        var jdbcUrl = ValidatorUtils.getJdbcUrl(SourceTypeE.POSTGRES, dbHost, dbPort, dbName);
-
-        var user = userProps.get(DbzConnectorConfig.USER);
-        var password = userProps.get(DbzConnectorConfig.PASSWORD);
-        this.jdbcConnection = DriverManager.getConnection(jdbcUrl, user, password);
-
-        // Determine if this is AWS RDS (priority from high to low):
-        // 1. Explicit user configuration via 'postgres.is.aws.rds'
-        // 2. Automatic detection via hostname containing 'amazonaws.com'
-        // 3. Test-only parameter 'test.only.force.rds' (for backward compatibility)
-        this.isAwsRds =
-                Boolean.parseBoolean(
-                                userProps.getOrDefault(DbzConnectorConfig.PG_IS_AWS_RDS, "false"))
-                        || dbHost.contains(AWS_RDS_HOST)
-                        || userProps
-                                .getOrDefault(DbzConnectorConfig.PG_TEST_ONLY_FORCE_RDS, "false")
-                                .equalsIgnoreCase("true");
-        this.dbName = dbName;
-        this.user = user;
-        this.schemaName = userProps.get(DbzConnectorConfig.PG_SCHEMA_NAME);
-        this.tableName = userProps.get(DbzConnectorConfig.TABLE_NAME);
-        this.pubName = userProps.get(DbzConnectorConfig.PG_PUB_NAME);
-        this.slotName = userProps.get(DbzConnectorConfig.PG_SLOT_NAME);
-
-        this.pubAutoCreate =
-                userProps.get(DbzConnectorConfig.PG_PUB_CREATE).equalsIgnoreCase("true");
-        this.isCdcSourceJob = isCdcSourceJob;
+        this.user = config.getUser();
+        this.jdbcConnection = config.openJdbcConnection();
+        this.isAwsRds = config.isAwsRds();
+        this.dbName = config.getDbName();
+        this.schemaName = config.getSchemaName();
+        this.tableName = config.getTableName();
+        this.pubName = config.getPubName();
+        this.slotName = config.getSlotName();
+        this.pubAutoCreate = config.isPubAutoCreate();
+        this.isCdcSourceJob = config.isCdcSourceJob();
         try {
             this.pgVersion = jdbcConnection.getMetaData().getDatabaseMajorVersion();
         } catch (SQLException e) {
@@ -121,7 +95,7 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
             LOG.info("Detected upstream Postgres major version: {}", pgVersion);
             if (pgVersion > 18) {
                 throw ValidatorUtils.failedPrecondition(
-                        "Postgres major version should be less than or equal to 17.");
+                        "Postgres major version should be less than or equal to 18.");
             }
 
             try (var stmt = jdbcConnection.createStatement()) {
@@ -184,21 +158,6 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
     @Override
     boolean isCdcSourceJob() {
         return isCdcSourceJob;
-    }
-
-    /** For Citus which is a distributed version of PG */
-    public void validateDistributedTable() throws SQLException {
-        try (var stmt =
-                jdbcConnection.prepareStatement(ValidatorUtils.getSql("citus.distributed_table"))) {
-            stmt.setString(1, schemaName + "." + tableName);
-            var res = stmt.executeQuery();
-            while (res.next()) {
-                var ret = res.getString(1);
-                if (!ret.equalsIgnoreCase("distributed")) {
-                    throw ValidatorUtils.invalidArgument("Citus table is not a distributed table");
-                }
-            }
-        }
     }
 
     private void validateTableSchema() throws SQLException {
@@ -410,19 +369,9 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
     /* Check required privilege to create/alter a publication */
     private void validatePublicationConfig(boolean isSuperUser) throws SQLException {
         boolean isPublicationCoversTable = false;
-        boolean isPublicationExists = false;
         boolean isPartialPublicationEnabled = false;
-
-        // Check whether publication exists
-        try (var stmt =
-                jdbcConnection.prepareStatement(
-                        ValidatorUtils.getSql("postgres.publication_exist"))) {
-            stmt.setString(1, pubName);
-            var res = stmt.executeQuery();
-            while (res.next()) {
-                isPublicationExists = res.getBoolean(1);
-            }
-        }
+        var publication = PostgresCdcSource.checkPublication(jdbcConnection, pubName);
+        boolean isPublicationExists = publication.exists();
 
         if (!isPublicationExists && !pubAutoCreate) {
             // We require a publication on upstream to publish table cdc events
@@ -437,10 +386,21 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
                 LOG.info(
                         "creating cdc source job: publication '{}' doesn't exist, creating...",
                         pubName);
-                DbzSourceUtils.createPostgresPublicationInValidate(userProps);
+                PostgresCdcSource.createPublication(jdbcConnection, config);
                 LOG.info("creating cdc source job: publication '{}' created successfully", pubName);
             }
             return;
+        }
+
+        // A full snapshot needs all subsequent row changes to stay consistent.
+        if (config.isRwTableBackfillEnabled()
+                && isPublicationExists
+                && !publication.publishesAllDml()) {
+            throw ValidatorUtils.invalidArgument(
+                    String.format(
+                            "Publication '%s' must publish INSERT, UPDATE and DELETE for snapshots of table '%s.%s'. "
+                                    + "Enable all three operations on the primary or set snapshot = 'false' to stream changes only.",
+                            pubName, schemaName, tableName));
         }
 
         // When publication exists, we should check whether it covers the table
@@ -577,17 +537,23 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
             // For PostgreSQL < 12 that doesn't support generated columns, ignore the error
             LOG.debug("Failed to query generated columns (likely PG < 12): {}", e.getMessage());
         }
-        // PG 15 and up supports partial publication of table
-        // check whether publication covers all columns of the table schema
+        // PostgreSQL 15 added both column lists and row filters to pg_publication_tables.
         if (isPartialPublicationEnabled) {
             try (var stmt =
                     jdbcConnection.prepareStatement(
-                            ValidatorUtils.getSql("postgres.publication_attnames"))) {
+                            ValidatorUtils.getSql("postgres.publication_table_info"))) {
                 stmt.setString(1, schemaName);
                 stmt.setString(2, tableName);
                 stmt.setString(3, pubName);
                 var res = stmt.executeQuery();
                 while (res.next()) {
+                    if (config.isRwTableBackfillEnabled() && res.getBoolean("has_row_filter")) {
+                        throw ValidatorUtils.invalidArgument(
+                                String.format(
+                                        "Publication '%s' has a row filter for table '%s.%s'. "
+                                                + "Use an unfiltered publication or set snapshot = 'false' to stream changes only.",
+                                        pubName, schemaName, tableName));
+                    }
                     String[] columnsPub = (String[]) res.getArray("attnames").getArray();
                     List<String> attNames = Arrays.asList(columnsPub);
                     for (int i = 0; i < tableSchema.getNumColumns(); i++) {
@@ -637,6 +603,13 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
         // If auto create is enabled and the publication doesn't exist or doesn't cover the table,
         // we need to create or alter the publication. And we need to check the required privileges.
         if (!isPublicationCoversTable) {
+            if (publication.standby()) {
+                throw ValidatorUtils.invalidArgument(
+                        String.format(
+                                "Publication '%s' does not cover table '%s.%s' on the standby. "
+                                        + "Add the table to the publication on the primary and wait for replication.",
+                                pubName, schemaName, tableName));
+            }
             // check whether the user has the CREATE privilege on database
             if (!isSuperUser) {
                 validatePublicationPrivileges();
@@ -706,9 +679,7 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
                         break;
                     }
                     String[] users = (String[]) usersArray.getArray();
-                    if (null != users
-                            && Arrays.asList(users)
-                                    .contains(userProps.get(DbzConnectorConfig.USER))) {
+                    if (null != users && Arrays.asList(users).contains(user)) {
                         isTableOwner = true;
                         break;
                     }
@@ -723,7 +694,7 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
         }
     }
 
-    protected void alterPublicationIfNeeded() throws SQLException {
+    private void alterPublicationIfNeeded() throws SQLException {
         if (isCdcSourceJob) {
             throw ValidatorUtils.invalidArgument(
                     "The connector properties is created by a shared source unexpectedly");

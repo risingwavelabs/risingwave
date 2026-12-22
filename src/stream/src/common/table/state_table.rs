@@ -65,7 +65,9 @@ use risingwave_storage::row_serde::row_serde_util::{
 };
 use risingwave_storage::row_serde::value_serde::ValueRowSerde;
 use risingwave_storage::store::*;
-use risingwave_storage::table::{KeyedRow, TableDistribution, should_calculate_prefix_hint};
+use risingwave_storage::table::{
+    KeyedRow, TableDistribution, calculate_prefix_hint, serialize_pk_with_prefix_hint,
+};
 use thiserror_ext::AsReport;
 use tracing::{Instrument, trace};
 
@@ -1327,19 +1329,13 @@ where
     }
 
     fn serialize_pk_and_get_prefix_hint(&self, pk: &impl Row) -> (TableKey<Bytes>, Option<Bytes>) {
-        let serialized_pk = self.serialize_pk(&pk);
-        let prefix_hint = if should_calculate_prefix_hint(self.prefix_hint_len, pk.len(), false) {
-            Some(serialized_pk.slice(VirtualNode::SIZE..))
-        } else {
-            #[cfg(debug_assertions)]
-            if self.prefix_hint_len != 0 {
-                warn!(
-                    "prefix_hint_len is not equal to pk.len(), may not be able to utilize bloom filter"
-                );
-            }
-            None
-        };
-        (serialized_pk, prefix_hint)
+        assert!(pk.len() <= self.pk_indices.len());
+        serialize_pk_with_prefix_hint(
+            pk,
+            self.prefix_hint_len,
+            &self.pk_serde,
+            self.compute_vnode_by_pk(pk),
+        )
     }
 }
 
@@ -2343,9 +2339,9 @@ where
             .await?;
         pin_mut!(stream);
 
-        if let Some(res) = stream.next().await {
-            let value = res?.into_owned_row();
-            assert!(stream.next().await.is_none());
+        if let Some(row) = stream.try_next().await? {
+            let value = row.into_owned_row();
+            assert!(stream.try_next().await?.is_none());
             Ok(Some(value))
         } else {
             Ok(None)
@@ -2406,9 +2402,6 @@ where
         sub_range: &(Bound<impl Row>, Bound<impl Row>),
         prefetch_options: PrefetchOptions,
     ) -> StreamExecutorResult<impl PkRowStream<'_, K>> {
-        let prefix_serializer = self.pk_serde.prefix(pk_prefix.len());
-        let encoded_prefix = serialize_pk(&pk_prefix, &prefix_serializer);
-
         // We assume that all usages of iterating the state table only access a single vnode.
         // If this assertion fails, then something must be wrong with the operator implementation or
         // the distribution derivation from the optimizer.
@@ -2419,19 +2412,7 @@ where
         if self.prefix_hint_len != 0 && !IS_REPLICATED {
             debug_assert_eq!(self.prefix_hint_len, pk_prefix.len());
         }
-        let prefix_hint = {
-            if should_calculate_prefix_hint(self.prefix_hint_len, pk_prefix.len(), true) {
-                let encoded_prefix_len = self
-                    .pk_serde
-                    .deserialize_prefix_len(&encoded_prefix, self.prefix_hint_len)?;
-
-                Some(Bytes::copy_from_slice(
-                    &encoded_prefix[..encoded_prefix_len],
-                ))
-            } else {
-                None
-            }
-        };
+        let prefix_hint = calculate_prefix_hint(&pk_prefix, self.prefix_hint_len, &self.pk_serde);
 
         trace!(
             table_id = %self.table_id(),

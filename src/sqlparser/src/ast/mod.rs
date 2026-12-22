@@ -47,7 +47,7 @@ pub use self::query::{
 pub use self::statement::*;
 pub use self::value::{
     ConnectionRefValue, CstyleEscapedString, DateTimeField, DollarQuotedString, JsonPredicateType,
-    SecretRefAsType, SecretRefValue, TrimWhereField, Value,
+    SecretRefAsType, SecretRefValue, Sensitive, TrimWhereField, Value,
 };
 pub use crate::ast::analyze::AnalyzeTarget;
 pub use crate::ast::ddl::{
@@ -828,7 +828,6 @@ impl fmt::Display for Expr {
                     .iter()
                     .map(|v| v.to_string())
                     .collect::<Vec<String>>()
-                    .as_slice()
                     .join(", ")
             ),
             Expr::Index { obj, index } => {
@@ -1145,6 +1144,7 @@ impl fmt::Display for ShowCreateType {
 pub enum CommentObject {
     Column,
     Table,
+    MaterializedView,
 }
 
 impl fmt::Display for CommentObject {
@@ -1152,6 +1152,7 @@ impl fmt::Display for CommentObject {
         match self {
             CommentObject::Column => f.write_str("COLUMN"),
             CommentObject::Table => f.write_str("TABLE"),
+            CommentObject::MaterializedView => f.write_str("MATERIALIZED VIEW"),
         }
     }
 }
@@ -1796,7 +1797,8 @@ impl Statement {
     pub fn try_to_string(&self) -> Result<String, ParserError> {
         let sql = self.to_string_unchecked();
 
-        // TODO(#20713): expand this check to all statements
+        // TODO(#20713): expand this check to all statements, except CREATE/ALTER SECRET, whose
+        // `Sensitive` value does not unparse to valid SQL.
         if matches!(
             self,
             Statement::CreateTable { .. } | Statement::CreateSource { .. }
@@ -2305,8 +2307,7 @@ impl Statement {
                 write!(f, "ALTER CONNECTION {} {}", name, operation)
             }
             Statement::AlterSecret { name, operation } => {
-                write!(f, "ALTER SECRET {}", name)?;
-                write!(f, "{}", operation)
+                write!(f, "ALTER SECRET {} {}", name, operation)
             }
             Statement::Discard(t) => write!(f, "DISCARD {}", t),
             Statement::Drop(stmt) => write!(f, "DROP {}", stmt),
@@ -3093,7 +3094,6 @@ impl fmt::Display for FunctionArgExpr {
                         .iter()
                         .map(|v| v.to_string())
                         .collect::<Vec<String>>()
-                        .as_slice()
                         .join(", ")
                 ),
                 None => write!(f, "{}.*", prefix),
@@ -3108,7 +3108,6 @@ impl fmt::Display for FunctionArgExpr {
                         .iter()
                         .map(|v| v.to_string())
                         .collect::<Vec<String>>()
-                        .as_slice()
                         .join(", ")
                 ),
                 None => f.write_str("*"),
@@ -3807,6 +3806,11 @@ impl fmt::Display for CreateFunctionBody {
 pub struct CreateFunctionWithOptions {
     /// Always retry on network errors.
     pub always_retry_on_network_error: Option<bool>,
+    /// Unsafe: skip materializing evaluated results of this function for retractable streams.
+    /// Re-evaluation can produce inconsistent results or fail if the function is not truly pure.
+    /// This option is independent of `IMMUTABLE`: declaring a function `IMMUTABLE` alone still
+    /// allows materialization, which can avoid repeatedly evaluating an expensive function.
+    pub unsafe_skip_materializing_exprs: Option<bool>,
     /// Use async functions (only available for JS UDF)
     pub r#async: Option<bool>,
     /// Call in batch mode (only available for JS UDF)
@@ -3823,6 +3827,12 @@ impl TryFrom<Vec<SqlOption>> for CreateFunctionWithOptions {
             match option.name.to_string().to_lowercase().as_str() {
                 "always_retry_on_network_error" => {
                     options.always_retry_on_network_error = Some(matches!(
+                        option.value,
+                        SqlOptionValue::Value(Value::Boolean(true))
+                    ));
+                }
+                "unsafe_skip_materializing_exprs" => {
+                    options.unsafe_skip_materializing_exprs = Some(matches!(
                         option.value,
                         SqlOptionValue::Value(Value::Boolean(true))
                     ));
@@ -3856,6 +3866,9 @@ impl Display for CreateFunctionWithOptions {
         let mut options = vec![];
         if let Some(v) = self.always_retry_on_network_error {
             options.push(format!("always_retry_on_network_error = {}", v));
+        }
+        if let Some(v) = self.unsafe_skip_materializing_exprs {
+            options.push(format!("unsafe_skip_materializing_exprs = {}", v));
         }
         if let Some(v) = self.r#async {
             options.push(format!("async = {}", v));
@@ -4263,6 +4276,7 @@ mod tests {
             },
             with_options: CreateFunctionWithOptions {
                 always_retry_on_network_error: None,
+                unsafe_skip_materializing_exprs: None,
                 r#async: None,
                 batch: None,
             },
@@ -4288,12 +4302,13 @@ mod tests {
             },
             with_options: CreateFunctionWithOptions {
                 always_retry_on_network_error: Some(true),
+                unsafe_skip_materializing_exprs: Some(true),
                 r#async: None,
                 batch: None,
             },
         };
         assert_eq!(
-            "CREATE FUNCTION foo(INT) RETURNS INT LANGUAGE python IMMUTABLE AS 'SELECT 1' WITH ( always_retry_on_network_error = true )",
+            "CREATE FUNCTION foo(INT) RETURNS INT LANGUAGE python IMMUTABLE AS 'SELECT 1' WITH ( always_retry_on_network_error = true, unsafe_skip_materializing_exprs = true )",
             format!("{}", create_function)
         );
     }

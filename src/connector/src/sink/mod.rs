@@ -27,6 +27,7 @@ pub mod dynamodb;
 pub mod elasticsearch_opensearch;
 pub mod encoder;
 pub mod file_sink;
+pub mod firestore;
 pub mod formatter;
 feature_gated_sink_mod!(google_pubsub, GooglePubSub, "google_pubsub");
 feature_gated_sink_mod!(lancedb, LanceDb, "lancedb");
@@ -160,6 +161,7 @@ macro_rules! for_all_sinks {
                 { LanceDb, $crate::sink::lancedb::LanceDbSink, $crate::sink::lancedb::LanceDbConfig },
                 { BigQuery, $crate::sink::big_query::BigQuerySink, $crate::sink::big_query::BigQueryConfig },
                 { DynamoDb, $crate::sink::dynamodb::DynamoDbSink, $crate::sink::dynamodb::DynamoDbConfig },
+                { Firestore, $crate::sink::firestore::FirestoreSink, $crate::sink::firestore::FirestoreConfig },
                 { Mongodb, $crate::sink::mongodb::MongodbSink, $crate::sink::mongodb::MongodbConfig },
                 { SqlServer, $crate::sink::sqlserver::SqlServerSink, $crate::sink::sqlserver::SqlServerConfig },
                 { Postgres, $crate::sink::postgres::PostgresSink, $crate::sink::postgres::PostgresConfig },
@@ -823,6 +825,9 @@ fn is_sink_support_commit_checkpoint_interval(sink_name: &str) -> bool {
 pub trait Sink: TryFrom<SinkParam, Error = SinkError> {
     const SINK_NAME: &'static str;
 
+    /// Whether auto schema changes must be checked by the running coordinator before scheduling.
+    const AUTO_SCHEMA_CHANGE_REQUIRES_PRECHECK: bool = true;
+
     type LogSinker: LogSinker;
 
     /// Return whether this sink uses exactly-once commit state for the loaded properties.
@@ -978,6 +983,14 @@ pub trait SinglePhaseCommitCoordinator {
     /// Initialize the sink committer coordinator.
     async fn init(&mut self) -> Result<()>;
 
+    /// Check a proposed schema change without modifying external resources or commit state.
+    async fn check_schema_change(&mut self, _schema_change: &PbSinkSchemaChange) -> Result<()> {
+        Err(SinkError::Coordinator(anyhow!(
+            "Schema change precheck is not implemented for {}",
+            std::any::type_name::<Self>()
+        )))
+    }
+
     /// Commit data directly using single-phase strategy.
     async fn commit_data(&mut self, epoch: u64, metadata: Vec<SinkMetadata>) -> Result<()>;
 
@@ -999,6 +1012,14 @@ pub trait SinglePhaseCommitCoordinator {
 pub trait TwoPhaseCommitCoordinator {
     /// Initialize the sink committer coordinator.
     async fn init(&mut self) -> Result<()>;
+
+    /// Check a proposed schema change without modifying external resources or commit state.
+    async fn check_schema_change(&mut self, _schema_change: &PbSinkSchemaChange) -> Result<()> {
+        Err(SinkError::Coordinator(anyhow!(
+            "Schema change precheck is not implemented for {}",
+            std::any::type_name::<Self>()
+        )))
+    }
 
     /// Return serialized commit metadata to be passed to `commit`.
     async fn pre_commit(
@@ -1221,6 +1242,12 @@ pub enum SinkError {
         #[backtrace]
         anyhow::Error,
     ),
+    #[error("Firestore error: {0}")]
+    Firestore(
+        #[source]
+        #[backtrace]
+        anyhow::Error,
+    ),
     #[error("SQL Server error: {0}")]
     SqlServer(
         #[source]
@@ -1304,7 +1331,10 @@ impl From<RedisError> for SinkError {
 
 impl From<tiberius::error::Error> for SinkError {
     fn from(err: tiberius::error::Error) -> Self {
-        SinkError::SqlServer(anyhow!(err))
+        SinkError::SqlServer(crate::connector_common::sql_server::hint_command_timeout(
+            err,
+            "sqlserver.command_timeout_ms",
+        ))
     }
 }
 

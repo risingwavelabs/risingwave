@@ -1389,11 +1389,11 @@ impl Parser<'_> {
                     } else if self.parse_keywords(&[Keyword::NOT, Keyword::NULL]) {
                         Ok(Expr::IsNotNull(Box::new(expr)))
                     } else if self.parse_keywords(&[Keyword::DISTINCT, Keyword::FROM]) {
-                        let expr2 = self.parse_expr()?;
+                        let expr2 = self.parse_is_distinct_from_rhs()?;
                         Ok(Expr::IsDistinctFrom(Box::new(expr), Box::new(expr2)))
                     } else if self.parse_keywords(&[Keyword::NOT, Keyword::DISTINCT, Keyword::FROM])
                     {
-                        let expr2 = self.parse_expr()?;
+                        let expr2 = self.parse_is_distinct_from_rhs()?;
                         Ok(Expr::IsNotDistinctFrom(Box::new(expr), Box::new(expr2)))
                     } else {
                         let negated = self.parse_keyword(Keyword::NOT);
@@ -1573,6 +1573,20 @@ impl Parser<'_> {
         } else {
             Ok(new_expr)
         }
+    }
+
+    /// Parses the right operand of `IS [NOT] DISTINCT FROM`.
+    ///
+    /// Like PostgreSQL, where `IS` is non-associative, rejects another `IS`, `ISNULL`, or
+    /// `NOTNULL` right after the operand.
+    fn parse_is_distinct_from_rhs(&mut self) -> ModalResult<Expr> {
+        let expr = self.parse_subexpr(Precedence::Is)?;
+
+        if self.get_next_precedence()? == Precedence::Is {
+            parser_err!("syntax error at or near {}", self.peek_token().token);
+        }
+
+        Ok(expr)
     }
 
     /// Parses the optional constraints following the `IS [NOT] JSON` predicate
@@ -4094,7 +4108,7 @@ impl Parser<'_> {
                 let new_credential = self.ensure_parse_value()?;
                 AlterSecretOperation::ChangeCredential {
                     with_options,
-                    new_credential,
+                    new_credential: Sensitive::new(new_credential),
                 }
             } else {
                 return self.expected("Keyword AS after Options");
@@ -4103,7 +4117,7 @@ impl Parser<'_> {
             let new_credential = self.ensure_parse_value()?;
             AlterSecretOperation::ChangeCredential {
                 with_options: vec![],
-                new_credential,
+                new_credential: Sensitive::new(new_credential),
             }
         } else if self.parse_keywords(&[Keyword::OWNER, Keyword::TO]) {
             let owner_name: Ident = self.parse_identifier()?;
@@ -5008,8 +5022,18 @@ impl Parser<'_> {
                     .parse_keyword(Keyword::KEY)
                     .then(|| self.parse_parenthesized_column_list(Mandatory))
                     .transpose()?;
+                let distributed_by = if self.parse_keyword(Keyword::DISTRIBUTED) {
+                    self.expect_keyword(Keyword::BY)?;
+                    Some(self.parse_parenthesized_column_list(Mandatory)?)
+                } else {
+                    None
+                };
 
-                Ok(CteInner::ChangeLog { from, key })
+                Ok(CteInner::ChangeLog {
+                    from,
+                    key,
+                    distributed_by,
+                })
             }
         }
     }
@@ -6809,6 +6833,11 @@ impl Parser<'_> {
             Token::Word(w) if w.keyword == Keyword::TABLE => {
                 let object_name = self.parse_object_name()?;
                 (CommentObject::Table, object_name)
+            }
+            Token::Word(w) if w.keyword == Keyword::MATERIALIZED => {
+                self.expect_keyword(Keyword::VIEW)?;
+                let object_name = self.parse_object_name()?;
+                (CommentObject::MaterializedView, object_name)
             }
             _ => self.expected_at(checkpoint, "comment object_type")?,
         };

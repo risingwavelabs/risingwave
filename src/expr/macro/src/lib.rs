@@ -276,6 +276,8 @@ mod utils;
 /// - For `bytea`: `&mut impl std::io::Write`
 /// - For `jsonb`: `&mut jsonbb::Builder`
 /// - For `anyarray`: `&mut impl risingwave_common::array::ListWrite`
+/// - For `anymap`: `&mut impl risingwave_common::array::MapWrite`
+/// - For `vector`:   `&mut impl risingwave_common::array::VectorWrite`
 ///
 /// Note: Use fully-qualified trait paths (for example, `impl std::fmt::Write`).
 /// Partial or relative paths (such as `impl Write` or `impl ::std::fmt::Write`) are not recognized.
@@ -442,6 +444,9 @@ pub fn function(attr: TokenStream, item: TokenStream) -> TokenStream {
 
 /// Different from `#[function]`, which implements the `Expression` trait for a rust scalar function,
 /// `#[build_function]` is used when you already implemented `Expression` manually.
+/// Set `async` when the expression is asynchronous even with synchronous children.
+/// A marked builder must return an asynchronous expression on success; the generated wrapper
+/// returns an error if this contract is violated. Unmarked builders may inherit async children.
 ///
 /// The expected input is a "build" function:
 /// ```ignore
@@ -531,6 +536,8 @@ struct FunctionAttr {
     type_infer: Option<String>,
     /// Generic type.
     generic: Option<String>,
+    /// Whether the scalar function itself is asynchronous, even with synchronous children.
+    async_: bool,
     /// Whether the function is volatile.
     volatile: bool,
     /// If true, the function is unavailable on the frontend.
@@ -621,6 +628,8 @@ enum WriterTypeKind {
     IoWrite,       // std::io::Write
     JsonbbBuilder, // jsonbb::Builder
     ListWrite,     // risingwave_common::array::ListWrite
+    MapWrite,      // risingwave_common::array::MapWrite
+    VectorWrite,   // risingwave_common::array::VectorWrite
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

@@ -15,7 +15,7 @@
 use std::sync::LazyLock;
 
 use mysql_async::Row as MysqlRow;
-use mysql_common::constants::ColumnFlags;
+use mysql_async::consts::ColumnFlags;
 use risingwave_common::catalog::Schema;
 use risingwave_common::log::LogSuppressor;
 use risingwave_common::row::OwnedRow;
@@ -251,8 +251,7 @@ pub fn mysql_datum_to_rw_datum(
 
 pub fn mysql_row_to_owned_row(mysql_row: &mut MysqlRow, schema: &Schema) -> OwnedRow {
     let mut datums = vec![];
-    for i in 0..schema.fields.len() {
-        let rw_field = &schema.fields[i];
+    for (i, rw_field) in schema.fields.iter().enumerate() {
         let name = rw_field.name.as_str();
         let datum = match mysql_datum_to_rw_datum(mysql_row, i, name, &rw_field.data_type) {
             Ok(val) => val,
@@ -282,31 +281,49 @@ pub fn mysql_row_to_owned_row_with_strict_pk(
     )
 }
 
+/// `mysql_async` neither re-exports `mysql_common::row::new_row` nor its row
+/// deserializers, and a `mysql_common` of a different version than the one
+/// `mysql_async` pins produces a distinct `Row` type. `BinlogRow`, behind the
+/// `binlog` feature, is the only public constructor of a `mysql_async::Row`.
+#[cfg(test)]
+pub fn mysql_new_row(
+    values: Vec<mysql_async::Value>,
+    columns: std::sync::Arc<[mysql_async::Column]>,
+) -> MysqlRow {
+    use mysql_async::binlog::row::BinlogRow;
+    use mysql_async::binlog::value::BinlogValue;
+
+    let values = values
+        .into_iter()
+        .map(|value| Some(BinlogValue::Value(value)))
+        .collect();
+    BinlogRow::new(values, columns).try_into().unwrap()
+}
+
 #[cfg(test)]
 mod tests {
 
     use std::sync::Arc;
 
     use futures::pin_mut;
-    use mysql_async::Row as MySqlRow;
+    use mysql_async::consts::ColumnType;
     use mysql_async::prelude::*;
-    use mysql_common::constants::ColumnType;
-    use mysql_common::packets::Column;
-    use mysql_common::row::new_row;
-    use mysql_common::value::Value;
+    use mysql_async::{Column, Row as MySqlRow, Value};
     use risingwave_common::catalog::{Field, Schema};
     use risingwave_common::row::Row;
     use risingwave_common::types::DataType;
     use tokio_stream::StreamExt;
 
-    use crate::parser::{mysql_row_to_owned_row, mysql_row_to_owned_row_with_strict_pk};
+    use crate::parser::{
+        mysql_new_row, mysql_row_to_owned_row, mysql_row_to_owned_row_with_strict_pk,
+    };
 
     fn mysql_row(values: Vec<Value>, names: &[&str]) -> MySqlRow {
         let columns = names
             .iter()
             .map(|name| Column::new(ColumnType::MYSQL_TYPE_VAR_STRING).with_name(name.as_bytes()))
             .collect::<Vec<_>>();
-        new_row(values, Arc::from(columns))
+        mysql_new_row(values, Arc::from(columns))
     }
 
     #[test]

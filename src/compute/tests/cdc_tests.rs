@@ -42,7 +42,7 @@ use risingwave_connector::source::cdc::{
     CdcScanOptions, CdcTableSnapshotSplitAssignmentWithGeneration, DebeziumCdcSplit,
 };
 use risingwave_connector::source::{CdcTableSnapshotSplitRaw, SplitImpl};
-use risingwave_hummock_sdk::test_batch_query_epoch;
+use risingwave_hummock_sdk::test_batch_query_committed_epoch;
 use risingwave_storage::memory::MemoryStateStore;
 use risingwave_storage::table::batch_table::BatchTable;
 use risingwave_stream::common::table::state_table::StateTable;
@@ -311,7 +311,7 @@ async fn test_cdc_backfill() -> StreamResult<()> {
     let mut splits = HashMap::new();
     splits.insert(
         actor_id.into(),
-        vec![SplitImpl::MysqlCdc(DebeziumCdcSplit::new(0, None, None))],
+        vec![SplitImpl::MysqlCdc(DebeziumCdcSplit::new(0, None))],
     );
     let init_barrier =
         Barrier::new_test_barrier(curr_epoch).with_mutation(Mutation::Add(AddMutation {
@@ -382,7 +382,7 @@ async fn test_cdc_backfill() -> StreamResult<()> {
         table.clone(),
         vec![ScanRange::full()],
         true,
-        test_batch_query_epoch(),
+        test_batch_query_committed_epoch(),
         1024,
         "RowSeqExecutor2".to_owned(),
         None,
@@ -633,7 +633,7 @@ async fn test_parallelized_cdc_backfill() {
     let mut source_splits = HashMap::new();
     source_splits.insert(
         actor_id,
-        vec![SplitImpl::PostgresCdc(DebeziumCdcSplit::new(0, None, None))],
+        vec![SplitImpl::PostgresCdc(DebeziumCdcSplit::new(0, None))],
     );
     let splits = [(
         actor_id,
@@ -788,7 +788,7 @@ async fn test_parallelized_cdc_backfill_reschedule() {
     let mut source_splits = HashMap::new();
     source_splits.insert(
         actor_id,
-        vec![SplitImpl::PostgresCdc(DebeziumCdcSplit::new(0, None, None))],
+        vec![SplitImpl::PostgresCdc(DebeziumCdcSplit::new(0, None))],
     );
     let splits = [(
         actor_id,
@@ -1064,7 +1064,7 @@ async fn assert_mv(
         table.clone(),
         vec![ScanRange::full()],
         true,
-        test_batch_query_epoch(),
+        test_batch_query_committed_epoch(),
         1024,
         "RowSeqExecutor2".to_owned(),
         None,

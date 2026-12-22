@@ -127,6 +127,8 @@ pub const USER_COLUMN_ID_OFFSET: i32 = ROW_ID_COLUMN_ID.next().get_id();
 
 pub const RW_TIMESTAMP_COLUMN_NAME: &str = "_rw_timestamp";
 pub const RW_TIMESTAMP_COLUMN_ID: ColumnId = ColumnId::new(-1);
+pub const RW_VNODE_COLUMN_NAME: &str = "_rw_vnode";
+pub const RW_VNODE_COLUMN_ID: ColumnId = ColumnId::new(-2);
 
 /// The column name for the projected row ID in `ProjectSet`.
 /// This is a hidden column used to track row indices when expanding set-returning functions.
@@ -428,6 +430,7 @@ impl FragmentTypeFlag {
         [
             FragmentTypeFlag::SourceScan,
             FragmentTypeFlag::StreamScan,
+            FragmentTypeFlag::StreamCdcScan,
             FragmentTypeFlag::LocalityProvider,
         ]
         .into_iter()
@@ -626,5 +629,15 @@ mod tests {
         for flag in FRAGMENT_TYPE_FLAG_LIST {
             assert_eq!(FragmentTypeFlag::try_from(flag as u32).unwrap(), flag);
         }
+    }
+
+    #[test]
+    fn test_backfill_rate_limit_fragments_include_cdc_scan() {
+        // `ALTER TABLE ... SET BACKFILL_RATE_LIMIT` on a CDC table must reach the
+        // `StreamCdcScan` fragment, otherwise meta reports "stream scan node not found".
+        assert!(
+            FragmentTypeFlag::backfill_rate_limit_fragments()
+                .any(|f| f == FragmentTypeFlag::StreamCdcScan)
+        );
     }
 }

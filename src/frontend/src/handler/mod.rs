@@ -344,7 +344,7 @@ pub async fn handle(
             create_source::handle_create_source(handler_args, stmt).await
         }
         Statement::CreateSink { stmt } => {
-            create_sink::handle_create_sink(handler_args, stmt, false).await
+            Box::pin(create_sink::handle_create_sink(handler_args, stmt, false)).await
         }
         Statement::CreateSubscription { stmt } => {
             create_subscription::handle_create_subscription(handler_args, stmt).await
@@ -397,6 +397,7 @@ pub async fn handle(
                     args,
                     returns,
                     params,
+                    with_options,
                 )
                 .await
             }
@@ -1590,8 +1591,13 @@ pub async fn handle(
                 with_options,
                 new_credential,
             } => {
-                alter_secret::handle_alter_secret(handler_args, name, with_options, new_credential)
-                    .await
+                alter_secret::handle_alter_secret(
+                    handler_args,
+                    name,
+                    with_options,
+                    new_credential.into_inner(),
+                )
+                .await
             }
             AlterSecretOperation::ChangeOwner { new_owner_name } => {
                 alter_owner::handle_alter_owner(

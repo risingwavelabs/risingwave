@@ -369,11 +369,18 @@ static CONVERT_DISTINCT_AGG_FOR_BATCH: LazyLock<OptimizationStage> = LazyLock::n
     )
 });
 
+static SIMPLIFY_AGG_GROUP_BY: LazyLock<OptimizationStage> = LazyLock::new(|| {
+    OptimizationStage::new(
+        "Simplify Aggregation Group Keys",
+        vec![AggGroupBySimplifyRule::create()],
+        ApplyOrder::TopDown,
+    )
+});
+
 static SIMPLIFY_AGG: LazyLock<OptimizationStage> = LazyLock::new(|| {
     OptimizationStage::new(
         "Simplify Aggregation",
         vec![
-            AggGroupBySimplifyRule::create(),
             AggCallMergeRule::create(),
             UnifyFirstLastValueRule::create(),
         ],
@@ -551,7 +558,7 @@ static LOGICAL_FILTER_EXPRESSION_SIMPLIFY: LazyLock<OptimizationStage> = LazyLoc
     OptimizationStage::new(
         "Logical Filter Expression Simplify",
         vec![LogicalFilterExpressionSimplifyRule::create()],
-        ApplyOrder::TopDown,
+        ApplyOrder::BottomUp,
     )
 });
 
@@ -861,7 +868,10 @@ impl LogicalOptimizer {
 
         if ctx.session_ctx().config().enable_mv_selection() {
             let query_relations =
-                RelationCollectorVisitor::collect_with(HashSet::new(), plan.clone());
+                RelationCollectorVisitor::collect_with(HashSet::new(), plan.clone())
+                    .into_iter()
+                    .map_into()
+                    .collect();
             Self::register_batch_mview_candidates(ctx.session_ctx(), &ctx, &query_relations);
             plan = plan.optimize_by_rules(&BATCH_MV_SELECTION)?;
         }
@@ -935,6 +945,7 @@ impl LogicalOptimizer {
         // Convert distinct aggregates.
         plan = plan.optimize_by_rules(&CONVERT_DISTINCT_AGG_FOR_BATCH)?;
 
+        plan = plan.optimize_by_rules(&SIMPLIFY_AGG_GROUP_BY)?;
         plan = plan.optimize_by_rules(&SIMPLIFY_AGG)?;
 
         plan = plan.optimize_by_rules(&JOIN_COMMUTE)?;
@@ -1034,7 +1045,7 @@ impl LogicalOptimizer {
                 let Ok(plan_root) = planner.plan_query(bound_query) else {
                     continue;
                 };
-                context.add_batch_mview_candidate(mv.clone(), plan_root.plan.clone());
+                context.add_batch_mview_candidate(mv.clone(), plan_root.plan);
             }
         }
     }

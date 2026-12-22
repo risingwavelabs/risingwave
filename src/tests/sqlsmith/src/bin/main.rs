@@ -23,6 +23,7 @@ use clap::Parser as ClapParser;
 use risingwave_sqlsmith::config::Configuration;
 use risingwave_sqlsmith::print_function_table;
 use risingwave_sqlsmith::test_runners::{generate, run, run_differential_testing};
+use thiserror_ext::AsReport;
 use tokio_postgres::NoTls;
 
 #[derive(ClapParser, Debug, Clone)]
@@ -112,7 +113,7 @@ async fn main() {
         .connect_timeout(Duration::from_secs(5))
         .connect(NoTls)
         .await
-        .unwrap_or_else(|e| panic!("Failed to connect to database: {}", e));
+        .unwrap_or_else(|e| panic!("Failed to connect to database: {}", e.as_report()));
     tokio::spawn(async move {
         if let Err(e) = connection.await {
             tracing::error!("Postgres connection error: {:?}", e);

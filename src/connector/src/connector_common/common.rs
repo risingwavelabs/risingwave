@@ -153,7 +153,7 @@ impl AwsAuthProps {
             ))
         } else if !env_var_is_true(DISABLE_DEFAULT_CREDENTIAL) {
             Ok(SharedCredentialsProvider::new(
-                aws_config::default_provider::credentials::default_provider().await,
+                Box::pin(aws_config::default_provider::credentials::default_provider()).await,
             ))
         } else {
             bail!("Both `access_key` and `secret_key` must be provided")
@@ -172,7 +172,7 @@ impl AwsAuthProps {
             if let Some(id) = &self.external_id {
                 role = role.external_id(id);
             }
-            let provider = role.build_from_provider(credential).await;
+            let provider = Box::pin(role.build_from_provider(credential)).await;
             Ok(SharedCredentialsProvider::new(provider))
         } else {
             Ok(credential)
@@ -192,7 +192,7 @@ impl AwsAuthProps {
             config_loader = config_loader.endpoint_url(endpoint);
         }
 
-        Ok(config_loader.load().await)
+        Ok(Box::pin(config_loader.load()).await)
     }
 }
 
@@ -201,6 +201,13 @@ impl AwsAuthProps {
 pub struct KafkaConnectionProps {
     #[serde(rename = "properties.bootstrap.server", alias = "kafka.brokers")]
     pub brokers: String,
+
+    /// Whether librdkafka pushes client metrics to Kafka brokers.
+    /// If unset, uses librdkafka's default (`true`).
+    #[serde(rename = "properties.enable.metrics.push")]
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[with_option(allow_alter_on_fly)]
+    enable_metrics_push: Option<bool>,
 
     /// Security protocol used for RisingWave to communicate with Kafka brokers. Could be
     /// PLAINTEXT, SSL, `SASL_PLAINTEXT` or `SASL_SSL`.
@@ -270,18 +277,15 @@ pub struct KafkaConnectionProps {
 
     /// Path to client's Kerberos keytab file under SASL/GSSAPI.
     #[serde(rename = "properties.sasl.kerberos.keytab")]
+    #[serde(default, deserialize_with = "deserialize_kinit_arg")]
     #[with_option(allow_alter_on_fly)]
     sasl_kerberos_keytab: Option<String>,
 
     /// Client's Kerberos principal name under SASL/GSSAPI.
     #[serde(rename = "properties.sasl.kerberos.principal")]
+    #[serde(default, deserialize_with = "deserialize_kinit_arg")]
     #[with_option(allow_alter_on_fly)]
     sasl_kerberos_principal: Option<String>,
-
-    /// Shell command to refresh or acquire the client's Kerberos ticket under SASL/GSSAPI.
-    #[serde(rename = "properties.sasl.kerberos.kinit.cmd")]
-    #[with_option(allow_alter_on_fly)]
-    sasl_kerberos_kinit_cmd: Option<String>,
 
     /// Minimum time in milliseconds between key refresh attempts under SASL/GSSAPI.
     #[serde(rename = "properties.sasl.kerberos.min.time.before.relogin")]
@@ -488,6 +492,7 @@ impl KafkaConnectionProps {
     pub fn test_default() -> Self {
         Self {
             brokers: "localhost:9092".to_owned(),
+            enable_metrics_push: None,
             security_protocol: None,
             ssl_ca_location: None,
             ssl_certificate_location: None,
@@ -503,7 +508,6 @@ impl KafkaConnectionProps {
             sasl_kerberos_service_name: None,
             sasl_kerberos_keytab: None,
             sasl_kerberos_principal: None,
-            sasl_kerberos_kinit_cmd: None,
             sasl_kerberos_min_time_before_relogin: None,
             sasl_oathbearer_config: None,
             sasl_oauthbearer_method: None,
@@ -515,7 +519,14 @@ impl KafkaConnectionProps {
         }
     }
 
-    pub(crate) fn set_security_properties(&self, config: &mut ClientConfig) {
+    pub(crate) fn set_client_properties(&self, config: &mut ClientConfig) {
+        if let Some(enable_metrics_push) = self.enable_metrics_push {
+            config.set("enable.metrics.push", enable_metrics_push.to_string());
+        }
+        self.set_security_properties(config);
+    }
+
+    fn set_security_properties(&self, config: &mut ClientConfig) {
         // AWS_MSK_IAM
         if self.is_aws_msk_iam() {
             config.set("security.protocol", "SASL_SSL");
@@ -574,6 +585,9 @@ impl KafkaConnectionProps {
         }
 
         // SASL/GSSAPI
+        // Always override librdkafka's unquoted default. It is only run for GSSAPI, which is
+        // also librdkafka's default mechanism when `sasl.mechanism` is omitted.
+        config.set("sasl.kerberos.kinit.cmd", KINIT_CMD);
         if let Some(sasl_kerberos_service_name) = self.sasl_kerberos_service_name.as_ref() {
             config.set("sasl.kerberos.service.name", sasl_kerberos_service_name);
         }
@@ -582,9 +596,6 @@ impl KafkaConnectionProps {
         }
         if let Some(sasl_kerberos_principal) = self.sasl_kerberos_principal.as_ref() {
             config.set("sasl.kerberos.principal", sasl_kerberos_principal);
-        }
-        if let Some(sasl_kerberos_kinit_cmd) = self.sasl_kerberos_kinit_cmd.as_ref() {
-            config.set("sasl.kerberos.kinit.cmd", sasl_kerberos_kinit_cmd);
         }
         if let Some(sasl_kerberos_min_time_before_relogin) =
             self.sasl_kerberos_min_time_before_relogin.as_ref()
@@ -1367,9 +1378,145 @@ const fn default_tcp_keepalive_count() -> u32 {
     3
 }
 
+/// librdkafka's default `kinit` command, overridden to single-quote the keytab and principal.
+/// The default leaves them unquoted or double-quoted, so user-supplied values can inject shell
+/// commands.
+///
+/// Default: <https://github.com/confluentinc/librdkafka/blob/v2.10.0/src/rdkafka_conf.c#L950-L960>
+const KINIT_CMD: &str = "kinit -R -t '%{sasl.kerberos.keytab}' -k '%{sasl.kerberos.principal}' \
+    || kinit -t '%{sasl.kerberos.keytab}' -k '%{sasl.kerberos.principal}'";
+
+/// Rejects values that could escape the quotes in [`KINIT_CMD`] or be parsed as a `kinit` flag.
+fn deserialize_kinit_arg<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    if let Some(v) = &value
+        && (v.contains('\'') || v.starts_with('-'))
+    {
+        return Err(serde::de::Error::custom(format!(
+            "invalid Kerberos value `{v}`: must not contain `'` or start with `-`"
+        )));
+    }
+    Ok(value)
+}
+
 #[cfg(all(test, not(madsim)))]
 mod tests {
     use super::*;
+    use crate::connector_common::KafkaConnection;
+    use crate::sink::kafka::KafkaConfig;
+    use crate::source::TryFromBTreeMap;
+    use crate::source::kafka::KafkaProperties;
+
+    #[test]
+    fn test_kafka_metrics_push_config() {
+        for value in [None, Some("false"), Some("true")] {
+            let mut options = BTreeMap::from([(
+                "properties.bootstrap.server".to_owned(),
+                "localhost:9092".to_owned(),
+            )]);
+            if let Some(value) = value {
+                options.insert(
+                    "properties.enable.metrics.push".to_owned(),
+                    value.to_owned(),
+                );
+            }
+
+            let connection: KafkaConnection =
+                serde_json::from_value(serde_json::to_value(&options).unwrap()).unwrap();
+            let mut connection_config = ClientConfig::new();
+            connection
+                .inner
+                .set_client_properties(&mut connection_config);
+
+            options.insert("topic".to_owned(), "test".to_owned());
+            let source = KafkaProperties::try_from_btreemap(options.clone(), true).unwrap();
+            let mut source_config = ClientConfig::new();
+            source.connection.set_client_properties(&mut source_config);
+            source.set_client(&mut source_config);
+
+            let sink = KafkaConfig::from_btreemap(options).unwrap();
+            let mut sink_config = ClientConfig::new();
+            sink.connection.set_client_properties(&mut sink_config);
+            sink.set_client(&mut sink_config);
+
+            for config in [connection_config, source_config, sink_config] {
+                // Check librdkafka's parsed configuration, including its default when omitted.
+                assert_eq!(
+                    config
+                        .create_native_config()
+                        .unwrap()
+                        .get("enable.metrics.push")
+                        .unwrap(),
+                    value.unwrap_or("true")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_kafka_metrics_push_validation() {
+        for (key, value) in [
+            ("properties.enable.metrics.push", "not-a-boolean"),
+            ("properties.enable.metrics.pus", "false"),
+        ] {
+            let options = BTreeMap::from([
+                (
+                    "properties.bootstrap.server".to_owned(),
+                    "localhost:9092".to_owned(),
+                ),
+                ("topic".to_owned(), "test".to_owned()),
+                (key.to_owned(), value.to_owned()),
+            ]);
+            assert!(KafkaProperties::try_from_btreemap(options, true).is_err());
+        }
+    }
+
+    #[test]
+    fn test_kafka_metrics_push_with_aws_msk_iam() {
+        let mut props = KafkaConnectionProps::test_default();
+        props.enable_metrics_push = Some(false);
+        props.sasl_mechanism = Some("AWS_MSK_IAM".to_owned());
+        let mut config = ClientConfig::new();
+        props.set_client_properties(&mut config);
+        assert_eq!(config.get("enable.metrics.push"), Some("false"));
+        assert_eq!(config.get("security.protocol"), Some("SASL_SSL"));
+        assert_eq!(config.get("sasl.mechanism"), Some("OAUTHBEARER"));
+    }
+
+    #[test]
+    fn test_kinit_cmd_quoted_and_args_validated() {
+        // The quoted command is set for every mechanism, including an omitted one, which
+        // librdkafka treats as GSSAPI.
+        for mechanism in [None, Some("GSSAPI"), Some("PLAIN")] {
+            let mut props = KafkaConnectionProps::test_default();
+            props.sasl_mechanism = mechanism.map(str::to_owned);
+            let mut config = rdkafka::ClientConfig::new();
+            props.set_security_properties(&mut config);
+            assert_eq!(
+                config.config_map().get("sasl.kerberos.kinit.cmd").unwrap(),
+                KINIT_CMD
+            );
+        }
+
+        // Values that could escape the quotes or be parsed as a `kinit` flag are rejected.
+        for key in [
+            "properties.sasl.kerberos.principal",
+            "properties.sasl.kerberos.keytab",
+        ] {
+            for bad in ["x'; id; '", "'", "-c/tmp/cache", "--help"] {
+                let map = BTreeMap::from([
+                    ("properties.bootstrap.server", "localhost:9092"),
+                    (key, bad),
+                ]);
+                let result: Result<KafkaConnectionProps, _> =
+                    serde_json::from_value(serde_json::to_value(map).unwrap());
+                assert!(result.is_err(), "{key}={bad:?} should be rejected");
+            }
+        }
+    }
 
     #[test]
     fn test_oauthbearer_oidc_does_not_set_unsecure_jwt() {

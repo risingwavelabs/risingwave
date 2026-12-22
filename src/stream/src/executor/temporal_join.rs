@@ -88,8 +88,7 @@ impl Default for JoinEntry {
 impl EstimateSize for JoinEntry {
     fn estimated_heap_size(&self) -> usize {
         match self {
-            // TODO: Add internal size.
-            // https://github.com/risingwavelabs/risingwave/issues/9713
+            // Only counts the cached rows, not the overhead of the hash map itself.
             Self::Cached { kv_heap_size, .. } => kv_heap_size.size(),
             Self::Overflow => 0,
         }

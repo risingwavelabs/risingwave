@@ -12,43 +12,39 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::hash::BuildHasher;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use futures_async_stream::try_stream;
-use hashbrown::hash_map::Entry;
 use itertools::Itertools;
 use prometheus::core::Atomic;
 use risingwave_common::array::{DataChunk, StreamChunk};
-use risingwave_common::bitmap::{Bitmap, FilterByBitmap};
+use risingwave_common::bitmap::{BitmapBuilder, FilterByBitmap};
 use risingwave_common::catalog::{Field, Schema};
 use risingwave_common::hash::{HashKey, HashKeyDispatcher, PrecomputedBuildHasher};
-use risingwave_common::memory::MemoryContext;
+use risingwave_common::memory::{MemoryContext, MonitoredGlobalAlloc};
 use risingwave_common::metrics::TrAdderAtomic;
 use risingwave_common::row::{OwnedRow, Row, RowExt};
 use risingwave_common::types::{DataType, ToOwnedDatum};
-use risingwave_common::util::chunk_coalesce::DataChunkBuilder;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common_estimate_size::EstimateSize;
 use risingwave_expr::aggregate::{AggCall, AggregateState, BoxedAggregateFunction};
-use risingwave_pb::Message;
 use risingwave_pb::batch_plan::HashAggNode;
 use risingwave_pb::batch_plan::plan_node::NodeBody;
-use risingwave_pb::data::DataChunk as PbDataChunk;
 
 use crate::error::{BatchError, Result};
 use crate::executor::aggregation::build as build_agg;
 use crate::executor::{
     BoxedDataChunkStream, BoxedExecutor, BoxedExecutorBuilder, Executor, ExecutorBuilder,
-    WrapStreamExecutor,
 };
 use crate::monitor::BatchSpillMetrics;
-use crate::spill::spill_op::SpillBackend::Disk;
-use crate::spill::spill_op::{
-    DEFAULT_SPILL_PARTITION_NUM, SPILL_AT_LEAST_MEMORY, SpillBackend, SpillBuildHasher, SpillOp,
+use crate::spill::partition::{
+    CHUNK_BYTES, PartitionWriter, key_hash, partition_of, read_coalesced,
 };
+use crate::spill::spill_file::{BoundedChunkBuilder, SpillDir, SpillFile};
+use crate::spill::spill_op::SpillBackend;
+use crate::spill::spill_op::SpillBackend::Disk;
+use crate::spill::{MIN_WORKING_SET_BYTES, Reservation, admission_limit, hash_table_bytes};
 use crate::task::{ShutdownToken, TaskId};
 
 type AggHashMap<K, A> = hashbrown::HashMap<K, Vec<AggregateState>, PrecomputedBuildHasher, A>;
@@ -196,15 +192,11 @@ pub struct HashAggExecutor<K> {
     /// Output schema
     schema: Schema,
     child: BoxedExecutor,
-    /// Used to initialize the state of the aggregation from the spilled files.
-    init_agg_state_executor: Option<BoxedExecutor>,
     identity: String,
     chunk_size: usize,
     mem_context: MemoryContext,
     spill_backend: Option<SpillBackend>,
     spill_metrics: Arc<BatchSpillMetrics>,
-    /// The upper bound of memory usage for this executor.
-    memory_upper_bound: Option<u64>,
     shutdown_rx: ShutdownToken,
     _phantom: PhantomData<K>,
 }
@@ -224,52 +216,17 @@ impl<K> HashAggExecutor<K> {
         spill_metrics: Arc<BatchSpillMetrics>,
         shutdown_rx: ShutdownToken,
     ) -> Self {
-        Self::new_inner(
-            aggs,
-            group_key_columns,
-            group_key_types,
-            schema,
-            child,
-            None,
-            identity,
-            chunk_size,
-            mem_context,
-            spill_backend,
-            spill_metrics,
-            None,
-            shutdown_rx,
-        )
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    fn new_inner(
-        aggs: Arc<Vec<BoxedAggregateFunction>>,
-        group_key_columns: Vec<usize>,
-        group_key_types: Vec<DataType>,
-        schema: Schema,
-        child: BoxedExecutor,
-        init_agg_state_executor: Option<BoxedExecutor>,
-        identity: String,
-        chunk_size: usize,
-        mem_context: MemoryContext,
-        spill_backend: Option<SpillBackend>,
-        spill_metrics: Arc<BatchSpillMetrics>,
-        memory_upper_bound: Option<u64>,
-        shutdown_rx: ShutdownToken,
-    ) -> Self {
         HashAggExecutor {
             aggs,
             group_key_columns,
             group_key_types,
             schema,
             child,
-            init_agg_state_executor,
             identity,
             chunk_size,
             mem_context,
             spill_backend,
             spill_metrics,
-            memory_upper_bound,
             shutdown_rx,
             _phantom: PhantomData,
         }
@@ -290,446 +247,139 @@ impl<K: HashKey + Send + Sync> Executor for HashAggExecutor<K> {
     }
 }
 
-/// `AggSpillManager` is used to manage how to write spill data file and read them back.
-/// The spill data first need to be partitioned. Each partition contains 2 files: `agg_state_file` and `input_chunks_file`.
-/// The spill file consume a data chunk and serialize the chunk into a protobuf bytes.
-/// Finally, spill file content will look like the below.
-/// The file write pattern is append-only and the read pattern is sequential scan.
-/// This can maximize the disk IO performance.
-///
-/// ```text
-/// [proto_len]
-/// [proto_bytes]
-/// ...
-/// [proto_len]
-/// [proto_bytes]
-/// ```
-pub struct AggSpillManager {
-    op: SpillOp,
-    partition_num: usize,
-    agg_state_writers: Vec<opendal::Writer>,
-    agg_state_chunk_builder: Vec<DataChunkBuilder>,
-    input_writers: Vec<opendal::Writer>,
-    input_chunk_builders: Vec<DataChunkBuilder>,
-    spill_build_hasher: SpillBuildHasher,
-    group_key_types: Vec<DataType>,
-    child_data_types: Vec<DataType>,
-    agg_data_types: Vec<DataType>,
-    spill_chunk_size: usize,
+/// The inputs of a spilled partition: input rows, and states that a pass wrote out with their group
+/// keys.
+const ROWS: usize = 0;
+const STATES: usize = 1;
+
+const GROUP_TOO_LARGE: &str = "one group of the aggregation needs more on its own";
+
+/// What the passes of an aggregation share.
+struct Aggregation<'a> {
+    aggs: &'a [BoxedAggregateFunction],
+    group_key_columns: &'a [usize],
+    group_key_types: &'a [DataType],
+    input_data_types: Vec<DataType>,
+    /// The group key and the states that passes write out: the key columns, then a state per
+    /// aggregate.
+    state_key_columns: Vec<usize>,
+    state_data_types: Vec<DataType>,
+    chunk_size: usize,
+    mem_context: MemoryContext,
+    spill_backend: Option<SpillBackend>,
     spill_metrics: Arc<BatchSpillMetrics>,
+    identity: &'a str,
 }
 
-impl AggSpillManager {
-    fn new(
-        spill_backend: SpillBackend,
-        agg_identity: &String,
-        partition_num: usize,
-        group_key_types: Vec<DataType>,
-        agg_data_types: Vec<DataType>,
-        child_data_types: Vec<DataType>,
-        spill_chunk_size: usize,
-        spill_metrics: Arc<BatchSpillMetrics>,
-    ) -> Result<Self> {
-        let suffix_uuid = uuid::Uuid::new_v4();
-        let dir = format!("{}-{}/", agg_identity, suffix_uuid);
-        let op = SpillOp::create(dir, spill_backend)?;
-        let agg_state_writers = Vec::with_capacity(partition_num);
-        let agg_state_chunk_builder = Vec::with_capacity(partition_num);
-        let input_writers = Vec::with_capacity(partition_num);
-        let input_chunk_builders = Vec::with_capacity(partition_num);
-        // Use uuid to generate an unique hasher so that when recursive spilling happens they would use a different hasher to avoid data skew.
-        let spill_build_hasher = SpillBuildHasher(suffix_uuid.as_u64_pair().1);
-        Ok(Self {
-            op,
-            partition_num,
-            agg_state_writers,
-            agg_state_chunk_builder,
-            input_writers,
-            input_chunk_builders,
-            spill_build_hasher,
-            group_key_types,
-            child_data_types,
-            agg_data_types,
-            spill_chunk_size,
-            spill_metrics,
-        })
-    }
-
-    async fn init_writers(&mut self) -> Result<()> {
-        for i in 0..self.partition_num {
-            let agg_state_partition_file_name = format!("agg-state-p{}", i);
-            let w = self.op.writer_with(&agg_state_partition_file_name).await?;
-            self.agg_state_writers.push(w);
-
-            let partition_file_name = format!("input-chunks-p{}", i);
-            let w = self.op.writer_with(&partition_file_name).await?;
-            self.input_writers.push(w);
-            self.input_chunk_builders.push(DataChunkBuilder::new(
-                self.child_data_types.clone(),
-                self.spill_chunk_size,
-            ));
-            self.agg_state_chunk_builder.push(DataChunkBuilder::new(
-                self.group_key_types
-                    .iter()
-                    .cloned()
-                    .chain(self.agg_data_types.iter().cloned())
-                    .collect(),
-                self.spill_chunk_size,
-            ));
+impl Aggregation<'_> {
+    fn out_of_memory(&self, reason: Option<&'static str>) -> BatchError {
+        BatchError::OutOfMemory {
+            limit: self.mem_context.mem_limit(),
+            reason,
         }
-        Ok(())
     }
 
-    async fn write_agg_state_row(&mut self, row: impl Row, hash_code: u64) -> Result<()> {
-        let partition = hash_code as usize % self.partition_num;
-        if let Some(output_chunk) = self.agg_state_chunk_builder[partition].append_one_row(row) {
-            let chunk_pb: PbDataChunk = output_chunk.to_protobuf();
-            let buf = Message::encode_to_vec(&chunk_pb);
-            let len_bytes = Bytes::copy_from_slice(&(buf.len() as u32).to_le_bytes());
-            self.spill_metrics
-                .batch_spill_write_bytes
-                .inc_by((buf.len() + len_bytes.len()) as u64);
-            self.agg_state_writers[partition].write(len_bytes).await?;
-            self.agg_state_writers[partition].write(buf).await?;
+    /// A writer of the rows and states that a pass does not admit. The spill directory is created on
+    /// the first spill.
+    fn writer(&self, dir: &mut Option<SpillDir>) -> Result<PartitionWriter> {
+        let Some(spill_backend) = &self.spill_backend else {
+            return Err(self.out_of_memory(None));
+        };
+        if dir.is_none() {
+            info!(
+                identity = self.identity,
+                "batch hash agg executor starts to spill"
+            );
+            *dir = Some(SpillDir::create(
+                spill_backend.clone(),
+                self.spill_metrics.clone(),
+            )?);
         }
-        Ok(())
-    }
-
-    async fn write_input_chunk(&mut self, chunk: DataChunk, hash_codes: Vec<u64>) -> Result<()> {
-        let (columns, vis) = chunk.into_parts_v2();
-        for partition in 0..self.partition_num {
-            let new_vis = vis.clone()
-                & Bitmap::from_iter(
-                    hash_codes
-                        .iter()
-                        .map(|hash_code| (*hash_code as usize % self.partition_num) == partition),
-                );
-            let new_chunk = DataChunk::from_parts(columns.clone(), new_vis);
-            for output_chunk in self.input_chunk_builders[partition].append_chunk(new_chunk) {
-                let chunk_pb: PbDataChunk = output_chunk.to_protobuf();
-                let buf = Message::encode_to_vec(&chunk_pb);
-                let len_bytes = Bytes::copy_from_slice(&(buf.len() as u32).to_le_bytes());
-                self.spill_metrics
-                    .batch_spill_write_bytes
-                    .inc_by((buf.len() + len_bytes.len()) as u64);
-                self.input_writers[partition].write(len_bytes).await?;
-                self.input_writers[partition].write(buf).await?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn close_writers(&mut self) -> Result<()> {
-        for partition in 0..self.partition_num {
-            if let Some(output_chunk) = self.agg_state_chunk_builder[partition].consume_all() {
-                let chunk_pb: PbDataChunk = output_chunk.to_protobuf();
-                let buf = Message::encode_to_vec(&chunk_pb);
-                let len_bytes = Bytes::copy_from_slice(&(buf.len() as u32).to_le_bytes());
-                self.spill_metrics
-                    .batch_spill_write_bytes
-                    .inc_by((buf.len() + len_bytes.len()) as u64);
-                self.agg_state_writers[partition].write(len_bytes).await?;
-                self.agg_state_writers[partition].write(buf).await?;
-            }
-
-            if let Some(output_chunk) = self.input_chunk_builders[partition].consume_all() {
-                let chunk_pb: PbDataChunk = output_chunk.to_protobuf();
-                let buf = Message::encode_to_vec(&chunk_pb);
-                let len_bytes = Bytes::copy_from_slice(&(buf.len() as u32).to_le_bytes());
-                self.spill_metrics
-                    .batch_spill_write_bytes
-                    .inc_by((buf.len() + len_bytes.len()) as u64);
-                self.input_writers[partition].write(len_bytes).await?;
-                self.input_writers[partition].write(buf).await?;
-            }
-        }
-
-        for mut w in self.agg_state_writers.drain(..) {
-            w.close().await?;
-        }
-        for mut w in self.input_writers.drain(..) {
-            w.close().await?;
-        }
-        Ok(())
-    }
-
-    async fn read_agg_state_partition(&mut self, partition: usize) -> Result<BoxedDataChunkStream> {
-        let agg_state_partition_file_name = format!("agg-state-p{}", partition);
-        let r = self.op.reader_with(&agg_state_partition_file_name).await?;
-        Ok(SpillOp::read_stream(r, self.spill_metrics.clone()))
-    }
-
-    async fn read_input_partition(&mut self, partition: usize) -> Result<BoxedDataChunkStream> {
-        let input_partition_file_name = format!("input-chunks-p{}", partition);
-        let r = self.op.reader_with(&input_partition_file_name).await?;
-        Ok(SpillOp::read_stream(r, self.spill_metrics.clone()))
-    }
-
-    async fn estimate_partition_size(&self, partition: usize) -> Result<u64> {
-        let agg_state_partition_file_name = format!("agg-state-p{}", partition);
-        let agg_state_size = self
-            .op
-            .stat(&agg_state_partition_file_name)
-            .await?
-            .content_length();
-        let input_partition_file_name = format!("input-chunks-p{}", partition);
-        let input_size = self
-            .op
-            .stat(&input_partition_file_name)
-            .await?
-            .content_length();
-        Ok(agg_state_size + input_size)
-    }
-
-    async fn clear_partition(&mut self, partition: usize) -> Result<()> {
-        let agg_state_partition_file_name = format!("agg-state-p{}", partition);
-        self.op.delete(&agg_state_partition_file_name).await?;
-        let input_partition_file_name = format!("input-chunks-p{}", partition);
-        self.op.delete(&input_partition_file_name).await?;
-        Ok(())
+        PartitionWriter::new(
+            dir.as_ref().unwrap(),
+            [self.input_data_types.clone(), self.state_data_types.clone()],
+            self.chunk_size,
+            &self.mem_context,
+        )
     }
 }
 
 impl<K: HashKey + Send + Sync> HashAggExecutor<K> {
+    /// Aggregates the input in passes, see [`Pass`]. Each spilled partition is the input of a later
+    /// pass.
     #[try_stream(boxed, ok = DataChunk, error = BatchError)]
     async fn do_execute(self: Box<Self>) {
-        // Keep this partition's charges separate from the shared parent. Its private context
-        // releases remaining state charges on completion, errors, or cancellation.
-        let mem_context = MemoryContext::new(Some(self.mem_context.clone()), TrAdderAtomic::new(0));
-        let child_schema = self.child.schema().clone();
-        let mut need_to_spill = false;
-        // If the memory upper bound is less than 1MB, we don't need to check memory usage.
-        let check_memory = match self.memory_upper_bound {
-            Some(upper_bound) => upper_bound > SPILL_AT_LEAST_MEMORY,
-            None => true,
+        let Self {
+            aggs,
+            group_key_columns,
+            group_key_types,
+            child,
+            identity,
+            chunk_size,
+            mem_context,
+            spill_backend,
+            spill_metrics,
+            shutdown_rx,
+            ..
+        } = *self;
+        let agg = Aggregation {
+            aggs: &aggs,
+            group_key_columns: &group_key_columns,
+            group_key_types: &group_key_types,
+            input_data_types: child.schema().data_types(),
+            state_key_columns: (0..group_key_types.len()).collect(),
+            state_data_types: (group_key_types.iter().cloned())
+                .chain(aggs.iter().map(|agg| agg.return_type()))
+                .collect(),
+            chunk_size,
+            // A private context releases the remaining charges on completion, errors and
+            // cancellation.
+            mem_context: MemoryContext::new(Some(mem_context), TrAdderAtomic::new(0)),
+            spill_backend,
+            spill_metrics,
+            identity: &identity,
         };
-
-        // Track only this executor's manual charges; spill partitions share the parent counter.
-        let mut states_heap_size = 0;
-        // hash map for each agg groups
-        let mut groups = AggHashMap::<K, _>::with_hasher_in(
-            PrecomputedBuildHasher,
-            mem_context.global_allocator(),
-        );
-
-        if let Some(init_agg_state_executor) = self.init_agg_state_executor {
-            // `init_agg_state_executor` exists which means this is a sub `HashAggExecutor` used to consume spilling data.
-            // The spilled agg states by its parent executor need to be recovered first.
-            let mut init_agg_state_stream = init_agg_state_executor.execute();
-            #[for_await]
-            for chunk in &mut init_agg_state_stream {
-                let chunk = chunk?;
-                let group_key_indices = (0..self.group_key_columns.len()).collect_vec();
-                let keys = K::build_many(&group_key_indices, &chunk);
-                let mut memory_usage_diff = 0;
-                for (row_id, key) in keys.into_iter().enumerate() {
-                    let mut agg_states = vec![];
-                    for i in 0..self.aggs.len() {
-                        let agg = &self.aggs[i];
-                        let datum = chunk
-                            .row_at(row_id)
-                            .0
-                            .datum_at(self.group_key_columns.len() + i)
-                            .to_owned_datum();
-                        let agg_state = agg.decode_state(datum)?;
-                        memory_usage_diff += agg_state.estimated_size() as i64;
-                        agg_states.push(agg_state);
-                    }
-                    groups.try_insert(key, agg_states).unwrap();
-                }
-
-                // Restored states are retained even when loading the partition exceeds the limit.
-                states_heap_size += memory_usage_diff;
-                mem_context.add_unchecked(memory_usage_diff);
-                if check_memory && !mem_context.check_memory_usage() {
-                    warn!(
-                        "not enough memory to load one partition agg state after spill which is not a normal case, so keep going"
-                    );
-                }
-            }
-        }
-
-        let mut input_stream = self.child.execute();
-        // consume all chunks to compute the agg result
-        #[for_await]
-        for chunk in &mut input_stream {
-            let chunk = StreamChunk::from(chunk?);
-            let keys = K::build_many(self.group_key_columns.as_slice(), &chunk);
-            let mut memory_usage_diff = 0;
-            for (row_id, key) in keys
-                .into_iter()
-                .enumerate()
-                .filter_by_bitmap(chunk.visibility())
-            {
-                let mut new_group = false;
-                let states = match groups.entry(key) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        new_group = true;
-                        let states = self
-                            .aggs
-                            .iter()
-                            .map(|agg| agg.create_state())
-                            .try_collect()?;
-                        entry.insert(states)
-                    }
-                };
-
-                // TODO: currently not a vectorized implementation
-                for (agg, state) in self.aggs.iter().zip_eq_fast(states) {
-                    if !new_group {
-                        memory_usage_diff -= state.estimated_size() as i64;
-                    }
-                    agg.update_range(state, &chunk, row_id..row_id + 1).await?;
-                    memory_usage_diff += state.estimated_size() as i64;
-                }
-            }
-            // States have already been updated and must remain charged until they are released.
-            states_heap_size += memory_usage_diff;
-            mem_context.add_unchecked(memory_usage_diff);
-            if check_memory && !mem_context.check_memory_usage() {
-                if self.spill_backend.is_some() {
-                    need_to_spill = true;
-                    break;
-                } else {
-                    Err(BatchError::OutOfMemory(self.mem_context.mem_limit()))?;
-                }
-            }
-        }
-
-        if need_to_spill {
-            // A spilling version of aggregation based on the RFC: Spill Hash Aggregation https://github.com/risingwavelabs/rfcs/pull/89
-            // When HashAggExecutor told memory is insufficient, AggSpillManager will start to partition the hash table and spill to disk.
-            // After spilling the hash table, AggSpillManager will consume all chunks from the input executor,
-            // partition and spill to disk with the same hash function as the hash table spilling.
-            // Finally, we would get e.g. 20 partitions. Each partition should contain a portion of the original hash table and input data.
-            // A sub HashAggExecutor would be used to consume each partition one by one.
-            // If memory is still not enough in the sub HashAggExecutor, it will spill its hash table and input recursively.
-            info!(
-                "batch hash agg executor {} starts to spill out",
-                &self.identity
-            );
-            let mut agg_spill_manager = AggSpillManager::new(
-                self.spill_backend.clone().unwrap(),
-                &self.identity,
-                DEFAULT_SPILL_PARTITION_NUM,
-                self.group_key_types.clone(),
-                self.aggs.iter().map(|agg| agg.return_type()).collect(),
-                child_schema.data_types(),
-                self.chunk_size,
-                self.spill_metrics.clone(),
-            )?;
-            agg_spill_manager.init_writers().await?;
-
-            let mut memory_usage_diff = 0;
-            // Spill agg states.
-            for (key, states) in groups {
-                let key_row = key.deserialize(&self.group_key_types)?;
-                let mut agg_datums = vec![];
-                for (agg, state) in self.aggs.iter().zip_eq_fast(states) {
-                    let encode_state = agg.encode_state(&state)?;
-                    memory_usage_diff -= state.estimated_size() as i64;
-                    agg_datums.push(encode_state);
-                }
-                let agg_state_row = OwnedRow::from_iter(agg_datums.into_iter());
-                let hash_code = agg_spill_manager.spill_build_hasher.hash_one(key);
-                agg_spill_manager
-                    .write_agg_state_row(key_row.chain(agg_state_row), hash_code)
-                    .await?;
-            }
-
-            // Release memory occupied by agg hash map.
-            debug_assert_eq!(memory_usage_diff, -states_heap_size);
-            mem_context.add_unchecked(memory_usage_diff);
-
-            // Spill input chunks.
-            #[for_await]
-            for chunk in input_stream {
-                let chunk: DataChunk = chunk?;
-                let hash_codes = chunk.get_hash_values(
-                    self.group_key_columns.as_slice(),
-                    agg_spill_manager.spill_build_hasher,
-                );
-                agg_spill_manager
-                    .write_input_chunk(
-                        chunk,
-                        hash_codes
-                            .into_iter()
-                            .map(|hash_code| hash_code.value())
-                            .collect(),
-                    )
-                    .await?;
-            }
-
-            agg_spill_manager.close_writers().await?;
-
-            // Process each partition one by one.
-            for i in 0..agg_spill_manager.partition_num {
-                let partition_size = agg_spill_manager.estimate_partition_size(i).await?;
-
-                let agg_state_stream = agg_spill_manager.read_agg_state_partition(i).await?;
-                let input_stream = agg_spill_manager.read_input_partition(i).await?;
-
-                let sub_hash_agg_executor: HashAggExecutor<K> = HashAggExecutor::new_inner(
-                    self.aggs.clone(),
-                    self.group_key_columns.clone(),
-                    self.group_key_types.clone(),
-                    self.schema.clone(),
-                    Box::new(WrapStreamExecutor::new(child_schema.clone(), input_stream)),
-                    Some(Box::new(WrapStreamExecutor::new(
-                        self.schema.clone(),
-                        agg_state_stream,
-                    ))),
-                    format!("{}-sub{}", self.identity.clone(), i),
-                    self.chunk_size,
-                    self.mem_context.clone(),
-                    self.spill_backend.clone(),
-                    self.spill_metrics.clone(),
-                    Some(partition_size),
-                    self.shutdown_rx.clone(),
-                );
-
-                debug!(
-                    "create sub_hash_agg {} for hash_agg {} to spill",
-                    sub_hash_agg_executor.identity, self.identity
-                );
-
-                let sub_hash_agg_stream = Box::new(sub_hash_agg_executor).execute();
-
+        let mut spill_dir = None;
+        // Spilled partitions left to aggregate, with the spills that produced each.
+        let mut partitions: Vec<([SpillFile; 2], u32)> = vec![];
+        let mut states_input: Option<BoxedDataChunkStream> = None;
+        let mut input = child.execute();
+        let mut level = 0;
+        loop {
+            let mut pass = Pass::<K>::new(&agg, level);
+            if let Some(states) = states_input.take() {
                 #[for_await]
-                for chunk in sub_hash_agg_stream {
-                    let chunk = chunk?;
-                    yield chunk;
+                for chunk in states {
+                    pass.restore(&agg, chunk?, &mut spill_dir).await?;
                 }
-
-                // Clear files of the current partition.
-                agg_spill_manager.clear_partition(i).await?;
             }
-        } else {
+            #[for_await]
+            for chunk in &mut input {
+                pass.update(&agg, StreamChunk::from(chunk?), &mut spill_dir)
+                    .await?;
+            }
+
             // Don't use `into_iter` here, it may cause memory leak.
-            let mut result = groups.iter_mut();
-            let cardinality = self.chunk_size;
+            let mut result = pass.groups.iter_mut();
             loop {
-                let mut group_builders: Vec<_> = self
-                    .group_key_types
+                let mut group_builders: Vec<_> = group_key_types
                     .iter()
-                    .map(|datatype| datatype.create_array_builder(cardinality))
+                    .map(|datatype| datatype.create_array_builder(chunk_size))
                     .collect();
 
-                let mut agg_builders: Vec<_> = self
-                    .aggs
+                let mut agg_builders: Vec<_> = aggs
                     .iter()
-                    .map(|agg| agg.return_type().create_array_builder(cardinality))
+                    .map(|agg| agg.return_type().create_array_builder(chunk_size))
                     .collect();
 
                 let mut has_next = false;
                 let mut array_len = 0;
-                for (key, states) in result.by_ref().take(cardinality) {
-                    self.shutdown_rx.check()?;
+                for (key, states) in result.by_ref().take(chunk_size) {
+                    shutdown_rx.check()?;
                     has_next = true;
                     array_len += 1;
-                    key.deserialize_to_builders(&mut group_builders[..], &self.group_key_types)?;
-                    for ((agg, state), builder) in (self.aggs.iter())
+                    key.deserialize_to_builders(&mut group_builders[..], &group_key_types)?;
+                    for ((agg, state), builder) in (aggs.iter())
                         .zip_eq_fast(states)
                         .zip_eq_fast(&mut agg_builders)
                     {
@@ -750,8 +400,333 @@ impl<K: HashKey + Send + Sync> HashAggExecutor<K> {
                 let output = DataChunk::new(columns, array_len);
                 yield output;
             }
+
+            if let Some(writer) = pass.writer.take() {
+                for files in writer.finish().await? {
+                    if files.iter().any(|file| file.rows() > 0) {
+                        partitions.push((files, level + 1));
+                    }
+                }
+            }
+            drop(pass);
+            let Some(([rows, states], partition_level)) = partitions.pop() else {
+                break;
+            };
+            states_input = (states.rows() > 0).then(|| {
+                read_coalesced(
+                    states,
+                    agg.state_data_types.clone(),
+                    chunk_size,
+                    agg.mem_context.clone(),
+                )
+            });
+            input = read_coalesced(
+                rows,
+                agg.input_data_types.clone(),
+                chunk_size,
+                agg.mem_context.clone(),
+            );
+            level = partition_level;
         }
     }
+}
+
+/// One pass of an aggregation over its input: the input of the executor, or a spilled partition.
+///
+/// A pass admits groups while they fit in memory: the first pass in the free memory, and a pass over
+/// a partition also within [`MIN_WORKING_SET_BYTES`]. Then it admits no more: rows of its groups
+/// keep updating them, and rows of other groups are written to partitions by their group key.
+///
+/// The chunk that takes the pass over the limit may grow its states. When they keep growing, as
+/// those of `string_agg` do, the pass writes out the states of all groups but the largest. The
+/// largest stays if the pass is then within the limit; otherwise it is written out too, for a later
+/// pass to resume, if it fits within the minimum working set on its own with a hash table of one
+/// group, and the pass fails if it does not. A pass over a partition fails if it cannot admit its
+/// first group, so every one completes a group. States that cannot be encoded cannot be written
+/// out, so when the aggregation can spill, a pass that holds them may hold the larger of what the
+/// limit allows and the minimum working set, hash table included, and fails once its states keep
+/// growing beyond that.
+struct Pass<K> {
+    level: u32,
+    groups: AggHashMap<K, MonitoredGlobalAlloc>,
+    /// The heap of the group keys, and the states.
+    held: Reservation,
+    /// Set once the pass admits no more groups.
+    writer: Option<PartitionWriter>,
+}
+
+/// The rows of a chunk that a pass does not admit, and the partition of each.
+struct Rejected {
+    rows: BitmapBuilder,
+    partitions: Vec<u8>,
+}
+
+impl Rejected {
+    fn add(rejected: &mut Option<Self>, capacity: usize, row_id: usize, partition: u8) {
+        let rejected = rejected.get_or_insert_with(|| Self {
+            rows: BitmapBuilder::zeroed(capacity),
+            partitions: vec![0; capacity],
+        });
+        rejected.rows.set(row_id, true);
+        rejected.partitions[row_id] = partition;
+    }
+}
+
+impl<K: HashKey + Send + Sync> Pass<K> {
+    fn new(agg: &Aggregation<'_>, level: u32) -> Self {
+        Self {
+            level,
+            groups: AggHashMap::with_hasher_in(
+                PrecomputedBuildHasher,
+                agg.mem_context.global_allocator(),
+            ),
+            held: Reservation::new(agg.mem_context.clone()),
+            writer: None,
+        }
+    }
+
+    /// What the pass may take for new groups regardless of the limit: the minimum working set over a
+    /// partition.
+    fn floor(&self) -> u64 {
+        if self.level > 0 {
+            MIN_WORKING_SET_BYTES
+        } else {
+            0
+        }
+    }
+
+    /// Whether the pass holds more than the limit allows, and more than its floor, or than the
+    /// minimum working set if it can spill but cannot write out its states.
+    fn over_limit(&self, agg: &Aggregation<'_>) -> bool {
+        let floor = if self.encodable() || agg.spill_backend.is_none() {
+            self.floor()
+        } else {
+            MIN_WORKING_SET_BYTES
+        };
+        !agg.mem_context.check_memory_usage() && self.holds() as u64 > floor
+    }
+
+    /// Whether the states can be written out: an encodable state is a datum of its aggregate's
+    /// return type.
+    fn encodable(&self) -> bool {
+        self.groups.values().next().is_none_or(|states| {
+            states
+                .iter()
+                .all(|state| matches!(state, AggregateState::Datum(_)))
+        })
+    }
+
+    /// Whether a group of `size` bytes fits within the minimum working set on its own, with a hash
+    /// table of one group.
+    fn fits_alone(size: usize) -> bool {
+        (size + hash_table_bytes::<(K, Vec<AggregateState>)>(1)) as u64 <= MIN_WORKING_SET_BYTES
+    }
+
+    /// What the groups take: their keys and states, and the buckets of the hash table.
+    fn holds(&self) -> usize {
+        self.held.bytes() + hash_table_bytes::<(K, Vec<AggregateState>)>(self.groups.capacity())
+    }
+
+    /// What the hash table allocates to take one more group: nothing while it has room, or else a
+    /// new table, held along with the old one while the groups move.
+    fn new_table_bytes(&self) -> usize {
+        if self.groups.len() < self.groups.capacity() {
+            0
+        } else {
+            hash_table_bytes::<(K, Vec<AggregateState>)>(self.groups.len() + 1)
+        }
+    }
+
+    /// Resumes the groups whose states `chunk` holds while they fit, and writes out the others.
+    async fn restore(
+        &mut self,
+        agg: &Aggregation<'_>,
+        chunk: DataChunk,
+        dir: &mut Option<SpillDir>,
+    ) -> Result<()> {
+        let limit = admission_limit(&agg.mem_context, self.holds(), self.floor());
+        let mut growth = 0;
+        let mut rejected = None;
+        // Chunks read back have no hidden rows.
+        for (row_id, key) in K::build_many(&agg.state_key_columns, &chunk)
+            .into_iter()
+            .enumerate()
+        {
+            if self.writer.is_none() {
+                let row = chunk.row_at_unchecked_vis(row_id);
+                let mut states = Vec::with_capacity(agg.aggs.len());
+                for (i, aggregate) in agg.aggs.iter().enumerate() {
+                    let state = row.datum_at(agg.state_key_columns.len() + i);
+                    states.push(aggregate.decode_state(state.to_owned_datum())?);
+                }
+                let size = group_heap_size(&key, &states);
+                if (self.holds() + growth + size + self.new_table_bytes()) as u64 <= limit {
+                    growth += size;
+                    // A pass writes out each group's states at most once.
+                    self.groups.try_insert(key, states).unwrap();
+                    continue;
+                }
+                if self.level > 0 && self.groups.is_empty() {
+                    return Err(agg.out_of_memory(Some(GROUP_TOO_LARGE)));
+                }
+                self.writer = Some(agg.writer(dir)?);
+            }
+            let partition = partition_of(key_hash(self.level, &key));
+            Rejected::add(&mut rejected, chunk.capacity(), row_id, partition);
+        }
+        self.held.grow(growth);
+        self.write_rejected(STATES, &chunk, rejected).await
+    }
+
+    /// Updates the groups with the rows of `chunk`, admitting new groups while they fit, and writes
+    /// out the rows of the others.
+    async fn update(
+        &mut self,
+        agg: &Aggregation<'_>,
+        chunk: StreamChunk,
+        dir: &mut Option<SpillDir>,
+    ) -> Result<()> {
+        let over = self.over_limit(agg);
+        let limit = admission_limit(&agg.mem_context, self.holds(), self.floor());
+        let mut growth = 0;
+        let mut rejected = None;
+        for (row_id, key) in K::build_many(agg.group_key_columns, &chunk)
+            .into_iter()
+            .enumerate()
+            .filter_by_bitmap(chunk.visibility())
+        {
+            let states = match self.groups.get_mut(&key) {
+                Some(states) => states,
+                None => {
+                    let mut admitted = None;
+                    if self.writer.is_none() {
+                        let mut states = Vec::with_capacity(agg.aggs.len());
+                        for aggregate in agg.aggs {
+                            states.push(aggregate.create_state()?);
+                        }
+                        let size = group_heap_size(&key, &states);
+                        let held = (self.holds() as i64 + growth) as usize + self.new_table_bytes();
+                        if (held + size) as u64 <= limit {
+                            growth += size as i64;
+                            admitted = Some(states);
+                        } else if self.level > 0 && self.groups.is_empty() {
+                            return Err(agg.out_of_memory(Some(GROUP_TOO_LARGE)));
+                        } else {
+                            self.writer = Some(agg.writer(dir)?);
+                        }
+                    }
+                    let Some(states) = admitted else {
+                        let partition = partition_of(key_hash(self.level, &key));
+                        Rejected::add(&mut rejected, chunk.capacity(), row_id, partition);
+                        continue;
+                    };
+                    self.groups.try_insert(key, states).unwrap()
+                }
+            };
+            for (aggregate, state) in agg.aggs.iter().zip_eq_fast(states) {
+                let before = state.estimated_size() as i64;
+                aggregate
+                    .update_range(state, &chunk, row_id..row_id + 1)
+                    .await?;
+                growth += state.estimated_size() as i64 - before;
+            }
+        }
+        self.held.set((self.held.bytes() as i64 + growth) as usize);
+        self.write_rejected(ROWS, chunk.data_chunk(), rejected)
+            .await?;
+
+        if self.over_limit(agg) {
+            if self.writer.is_none() {
+                self.writer = Some(agg.writer(dir)?);
+            }
+            if over && growth > 0 {
+                self.make_room(agg).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn write_rejected(
+        &mut self,
+        input: usize,
+        chunk: &DataChunk,
+        rejected: Option<Rejected>,
+    ) -> Result<()> {
+        if let Some(Rejected { rows, partitions }) = rejected {
+            let writer = self.writer.as_mut().unwrap();
+            writer
+                .write(input, chunk.with_visibility(rows.finish()), partitions)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Makes room when the states grow while the pass is over the memory limit, see [`Pass`].
+    async fn make_room(&mut self, agg: &Aggregation<'_>) -> Result<()> {
+        if !self.encodable() {
+            return Err(agg.out_of_memory(Some(
+                "the growing states of aggregates that cannot spill, such as DISTINCT, ORDER BY or \
+                 array_agg, need more",
+            )));
+        }
+        let largest = (self.groups.iter())
+            .max_by_key(|(key, states)| group_heap_size(*key, states))
+            .map(|(key, _)| key.clone())
+            .unwrap();
+        let (key, states) = self.groups.remove_entry(&largest).unwrap();
+        let size = group_heap_size(&key, &states);
+        self.write_out(agg).await?;
+        self.groups.insert(key, states);
+        self.held.set(size);
+        if self.over_limit(agg) {
+            if !Self::fits_alone(size) {
+                return Err(agg.out_of_memory(Some(GROUP_TOO_LARGE)));
+            }
+            // A later pass gives it the minimum working set.
+            self.write_out(agg).await?;
+        }
+        Ok(())
+    }
+
+    /// Writes the states of all groups to the partitions of their groups, and drops the groups.
+    async fn write_out(&mut self, agg: &Aggregation<'_>) -> Result<()> {
+        let writer = self.writer.as_mut().unwrap();
+        let mut builder =
+            BoundedChunkBuilder::new(agg.state_data_types.clone(), agg.chunk_size, CHUNK_BYTES);
+        let mut partitions = vec![];
+        for (key, states) in &self.groups {
+            let encoded: Vec<_> = (agg.aggs.iter())
+                .zip_eq_fast(states)
+                .map(|(aggregate, state)| aggregate.encode_state(state))
+                .try_collect()?;
+            partitions.push(partition_of(key_hash(self.level, key)));
+            let row = key
+                .deserialize(agg.group_key_types)?
+                .chain(OwnedRow::new(encoded));
+            if let Some(chunk) = builder.append_row(row) {
+                writer
+                    .write(STATES, chunk, std::mem::take(&mut partitions))
+                    .await?;
+            }
+        }
+        if let Some(chunk) = builder.consume_all() {
+            writer.write(STATES, chunk, partitions).await?;
+        }
+        self.groups =
+            AggHashMap::with_hasher_in(PrecomputedBuildHasher, agg.mem_context.global_allocator());
+        self.held.set(0);
+        Ok(())
+    }
+}
+
+/// The bytes charged for a group: the heap of its key and the size of its states, which are kept in
+/// a `Vec` with no spare capacity.
+fn group_heap_size<K: HashKey>(key: &K, states: &[AggregateState]) -> usize {
+    key.estimated_heap_size()
+        + states
+            .iter()
+            .map(|state| state.estimated_size())
+            .sum::<usize>()
 }
 
 #[cfg(test)]
@@ -761,8 +736,12 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use allocator_api2::alloc::{AllocError as AllocErrorApi2, Allocator as AllocatorApi2};
+    use futures::StreamExt;
     use futures_async_stream::for_await;
+    use risingwave_common::array::{Array, I32Array, I64Array, Utf8Array};
+    use risingwave_common::hash::{Key32, SerializedKey};
     use risingwave_common::metrics::LabelGuardedIntGauge;
+    use risingwave_common::row::Row;
     use risingwave_common::test_prelude::DataChunkTestExt;
     use risingwave_common::util::sort_util::{ColumnOrder, OrderType};
     use risingwave_pb::data::PbDataType;
@@ -772,7 +751,7 @@ mod tests {
 
     use super::*;
     use crate::executor::SortExecutor;
-    use crate::executor::test_utils::{MockExecutor, diff_executor_output};
+    use crate::executor::test_utils::{MockExecutor, PeakCounter, diff_executor_output};
 
     const CHUNK_SIZE: usize = 1024;
 
@@ -1089,24 +1068,28 @@ mod tests {
 
     #[tokio::test]
     async fn test_spill_hash_agg() {
-        let src_exec = Box::new(MockExecutor::with_chunk(
-            DataChunk::from_pretty(
-                "i i i
-                 0 1 1
-                 1 1 1
-                 0 0 1
-                 1 1 2
-                 1 0 1
-                 0 0 2
-                 1 1 3
-                 0 1 2",
-            ),
-            Schema::new(vec![
-                Field::unnamed(DataType::Int32),
-                Field::unnamed(DataType::Int32),
-                Field::unnamed(DataType::Int64),
-            ]),
+        let mut src_exec = MockExecutor::new(Schema::new(vec![
+            Field::unnamed(DataType::Int32),
+            Field::unnamed(DataType::Int32),
+            Field::unnamed(DataType::Int32),
+        ]));
+        // With no memory budget, the first pass admits no group and writes out every row, and the
+        // pass over each partition aggregates its rows in the minimum working set.
+        src_exec.add(DataChunk::from_pretty(
+            "i i i
+             0 1 1
+             1 1 1
+             0 0 1
+             1 1 2",
         ));
+        src_exec.add(DataChunk::from_pretty(
+            "i i i
+             1 0 1
+             0 0 2
+             1 1 3
+             0 1 2",
+        ));
+        let src_exec = Box::new(src_exec);
 
         let agg_call = AggCall {
             kind: PbAggKind::Sum as i32,
@@ -1168,5 +1151,396 @@ mod tests {
 
         let expect_exec = create_order_by_executor(expect_exec);
         diff_executor_output(actual_exec, expect_exec).await;
+    }
+
+    /// Output rows of `calls` over `input` grouped by its first column with keys `K`, sorted.
+    /// Without `mem_context` the aggregation cannot spill.
+    async fn spill_test_agg<K: HashKey + Send + Sync>(
+        calls: &[&str],
+        input: &[DataChunk],
+        mem_context: Option<MemoryContext>,
+    ) -> Result<Vec<String>> {
+        let aggs = calls.iter().map(|call| pass_test_agg(call)).collect_vec();
+        let group_key_type = input[0].column_at(0).data_type();
+        let fields = std::iter::once(Field::unnamed(group_key_type.clone()))
+            .chain(aggs.iter().map(|agg| Field::unnamed(agg.return_type())))
+            .collect();
+        let mut child = MockExecutor::new(Schema::new(
+            input[0]
+                .columns()
+                .iter()
+                .map(|column| Field::unnamed(column.data_type()))
+                .collect(),
+        ));
+        for chunk in input {
+            child.add(chunk.clone());
+        }
+        let executor = Box::new(HashAggExecutor::<K>::new(
+            Arc::new(aggs),
+            vec![0],
+            vec![group_key_type],
+            Schema { fields },
+            Box::new(child),
+            "HashAggExecutor".to_owned(),
+            CHUNK_SIZE,
+            mem_context.clone().unwrap_or_else(MemoryContext::none),
+            mem_context.is_some().then_some(SpillBackend::Memory),
+            BatchSpillMetrics::for_test(),
+            ShutdownToken::empty(),
+        ));
+        let mut rows = vec![];
+        let mut stream = executor.execute();
+        while let Some(chunk) = stream.next().await {
+            rows.extend(chunk?.rows().map(|row| format!("{:?}", row.to_owned_row())));
+        }
+        rows.sort();
+        Ok(rows)
+    }
+
+    /// Checks that aggregating `input` under `mem_context` gives the same groups as in memory. With
+    /// no memory, the first pass writes out every row, and later passes admit groups while they hold
+    /// no more than the minimum working set.
+    async fn check_spilled_agg<K: HashKey + Send + Sync>(
+        calls: &[&str],
+        input: &[DataChunk],
+        mem_context: MemoryContext,
+    ) {
+        let expected = spill_test_agg::<K>(calls, input, None).await.unwrap();
+        let actual = spill_test_agg::<K>(calls, input, Some(mem_context))
+            .await
+            .unwrap();
+        assert!(actual == expected, "{calls:?}");
+    }
+
+    /// Aggregates whose states cannot be encoded spill too, as long as the groups that a pass
+    /// admitted stop growing once it admits no more. Here each input chunk holds whole groups, and
+    /// the first pass admits those of the first chunks. Those of `array_agg` over an int8 are then
+    /// over the limit, and hold more than the minimum working set.
+    #[tokio::test]
+    async fn test_spill_hash_agg_any_aggregate() {
+        let input = (0..100)
+            .map(|chunk| {
+                let rows = 0..256i64;
+                let row = |r: i64| chunk * 256 + r;
+                DataChunk::new(
+                    vec![
+                        I32Array::from_iter(rows.clone().map(|r| {
+                            (chunk != 3 || r < 224).then_some((chunk * 8 + r / 32) as i32)
+                        }))
+                        .into_ref(),
+                        I32Array::from_iter(
+                            rows.clone()
+                                .map(|r| (row(r) % 5 != 0).then_some((row(r) % 17) as i32)),
+                        )
+                        .into_ref(),
+                        I64Array::from_iter(rows.map(|r| Some(row(r)))).into_ref(),
+                    ],
+                    256,
+                )
+            })
+            .collect_vec();
+        for (call, limit_kb) in [
+            ("(count:int8 $1:int4)", 16),
+            ("(sum:int8 $1:int4)", 16),
+            ("(count:int8 $1:int4 distinct)", 16),
+            ("(sum:int8 $1:int4 distinct)", 16),
+            ("(array_agg:int4[] $1:int4 orderby $2:asc)", 16),
+            ("(array_agg:int8[] $2:int8 orderby $2:desc)", 1280),
+            ("(first_value:int8 $2:int8 orderby $2:asc)", 16),
+            ("(max:int4 $1:int4)", 16),
+        ] {
+            let ctx = MemoryContext::root(TrAdderAtomic::new(0), limit_kb << 10);
+            check_spilled_agg::<Key32>(&[call], &input, ctx).await;
+        }
+    }
+
+    /// Input of `chunks` chunks: a group key of `groups` values interleaved row by row, a string of
+    /// `width` bytes, and a comma.
+    fn growing_states_input(chunks: i32, groups: i32, width: usize) -> Vec<DataChunk> {
+        let value = "v".repeat(width);
+        (0..chunks)
+            .map(|chunk| {
+                let rows = (0..1024).map(|row| chunk * 1024 + row);
+                DataChunk::new(
+                    vec![
+                        I32Array::from_iter(rows.map(|row| Some(row % groups))).into_ref(),
+                        Utf8Array::from_iter((0..1024).map(|_| Some(value.as_str()))).into_ref(),
+                        Utf8Array::from_iter((0..1024).map(|_| Some(","))).into_ref(),
+                    ],
+                    1024,
+                )
+            })
+            .collect_vec()
+    }
+
+    /// States that keep growing after a pass stops admitting groups are written out with their
+    /// groups when they can be encoded, so the aggregation stays within the memory limit.
+    #[tokio::test]
+    async fn test_spill_hash_agg_growing_states() {
+        let input = growing_states_input(400, 1000, 100);
+        let calls = [
+            "(string_agg:varchar $1:varchar $2:varchar)",
+            "(count:int8 $1:varchar)",
+        ];
+        // The states end up about 40 MB.
+        let limit = 8 << 20;
+        let counter = PeakCounter::default();
+        let ctx = MemoryContext::root(counter.clone(), limit);
+        check_spilled_agg::<Key32>(&calls, &input, ctx).await;
+        // The limit, what one input chunk adds to the states, and the rows a partition writer holds
+        // and a chunk it writes.
+        let bound = limit as i64 + input[0].estimated_heap_size() as i64 + 2 * CHUNK_BYTES as i64;
+        let peak = counter.peak();
+        assert!(peak <= bound, "peak {peak} bytes, bound {bound}");
+    }
+
+    /// States that cannot be encoded, and so cannot be written out, keep growing in the minimum
+    /// working set, in the first pass too. Two `array_agg` groups grow to about 160 KB each, beyond
+    /// the 64 `KiB` limit.
+    #[tokio::test]
+    async fn test_spill_hash_agg_unencodable_growing_states() {
+        let input = growing_states_input(10, 2, 8);
+        let calls = ["(array_agg:varchar[] $1:varchar)"];
+        let ctx = MemoryContext::root(TrAdderAtomic::new(0), 64 << 10);
+        check_spilled_agg::<Key32>(&calls, &input, ctx).await;
+    }
+
+    /// The heap of group keys is charged: 1000 groups whose keys are 1000 bytes long hold about 1 MB.
+    #[tokio::test]
+    async fn test_hash_agg_charges_group_keys() {
+        let keys = (0..1000).map(|i| format!("{i:01000}")).collect_vec();
+        let input = [DataChunk::new(
+            vec![Utf8Array::from_iter(keys.iter().map(|key| Some(key.as_str()))).into_ref()],
+            1000,
+        )];
+        let counter = PeakCounter::default();
+        let groups = spill_test_agg::<SerializedKey>(
+            &["(count:int8)"],
+            &input,
+            Some(MemoryContext::root(counter.clone(), 64 << 20)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(groups.len(), 1000);
+        assert!(counter.peak() >= 1_000_000, "peak {} bytes", counter.peak());
+    }
+
+    fn pass_test_agg(call: &str) -> BoxedAggregateFunction {
+        build_agg(&risingwave_expr::aggregate::AggCall::from_pretty(call)).unwrap()
+    }
+
+    const PASS_TEST_KEY_TYPES: &[DataType] = &[DataType::Int32];
+
+    /// An aggregation of `aggs` over strings, grouped by an int4 key, with no memory free.
+    fn pass_test_aggregation(aggs: &[BoxedAggregateFunction]) -> Aggregation<'_> {
+        Aggregation {
+            aggs,
+            group_key_columns: &[0],
+            group_key_types: PASS_TEST_KEY_TYPES,
+            input_data_types: vec![DataType::Int32, DataType::Varchar, DataType::Varchar],
+            state_key_columns: vec![0],
+            state_data_types: (PASS_TEST_KEY_TYPES.iter().cloned())
+                .chain(aggs.iter().map(|agg| agg.return_type()))
+                .collect(),
+            chunk_size: CHUNK_SIZE,
+            mem_context: MemoryContext::for_spill_test(),
+            spill_backend: Some(SpillBackend::Memory),
+            spill_metrics: BatchSpillMetrics::for_test(),
+            identity: "HashAggExecutor",
+        }
+    }
+
+    /// While its states do not grow, a pass makes use of the limit without exceeding it: a new
+    /// group counts what the hash table grows by, and what the chunk took before it.
+    #[tokio::test]
+    async fn test_spill_pass_admits_within_limit() {
+        let aggs = (0..4).map(|_| pass_test_agg("(count:int8)")).collect_vec();
+        let input = growing_states_input(1, 1024, 1);
+        for limit in (8..64).map(|kb| kb << 10) {
+            let agg = Aggregation {
+                mem_context: MemoryContext::root(TrAdderAtomic::new(0), limit),
+                ..pass_test_aggregation(&aggs)
+            };
+            let mut pass = Pass::<Key32>::new(&agg, 0);
+            let chunk = input[0].clone().into();
+            pass.update(&agg, chunk, &mut None).await.unwrap();
+            let held = pass.holds() as u64;
+            assert!(
+                (limit / 4..=limit).contains(&held),
+                "{held} bytes held, limit {limit}"
+            );
+        }
+    }
+
+    /// A pass that cannot write out its states is over the limit once everything it holds exceeds
+    /// the minimum working set, hash table included, even when its keys and states do not.
+    #[test]
+    fn test_spill_pass_unencodable_counts_table() {
+        let aggs = [pass_test_agg("(array_agg:varchar[] $1:varchar)")];
+        let agg = pass_test_aggregation(&aggs);
+        let mut pass = Pass::<Key32>::new(&agg, 1);
+        let keys = DataChunk::new(
+            vec![I32Array::from_iter((0..100_000).map(Some)).into_ref()],
+            100_000,
+        );
+        for key in <Key32>::build_many(&[0], &keys) {
+            if pass.holds() as u64 > MIN_WORKING_SET_BYTES {
+                break;
+            }
+            let states = vec![aggs[0].create_state().unwrap()];
+            pass.held.grow(group_heap_size(&key, &states));
+            pass.groups.insert(key, states);
+        }
+        assert!((pass.held.bytes() as u64) < MIN_WORKING_SET_BYTES);
+        assert!(pass.over_limit(&agg));
+    }
+
+    /// A pass over a partition takes back the first group whose states it restores when the group
+    /// fits within the minimum working set on its own, with a hash table of one group, as those that
+    /// earlier passes write out do, even when no memory is free; and fails on a larger one.
+    #[tokio::test]
+    async fn test_spill_pass_restores_first_group() {
+        let aggs = [pass_test_agg("(string_agg:varchar $1:varchar $2:varchar)")];
+        let agg = pass_test_aggregation(&aggs);
+        let empty = aggs[0].decode_state(Some("".into())).unwrap();
+        let fitting = MIN_WORKING_SET_BYTES as usize
+            - hash_table_bytes::<(Key32, Vec<AggregateState>)>(1)
+            - empty.estimated_size();
+        for (len, fits) in [(fitting, true), (fitting + 1, false)] {
+            let value = "v".repeat(len);
+            let states = DataChunk::new(
+                vec![
+                    I32Array::from_iter([Some(0)]).into_ref(),
+                    Utf8Array::from_iter([Some(value.as_str())]).into_ref(),
+                ],
+                1,
+            );
+            let mut pass = Pass::<Key32>::new(&agg, 1);
+            let result = pass.restore(&agg, states, &mut None).await;
+            if fits {
+                result.unwrap();
+                assert_eq!(pass.groups.len(), 1);
+                assert_eq!(pass.groups.values().next().unwrap().capacity(), 1);
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(BatchError::OutOfMemory {
+                            reason: Some(_),
+                            ..
+                        })
+                    ),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+
+    /// The chunk that takes an aggregation over the memory limit may grow its states, even after
+    /// the pass stopped admitting groups while under the limit, here as the key of group `b` alone
+    /// is larger than the 512 `KiB` limit. Group `a` grows to 2 MB in one chunk.
+    #[tokio::test]
+    async fn test_spill_hash_agg_crossing_chunk() {
+        let b = "b".repeat(700 << 10);
+        let value = "v".repeat(2048);
+        let chunk = |keys: Vec<&str>, value: &str| {
+            let rows = keys.len();
+            DataChunk::new(
+                vec![
+                    Utf8Array::from_iter(keys.into_iter().map(Some)).into_ref(),
+                    Utf8Array::from_iter((0..rows).map(|_| Some(value))).into_ref(),
+                    Utf8Array::from_iter((0..rows).map(|_| Some(","))).into_ref(),
+                ],
+                rows,
+            )
+        };
+        let input = [
+            chunk(vec!["a", b.as_str()], "v"),
+            chunk(vec!["a"; 1000], value.as_str()),
+        ];
+        let calls = ["(string_agg:varchar $1:varchar $2:varchar)"];
+        let ctx = MemoryContext::root(TrAdderAtomic::new(0), 512 << 10);
+        check_spilled_agg::<SerializedKey>(&calls, &input, ctx).await;
+    }
+
+    /// Growing states fail with `OutOfMemory` rather than exceed the memory limit when they cannot
+    /// be encoded, or when one group exceeds the limit on its own, even beside other groups.
+    #[tokio::test]
+    async fn test_spill_hash_agg_growing_states_out_of_memory() {
+        let string_agg = ["(string_agg:varchar $1:varchar $2:varchar)"];
+        // Group 0 exceeds the limit in the second chunk and grows in the last, beside group 1.
+        let beside_small_group = [(2, 100), (1, 1000), (1, 100)]
+            .into_iter()
+            .flat_map(|(groups, width)| growing_states_input(1, groups, width))
+            .collect_vec();
+        for (calls, input) in [
+            (
+                ["(array_agg:varchar[] $1:varchar)"],
+                growing_states_input(100, 4, 100),
+            ),
+            (string_agg, growing_states_input(100, 1, 100)),
+            (string_agg, beside_small_group),
+        ] {
+            let result = spill_test_agg::<Key32>(
+                &calls,
+                &input,
+                Some(MemoryContext::root(TrAdderAtomic::new(0), 1 << 20)),
+            )
+            .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(BatchError::OutOfMemory {
+                        reason: Some(_),
+                        ..
+                    })
+                ),
+                "{calls:?}: {result:?}"
+            );
+        }
+    }
+
+    /// Groups that a pass over a partition cannot hold go to partitions of the next level: each
+    /// partition of the first level here has about 10,000 groups, whose hash table alone takes more
+    /// than the minimum working set while it grows.
+    #[tokio::test]
+    async fn test_spill_hash_agg_levels() {
+        let input = (0..196)
+            .map(|chunk| {
+                let rows = (0..1024).map(|row| chunk * 1024 + row);
+                let payloads = rows.clone().map(|row| (row % 97).to_string()).collect_vec();
+                DataChunk::new(
+                    vec![
+                        I32Array::from_iter(rows.map(Some)).into_ref(),
+                        Utf8Array::from_iter(payloads.iter().map(|p| Some(p.as_str()))).into_ref(),
+                    ],
+                    1024,
+                )
+            })
+            .collect_vec();
+        let calls = ["(count:int8 $1:varchar)", "(max:varchar $1:varchar)"];
+        check_spilled_agg::<Key32>(&calls, &input, MemoryContext::for_spill_test()).await;
+    }
+
+    /// A pass that is over the limit when a chunk starts, as other queries took the memory, stops
+    /// admitting groups before it writes out the states that the chunk grows.
+    #[tokio::test]
+    async fn test_spill_pass_over_limit_from_others() {
+        let aggs = [pass_test_agg("(string_agg:varchar $1:varchar $2:varchar)")];
+        let root = MemoryContext::root(TrAdderAtomic::new(0), 1 << 20);
+        let others = MemoryContext::new(Some(root.clone()), TrAdderAtomic::new(0));
+        let agg = Aggregation {
+            mem_context: MemoryContext::new(Some(root), TrAdderAtomic::new(0)),
+            ..pass_test_aggregation(&aggs)
+        };
+        let mut pass = Pass::<Key32>::new(&agg, 0);
+        let mut dir = None;
+        let chunk = DataChunk::from_pretty("i T T\n 0 v ,");
+        pass.update(&agg, chunk.into(), &mut dir).await.unwrap();
+        assert_eq!(pass.groups.values().next().unwrap().capacity(), 1);
+        others.add_unchecked(1 << 20);
+        let chunk = DataChunk::from_pretty("i T T\n 0 w ,");
+        pass.update(&agg, chunk.into(), &mut dir).await.unwrap();
+        assert!(pass.writer.is_some());
     }
 }

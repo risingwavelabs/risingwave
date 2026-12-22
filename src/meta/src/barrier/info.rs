@@ -132,6 +132,12 @@ impl SharedActorInfosInner {
     pub fn iter_over_fragments(&self) -> impl Iterator<Item = (&FragmentId, &SharedFragmentInfo)> {
         self.info.values().flatten()
     }
+
+    pub fn worker_slot_mappings(&self) -> Vec<PbFragmentWorkerSlotMapping> {
+        self.iter_over_fragments()
+            .map(|(_, fragment)| rebuild_fragment_mapping(fragment))
+            .collect()
+    }
 }
 
 #[derive(Clone, educe::Educe)]
@@ -392,7 +398,7 @@ impl BarrierInfo {
 
 #[derive(Clone, Debug)]
 pub enum SubscriberType {
-    Subscription(u64),
+    Subscription,
     SnapshotBackfill,
 }
 
@@ -594,19 +600,28 @@ impl InflightDatabaseInfo {
     pub(super) fn assign_cdc_backfill_splits(
         &mut self,
         job_id: JobId,
+        new_fragment_id: Option<FragmentId>,
     ) -> MetaResult<Option<HashMap<ActorId, PbCdcTableSnapshotSplits>>> {
         let job = self.jobs.get_mut(&job_id).expect("should exist");
-        if let Some(tracker) = &mut job.cdc_table_backfill_tracker {
-            let cdc_scan_fragment_id = tracker.cdc_scan_fragment_id();
-            let actors = job.fragment_infos[&cdc_scan_fragment_id]
-                .actors
-                .keys()
-                .copied()
-                .collect();
-            tracker.reassign_splits(actors).map(Some)
-        } else {
-            Ok(None)
+
+        let Some(tracker) = &mut job.cdc_table_backfill_tracker else {
+            return Ok(None);
+        };
+
+        let fragment_id = new_fragment_id.unwrap_or_else(|| tracker.cdc_scan_fragment_id());
+        let actors = job.fragment_infos[&fragment_id]
+            .actors
+            .keys()
+            .copied()
+            .collect();
+
+        let assignment = tracker.reassign_splits(actors)?;
+
+        if let Some(new_fragment_id) = new_fragment_id {
+            tracker.set_cdc_scan_fragment_id(new_fragment_id);
         }
+
+        Ok(Some(assignment))
     }
 
     pub(super) fn apply_collected_command(
@@ -803,7 +818,7 @@ impl InflightDatabaseInfo {
         self.jobs.iter().filter_map(|(job_id, info)| {
             info.subscribers
                 .values()
-                .any(|subscriber| matches!(subscriber, SubscriberType::Subscription(_)))
+                .any(|subscriber| matches!(subscriber, SubscriberType::Subscription))
                 .then_some(job_id.as_mv_table_id())
         })
     }
@@ -832,30 +847,6 @@ impl InflightDatabaseInfo {
             .expect("should exist")
             .subscribers
             .remove(&subscriber_id)
-    }
-
-    pub fn update_subscription_retention(
-        &mut self,
-        job_id: JobId,
-        subscriber_id: SubscriberId,
-        retention_second: u64,
-    ) {
-        let job = self.jobs.get_mut(&job_id).expect("should exist");
-        match job.subscribers.get_mut(&subscriber_id) {
-            Some(SubscriberType::Subscription(current_retention)) => {
-                *current_retention = retention_second;
-            }
-            Some(SubscriberType::SnapshotBackfill) => {
-                warn!(
-                    %job_id,
-                    %subscriber_id,
-                    "cannot update retention for snapshot backfill subscriber"
-                );
-            }
-            None => {
-                warn!(%job_id, %subscriber_id, "subscription subscriber not found");
-            }
-        }
     }
 
     fn fragment_mut(&mut self, fragment_id: FragmentId) -> (&mut InflightFragmentInfo, JobId) {

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use futures_async_stream::for_await;
-use parking_lot::RwLock;
+use parking_lot::{RecursiveRwLock, RwLock};
 use pgwire::net::{Address, AddressRef};
 use pgwire::pg_response::StatementType;
 use pgwire::pg_server::{SessionId, SessionManager, UserAuthenticator};
@@ -258,7 +258,7 @@ pub async fn get_explain_output(mut rsp: RwPgResponse) -> String {
 }
 
 pub struct MockCatalogWriter {
-    catalog: Arc<RwLock<Catalog>>,
+    catalog: Arc<RecursiveRwLock<Catalog>>,
     id: AtomicU32,
     table_id_to_schema_id: RwLock<HashMap<u32, SchemaId>>,
     schema_id_to_database_id: RwLock<HashMap<SchemaId, DatabaseId>>,
@@ -726,7 +726,7 @@ impl CatalogWriter for MockCatalogWriter {
             for schema in database.iter_schemas() {
                 if let Some(subscription) = schema.get_subscription_by_id(subscription_id) {
                     let mut pb_subscription = subscription.to_proto();
-                    pb_subscription.retention_seconds = retention_seconds;
+                    pb_subscription.retention_seconds = Some(retention_seconds);
                     pb_subscription.definition = definition;
                     self.catalog.write().update_subscription(&pb_subscription);
                     return Ok(());
@@ -873,7 +873,7 @@ impl CatalogWriter for MockCatalogWriter {
 
 impl MockCatalogWriter {
     pub fn new(
-        catalog: Arc<RwLock<Catalog>>,
+        catalog: Arc<RecursiveRwLock<Catalog>>,
         hummock_snapshot_manager: HummockSnapshotManagerRef,
     ) -> Self {
         catalog.write().create_database(&PbDatabase {
@@ -1077,7 +1077,7 @@ impl MockCatalogWriter {
 
 pub struct MockUserInfoWriter {
     id: AtomicU32,
-    user_info: Arc<RwLock<UserInfoManager>>,
+    user_info: Arc<RecursiveRwLock<UserInfoManager>>,
 }
 
 #[async_trait::async_trait]
@@ -1177,7 +1177,7 @@ impl UserInfoWriter for MockUserInfoWriter {
 }
 
 impl MockUserInfoWriter {
-    pub fn new(user_info: Arc<RwLock<UserInfoManager>>) -> Self {
+    pub fn new(user_info: Arc<RecursiveRwLock<UserInfoManager>>) -> Self {
         user_info.write().create_user(UserInfo {
             id: DEFAULT_SUPER_USER_ID,
             name: DEFAULT_SUPER_USER.to_owned(),
@@ -1391,6 +1391,15 @@ impl FrontendMetaClient for MockFrontendMetaClient {
 
     async fn get_cluster_recovery_status(&self) -> RpcResult<RecoveryStatus> {
         Ok(RecoveryStatus::StatusRunning)
+    }
+
+    async fn warm_up_table_cache(
+        &self,
+        _table_id: risingwave_common::id::TableId,
+        _concurrency: u32,
+        _user_id: UserId,
+    ) -> RpcResult<(u64, u32)> {
+        unimplemented!()
     }
 
     async fn get_cluster_limits(&self) -> RpcResult<Vec<ClusterLimit>> {
