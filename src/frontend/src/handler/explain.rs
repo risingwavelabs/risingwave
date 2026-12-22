@@ -166,7 +166,7 @@ pub async fn do_handle_explain(
             // traces for better debugging experience.
             _ => {
                 let context: OptimizerContextRef =
-                    OptimizerContext::new(handler_args, explain_options).into();
+                    OptimizerContext::new(handler_args, explain_options)?.into();
                 let context_clone = context.clone();
 
                 let res = match stmt {
@@ -283,10 +283,8 @@ pub async fn do_handle_explain(
                 if let Ok(plan) = &plan {
                     match plan {
                         PlanToExplain::Rw(PhysicalPlanRef::Batch(plan)) => {
-                            let worker_node_manager_reader = WorkerNodeSelector::new(
-                                session.env().worker_node_manager_ref(),
-                                session.is_barrier_read(),
-                            );
+                            let worker_node_manager_reader =
+                                WorkerNodeSelector::new(session.env().worker_node_manager_ref());
                             batch_plan_fragmenter = Some(BatchPlanFragmenter::new(
                                 worker_node_manager_reader,
                                 session.env().catalog_reader().clone(),

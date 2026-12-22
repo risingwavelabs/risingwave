@@ -20,12 +20,13 @@ use risingwave_hummock_sdk::key::{FullKey, UserKey, UserKeyRange};
 use risingwave_hummock_sdk::{EpochWithGap, HummockEpoch};
 
 use crate::hummock::HummockResult;
-use crate::hummock::iterator::{Backward, HummockIterator};
+use crate::hummock::iterator::{Backward, HummockIterator, is_epoch_visible};
 use crate::hummock::local_version::pinned_version::PinnedVersion;
 use crate::hummock::value::HummockValue;
 use crate::monitor::StoreLocalStatistic;
 
 /// [`BackwardUserIterator`] can be used by user directly.
+/// Epoch eligibility is `min_epoch <= epoch <= read_epoch`, matching forward scans and point reads.
 pub struct BackwardUserIterator<I: HummockIterator<Direction = Backward>> {
     /// Inner table iterator.
     iterator: I,
@@ -51,7 +52,7 @@ pub struct BackwardUserIterator<I: HummockIterator<Direction = Backward>> {
     /// Only reads values if `epoch <= self.read_epoch`.
     read_epoch: HummockEpoch,
 
-    /// Only reads values if `ts > self.min_epoch`. use for ttl
+    /// Only reads values if `epoch >= self.min_epoch`; used for TTL.
     min_epoch: HummockEpoch,
 
     /// Ensures the SSTs needed by `iterator` won't be vacuumed.
@@ -136,10 +137,9 @@ impl<I: HummockIterator<Direction = Backward>> BackwardUserIterator<I> {
 
         while self.iterator.is_valid() {
             let full_key = self.iterator.key();
-            let epoch = full_key.epoch_with_gap.pure_epoch();
             let key = &full_key.user_key;
 
-            if epoch > self.min_epoch && epoch <= self.read_epoch {
+            if is_epoch_visible(full_key.epoch_with_gap, self.min_epoch, self.read_epoch) {
                 if self.just_met_new_key {
                     self.last_key = full_key.copy_into();
                     self.just_met_new_key = false;
@@ -317,7 +317,6 @@ mod tests {
     use risingwave_hummock_sdk::sstable_info::SstableInfo;
 
     use super::*;
-    use crate::hummock::iterator::MergeIterator;
     use crate::hummock::iterator::test_utils::{
         TEST_KEYS_COUNT, default_builder_opt_for_test, gen_iterator_test_sstable_base,
         gen_iterator_test_sstable_from_kv_pair, gen_iterator_test_sstable_with_incr_epoch,
@@ -325,8 +324,12 @@ mod tests {
         iterator_test_bytes_user_key_of, iterator_test_user_key_of, iterator_test_value_of,
         mock_sstable_store,
     };
+    use crate::hummock::iterator::{MergeIterator, UserIterator};
     use crate::hummock::test_utils::gen_test_sstable;
-    use crate::hummock::{BackwardSstableIterator, SstableStoreRef, TableHolder};
+    use crate::hummock::{
+        BackwardSstableIterator, SstableIterator, SstableIteratorReadOptions, SstableStoreRef,
+        TableHolder,
+    };
 
     #[tokio::test]
     async fn test_backward_user_basic() {
@@ -1172,16 +1175,113 @@ mod tests {
         ui.rewind().await.unwrap();
 
         let mut i = 0;
+        let mut found_boundary = false;
         while ui.is_valid() {
             let key = ui.key();
             let key_epoch = key.epoch_with_gap.pure_epoch();
-            assert!(key_epoch > min_epoch);
+            assert!(key_epoch >= min_epoch);
+            if key_epoch == min_epoch {
+                assert_eq!(
+                    key,
+                    iterator_test_bytes_key_of_epoch((min_count as usize - 1) * 3, min_count)
+                        .to_ref()
+                );
+                found_boundary = true;
+            }
 
             i += 1;
             ui.next().await.unwrap();
         }
 
-        let expect_count = TEST_KEYS_COUNT - min_count as usize;
+        assert!(found_boundary);
+        let expect_count = TEST_KEYS_COUNT - min_count as usize + 1;
         assert_eq!(i, expect_count);
+    }
+
+    #[tokio::test]
+    async fn test_min_epoch_forward_reverse() {
+        let sstable_store = mock_sstable_store().await;
+        let kv_pairs = vec![
+            (0, 199, HummockValue::put(iterator_test_value_of(0))),
+            (1, 200, HummockValue::put(iterator_test_value_of(1))),
+            (2, 200, HummockValue::delete()),
+            (2, 199, HummockValue::put(iterator_test_value_of(2))),
+            (3, 201, HummockValue::put(iterator_test_value_of(3))),
+            (3, 200, HummockValue::put(iterator_test_value_of(30))),
+            (4, 301, HummockValue::put(iterator_test_value_of(40))),
+            (4, 300, HummockValue::put(iterator_test_value_of(4))),
+            (5, 301, HummockValue::put(iterator_test_value_of(5))),
+            (6, 200, HummockValue::delete()),
+            (6, 199, HummockValue::put(iterator_test_value_of(6))),
+            (7, 200, HummockValue::put(iterator_test_value_of(7))),
+            (8, 0, HummockValue::put(iterator_test_value_of(8))),
+        ];
+        let (table, sstable_info) =
+            gen_iterator_test_sstable_from_kv_pair(0, kv_pairs, sstable_store.clone()).await;
+
+        for min_epoch in [0, 199, 200, 201] {
+            let expected: Vec<_> = [(0, 199), (1, 200), (3, 201), (4, 300), (7, 200), (8, 0)]
+                .into_iter()
+                .filter(|&(_, epoch)| epoch >= min_epoch)
+                .map(|(key, epoch)| {
+                    (
+                        iterator_test_bytes_key_of_epoch(key, epoch),
+                        iterator_test_value_of(key),
+                    )
+                })
+                .collect();
+            let mut forward = UserIterator::for_test_with_epoch(
+                SstableIterator::new(
+                    table.clone(),
+                    sstable_store.clone(),
+                    std::sync::Arc::new(SstableIteratorReadOptions::default()),
+                    &sstable_info,
+                ),
+                (Unbounded, Unbounded),
+                test_epoch(300),
+                test_epoch(min_epoch),
+            );
+            let mut backward = BackwardUserIterator::new(
+                BackwardSstableIterator::new(table.clone(), sstable_store.clone(), &sstable_info),
+                (Unbounded, Unbounded),
+                test_epoch(300),
+                test_epoch(min_epoch),
+                None,
+            );
+
+            forward.rewind().await.unwrap();
+            let mut forward_result = Vec::new();
+            while forward.is_valid() {
+                forward_result.push((forward.key().copy_into(), forward.value().to_vec()));
+                forward.next().await.unwrap();
+            }
+            assert_eq!(forward_result, expected);
+
+            backward.rewind().await.unwrap();
+            let mut backward_result = Vec::new();
+            while backward.is_valid() {
+                backward_result.push((backward.key().copy_into(), backward.value().to_vec()));
+                backward.next().await.unwrap();
+            }
+            backward_result.reverse();
+            assert_eq!(backward_result, forward_result);
+
+            for seek_index in 0..=9 {
+                let seek_key = iterator_test_bytes_user_key_of(seek_index);
+                backward.seek(seek_key.as_ref()).await.unwrap();
+                let mut seek_result = Vec::new();
+                while backward.is_valid() {
+                    seek_result.push((backward.key().copy_into(), backward.value().to_vec()));
+                    backward.next().await.unwrap();
+                }
+                seek_result.reverse();
+                let expected_seek: Vec<_> = expected
+                    .iter()
+                    .filter(|(key, _)| key.user_key <= seek_key)
+                    .cloned()
+                    .collect();
+                assert_eq!(seek_result, expected_seek);
+            }
+        }
     }
 }

@@ -768,6 +768,14 @@ impl Binder {
                 ("shobj_description", raw_literal(ExprImpl::literal_varchar("".to_owned()))),
                 ("pg_is_in_recovery", raw_call(ExprType::PgIsInRecovery)),
                 ("rw_recovery_status", raw_call(ExprType::RwRecoveryStatus)),
+                ("rw_warmup", guard_by_len(|binder, [table_id]| {
+                    if !binder.is_for_batch() {
+                        return Err(ErrorCode::BindError(
+                            "rw_warmup is only supported in batch queries".to_owned(),
+                        ).into());
+                    }
+                    Ok(FunctionCall::new(ExprType::RwWarmup, vec![table_id])?.into())
+                })),
                 ("rw_cluster_id", raw_call(ExprType::RwClusterId)),
                 ("rw_epoch_to_ts", raw_call(ExprType::RwEpochToTs)),
                 ("rw_fragment_vnodes", raw_call(ExprType::RwFragmentVnodes)),
@@ -798,6 +806,12 @@ impl Binder {
                 })),
 
                 // AI model functions
+                ("ai_decide", raw(|_, inputs| super::ai_decide::bind(inputs))),
+                ("ai_questions", raw(|_, inputs| super::ai_decide::questions(inputs))),
+                ("ai_prob_question", raw(|_, inputs| super::ai_decide::question("noul", inputs))),
+                ("ai_choice_question", raw(|_, inputs| super::ai_decide::question("choice", inputs))),
+                ("ai_score_question", raw(|_, inputs| super::ai_decide::question("score", inputs))),
+                ("ai_option", raw(|_, inputs| super::ai_decide::option(inputs))),
                 ("openai_embedding", guard_by_len(|_binder, [arg0, arg1]| {
                     // check if the first two arguments are constants
                     if let ExprImpl::Literal(config) = &arg0 && let Some(ScalarImpl::Jsonb(_config)) = config.get_data() {

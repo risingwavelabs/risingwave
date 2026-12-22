@@ -189,6 +189,10 @@ impl GlobalRefreshManager {
         associated_source_id: Option<SourceId>,
         reason: TriggerReason,
     ) -> MetaResult<()> {
+        // Like a creating job: no reschedule or replacement of the table (e.g. `DROP CONNECTOR`)
+        // between the checks below and the collection of the barrier, after which the job is
+        // `Refreshing`.
+        let _reschedule_guard = self.scale_controller.reschedule_lock.read().await;
         let catalog = &self.metadata_manager.catalog_controller;
         let table = catalog.get_table_by_id(table_id).await?;
         if !table.refreshable {
@@ -226,9 +230,6 @@ impl GlobalRefreshManager {
             .await?
             .ok_or_else(|| anyhow!("staging table not found for refreshable table {}", table_id))?;
 
-        // Like a creating job: no reschedule or replacement of the table between the check above
-        // and the collection of the barrier, after which the job is `Refreshing`.
-        let _reschedule_guard = self.scale_controller.reschedule_lock.read().await;
         let trigger_time = now_millis();
         tracing::info!(%table_id, %trigger_time, ?reason, "scheduling refresh cycle");
         self.barrier_scheduler
@@ -306,6 +307,29 @@ impl GlobalRefreshManager {
         Ok(())
     }
 
+    pub fn report_source_stage(
+        &self,
+        source_id: SourceId,
+        stage: RefreshStage,
+        actors: HashSet<ActorId>,
+    ) -> MetaResult<()> {
+        let table_id = self
+            .cycles
+            .lock()
+            .trackers
+            .iter()
+            .find(|(_, tracker)| tracker.associated_source_id == source_id)
+            .map(|(table_id, _)| *table_id);
+
+        let Some(table_id) = table_id else {
+            // The cycle was abandoned or the table dropped meanwhile.
+            tracing::warn!(%source_id, ?stage, ?actors, "ignore refresh stage report without tracker");
+            return Ok(());
+        };
+
+        self.report_stage(table_id, stage, actors)
+    }
+
     /// Schedules the next stage once every actor of the stage reported; an unexpected reporter
     /// fails the barrier, which abandons the cycle through a recovery.
     pub fn report_stage(
@@ -331,8 +355,7 @@ impl GlobalRefreshManager {
         );
         let command = match stage {
             RefreshStage::List => Command::ListFinish {
-                table_id,
-                associated_source_id,
+                source_id: associated_source_id,
             },
             RefreshStage::Fetch => Command::LoadFinish {
                 table_id,

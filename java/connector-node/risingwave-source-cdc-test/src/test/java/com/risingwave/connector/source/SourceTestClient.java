@@ -69,18 +69,14 @@ public class SourceTestClient {
         return connection;
     }
 
-    public static ResultSet performQuery(Connection connection, String sql) {
+    public static ResultSet performQuery(Connection connection, String sql) throws SQLException {
         ResultSet resultSet = null;
-        try {
-            Statement statement = connection.createStatement();
-            if (statement.execute(sql)) {
-                resultSet = statement.getResultSet();
-                resultSet.next();
-            } else {
-                LOG.info("updated: " + statement.getUpdateCount());
-            }
-        } catch (SQLException e) {
-            LOG.warn("SQL Exception: {}", e.getMessage());
+        Statement statement = connection.createStatement();
+        if (statement.execute(sql)) {
+            resultSet = statement.getResultSet();
+            resultSet.next();
+        } else {
+            LOG.info("updated: " + statement.getUpdateCount());
         }
         return resultSet;
     }
@@ -195,10 +191,21 @@ public class SourceTestClient {
             ConnectorServiceProto.SourceType sourceType,
             long sourceId,
             Map<String, String> properties) {
+        return getEventStream(sourceType, sourceId, properties, "", false);
+    }
+
+    public Iterator<ConnectorServiceProto.GetEventStreamResponse> getEventStream(
+            ConnectorServiceProto.SourceType sourceType,
+            long sourceId,
+            Map<String, String> properties,
+            String startOffset,
+            boolean snapshotDone) {
         ConnectorServiceProto.GetEventStreamRequest req =
                 ConnectorServiceProto.GetEventStreamRequest.newBuilder()
                         .setSourceId(sourceId)
                         .setSourceType(sourceType)
+                        .setStartOffset(startOffset)
+                        .setSnapshotDone(snapshotDone)
                         .putAllProperties(properties)
                         .build();
         Iterator<ConnectorServiceProto.GetEventStreamResponse> responses = null;

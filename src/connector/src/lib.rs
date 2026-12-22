@@ -13,7 +13,7 @@
 // limitations under the License.
 
 #![expect(clippy::derive_partial_eq_without_eq)]
-#![warn(clippy::large_futures, clippy::large_stack_frames)]
+#![warn(clippy::large_futures, clippy::large_unopt_stack_frames)]
 #![feature(coroutines)]
 #![feature(proc_macro_hygiene)]
 #![feature(stmt_expr_attributes)]
@@ -26,7 +26,6 @@
 #![feature(error_generic_member_access)]
 #![feature(negative_impls)]
 #![feature(register_tool)]
-#![feature(never_type)]
 #![feature(map_try_insert)]
 #![register_tool(rw)]
 #![recursion_limit = "256"]
@@ -34,9 +33,11 @@
 #![feature(custom_inner_attributes)]
 #![feature(iter_array_chunks)]
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use duration_str::parse_std;
+use risingwave_common::config::MetricLevel;
 use serde::de;
 
 pub mod aws_utils;
@@ -67,6 +68,19 @@ pub const AUTO_SCHEMA_CHANGE_KEY: &str = "auto.schema.change";
 pub const SINK_CREATE_TABLE_IF_NOT_EXISTS_KEY: &str = "create_table_if_not_exists";
 pub const SINK_TARGET_TABLE_NAME: &str = "table.name";
 pub const SINK_INTERMEDIATE_TABLE_NAME: &str = "intermediate.table.name";
+
+static CONNECTOR_METRICS_LEVEL: OnceLock<MetricLevel> = OnceLock::new();
+
+pub fn init_connector_metrics(metric_level: MetricLevel) {
+    CONNECTOR_METRICS_LEVEL.get_or_init(|| metric_level);
+}
+
+fn connector_metrics_level() -> MetricLevel {
+    CONNECTOR_METRICS_LEVEL
+        .get()
+        .copied()
+        .unwrap_or(MetricLevel::Debug)
+}
 
 pub(crate) fn deserialize_u32_from_string<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
@@ -220,6 +234,16 @@ mod tests {
     fn test_iceberg_engine_fields_rust_up_to_date() {
         expect_file!("../src/sink/iceberg/engine_options.rs")
             .assert_eq(&generate_iceberg_engine_fields());
+    }
+
+    #[test]
+    fn test_orphan_file_cleanup_options_supported_by_iceberg_engine() {
+        use crate::sink::iceberg::is_iceberg_engine_option;
+
+        assert!(is_iceberg_engine_option("enable_orphan_file_cleanup"));
+        assert!(is_iceberg_engine_option(
+            "orphan_file_cleanup_min_age_millis"
+        ));
     }
 
     /// Test some serde behavior we rely on.

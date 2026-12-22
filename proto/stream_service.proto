@@ -94,33 +94,27 @@ message BarrierCompleteResponse {
   uint64 epoch = 9;
   reserved 10;
   reserved "database_id";
-  // Used for refreshable batch source.
-  // SourceExecutor reports the source load is finished, and then
-  // meta will issue a LoadFinish barrier to notify MaterializeExecutor to start diff calculation.
-  message LoadFinishedSource {
-    // The actor that reported the completion event.
-    uint32 reporter_actor_id = 1;
-    // The table ID for the refreshable batch source.
-    uint32 table_id = 2;
-    // The source identifier associated with the finished load.
-    uint32 associated_source_id = 3;
-  }
-  repeated LoadFinishedSource load_finished_sources = 11;
   map<uint32, hummock.VectorIndexDelta.VectorIndexAdds> vector_index_adds = 12;
   repeated CdcTableBackfillProgress cdc_table_backfill_progress = 13;
-  reserved 14, 15;
-  reserved "truncate_tables", "refresh_finished_tables";
-  // SourceExecutor reports the source list is finished, and then
-  // meta will issue a ListFinish barrier to notify the source to start loading.
-  message ListFinishedSource {
-    // The actor that reported the completion event.
+  reserved 11, 14, 15, 16;
+  reserved "load_finished_sources", "truncate_tables", "refresh_finished_tables", "list_finished_sources";
+  // Progress of a finite load, reported by its actors.
+  message LoadProgress {
+    // Lister only: all input has been assigned to the readers.
+    message ListFinished {}
+    // Reader only: all input assigned to this actor has been read.
+    message ReaderDone {}
+    message Failed {}
+
     uint32 reporter_actor_id = 1;
-    // The table ID for the refreshable batch source.
-    uint32 table_id = 2;
-    // The source identifier associated with the completed listing.
-    uint32 associated_source_id = 3;
+    stream_plan.LoadId load_id = 2;
+    oneof progress {
+      ListFinished list_finished = 3;
+      ReaderDone reader_done = 4;
+      Failed failed = 5;
+    }
   }
-  repeated ListFinishedSource list_finished_sources = 16;
+  repeated LoadProgress load_progress = 21;
   // SourceExecutor reports that CDC source has updated offset at least once.
   // Meta will mark the CDC source as created only after receiving this notification.
   message CdcSourceOffsetUpdated {
@@ -145,6 +139,16 @@ message BarrierCompleteResponse {
     uint32 table_id = 2;
   }
   repeated RefreshFinishedActor refresh_finished_actors = 19;
+  message TableChangeLogProgress {
+    uint32 fragment_id = 1;
+    uint32 upstream_table_id = 2;
+    uint32 progress_table_id = 3;
+    // Minimum truncate epoch across the vnodes covered by this report.
+    uint64 min_truncate_epoch = 4;
+    // Vnodes covered by this compute node's locally aggregated progress.
+    common.Buffer vnode_bitmap = 5;
+  }
+  repeated TableChangeLogProgress table_change_log_progress = 20;
 }
 
 message StreamingControlStreamRequest {

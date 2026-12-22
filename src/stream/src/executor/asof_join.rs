@@ -19,7 +19,7 @@
 //! Controlled by the session variable `streaming_asof_join_use_cache`.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
 use std::time::Duration;
 
@@ -36,6 +36,7 @@ use tokio::time::Instant;
 use super::barrier_align::*;
 use super::join::asof_join::*;
 use super::join::builder::JoinStreamChunkBuilder;
+use super::join::output_watermarks::OutputWatermarks;
 use super::join::row::JoinRow;
 use super::join::*;
 use super::watermark::*;
@@ -124,6 +125,7 @@ pub struct AsOfJoinExecutor<S: StateStore, const T: AsOfJoinTypePrimitive, E: As
     join_cache_evict_interval_rows: u32,
     /// Threshold for logging high join amplification warnings.
     high_join_amplification_threshold: usize,
+    output_watermarks: OutputWatermarks,
 }
 
 impl<S: StateStore, const T: AsOfJoinTypePrimitive, E: AsOfRowEncoding> std::fmt::Debug
@@ -186,6 +188,7 @@ impl<S: StateStore, const T: AsOfJoinTypePrimitive, E: AsOfRowEncoding> AsOfJoin
         asof_desc: AsOfDesc,
         use_cache: bool,
         high_join_amplification_threshold: usize,
+        output_watermark_columns: Option<HashSet<usize>>,
     ) -> Self {
         let join_cache_evict_interval_rows = ctx
             .config
@@ -301,6 +304,7 @@ impl<S: StateStore, const T: AsOfJoinTypePrimitive, E: AsOfRowEncoding> AsOfJoin
             cnt_rows_received: 0,
             join_cache_evict_interval_rows,
             high_join_amplification_threshold,
+            output_watermarks: OutputWatermarks::new(output_watermark_columns),
         }
     }
 
@@ -533,23 +537,22 @@ impl<S: StateStore, const T: AsOfJoinTypePrimitive, E: AsOfRowEncoding> AsOfJoin
             (&mut self.side_r, &mut self.side_l)
         };
 
-        // State cleaning
-        if side_update.join_key_indices[0] == watermark.col_idx {
-            side_match.ht.update_watermark(watermark.val.clone());
-        }
-
         // Select watermarks to yield.
         let wm_in_jk = side_update
             .join_key_indices
             .iter()
             .positions(|idx| *idx == watermark.col_idx);
         let mut watermarks_to_emit = vec![];
+        let mut clean_watermark = None;
         for idx in wm_in_jk {
             let buffers = self
                 .watermark_buffers
                 .entry(idx)
                 .or_insert_with(|| BufferedWatermarks::with_ids([SideType::Left, SideType::Right]));
             if let Some(selected_watermark) = buffers.handle_watermark(side, watermark.clone()) {
+                if idx == 0 {
+                    clean_watermark = Some(selected_watermark.val.clone());
+                }
                 let empty_indices = vec![];
                 let output_indices = side_update
                     .i2o_mapping_indexed
@@ -567,6 +570,39 @@ impl<S: StateStore, const T: AsOfJoinTypePrimitive, E: AsOfRowEncoding> AsOfJoin
                 }
             };
         }
+        // The larger side of the inequality gets the smaller of both sides' watermarks. The smaller
+        // side gets none: a new row of the larger side may match an old row of it.
+        let inequality_idx = if side == SideType::Left {
+            self.asof_desc.left_idx
+        } else {
+            self.asof_desc.right_idx
+        };
+        let larger_side = if self.asof_desc.inequality_type.left_side_is_larger() {
+            &self.side_l
+        } else {
+            &self.side_r
+        };
+        if watermark.col_idx == inequality_idx
+            && let Some(selected_watermark) = self
+                .watermark_buffers
+                .entry(larger_side.join_key_indices.len())
+                .or_insert_with(|| BufferedWatermarks::with_ids([SideType::Left, SideType::Right]))
+                .handle_watermark(side, watermark)
+        {
+            let output_indices = larger_side
+                .i2o_mapping_indexed
+                .get_vec(&larger_side.inequal_key_idx);
+            for output_idx in output_indices.into_iter().flatten() {
+                watermarks_to_emit.push(selected_watermark.clone().with_idx(*output_idx));
+            }
+        }
+        // State cleaning. Until the watermarks of both sides pass a join key, later rows of the
+        // lagging side may still read and write the rows of the key in both tables.
+        if let Some(watermark) = clean_watermark {
+            self.side_l.ht.update_watermark(watermark.clone());
+            self.side_r.ht.update_watermark(watermark);
+        }
+        self.output_watermarks.retain(&mut watermarks_to_emit);
         Ok(watermarks_to_emit)
     }
 
@@ -914,26 +950,26 @@ impl<S: StateStore, const T: AsOfJoinTypePrimitive, E: AsOfRowEncoding> AsOfJoin
                         AsOfInequalityType::Lt => (
                             prev_inequality_key
                                 .map(Either::Left)
-                                .map_or_else(|| Bound::Unbounded, Bound::Included),
+                                .map_or(Bound::Unbounded, Bound::Included),
                             Bound::Excluded(Either::Right(&inequal_key)),
                         ),
                         AsOfInequalityType::Le => (
                             prev_inequality_key
                                 .map(Either::Left)
-                                .map_or_else(|| Bound::Unbounded, Bound::Excluded),
+                                .map_or(Bound::Unbounded, Bound::Excluded),
                             Bound::Included(Either::Right(&inequal_key)),
                         ),
                         AsOfInequalityType::Gt => (
                             Bound::Excluded(Either::Right(&inequal_key)),
                             next_inequality_key
                                 .map(Either::Left)
-                                .map_or_else(|| Bound::Unbounded, Bound::Included),
+                                .map_or(Bound::Unbounded, Bound::Included),
                         ),
                         AsOfInequalityType::Ge => (
                             Bound::Included(Either::Right(&inequal_key)),
                             next_inequality_key
                                 .map(Either::Left)
-                                .map_or_else(|| Bound::Unbounded, Bound::Excluded),
+                                .map_or(Bound::Unbounded, Bound::Excluded),
                         ),
                     };
 
@@ -1008,14 +1044,17 @@ impl<S: StateStore, const T: AsOfJoinTypePrimitive, E: AsOfRowEncoding> AsOfJoin
 mod tests {
     use std::sync::atomic::AtomicU64;
 
+    use futures::TryStreamExt;
     use prometheus::Registry;
     use risingwave_common::array::*;
     use risingwave_common::catalog::{ColumnDesc, ColumnId, Field, TableId};
     use risingwave_common::config::MetricLevel;
     use risingwave_common::metrics::get_label;
+    use risingwave_common::row;
     use risingwave_common::util::epoch::test_epoch;
     use risingwave_common::util::sort_util::OrderType;
     use risingwave_storage::memory::MemoryStateStore;
+    use risingwave_storage::store::PrefetchOptions;
 
     use super::*;
     use crate::common::table::test_utils::gen_pbtable;
@@ -1064,6 +1103,43 @@ mod tests {
         use_cache: bool,
         metrics: Arc<StreamingMetrics>,
     ) -> (MessageSender, MessageSender, BoxedMessageStream) {
+        create_executor_with_store::<T>(
+            asof_desc,
+            use_cache,
+            metrics,
+            MemoryStateStore::new(),
+            None,
+        )
+        .await
+    }
+
+    /// The state table of a side, with pk (join key, inequality column, stream key).
+    async fn create_side_state_table(
+        mem_state: MemoryStateStore,
+        inequality_idx: usize,
+        table_id: u32,
+    ) -> StateTable<MemoryStateStore> {
+        create_in_memory_state_table(
+            mem_state,
+            &[DataType::Int64, DataType::Int64, DataType::Int64],
+            &[
+                OrderType::ascending(),
+                OrderType::ascending(),
+                OrderType::ascending(),
+            ],
+            &[0, inequality_idx, 1],
+            table_id,
+        )
+        .await
+    }
+
+    async fn create_executor_with_store<const T: AsOfJoinTypePrimitive>(
+        asof_desc: AsOfDesc,
+        use_cache: bool,
+        metrics: Arc<StreamingMetrics>,
+        mem_state: MemoryStateStore,
+        output_watermark_columns: Option<HashSet<usize>>,
+    ) -> (MessageSender, MessageSender, BoxedMessageStream) {
         let schema = Schema {
             fields: vec![
                 Field::unnamed(DataType::Int64), // join key
@@ -1078,33 +1154,8 @@ mod tests {
         let params_l = JoinParams::new(vec![0], vec![1]);
         let params_r = JoinParams::new(vec![0], vec![1]);
 
-        let mem_state = MemoryStateStore::new();
-
-        let state_l = create_in_memory_state_table(
-            mem_state.clone(),
-            &[DataType::Int64, DataType::Int64, DataType::Int64],
-            &[
-                OrderType::ascending(),
-                OrderType::ascending(),
-                OrderType::ascending(),
-            ],
-            &[0, asof_desc.left_idx, 1],
-            0,
-        )
-        .await;
-
-        let state_r = create_in_memory_state_table(
-            mem_state,
-            &[DataType::Int64, DataType::Int64, DataType::Int64],
-            &[
-                OrderType::ascending(),
-                OrderType::ascending(),
-                OrderType::ascending(),
-            ],
-            &[0, asof_desc.right_idx, 1],
-            1,
-        )
-        .await;
+        let state_l = create_side_state_table(mem_state.clone(), asof_desc.left_idx, 0).await;
+        let state_r = create_side_state_table(mem_state, asof_desc.right_idx, 1).await;
 
         let schema: Schema = [source_l.schema().fields(), source_r.schema().fields()]
             .concat()
@@ -1130,6 +1181,7 @@ mod tests {
             asof_desc,
             use_cache,
             2048, // high_join_amplification_threshold
+            output_watermark_columns,
         );
         (tx_l, tx_r, executor.boxed().execute())
     }
@@ -1481,6 +1533,159 @@ mod tests {
                 + 6 8 9 . . ."
             )
         );
+        Ok(())
+    }
+
+    /// The inequality gives its larger side the smaller of both sides' watermarks, also when that
+    /// column is a join key, whose other side has no watermark here.
+    #[tokio::test]
+    async fn test_asof_join_inequality_watermark() -> StreamExecutorResult<()> {
+        // (left column of the inequality, its type, listed columns, column that gets the watermark)
+        for (left_idx, inequality_type, output_watermark_columns, expected) in [
+            (1, AsOfInequalityType::Ge, None, Some(1)),
+            (1, AsOfInequalityType::Lt, None, Some(5)),
+            (0, AsOfInequalityType::Ge, None, Some(0)),
+            (1, AsOfInequalityType::Lt, Some(HashSet::from([0])), None),
+        ] {
+            let (mut tx_l, mut tx_r, mut join) =
+                create_executor_with_store::<{ AsOfJoinType::LeftOuter }>(
+                    AsOfDesc {
+                        left_idx,
+                        right_idx: 2,
+                        inequality_type,
+                    },
+                    false,
+                    Arc::new(StreamingMetrics::unused()),
+                    MemoryStateStore::new(),
+                    output_watermark_columns,
+                )
+                .await;
+            tx_l.push_barrier(test_epoch(1), false);
+            tx_r.push_barrier(test_epoch(1), false);
+            join.next_unwrap_ready_barrier()?;
+            tx_l.push_int64_watermark(left_idx, 10);
+            tx_r.push_int64_watermark(2, 20);
+            if let Some(col_idx) = expected {
+                assert_eq!(
+                    join.next_unwrap_ready_watermark()?,
+                    Watermark::new(col_idx, DataType::Int64, ScalarImpl::Int64(10))
+                );
+            }
+            join.next_unwrap_pending();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_asof_join_state_cleaning() -> StreamExecutorResult<()> {
+        for use_cache in [false, true] {
+            let store = MemoryStateStore::new();
+            // Inner join on `k` with `l.c1 >= r.c2`.
+            let create_executor = || {
+                create_executor_with_store::<{ AsOfJoinType::Inner }>(
+                    AsOfDesc {
+                        left_idx: 1,
+                        right_idx: 2,
+                        inequality_type: AsOfInequalityType::Ge,
+                    },
+                    use_cache,
+                    Arc::new(StreamingMetrics::unused()),
+                    store.clone(),
+                    None,
+                )
+            };
+            let (mut tx_l, mut tx_r, mut join) = create_executor().await;
+            tx_l.push_barrier(test_epoch(1), false);
+            tx_r.push_barrier(test_epoch(1), false);
+            join.next_unwrap_ready_barrier()?;
+            tx_r.push_chunk(StreamChunk::from_pretty(" I I I\n + 5 1 50"));
+            join.next_unwrap_pending();
+            tx_l.push_chunk(StreamChunk::from_pretty(" I I I\n + 5 100 0"));
+            assert_eq!(
+                join.next_unwrap_ready_chunk()?,
+                StreamChunk::from_pretty(" I I I I I I\n + 5 100 0 5 1 50")
+            );
+
+            tx_l.push_int64_watermark(0, 10);
+            tx_l.push_barrier(test_epoch(2), false);
+            tx_r.push_barrier(test_epoch(2), false);
+            join.next_unwrap_ready_barrier()?;
+            if use_cache {
+                // Recover, so that the cache does not hide the state. The upstream sends the left
+                // watermark again.
+                (tx_l, tx_r, join) = create_executor().await;
+                tx_l.push_barrier(test_epoch(2), false);
+                tx_r.push_barrier(test_epoch(2), false);
+                join.next_unwrap_ready_barrier()?;
+                tx_l.push_int64_watermark(0, 10);
+            }
+
+            // A right row of a key below the left watermark replaces the match.
+            tx_r.push_chunk(StreamChunk::from_pretty(" I I I\n + 5 2 60"));
+            assert_eq!(
+                join.next_unwrap_ready_chunk()?,
+                StreamChunk::from_pretty(
+                    " I I I I I I
+                    - 5 100 0 5 1 50
+                    + 5 100 0 5 2 60"
+                ),
+                "use_cache: {use_cache}"
+            );
+
+            // A left row of a key below the right watermark is deleted.
+            tx_r.push_chunk(StreamChunk::from_pretty(" I I I\n + 15 3 50"));
+            join.next_unwrap_pending();
+            tx_l.push_chunk(StreamChunk::from_pretty(" I I I\n + 15 101 0"));
+            assert_eq!(
+                join.next_unwrap_ready_chunk()?,
+                StreamChunk::from_pretty(" I I I I I I\n + 15 101 0 15 3 50")
+            );
+            tx_r.push_int64_watermark(0, 20);
+            for _ in 0..2 {
+                assert_eq!(
+                    join.next_unwrap_ready_watermark()?.val,
+                    ScalarImpl::Int64(10)
+                );
+            }
+            tx_l.push_barrier(test_epoch(3), false);
+            tx_r.push_barrier(test_epoch(3), false);
+            join.next_unwrap_ready_barrier()?;
+            tx_l.push_chunk(StreamChunk::from_pretty(" I I I\n - 15 101 0"));
+            assert_eq!(
+                join.next_unwrap_ready_chunk()?,
+                StreamChunk::from_pretty(" I I I I I I\n - 15 101 0 15 3 50")
+            );
+            tx_l.push_barrier(test_epoch(4), false);
+            tx_r.push_barrier(test_epoch(4), false);
+            join.next_unwrap_ready_barrier()?;
+
+            // Once both watermarks pass all keys, both tables are cleaned.
+            tx_l.push_int64_watermark(0, 20);
+            for _ in 0..2 {
+                assert_eq!(
+                    join.next_unwrap_ready_watermark()?.val,
+                    ScalarImpl::Int64(20)
+                );
+            }
+            tx_l.push_barrier(test_epoch(5), false);
+            tx_r.push_barrier(test_epoch(5), false);
+            join.next_unwrap_ready_barrier()?;
+            for (inequality_idx, table_id) in [(1, 0), (2, 1)] {
+                let mut table =
+                    create_side_state_table(store.clone(), inequality_idx, table_id).await;
+                table
+                    .init_epoch(EpochPair::new_test_epoch(test_epoch(5)))
+                    .await?;
+                let sub_range: &(Bound<OwnedRow>, Bound<OwnedRow>) =
+                    &(Bound::Unbounded, Bound::Unbounded);
+                let rows: Vec<OwnedRow> = table
+                    .iter_with_prefix(row::empty(), sub_range, PrefetchOptions::default())
+                    .await?
+                    .try_collect()
+                    .await?;
+                assert!(rows.is_empty(), "use_cache: {use_cache}, table: {table_id}");
+            }
+        }
         Ok(())
     }
 }

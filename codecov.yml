@@ -11,6 +11,9 @@ coverage:
         only_pulls: true # no status will be posted for commits not on a pull request
         paths:
           - "src/"
+        # `main-cron` also uploads coverage for some main commits. Exclude it so that base and PR are comparable.
+        flags:
+          - ci-pull-request
         target: auto # compared with the coverage from the base commit
         threshold: 0.1% # allow the coverage to drop by 0.1% and posting a success status
 codecov:

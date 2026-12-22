@@ -1,0 +1,104 @@
+control substitution on
+
+# A shared PostgreSQL CDC source accepts both values of `transactional` and ingests the snapshot
+# and the changes of a multi-statement upstream transaction with either of them.
+
+statement ok
+drop source if exists pg_transactional_off_src cascade;
+
+statement ok
+drop source if exists pg_transactional_on_src cascade;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name IN ('pg_transactional_off_slot', 'pg_transactional_on_slot') AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name IN ('pg_transactional_off_slot', 'pg_transactional_on_slot');
+    DROP PUBLICATION IF EXISTS pg_transactional_off_pub;
+    DROP PUBLICATION IF EXISTS pg_transactional_on_pub;
+    DROP TABLE IF EXISTS public.pg_transactional_option CASCADE;
+    CREATE TABLE public.pg_transactional_option (id int PRIMARY KEY, v int);
+    INSERT INTO public.pg_transactional_option VALUES (1, 10), (2, 20);
+    "
+
+statement ok
+create source pg_transactional_off_src with (
+    connector = 'postgres-cdc',
+    hostname = '${PGHOST:localhost}',
+    port = '${PGPORT:5432}',
+    username = '${PGUSER:$USER}',
+    password = '${PGPASSWORD:}',
+    database.name = '${PGDATABASE:postgres}',
+    schema.name = 'public',
+    publication.name = 'pg_transactional_off_pub',
+    slot.name = 'pg_transactional_off_slot',
+    transactional = 'false'
+);
+
+statement ok
+create source pg_transactional_on_src with (
+    connector = 'postgres-cdc',
+    hostname = '${PGHOST:localhost}',
+    port = '${PGPORT:5432}',
+    username = '${PGUSER:$USER}',
+    password = '${PGPASSWORD:}',
+    database.name = '${PGDATABASE:postgres}',
+    schema.name = 'public',
+    publication.name = 'pg_transactional_on_pub',
+    slot.name = 'pg_transactional_on_slot',
+    transactional = 'true'
+);
+
+statement ok
+create table pg_transactional_off_t (id int primary key, v int)
+from pg_transactional_off_src table 'public.pg_transactional_option';
+
+statement ok
+create table pg_transactional_on_t (id int primary key, v int)
+from pg_transactional_on_src table 'public.pg_transactional_option';
+
+query II retry 30 backoff 1s
+select * from pg_transactional_off_t order by id;
+----
+1 10
+2 20
+
+query II retry 30 backoff 1s
+select * from pg_transactional_on_t order by id;
+----
+1 10
+2 20
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -c "
+    BEGIN;
+    UPDATE public.pg_transactional_option SET v = 11 WHERE id = 1;
+    DELETE FROM public.pg_transactional_option WHERE id = 2;
+    INSERT INTO public.pg_transactional_option VALUES (3, 30);
+    COMMIT;
+    "
+
+query II retry 30 backoff 1s
+select * from pg_transactional_off_t order by id;
+----
+1 11
+3 30
+
+query II retry 30 backoff 1s
+select * from pg_transactional_on_t order by id;
+----
+1 11
+3 30
+
+statement ok
+drop source pg_transactional_off_src cascade;
+
+statement ok
+drop source pg_transactional_on_src cascade;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -c "DROP TABLE public.pg_transactional_option CASCADE;"

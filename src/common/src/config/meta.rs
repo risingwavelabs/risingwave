@@ -171,6 +171,10 @@ pub struct MetaConfig {
     #[serde(default = "default::meta::iceberg_gc_interval_sec")]
     pub iceberg_gc_interval_sec: u64,
 
+    /// Interval of scanning Iceberg table locations for orphan files.
+    #[serde(default = "default::meta::iceberg_orphan_file_cleanup_interval_sec")]
+    pub iceberg_orphan_file_cleanup_interval_sec: u64,
+
     /// Maximum time to wait for an iceberg compaction task report before the lease expires.
     #[serde(default = "default::meta::iceberg_compaction_report_timeout_sec")]
     pub iceberg_compaction_report_timeout_sec: u64,
@@ -511,6 +515,25 @@ where
     Ok(value)
 }
 
+/// Expose keepalive options in meta's compute and stream client tables.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RpcClientConfig")]
+struct MetaWorkerClientConfig {
+    #[serde(flatten, getter = "Clone::clone")]
+    rpc: RpcClientConfig,
+    #[serde(flatten)]
+    keepalive: RpcKeepaliveConfig,
+}
+
+impl From<MetaWorkerClientConfig> for RpcClientConfig {
+    fn from(config: MetaWorkerClientConfig) -> Self {
+        Self {
+            keepalive: config.keepalive,
+            ..config.rpc
+        }
+    }
+}
+
 /// The subsections `[meta.developer]`.
 ///
 /// It is put at [`MetaConfig::developer`].
@@ -590,10 +613,14 @@ pub struct MetaDeveloperConfig {
     )]
     pub hummock_time_travel_filter_out_objects_list_delta_batch_size: usize,
 
-    #[serde(default)]
+    /// Compute RPC client options. Set `http2_keep_alive_interval` to enable keepalive pings,
+    /// `keep_alive_timeout` to bound the wait for a reply, and `keep_alive_while_idle` to allow
+    /// pings without active RPCs. Both durations must be at least one second when set.
+    #[serde(default, with = "MetaWorkerClientConfig")]
     pub compute_client_config: RpcClientConfig,
 
-    #[serde(default)]
+    /// Stream RPC client options. Supports the same keepalive settings as `compute_client_config`.
+    #[serde(default, with = "MetaWorkerClientConfig")]
     pub stream_client_config: RpcClientConfig,
 
     #[serde(default)]
@@ -742,6 +769,10 @@ pub mod default {
 
         pub fn iceberg_gc_interval_sec() -> u64 {
             3600
+        }
+
+        pub fn iceberg_orphan_file_cleanup_interval_sec() -> u64 {
+            7 * 24 * 60 * 60
         }
 
         pub fn iceberg_compaction_report_timeout_sec() -> u64 {

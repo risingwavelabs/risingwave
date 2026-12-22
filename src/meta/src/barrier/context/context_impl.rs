@@ -13,12 +13,15 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use risingwave_common::catalog::{DatabaseId, FragmentTypeFlag, TableId};
 use risingwave_common::id::{JobId, PartialGraphId, SinkId};
+use risingwave_common::util::epoch::EpochPair;
 use risingwave_hummock_sdk::change_log::TableChangeLogs;
 use risingwave_meta_model::ActorId;
 use risingwave_meta_model::streaming_job::BackfillOrders;
@@ -26,9 +29,7 @@ use risingwave_pb::common::WorkerNode;
 use risingwave_pb::hummock::HummockVersionStats;
 use risingwave_pb::meta::PbTableRefillRuntimeConfig;
 use risingwave_pb::meta::subscribe_response::{Info, Operation};
-use risingwave_pb::stream_service::barrier_complete_response::{
-    PbListFinishedSource, PbLoadFinishedSource, PbRefreshFinishedActor,
-};
+use risingwave_pb::stream_service::barrier_complete_response::PbRefreshFinishedActor;
 use risingwave_rpc_client::StreamingControlHandle;
 use thiserror_ext::AsReport;
 
@@ -38,6 +39,7 @@ use crate::barrier::command::{
     PostCollectCommand, ResumeBackfillTarget, SinceTimestampResolvedEpoch,
 };
 use crate::barrier::context::{GlobalBarrierWorkerContext, GlobalBarrierWorkerContextImpl};
+use crate::barrier::load_progress::{LoadProgress, LoadReport};
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::schedule::MarkReadyOptions;
 use crate::barrier::{
@@ -46,15 +48,18 @@ use crate::barrier::{
     Scheduled,
 };
 use crate::hummock::CommitEpochInfo;
-use crate::manager::LocalNotification;
 use crate::manager::iceberg_pk_index_sink::{
-    IcebergPkIndexPreCommitMetadata, group_pre_commit_metadata,
+    IcebergPkIndexPreCommitMetadata, build_iceberg_config, group_pre_commit_metadata,
+    is_iceberg_pk_index_sink,
 };
 use crate::manager::sink_coordination::{RecoveryStart, RecoverySucceeded};
+use crate::manager::{LocalNotification, StreamingJob};
 use crate::model::FragmentDownstreamRelation;
 use crate::serving::{fetch_serving_infos, sync_serving_table_vnode_mappings_to_hummock};
 use crate::stream::{RefreshStage, SourceChange, cleanup_dropped_streaming_jobs};
 use crate::{MetaError, MetaResult};
+
+const DRAIN_OLD_SINK_COMMITS_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 fn resolve_since_timestamp_log_store_epoch(
     table_id: TableId,
@@ -168,7 +173,7 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
     async fn abort_and_mark_blocked(
         &self,
         recovery: RecoveryStart,
-        recovery_reason: RecoveryReason,
+        recovery_reason: &RecoveryReason,
     ) -> MetaResult<()> {
         let (database_id, database_job_ids) = match &recovery {
             RecoveryStart::Global => (None, None),
@@ -178,23 +183,23 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
             } => (Some(*database_id), Some(job_ids.clone())),
         };
         if database_id.is_none() {
-            self.set_status(BarrierManagerStatus::Recovering(recovery_reason));
+            self.set_status(BarrierManagerStatus::Recovering(recovery_reason.into()));
         }
 
         // Mark blocked and abort buffered schedules, they might be dirty already.
         self.scheduled_barriers
             .abort_and_mark_blocked(database_id, "cluster is under recovering");
+        self.iceberg_pk_index_sink_manager
+            .start_recovery(database_job_ids.as_ref());
         self.sink_manager.start_recovery(recovery).await?;
-
-        if let Some(job_ids) = database_job_ids {
-            self.iceberg_pk_index_sink_manager.unregister_jobs(job_ids);
-        } else {
-            self.iceberg_pk_index_sink_manager.reset();
-        }
         Ok(())
     }
 
-    async fn mark_ready(&self, options: MarkReadyOptions) -> MetaResult<()> {
+    async fn mark_ready(
+        &self,
+        options: MarkReadyOptions,
+        running_job_ids: HashSet<JobId>,
+    ) -> MetaResult<()> {
         let recovery = match &options {
             MarkReadyOptions::Database(database_id) => RecoverySucceeded::Database(*database_id),
             MarkReadyOptions::Global { failed_databases } => RecoverySucceeded::Global {
@@ -204,6 +209,10 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         self.sink_manager.recovery_succeeded(recovery).await?;
         let is_global = matches!(&options, MarkReadyOptions::Global { .. });
         self.scheduled_barriers.mark_ready(options);
+        // Compaction reads settled coordinator state only after the queues are ready.
+        self.iceberg_pk_index_sink_manager
+            .on_jobs_ready(&running_job_ids)
+            .await;
         if is_global {
             self.set_status(BarrierManagerStatus::Running);
         }
@@ -293,8 +302,12 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
     }
 
     #[await_tree::instrument("post_collect_command({command})")]
-    async fn post_collect_command(&self, command: PostCollectCommand) -> MetaResult<()> {
-        Box::pin(command.post_collect(self)).await
+    async fn post_collect_command(
+        &self,
+        command: PostCollectCommand,
+        epoch: EpochPair,
+    ) -> MetaResult<()> {
+        Box::pin(command.post_collect(self, epoch)).await
     }
 
     async fn notify_creating_job_failed(&self, database_id: Option<DatabaseId>, err: String) {
@@ -335,32 +348,34 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         self.reload_database_runtime_info_impl(database_id).await
     }
 
-    async fn handle_list_finished_source_ids(
+    async fn handle_refresh_load_progress(
         &self,
-        list_finished: Vec<PbListFinishedSource>,
+        refresh_load_progress: Vec<LoadReport>,
     ) -> MetaResult<()> {
-        for (table_id, actors) in group_reporters(
-            list_finished
-                .into_iter()
-                .map(|report| (report.table_id, report.reporter_actor_id)),
-        ) {
-            self.refresh_manager
-                .report_stage(table_id, RefreshStage::List, actors)?;
-        }
-        Ok(())
-    }
+        let mut list_finished = vec![];
+        let mut read_finished = vec![];
 
-    async fn handle_load_finished_source_ids(
-        &self,
-        load_finished: Vec<PbLoadFinishedSource>,
-    ) -> MetaResult<()> {
-        for (table_id, actors) in group_reporters(
-            load_finished
-                .into_iter()
-                .map(|report| (report.table_id, report.reporter_actor_id)),
-        ) {
-            self.refresh_manager
-                .report_stage(table_id, RefreshStage::Fetch, actors)?;
+        for report in refresh_load_progress {
+            let reporter = (report.source_id, report.actor_id);
+
+            match report.progress {
+                LoadProgress::ListFinished => list_finished.push(reporter),
+                LoadProgress::ReaderDone => read_finished.push(reporter),
+                // A refresh load retries forever, so its actors never report `Failed`.
+                LoadProgress::Failed => {
+                    tracing::warn!(?report, "ignore unexpected refresh load progress")
+                }
+            }
+        }
+
+        for (stage, reports) in [
+            (RefreshStage::List, list_finished),
+            (RefreshStage::Fetch, read_finished),
+        ] {
+            for (source_id, actors) in group_reporters(reports.into_iter()) {
+                self.refresh_manager
+                    .report_source_stage(source_id, stage, actors)?;
+            }
         }
         Ok(())
     }
@@ -625,12 +640,57 @@ impl GlobalBarrierWorkerContextImpl {
     }
 }
 
+async fn drain_old_sink_coordinator(
+    barrier_manager_context: &GlobalBarrierWorkerContextImpl,
+    old_sink_id: SinkId,
+    target_epoch: u64,
+) -> MetaResult<()> {
+    let wait_result = tokio::time::timeout(
+        DRAIN_OLD_SINK_COMMITS_TIMEOUT,
+        barrier_manager_context
+            .sink_manager
+            .drain_and_stop_coordinator(old_sink_id, target_epoch),
+    )
+    .await;
+    let pending_epoch_count = barrier_manager_context
+        .metadata_manager
+        .catalog_controller
+        .count_pending_sink_epochs(old_sink_id)
+        .await?;
+
+    match wait_result {
+        Ok(Ok(())) if pending_epoch_count == 0 => Ok(()),
+        Ok(Ok(())) => Err(anyhow::anyhow!(
+            "pending exactly-once sink epochs remain before replacing sink: sink_id={}, target_epoch={}, pending_epoch_count={}",
+            old_sink_id,
+            target_epoch,
+            pending_epoch_count,
+        )
+        .into()),
+        Ok(Err(err)) => Err(err
+            .context(format!(
+                "failed to drain old sink commits before replacing sink: sink_id={}, target_epoch={}, pending_epoch_count={}",
+                old_sink_id, target_epoch, pending_epoch_count,
+            ))
+            .into()),
+        Err(_) => Err(anyhow::anyhow!(
+            "timed out draining old sink commits before replacing sink: sink_id={}, target_epoch={}, pending_epoch_count={}, timeout={:?}",
+            old_sink_id,
+            target_epoch,
+            pending_epoch_count,
+            DRAIN_OLD_SINK_COMMITS_TIMEOUT,
+        )
+        .into()),
+    }
+}
+
 impl PostCollectCommand {
     /// Do some stuffs after barriers are collected and the new storage version is committed, for
     /// the given command.
     pub async fn post_collect(
         self,
         barrier_manager_context: &GlobalBarrierWorkerContextImpl,
+        epoch: EpochPair,
     ) -> MetaResult<()> {
         match self {
             PostCollectCommand::Command(_) => {}
@@ -675,6 +735,22 @@ impl PostCollectCommand {
                     .await?;
             }
             PostCollectCommand::ConnectorPropsChange(obj_id_map_props) => {
+                // PK-index maintenance runs in Meta, not in the ordinary sink executor.
+                // Refresh it explicitly so an idle sink also observes ALTER immediately.
+                for object_id in obj_id_map_props.keys() {
+                    if let Some(sink) = barrier_manager_context
+                        .metadata_manager
+                        .catalog_controller
+                        .get_sink_by_id(object_id.as_sink_id())
+                        .await?
+                        && is_iceberg_pk_index_sink(&sink.properties)
+                    {
+                        let config = build_iceberg_config(&sink)?;
+                        barrier_manager_context
+                            .iceberg_pk_index_sink_manager
+                            .on_sink_config_changed(sink.id, config);
+                    }
+                }
                 // todo: we dont know the type of the object id, it can be a source or a sink. Should carry more info in the barrier command.
                 barrier_manager_context
                     .source_manager
@@ -793,6 +869,7 @@ impl PostCollectCommand {
                     stream_job_fragments,
                     upstream_fragment_downstreams,
                     replace_sink,
+                    streaming_job,
                     ..
                 } = info;
                 let new_job_id = stream_job_fragments.stream_job_id();
@@ -807,6 +884,15 @@ impl PostCollectCommand {
                     } else {
                         None
                     };
+
+                if let Some(old_sink_id) = replace_sink {
+                    // Deleting the old sink object cascades `pending_sink_state`. This barrier is
+                    // the cutover and has been committed to Hummock, so let the old sink's
+                    // coordinator commit its pending epochs up to `epoch.prev` and stop, then
+                    // assert the durable state before deleting the old sink object.
+                    drain_old_sink_coordinator(barrier_manager_context, old_sink_id, epoch.prev)
+                        .await?;
+                }
 
                 let old_state_table_ids = barrier_manager_context
                     .metadata_manager
@@ -834,15 +920,24 @@ impl PostCollectCommand {
                         .await;
                 }
 
-                if let Some(old_sink_id) = replace_sink {
+                // The coordinator is registered before CREATE is submitted, but its
+                // compaction results cannot be applied until the independent job is running.
+                if let StreamingJob::Sink(sink, _) = &streaming_job
+                    && is_iceberg_pk_index_sink(&sink.properties)
+                {
                     barrier_manager_context
-                        .sink_manager
-                        .stop_sink_coordinators_for_jobs(vec![old_sink_id.as_job_id()])
+                        .iceberg_pk_index_sink_manager
+                        .on_jobs_ready(&HashSet::from([sink.id.as_job_id()]))
                         .await;
+                }
+
+                if let Some(old_sink_id) = replace_sink {
                     cleanup_dropped_streaming_jobs(
                         &barrier_manager_context.refresh_manager,
                         &barrier_manager_context.hummock_manager,
                         &barrier_manager_context.metadata_manager,
+                        &barrier_manager_context.sink_manager,
+                        &barrier_manager_context.iceberg_pk_index_sink_manager,
                         [old_sink_id.as_job_id()],
                         old_state_table_ids.expect("replace sink should return old state tables"),
                         "replace_sink",
@@ -920,6 +1015,8 @@ impl PostCollectCommand {
                     &barrier_manager_context.refresh_manager,
                     &barrier_manager_context.hummock_manager,
                     &barrier_manager_context.metadata_manager,
+                    &barrier_manager_context.sink_manager,
+                    &barrier_manager_context.iceberg_pk_index_sink_manager,
                     [],
                     to_drop_state_table_ids.clone(),
                     "replace_streaming_job",
@@ -940,12 +1037,12 @@ impl PostCollectCommand {
     }
 }
 
-fn group_reporters(
-    reports: impl Iterator<Item = (TableId, ActorId)>,
-) -> HashMap<TableId, HashSet<ActorId>> {
-    let mut grouped: HashMap<TableId, HashSet<ActorId>> = HashMap::new();
-    for (table_id, actor_id) in reports {
-        grouped.entry(table_id).or_default().insert(actor_id);
+fn group_reporters<K: Hash + Eq>(
+    reports: impl Iterator<Item = (K, ActorId)>,
+) -> HashMap<K, HashSet<ActorId>> {
+    let mut grouped: HashMap<K, HashSet<ActorId>> = HashMap::new();
+    for (key, actor_id) in reports {
+        grouped.entry(key).or_default().insert(actor_id);
     }
     grouped
 }

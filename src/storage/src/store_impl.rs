@@ -29,6 +29,7 @@ use risingwave_common::config::Role;
 use risingwave_common::config::storage::FileCacheRuntimeConfig;
 use risingwave_common::license::Feature;
 use risingwave_common::monitor::GLOBAL_METRICS_REGISTRY;
+use risingwave_common::system_param::StateStoreUrlRef;
 use risingwave_common_service::RpcNotificationClient;
 use risingwave_hummock_sdk::{HummockEpoch, HummockSstableObjectId, SyncResult};
 use risingwave_object_store::object::build_remote_object_store;
@@ -43,8 +44,8 @@ use crate::hummock::none::NoneRecentFilter;
 use crate::hummock::sharded::ShardedRecentFilter;
 use crate::hummock::simple::SimpleRecentFilter;
 use crate::hummock::{
-    Block, BlockCacheEventListener, HummockError, HummockStorage, Sstable, SstableBlockIndex,
-    SstableStore, SstableStoreConfig,
+    Block, BlockCacheEventListener, HummockError, HummockStorage, SstableBlockIndex,
+    SstableMetaCacheValue, SstableStore, SstableStoreConfig,
 };
 use crate::memory::MemoryStateStore;
 use crate::memory::sled::SledStateStore;
@@ -782,7 +783,7 @@ impl StateStoreImpl {
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     #[expect(clippy::borrowed_box)]
     pub async fn new(
-        s: &str,
+        s: StateStoreUrlRef<'_>,
         role: Role,
         opts: Arc<StorageOpts>,
         hummock_meta_client: Arc<MonitoredHummockMetaClient>,
@@ -803,10 +804,12 @@ impl StateStoreImpl {
                 .memory(opts.meta_cache_capacity_mb * MB)
                 .with_shards(opts.meta_cache_shard_num)
                 .with_eviction_config(opts.meta_cache_eviction_config.clone())
-                .with_weighter(|_: &HummockSstableObjectId, value: &Box<Sstable>| {
-                    std::mem::size_of::<HummockSstableObjectId>()
-                        + value.estimated_meta_cache_memory_weight()
-                })
+                .with_weighter(
+                    |_: &HummockSstableObjectId, value: &SstableMetaCacheValue| {
+                        std::mem::size_of::<HummockSstableObjectId>()
+                            + value.estimated_meta_cache_memory_weight()
+                    },
+                )
                 .storage();
 
             if !opts.meta_file_cache_dir.is_empty() {
@@ -943,7 +946,7 @@ impl StateStoreImpl {
             )
         };
 
-        let store = match s {
+        let store = match s.expose() {
             hummock if hummock.starts_with("hummock+") => {
                 let object_store = build_remote_object_store(
                     hummock.strip_prefix("hummock+").unwrap(),
@@ -1006,7 +1009,7 @@ impl StateStoreImpl {
                 StateStoreImpl::sled(SledStateStore::new(path), storage_metrics.clone())
             }
 
-            other => unimplemented!("{} state store is not supported", other),
+            _ => unimplemented!("{} state store is not supported", s),
         };
 
         Ok(store)

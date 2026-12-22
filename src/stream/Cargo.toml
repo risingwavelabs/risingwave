@@ -36,7 +36,6 @@ glob = "0.3"
 hashbrown = { workspace = true }
 hytra = "0.1.2"
 iceberg = { workspace = true }
-indexmap = "2"
 itertools = { workspace = true }
 jsonbb = { workspace = true }
 maplit = "1.0.2"
@@ -101,6 +100,10 @@ name = "stream_hash_agg"
 harness = false
 
 [[bench]]
+name = "stream_match_recognize"
+harness = false
+
+[[bench]]
 name = "bench_state_table"
 harness = false
 
@@ -110,6 +113,10 @@ harness = false
 
 [[bench]]
 name = "stream_hash_join_mem"
+harness = false
+
+[[bench]]
+name = "stream_match_recognize_define"
 harness = false
 
 [lints]

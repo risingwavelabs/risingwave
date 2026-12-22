@@ -23,7 +23,7 @@ use pgwire::types::Format;
 use risingwave_batch::worker_manager::worker_node_manager::WorkerNodeSelector;
 use risingwave_common::bail_not_implemented;
 use risingwave_common::catalog::{FunctionId, Schema, SecretId};
-use risingwave_common::id::ObjectId;
+use risingwave_common::id::RelationId;
 use risingwave_common::session_config::QueryMode;
 use risingwave_common::types::{DataType, Datum};
 use risingwave_sqlparser::ast::{SetExpr, Statement};
@@ -39,13 +39,14 @@ use crate::handler::flush::do_flush;
 use crate::handler::util::{DataChunkToRowSetAdapter, to_pg_field};
 use crate::optimizer::plan_node::{BatchPlanRef, Explain};
 use crate::optimizer::{
-    BatchPlanRoot, ExecutionModeDecider, OptimizerContext, OptimizerContextRef, SysTableVisitor,
+    BatchOptimizedLogicalPlanRoot, BatchPlanRoot, ExecutionModeDecider, OptimizerContext,
+    OptimizerContextRef, SysTableVisitor,
 };
 use crate::planner::Planner;
 use crate::scheduler::plan_fragmenter::Query;
 use crate::scheduler::{
     BatchPlanFragmenter, DistributedQueryStream, ExecutionContext, ExecutionContextRef,
-    LocalQueryExecution, LocalQueryStream,
+    LocalQueryExecution, LocalQueryStream, ReadSnapshot,
 };
 use crate::session::SessionImpl;
 
@@ -56,64 +57,54 @@ pub enum BatchPlanChoice {
     Df(DfBatchQueryPlanResult),
 }
 
-impl BatchPlanChoice {
-    pub fn unwrap_rw(self) -> Result<RwBatchQueryPlanResult> {
-        match self {
-            BatchPlanChoice::Rw(result) => Ok(result),
-            #[cfg(feature = "datafusion")]
-            BatchPlanChoice::Df { .. } => {
-                risingwave_common::bail!(
-                    "Expected RisingWave plan in BatchPlanChoice, but got DataFusion plan"
-                )
-            }
-        }
-    }
-}
-
 pub async fn handle_query(
     handler_args: HandlerArgs,
     stmt: Statement,
     formats: Vec<Format>,
 ) -> Result<RwPgResponse> {
     let session = handler_args.session.clone();
-    let context = OptimizerContext::from_handler_args(handler_args);
+    let context = OptimizerContext::from_handler_args(handler_args)?;
+    let future = execute_batch_plan(
+        session.clone(),
+        gen_batch_plan_by_statement(&session, context.into(), stmt)?,
+        formats,
+    )?;
+    future.await
+}
 
+/// Builds the future that executes a batch plan on the engine it was planned for.
+///
+/// This is a sync function that consumes the plan before returning, because `BatchPlanChoice` is
+/// non-Send and rust cannot prove it has been dropped before an await point. Callers should await
+/// the returned future in a separate statement.
+/// See more details in <https://github.com/rust-lang/rust/issues/128095>
+fn execute_batch_plan(
+    session: Arc<SessionImpl>,
+    plan: BatchPlanChoice,
+    formats: Vec<Format>,
+) -> Result<impl Future<Output = Result<RwPgResponse>> + Send> {
     #[cfg(feature = "datafusion")]
-    {
-        // We construct a future manually here to make sure this async function is `Send`.
-        // `BatchPlanChoice` is non-Send, and rust cannot prove it has dropped before await point.
-        // See more details in https://github.com/rust-lang/rust/issues/128095
-        use futures::FutureExt;
+    use futures::FutureExt;
 
-        use crate::datafusion::execute_datafusion_plan;
-
-        let future = match gen_batch_plan_by_statement(&session, context.into(), stmt)? {
-            BatchPlanChoice::Rw(plan_result) => {
-                let plan_fragmenter_result = risingwave_expr::expr_context::TIME_ZONE::sync_scope(
-                    session.config().timezone(),
-                    || gen_batch_plan_fragmenter(&session, plan_result),
-                )?;
-                execute_risingwave_plan(session, plan_fragmenter_result, formats).left_future()
-            }
-            BatchPlanChoice::Df(plan_result) => {
-                execute_datafusion_plan(session, plan_result, formats).right_future()
-            }
-        };
-        future.await
-    }
-
-    #[cfg(not(feature = "datafusion"))]
-    {
-        let future = match gen_batch_plan_by_statement(&session, context.into(), stmt)? {
-            BatchPlanChoice::Rw(plan_result) => {
-                let plan_fragmenter_result = risingwave_expr::expr_context::TIME_ZONE::sync_scope(
-                    session.config().timezone(),
-                    || gen_batch_plan_fragmenter(&session, plan_result),
-                )?;
-                execute_risingwave_plan(session, plan_fragmenter_result, formats)
-            }
-        };
-        future.await
+    match plan {
+        BatchPlanChoice::Rw(plan_result) => {
+            // Time zone is used by Hummock time travel query.
+            let plan_fragmenter_result = risingwave_expr::expr_context::TIME_ZONE::sync_scope(
+                session.config().timezone(),
+                || gen_batch_plan_fragmenter(&session, plan_result),
+            )?;
+            let future = execute_risingwave_plan(session, plan_fragmenter_result, formats);
+            #[cfg(feature = "datafusion")]
+            let future = future.left_future();
+            Ok(future)
+        }
+        #[cfg(feature = "datafusion")]
+        BatchPlanChoice::Df(plan_result) => {
+            Ok(
+                crate::datafusion::execute_datafusion_plan(session, plan_result, formats)
+                    .right_future(),
+            )
+        }
     }
 }
 
@@ -163,17 +154,13 @@ pub async fn handle_execute(
         | Statement::Update { .. } => {
             // Execute a batch query
             let session = handler_args.session.clone();
-            let plan_fragmenter_result = {
-                let context = OptimizerContext::from_handler_args(handler_args);
-                let plan_result =
-                    gen_batch_query_plan(&session, context.into(), bound_result)?.unwrap_rw()?;
-                // Time zone is used by Hummock time travel query.
-                risingwave_expr::expr_context::TIME_ZONE::sync_scope(
-                    session.config().timezone(),
-                    || gen_batch_plan_fragmenter(&session, plan_result),
-                )?
-            };
-            execute_risingwave_plan(session, plan_fragmenter_result, result_formats).await
+            let context = OptimizerContext::from_handler_args(handler_args)?;
+            let future = execute_batch_plan(
+                session.clone(),
+                gen_batch_query_plan(&session, context.into(), bound_result)?,
+                result_formats,
+            )?;
+            future.await
         }
         Statement::CreateView { materialized, .. } if materialized => {
             // Execute a CREATE MATERIALIZED VIEW
@@ -228,9 +215,9 @@ pub async fn handle_execute(
             risingwave_sqlparser::ast::DeclareCursor::Query(_) => {
                 let session = handler_args.session.clone();
                 let plan_fragmenter_result = {
-                    let context = OptimizerContext::from_handler_args(handler_args.clone());
-                    let plan_result = gen_batch_query_plan(&session, context.into(), bound_result)?
-                        .unwrap_rw()?;
+                    let context = OptimizerContext::from_handler_args(handler_args.clone())?;
+                    let plan_result =
+                        gen_rw_batch_query_plan(&session, context.into(), bound_result)?;
                     gen_batch_plan_fragmenter(&session, plan_result)?
                 };
                 declare_cursor::handle_bound_declare_query_cursor(
@@ -264,6 +251,17 @@ pub fn gen_batch_plan_by_statement(
     gen_batch_query_plan(session, context, bound_result)
 }
 
+/// Like [`gen_batch_plan_by_statement`], but never chooses the `DataFusion` engine.
+pub fn gen_rw_batch_plan_by_statement(
+    session: &SessionImpl,
+    context: OptimizerContextRef,
+    stmt: Statement,
+) -> Result<RwBatchQueryPlanResult> {
+    let binder = Binder::new_for_batch(session);
+    let bound_result = gen_bound(binder, stmt)?;
+    gen_rw_batch_query_plan(session, context, bound_result)
+}
+
 #[derive(Clone)]
 pub struct BoundResult {
     pub(crate) stmt_type: StatementType,
@@ -271,7 +269,7 @@ pub struct BoundResult {
     pub(crate) bound: BoundStatement,
     pub(crate) param_types: Vec<DataType>,
     pub(crate) parsed_params: Option<Vec<Datum>>,
-    pub(crate) dependent_relations: HashSet<ObjectId>,
+    pub(crate) dependent_relations: HashSet<RelationId>,
     /// TODO(rc): merge with `dependent_relations`
     pub(crate) dependent_udfs: HashSet<FunctionId>,
     pub(crate) dependent_secrets: HashSet<SecretId>,
@@ -314,16 +312,7 @@ fn gen_batch_query_plan(
         bound,
         ..
     } = bind_result;
-
-    let mut planner = if matches!(bound, BoundStatement::Query(_)) {
-        Planner::new_for_batch_dql(context)
-    } else {
-        Planner::new_for_batch(context)
-    };
-
-    let logical = planner.plan(bound)?;
-    let schema = logical.schema();
-    let optimized_logical = logical.gen_optimized_logical_plan_for_batch()?;
+    let (optimized_logical, schema) = gen_optimized_logical_plan(context, bound)?;
 
     #[cfg(feature = "datafusion")]
     {
@@ -351,6 +340,50 @@ fn gen_batch_query_plan(
         }
     }
 
+    gen_rw_batch_plan(session, optimized_logical, schema, stmt_type, must_dist)
+        .map(BatchPlanChoice::Rw)
+}
+
+/// Like [`gen_batch_query_plan`], but never chooses the `DataFusion` engine. Used by callers that
+/// can only execute RisingWave plans, such as query cursors.
+fn gen_rw_batch_query_plan(
+    session: &SessionImpl,
+    context: OptimizerContextRef,
+    bind_result: BoundResult,
+) -> Result<RwBatchQueryPlanResult> {
+    let BoundResult {
+        stmt_type,
+        must_dist,
+        bound,
+        ..
+    } = bind_result;
+    let (optimized_logical, schema) = gen_optimized_logical_plan(context, bound)?;
+    gen_rw_batch_plan(session, optimized_logical, schema, stmt_type, must_dist)
+}
+
+fn gen_optimized_logical_plan(
+    context: OptimizerContextRef,
+    bound: BoundStatement,
+) -> Result<(BatchOptimizedLogicalPlanRoot, Schema)> {
+    let mut planner = if matches!(bound, BoundStatement::Query(_)) {
+        Planner::new_for_batch_dql(context)
+    } else {
+        Planner::new_for_batch(context)
+    };
+
+    let logical = planner.plan(bound)?;
+    let schema = logical.schema();
+    let optimized_logical = logical.gen_optimized_logical_plan_for_batch()?;
+    Ok((optimized_logical, schema))
+}
+
+fn gen_rw_batch_plan(
+    session: &SessionImpl,
+    optimized_logical: BatchOptimizedLogicalPlanRoot,
+    schema: Schema,
+    stmt_type: StatementType,
+    must_dist: bool,
+) -> Result<RwBatchQueryPlanResult> {
     let batch_plan = optimized_logical.gen_batch_plan()?;
 
     let must_local = must_run_in_local_mode(&batch_plan);
@@ -377,13 +410,12 @@ fn gen_batch_query_plan(
         QueryMode::Distributed => batch_plan.gen_batch_distributed_plan()?,
     };
 
-    let result = RwBatchQueryPlanResult {
+    Ok(RwBatchQueryPlanResult {
         plan: physical,
         query_mode,
         schema,
         stmt_type,
-    };
-    Ok(BatchPlanChoice::Rw(result))
+    })
 }
 
 fn must_run_in_distributed_mode(stmt: &Statement) -> Result<bool> {
@@ -419,6 +451,7 @@ fn must_run_in_distributed_mode(stmt: &Statement) -> Result<bool> {
 
 fn must_run_in_local_mode(batch_plan: &BatchPlanRoot) -> bool {
     SysTableVisitor::has_sys_table(batch_plan)
+        || crate::optimizer::requires_frontend_context(&batch_plan.plan)
 }
 
 fn determine_query_mode(batch_plan: &BatchPlanRoot) -> QueryMode {
@@ -434,11 +467,21 @@ pub struct BatchPlanFragmenterResult {
     pub(crate) query_mode: QueryMode,
     pub(crate) schema: Schema,
     pub(crate) stmt_type: StatementType,
+    /// Per-query override, used to keep subscription snapshots pinned through execution.
+    pub(crate) snapshot_override: Option<ReadSnapshot>,
 }
 
 pub fn gen_batch_plan_fragmenter(
     session: &SessionImpl,
     plan_result: RwBatchQueryPlanResult,
+) -> Result<BatchPlanFragmenterResult> {
+    gen_batch_plan_fragmenter_with_snapshot(session, plan_result, None)
+}
+
+pub fn gen_batch_plan_fragmenter_with_snapshot(
+    session: &SessionImpl,
+    plan_result: RwBatchQueryPlanResult,
+    snapshot_override: Option<ReadSnapshot>,
 ) -> Result<BatchPlanFragmenterResult> {
     let RwBatchQueryPlanResult {
         plan,
@@ -453,10 +496,8 @@ pub fn gen_batch_plan_fragmenter(
         plan.explain_to_string(),
         query_mode
     );
-    let worker_node_manager_reader = WorkerNodeSelector::new(
-        session.env().worker_node_manager_ref(),
-        session.is_barrier_read(),
-    );
+    let worker_node_manager_reader =
+        WorkerNodeSelector::new(session.env().worker_node_manager_ref());
     let plan_fragmenter = BatchPlanFragmenter::new(
         worker_node_manager_reader,
         session.env().catalog_reader().clone(),
@@ -469,6 +510,7 @@ pub fn gen_batch_plan_fragmenter(
         query_mode,
         schema,
         stmt_type,
+        snapshot_override,
     })
 }
 
@@ -482,7 +524,7 @@ pub async fn create_stream(
         query_mode,
         schema,
         stmt_type,
-        ..
+        snapshot_override,
     } = plan_fragmenter_result;
 
     let mut can_timeout_cancel = true;
@@ -513,7 +555,13 @@ pub async fn create_stream(
     let row_stream = match query_mode {
         QueryMode::Auto => unreachable!(),
         QueryMode::Local => PgResponseStream::LocalQuery(DataChunkToRowSetAdapter::new(
-            local_execute(session.clone(), query, can_timeout_cancel).await?,
+            local_execute(
+                session.clone(),
+                query,
+                can_timeout_cancel,
+                snapshot_override,
+            )
+            .await?,
             column_types,
             formats,
             session.clone(),
@@ -521,7 +569,13 @@ pub async fn create_stream(
         // Local mode do not support cancel tasks.
         QueryMode::Distributed => {
             PgResponseStream::DistributedQuery(DataChunkToRowSetAdapter::new(
-                distribute_execute(session.clone(), query, can_timeout_cancel).await?,
+                distribute_execute(
+                    session.clone(),
+                    query,
+                    can_timeout_cancel,
+                    snapshot_override,
+                )
+                .await?,
                 column_types,
                 formats,
                 session.clone(),
@@ -601,6 +655,7 @@ pub async fn distribute_execute(
     session: Arc<SessionImpl>,
     query: Query,
     can_timeout_cancel: bool,
+    snapshot_override: Option<ReadSnapshot>,
 ) -> Result<DistributedQueryStream> {
     let timeout = if cfg!(madsim) {
         None
@@ -614,7 +669,7 @@ pub async fn distribute_execute(
     let query_manager = session.env().query_manager().clone();
 
     query_manager
-        .schedule(execution_context, query)
+        .schedule(execution_context, query, snapshot_override)
         .await
         .map_err(|err| err.into())
 }
@@ -623,6 +678,7 @@ pub async fn local_execute(
     session: Arc<SessionImpl>,
     mut query: Query,
     can_timeout_cancel: bool,
+    snapshot_override: Option<ReadSnapshot>,
 ) -> Result<LocalQueryStream> {
     let timeout = if cfg!(madsim) {
         None
@@ -633,17 +689,11 @@ pub async fn local_execute(
     };
     let front_env = session.env();
 
-    let snapshot = session.pinned_snapshot();
+    let snapshot = snapshot_override.unwrap_or_else(|| session.pinned_snapshot());
 
     snapshot.fill_batch_query_epoch(&mut query)?;
 
-    let execution = LocalQueryExecution::new(
-        query,
-        front_env.clone(),
-        snapshot.support_barrier_read(),
-        session,
-        timeout,
-    );
+    let execution = LocalQueryExecution::new(query, front_env.clone(), session, timeout);
 
     Ok(execution.stream_rows())
 }

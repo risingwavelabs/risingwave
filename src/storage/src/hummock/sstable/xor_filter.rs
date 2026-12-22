@@ -18,7 +18,6 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use bytes::{Buf, BufMut};
-use itertools::Itertools;
 use risingwave_hummock_sdk::key::{FullKey, UserKeyRangeRef};
 use risingwave_pb::hummock::PbSstableFilterType;
 use xorf::{Filter, Xor8, Xor16};
@@ -125,12 +124,10 @@ fn approximate_plain_xor_filter_serialized_len(key_count: usize, fingerprint_siz
     PLAIN_XOR_FILTER_FIXED_LEN + fingerprint_len * fingerprint_size
 }
 
-#[cfg(test)]
 fn xor8_filter_serialized_len(filter: &Xor8) -> usize {
     PLAIN_XOR_FILTER_FIXED_LEN + filter.fingerprints.len()
 }
 
-#[cfg(test)]
 fn xor16_filter_serialized_len(filter: &Xor16) -> usize {
     PLAIN_XOR_FILTER_FIXED_LEN + filter.fingerprints.len() * std::mem::size_of::<u16>()
 }
@@ -574,11 +571,13 @@ impl XorFilterReader {
         let buf = &mut data;
         let xor_filter_seed = buf.get_u64_le();
         let xor_filter_block_length = buf.get_u32_le();
-        // is correct even when there is an extra 0xff byte in the end of buf
-        let len = buf.len() / 2;
-        let xor_filter_fingerprints = (0..len)
-            .map(|_| buf.get_u16_le())
-            .collect_vec()
+        // Decode complete fingerprints in bulk, leaving the one-byte footer out.
+        let (fingerprints, _) = buf.as_chunks::<2>();
+        let xor_filter_fingerprints = fingerprints
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect::<Vec<_>>()
             .into_boxed_slice();
         Xor16 {
             seed: xor_filter_seed,
@@ -623,8 +622,7 @@ impl XorFilterReader {
     ///
     /// This intentionally follows RisingWave's filter encoding size, not the exact Rust heap
     /// footprint of the decoded reader.
-    #[cfg(test)]
-    fn serialized_len(&self) -> usize {
+    pub(super) fn serialized_len(&self) -> usize {
         match &self.filter {
             XorFilter::Xor8(filter) => xor8_filter_serialized_len(filter),
             XorFilter::Xor16(filter) => xor16_filter_serialized_len(filter),
@@ -867,7 +865,8 @@ mod tests {
             .await
             .unwrap();
         if let XorFilter::BlockXor16(reader) = &sstable.filter_reader.filter {
-            for idx in 0..sstable.meta.block_metas.len() {
+            let filters = &reader.filters[..sstable.meta.block_metas.len()];
+            for (idx, filter) in filters.iter().enumerate() {
                 let resp = sstable_store
                     .get_block_response(&sstable, idx, CachePolicy::Fill(Hint::Normal))
                     .await
@@ -878,7 +877,7 @@ mod tests {
                 while iter.is_valid() {
                     let k = iter.key().user_key.encode();
                     let h = Sstable::hash_for_filter(&k, iter.key().user_key.table_id.as_raw_id());
-                    assert!(reader.filters[idx].contains(&h));
+                    assert!(filter.contains(&h));
                     iter.next();
                 }
             }

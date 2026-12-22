@@ -106,69 +106,13 @@ mod sink_properties {
 pub static SOURCE_ALLOW_ALTER_ON_FLY_FIELDS: LazyLock<HashMap<String, HashSet<String>>> = LazyLock::new(|| {
     use source_properties::*;
     let mut map = HashMap::new();
-    // CDC Properties - added for schema.change.failure.policy
-    map.try_insert(
-        std::any::type_name::<MysqlCdcProperties>().to_owned(),
-        [
-            "cdc.source.wait.streaming.start.timeout".to_owned(),
-            "debezium.max.queue.size".to_owned(),
-            "debezium.queue.memory.ratio".to_owned(),
-            "hostname".to_owned(),
-            "port".to_owned(),
-            "password".to_owned(),
-        ].into_iter().collect(),
-    ).unwrap();
-    map.try_insert(
-        std::any::type_name::<PostgresCdcProperties>().to_owned(),
-        [
-            "cdc.source.wait.streaming.start.timeout".to_owned(),
-            "debezium.max.queue.size".to_owned(),
-            "debezium.queue.memory.ratio".to_owned(),
-            "debezium.heartbeat.interval.ms".to_owned(),
-            "hostname".to_owned(),
-            "port".to_owned(),
-            "password".to_owned(),
-        ].into_iter().collect(),
-    ).unwrap();
-    map.try_insert(
-        std::any::type_name::<SqlServerCdcProperties>().to_owned(),
-        [
-            "cdc.source.wait.streaming.start.timeout".to_owned(),
-            "debezium.max.queue.size".to_owned(),
-            "debezium.queue.memory.ratio".to_owned(),
-            "hostname".to_owned(),
-            "port".to_owned(),
-            "password".to_owned(),
-        ].into_iter().collect(),
-    ).unwrap();
-    map.try_insert(
-        std::any::type_name::<OracleCdcProperties>().to_owned(),
-        [
-            "cdc.source.wait.streaming.start.timeout".to_owned(),
-            "debezium.max.queue.size".to_owned(),
-            "debezium.queue.memory.ratio".to_owned(),
-            "debezium.heartbeat.interval.ms".to_owned(),
-            "heartbeat.table.name".to_owned(),
-            "hostname".to_owned(),
-            "port".to_owned(),
-            "password".to_owned(),
-        ].into_iter().collect(),
-    ).unwrap();
-
-    map.try_insert(
-        std::any::type_name::<MongodbCdcProperties>().to_owned(),
-        [
-            "cdc.source.wait.streaming.start.timeout".to_owned(),
-            "debezium.max.queue.size".to_owned(),
-            "debezium.queue.memory.ratio".to_owned(),
-        ].into_iter().collect(),
-    ).unwrap();
     // KafkaProperties
     map.try_insert(
         std::any::type_name::<KafkaProperties>().to_owned(),
         [
             "group.id.prefix".to_owned(),
             "properties.sync.call.timeout".to_owned(),
+            "properties.enable.metrics.push".to_owned(),
             "properties.security.protocol".to_owned(),
             "properties.ssl.endpoint.identification.algorithm".to_owned(),
             "properties.ssl.ca.location".to_owned(),
@@ -184,7 +128,6 @@ pub static SOURCE_ALLOW_ALTER_ON_FLY_FIELDS: LazyLock<HashMap<String, HashSet<St
             "properties.sasl.kerberos.service.name".to_owned(),
             "properties.sasl.kerberos.keytab".to_owned(),
             "properties.sasl.kerberos.principal".to_owned(),
-            "properties.sasl.kerberos.kinit.cmd".to_owned(),
             "properties.sasl.kerberos.min.time.before.relogin".to_owned(),
             "properties.sasl.oauthbearer.config".to_owned(),
             "properties.sasl.oauthbearer.method".to_owned(),
@@ -236,6 +179,13 @@ pub static SOURCE_ALLOW_ALTER_ON_FLY_FIELDS: LazyLock<HashMap<String, HashSet<St
 pub static SINK_ALLOW_ALTER_ON_FLY_FIELDS: LazyLock<HashMap<String, HashSet<String>>> = LazyLock::new(|| {
     use sink_properties::*;
     let mut map = HashMap::new();
+    // BigQueryConfig
+    map.try_insert(
+        std::any::type_name::<BigQueryConfig>().to_owned(),
+        [
+            "bigquery.change_sequence_number".to_owned(),
+        ].into_iter().collect(),
+    ).unwrap();
     // ClickHouseConfig
     map.try_insert(
         std::any::type_name::<ClickHouseConfig>().to_owned(),
@@ -281,9 +231,12 @@ pub static SINK_ALLOW_ALTER_ON_FLY_FIELDS: LazyLock<HashMap<String, HashSet<Stri
             "enable_manifest_rewrite".to_owned(),
             "manifest_rewrite_target_size_bytes".to_owned(),
             "manifest_rewrite_min_count_to_merge".to_owned(),
+            "enable_orphan_file_cleanup".to_owned(),
+            "orphan_file_cleanup_min_age_millis".to_owned(),
             "compaction.max_snapshots_num".to_owned(),
             "compaction.small_files_threshold_mb".to_owned(),
             "compaction.delete_files_count_threshold".to_owned(),
+            "compaction.delete_ratio_percent".to_owned(),
             "compaction.trigger_snapshot_count".to_owned(),
             "compaction.target_file_size_mb".to_owned(),
             "compaction.type".to_owned(),
@@ -297,6 +250,7 @@ pub static SINK_ALLOW_ALTER_ON_FLY_FIELDS: LazyLock<HashMap<String, HashSet<Stri
         std::any::type_name::<KafkaConfig>().to_owned(),
         [
             "properties.sync.call.timeout".to_owned(),
+            "properties.enable.metrics.push".to_owned(),
             "properties.security.protocol".to_owned(),
             "properties.ssl.endpoint.identification.algorithm".to_owned(),
             "properties.ssl.ca.location".to_owned(),
@@ -312,7 +266,6 @@ pub static SINK_ALLOW_ALTER_ON_FLY_FIELDS: LazyLock<HashMap<String, HashSet<Stri
             "properties.sasl.kerberos.service.name".to_owned(),
             "properties.sasl.kerberos.keytab".to_owned(),
             "properties.sasl.kerberos.principal".to_owned(),
-            "properties.sasl.kerberos.kinit.cmd".to_owned(),
             "properties.sasl.kerberos.min.time.before.relogin".to_owned(),
             "properties.sasl.oauthbearer.config".to_owned(),
             "properties.sasl.oauthbearer.method".to_owned(),
@@ -387,6 +340,10 @@ pub static SINK_ALLOW_ALTER_ON_FLY_FIELDS: LazyLock<HashMap<String, HashSet<Stri
             "starrocks.stream_load.http.timeout.ms".to_owned(),
             "commit_checkpoint_interval".to_owned(),
             "starrocks.max_batch_size_bytes".to_owned(),
+            "starrocks.max_transaction_size_bytes".to_owned(),
+            "starrocks.ignore_json_size".to_owned(),
+            "starrocks.load_mem_limit".to_owned(),
+            "starrocks.transaction_timeout_seconds".to_owned(),
         ].into_iter().collect(),
     ).unwrap();
     // TurbopufferConfig
@@ -417,6 +374,7 @@ pub static CONNECTION_ALLOW_ALTER_ON_FLY_FIELDS: LazyLock<HashMap<String, HashSe
     map.try_insert(
         std::any::type_name::<KafkaConnection>().to_owned(),
         [
+            "properties.enable.metrics.push".to_owned(),
             "properties.security.protocol".to_owned(),
             "properties.ssl.endpoint.identification.algorithm".to_owned(),
             "properties.ssl.ca.location".to_owned(),
@@ -432,7 +390,6 @@ pub static CONNECTION_ALLOW_ALTER_ON_FLY_FIELDS: LazyLock<HashMap<String, HashSe
             "properties.sasl.kerberos.service.name".to_owned(),
             "properties.sasl.kerberos.keytab".to_owned(),
             "properties.sasl.kerberos.principal".to_owned(),
-            "properties.sasl.kerberos.kinit.cmd".to_owned(),
             "properties.sasl.kerberos.min.time.before.relogin".to_owned(),
             "properties.sasl.oauthbearer.config".to_owned(),
             "properties.sasl.oauthbearer.method".to_owned(),

@@ -341,10 +341,7 @@ impl From<ObjectModel<source::Model>> for PbSource {
             created_at_cluster_version: value.1.created_at_cluster_version,
             secret_refs: secret_ref_map,
             rate_limit: value.0.rate_limit.map(|v| v as _),
-            refresh_mode: value
-                .0
-                .refresh_mode
-                .map(|refresh_mode| refresh_mode.to_protobuf()),
+            ingest_mode: value.0.ingest_mode.map(|mode| mode.to_protobuf()),
         }
     }
 }
@@ -405,7 +402,7 @@ impl From<ObjectModel<subscription::Model>> for PbSubscription {
             database_id: value.1.database_id.unwrap(),
             name: value.0.name,
             owner: value.1.owner_id as _,
-            retention_seconds: value.0.retention_seconds as _,
+            retention_seconds: value.0.retention_seconds.map(|v| v as _),
             definition: value.0.definition,
             initialized_at_epoch: Some(
                 Epoch::from_unix_millis(datetime_to_timestamp_millis(value.1.initialized_at) as _)
@@ -418,6 +415,7 @@ impl From<ObjectModel<subscription::Model>> for PbSubscription {
             created_at_cluster_version: value.1.created_at_cluster_version,
             dependent_table_id: value.0.dependent_table_id,
             subscription_state: value.0.subscription_state as _,
+            cross_db_downstream_job_id: value.0.cross_db_downstream_job_id,
         }
     }
 }
@@ -512,6 +510,8 @@ impl From<ObjectModel<function::Model>> for PbFunction {
             compressed_binary: value.0.compressed_binary,
             kind: Some(value.0.kind.into()),
             always_retry_on_network_error: value.0.always_retry_on_network_error,
+            unsafe_skip_materializing_exprs: value.0.unsafe_skip_materializing_exprs,
+            is_immutable: value.0.is_immutable,
             is_async: value
                 .0
                 .options
