@@ -99,6 +99,11 @@ pub async fn fetch_from_registry(
             )
             .into());
         }
+        super::SchemaVersion::Apicurio(_) => {
+            return Err(
+                invalid_option_error!("sinks with Apicurio Registry are not supported").into(),
+            );
+        }
     };
     let message_descriptor = vpb
         .parent_pool()
@@ -111,6 +116,8 @@ pub async fn fetch_from_registry(
 }
 
 impl LoadedSchema for FileDescriptor {
+    const SCHEMA_TYPE: &str = "PROTOBUF";
+
     fn compile(primary: Subject, references: Vec<Subject>) -> Result<Self, SchemaFetchError> {
         let primary_name = primary.name.clone();
 

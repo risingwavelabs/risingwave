@@ -158,6 +158,26 @@ impl TryFrom<&ConfluentSchemaRegistryConnection> for Client {
     }
 }
 
+/// Returns a builder for a client that also trusts the CA certificate at `ca_pem_path`, or any
+/// certificate if it is `ignore`.
+pub(crate) fn http_client_builder(
+    ca_pem_path: Option<&str>,
+) -> Result<reqwest::ClientBuilder, SchemaRegistryClientError> {
+    let builder = reqwest::Client::builder();
+    Ok(match ca_pem_path {
+        None => builder,
+        Some(path) if path.eq_ignore_ascii_case("ignore") => {
+            builder.danger_accept_invalid_certs(true)
+        }
+        Some(path) => builder.add_root_certificate(
+            reqwest::Certificate::from_pem(
+                &std::fs::read(path).map_err(SchemaRegistryClientError::ReadFile)?,
+            )
+            .map_err(SchemaRegistryClientError::ParsePem)?,
+        ),
+    })
+}
+
 impl Client {
     pub(crate) fn new(
         url: Vec<Url>,
@@ -183,21 +203,7 @@ impl Client {
             );
         }
 
-        let mut client_builder = reqwest::Client::builder();
-        if let Some(ca_path) = client_config.ca_pem_path.as_ref() {
-            if ca_path.eq_ignore_ascii_case("ignore") {
-                client_builder = client_builder.danger_accept_invalid_certs(true);
-            } else {
-                client_builder = client_builder.add_root_certificate(
-                    reqwest::Certificate::from_pem(
-                        &std::fs::read(ca_path).map_err(SchemaRegistryClientError::ReadFile)?,
-                    )
-                    .map_err(SchemaRegistryClientError::ParsePem)?,
-                );
-            }
-        }
-
-        let inner = client_builder
+        let inner = http_client_builder(client_config.ca_pem_path.as_deref())?
             .build()
             .map_err(SchemaRegistryClientError::Build)?;
 

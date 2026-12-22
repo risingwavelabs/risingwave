@@ -25,6 +25,7 @@ use crate::error::ConnectorResult;
 use crate::parser::unified::AccessImpl;
 use crate::parser::utils::bytes_from_url;
 use crate::parser::{AccessBuilder, EncodingProperties, SchemaLocation};
+use crate::schema::apicurio::ApicurioSchemaLoader;
 use crate::schema::schema_registry::{Client, WireFormatError, extract_schema_id, handle_sr_list};
 use crate::schema::{
     ConfluentSchemaLoader, InvalidOptionError, SchemaLoader, bail_invalid_option_error,
@@ -98,8 +99,18 @@ impl TryFrom<&SchemaLocation> for WireType {
             SchemaLocation::Pulsar { .. } => bail_invalid_option_error!(
                 "encode protobuf from Pulsar schema registry not supported yet"
             ),
+            SchemaLocation::Apicurio(config) if config.confluent_header => Ok(Self::Confluent),
+            SchemaLocation::Apicurio(_) => Ok(Self::None),
         }
     }
+}
+
+async fn load_from_registry(loader: SchemaLoader) -> ConnectorResult<DescriptorPool> {
+    let (_schema_id, root_file_descriptor) = loader
+        .load_val_schema::<FileDescriptor>()
+        .await
+        .context("load schema failed")?;
+    Ok(root_file_descriptor.parent_pool().clone())
 }
 
 #[derive(Debug, Clone)]
@@ -128,18 +139,14 @@ impl ProtobufParserConfig {
             } => {
                 let url = handle_sr_list(urls.as_str())?;
                 let client = Client::new(url, &client_config)?;
-                let loader = SchemaLoader::Confluent(ConfluentSchemaLoader {
+                load_from_registry(SchemaLoader::Confluent(ConfluentSchemaLoader {
                     client,
                     name_strategy,
                     topic,
                     key_record_name: None,
                     val_record_name: Some(message_name.clone()),
-                });
-                let (_schema_id, root_file_descriptor) = loader
-                    .load_val_schema::<FileDescriptor>()
-                    .await
-                    .context("load schema failed")?;
-                root_file_descriptor.parent_pool().clone()
+                }))
+                .await?
             }
             SchemaLocation::File {
                 url,
@@ -157,6 +164,10 @@ impl ProtobufParserConfig {
             SchemaLocation::Pulsar { .. } => bail_invalid_option_error!(
                 "encode protobuf from Pulsar schema registry not supported yet"
             ),
+            SchemaLocation::Apicurio(config) => {
+                let loader = ApicurioSchemaLoader::new(config).context("load schema failed")?;
+                load_from_registry(SchemaLoader::Apicurio(loader)).await?
+            }
         };
 
         let message_descriptor = pool
@@ -232,6 +243,24 @@ pub(crate) fn resolve_pb_header(payload: &[u8]) -> ConnectorResult<&[u8]> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::schema::apicurio::ApicurioConfig;
+
+    #[test]
+    fn test_apicurio_wire_type() {
+        for (format, confluent) in [("none", false), ("confluent", true)] {
+            let options = [
+                ("schema.apicurio.url", "http://localhost:8080"),
+                ("schema.apicurio.artifact", "order.proto"),
+                ("schema.apicurio.wire.format", format),
+            ]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()));
+            let config = ApicurioConfig::from_options(&options.into())
+                .unwrap()
+                .unwrap();
+            let wire_type = WireType::try_from(&SchemaLocation::Apicurio(config)).unwrap();
+            assert_eq!(matches!(wire_type, WireType::Confluent), confluent);
+        }
+    }
 
     #[test]
     fn test_decode_varint_zigzag() {

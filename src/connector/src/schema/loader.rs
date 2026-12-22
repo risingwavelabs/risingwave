@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 use risingwave_pb::catalog::PbSchemaRegistryNameStrategy;
 
+use super::apicurio::ApicurioSchemaLoader;
 use super::schema_registry::{
     Client, Subject, get_subject_by_strategy, handle_sr_list, name_strategy_from_str,
 };
@@ -29,6 +30,8 @@ use crate::connector_common::AwsAuthProps;
 pub enum SchemaLoader {
     Confluent(ConfluentSchemaLoader),
     Glue(GlueSchemaLoader),
+    /// Only for Protobuf sources. Built from [`super::apicurio::ApicurioConfig`].
+    Apicurio(ApicurioSchemaLoader),
 }
 
 pub struct ConfluentSchemaLoader {
@@ -53,6 +56,8 @@ pub enum GlueSchemaLoader {
 pub enum SchemaVersion {
     Confluent(i32),
     Glue(uuid::Uuid),
+    /// The content ID, which Apicurio serializers write to the message header by default.
+    Apicurio(i64),
 }
 
 impl ConfluentSchemaLoader {
@@ -227,6 +232,7 @@ impl SchemaLoader {
         match self {
             Self::Confluent(inner) => inner.load_schema::<Out, IS_KEY>().await,
             Self::Glue(inner) => inner.load_schema::<Out, IS_KEY>().await,
+            Self::Apicurio(inner) => inner.load_schema::<Out, IS_KEY>().await,
         }
     }
 
@@ -244,5 +250,8 @@ impl SchemaLoader {
 }
 
 pub trait LoadedSchema: Sized {
+    /// The schema type, as named by the registries.
+    const SCHEMA_TYPE: &str;
+
     fn compile(primary: Subject, references: Vec<Subject>) -> Result<Self, SchemaFetchError>;
 }

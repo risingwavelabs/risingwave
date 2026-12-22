@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use risingwave_connector::parser::PROTOBUF_MESSAGES_AS_JSONB;
+use risingwave_connector::schema::apicurio::APICURIO_PREFIX;
 
 use super::*;
 
@@ -26,6 +27,7 @@ pub async fn extract_protobuf_table_schema(
     try_consume_schema_registry_config_from_options(format_encode_options);
     try_consume_string_from_options(format_encode_options, PROTOBUF_MESSAGES_AS_JSONB);
     consume_aws_config_from_options(format_encode_options);
+    format_encode_options.retain(|key, _| !key.starts_with(APICURIO_PREFIX));
 
     let conf = ProtobufParserConfig::new(parser_config.encoding_config).await?;
 

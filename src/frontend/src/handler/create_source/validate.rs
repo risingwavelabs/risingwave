@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use risingwave_connector::error::ConnectorError;
+use risingwave_connector::schema::apicurio::uses_apicurio;
 use risingwave_connector::source::{ADBC_SNOWFLAKE_CONNECTOR, BATCH_POSIX_FS_CONNECTOR};
 use risingwave_pb::secret::PbSecretRef;
 
@@ -124,6 +125,23 @@ fn validate_pulsar_schema_options(
     Ok(true)
 }
 
+/// The Apicurio options themselves are validated by `ApicurioConfig::from_options`. Only the format,
+/// which that config is unaware of, is checked here.
+fn validate_apicurio_options(format_encode: &FormatEncodeOptions) -> Result<()> {
+    let options = WithOptions::try_from(format_encode.row_options())?;
+    if uses_apicurio(options.keys().chain(options.secret_ref().keys()))
+        && !matches!(
+            (&format_encode.format, &format_encode.row_encode),
+            (Format::Plain | Format::Upsert, Encode::Protobuf)
+        )
+    {
+        return Err(RwError::from(ProtocolError(
+            "`schema.apicurio.*` options require FORMAT PLAIN or UPSERT ENCODE PROTOBUF".to_owned(),
+        )));
+    }
+    Ok(())
+}
+
 pub fn validate_compatibility(
     format_encode: &FormatEncodeOptions,
     props: &mut BTreeMap<String, String>,
@@ -133,6 +151,7 @@ pub fn validate_compatibility(
         .get_connector()
         .ok_or_else(|| RwError::from(ProtocolError("missing field 'connector'".to_owned())))?;
     let uses_pulsar_schema = validate_pulsar_schema_options(format_encode, &connector)?;
+    validate_apicurio_options(format_encode)?;
 
     let protocol_error = |e: ConnectorError| RwError::from(ProtocolError(e.to_report_string()));
     dispatch_cdc_source_type!(
@@ -285,6 +304,33 @@ mod tests {
             assert!(error.to_string().contains(
                 "Pulsar schema requires connector = 'pulsar' with FORMAT PLAIN ENCODE AVRO or JSON"
             ));
+        }
+    }
+
+    #[test]
+    fn apicurio_is_only_for_plain_and_upsert_protobuf() {
+        let options = [("schema.apicurio.url", "http://localhost:8080")];
+        for (format, encode, supported) in [
+            (Format::Plain, Encode::Protobuf, true),
+            (Format::Upsert, Encode::Protobuf, true),
+            (Format::Plain, Encode::Avro, false),
+            (Format::Plain, Encode::Json, false),
+            (Format::Debezium, Encode::Avro, false),
+        ] {
+            let result = validate_compatibility(
+                &format_encode(format, encode, &options),
+                &mut source_options(KAFKA_CONNECTOR),
+                &BTreeMap::new(),
+            );
+            if supported {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("`schema.apicurio.*` options require"),
+                    "{error}"
+                );
+            }
         }
     }
 

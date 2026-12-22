@@ -19,6 +19,8 @@ use super::loader::LoadedSchema;
 use super::schema_registry::Subject;
 
 impl LoadedSchema for AvroSchema {
+    const SCHEMA_TYPE: &str = "AVRO";
+
     fn compile(primary: Subject, _: Vec<Subject>) -> Result<Self, SchemaFetchError> {
         AvroSchema::parse_str(&primary.schema.content)
             .map_err(|e| SchemaFetchError::SchemaCompile(e.into()))
