@@ -98,6 +98,7 @@ impl DebeziumAvroParserConfig {
             client_config,
             name_strategy,
             topic: kafka_topic,
+            ..
         } = &avro_config.schema_location
         else {
             unreachable!()

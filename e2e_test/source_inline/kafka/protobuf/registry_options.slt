@@ -1,0 +1,147 @@
+# Test `schema.registry.subject`, `schema.registry.header` and `schema.registry.wire.format`.
+control substitution on
+
+system ok
+rpk topic delete sr_pb_options sr_pb_options_plain || true; \
+(rpk sr subject delete 'sr_pb_options-value' && rpk sr subject delete 'sr_pb_options-value' --permanent) || true;
+
+# Register the schema under subject `sr_pb_options-value`, and produce messages with the Confluent header.
+system ok
+python3 e2e_test/source_inline/kafka/protobuf/pb.py "${RISEDEV_KAFKA_BOOTSTRAP_SERVERS}" "${RISEDEV_SCHEMA_REGISTRY_URL}" "sr_pb_options" 1 user
+
+# Produce `User { id: 42 }` to another topic, as plain Protobuf without the header.
+system ok
+rpk topic create sr_pb_options_plain && echo '082a' | rpk topic produce sr_pb_options_plain -f '%v{hex}\n'
+
+# There is no subject `sr_pb_options_plain-value`.
+statement error
+create table sr_pb_options_default with (
+    ${RISEDEV_KAFKA_WITH_OPTIONS_COMMON},
+    topic = 'sr_pb_options_plain',
+    scan.startup.mode = 'earliest')
+FORMAT plain ENCODE protobuf(
+    schema.registry = '${RISEDEV_SCHEMA_REGISTRY_URL}',
+    message = 'test.User'
+);
+
+statement error only one of
+create table sr_pb_options_conflict with (
+    ${RISEDEV_KAFKA_WITH_OPTIONS_COMMON},
+    topic = 'sr_pb_options_plain',
+    scan.startup.mode = 'earliest')
+FORMAT plain ENCODE protobuf(
+    schema.registry = '${RISEDEV_SCHEMA_REGISTRY_URL}',
+    schema.registry.name.strategy = 'record_name_strategy',
+    schema.registry.subject = 'sr_pb_options-value',
+    message = 'test.User'
+);
+
+statement error must be `confluent` or `none`
+create table sr_pb_options_invalid with (
+    ${RISEDEV_KAFKA_WITH_OPTIONS_COMMON},
+    topic = 'sr_pb_options_plain',
+    scan.startup.mode = 'earliest')
+FORMAT plain ENCODE protobuf(
+    schema.registry = '${RISEDEV_SCHEMA_REGISTRY_URL}',
+    schema.registry.wire.format = 'glue',
+    message = 'test.User'
+);
+
+# These options are rejected where they would have no effect.
+statement error is not supported for FORMAT PLAIN ENCODE JSON
+create table sr_pb_options_json (id int) with (
+    ${RISEDEV_KAFKA_WITH_OPTIONS_COMMON},
+    topic = 'sr_pb_options_plain',
+    scan.startup.mode = 'earliest')
+FORMAT plain ENCODE json (schema.registry.wire.format = 'none');
+
+statement ok
+create table sr_pb_options_t (id int) append only;
+
+statement error is only supported for sources
+create sink sr_pb_options_sink from sr_pb_options_t with (
+    ${RISEDEV_KAFKA_WITH_OPTIONS_COMMON},
+    topic = 'sr_pb_options_plain')
+FORMAT plain ENCODE protobuf(
+    schema.registry = '${RISEDEV_SCHEMA_REGISTRY_URL}',
+    schema.registry.subject = 'sr_pb_options-value',
+    message = 'test.User'
+);
+
+statement error is only supported for sources
+create sink sr_pb_options_sink from sr_pb_options_t with (
+    ${RISEDEV_KAFKA_WITH_OPTIONS_COMMON},
+    topic = 'sr_pb_options_plain')
+FORMAT plain ENCODE protobuf(
+    schema.registry = '${RISEDEV_SCHEMA_REGISTRY_URL}',
+    schema.registry.wire.format = 'none',
+    message = 'test.User'
+);
+
+statement ok
+drop table sr_pb_options_t;
+
+statement ok
+create table sr_pb_options_plain with (
+    ${RISEDEV_KAFKA_WITH_OPTIONS_COMMON},
+    topic = 'sr_pb_options_plain',
+    scan.startup.mode = 'earliest')
+FORMAT plain ENCODE protobuf(
+    schema.registry = '${RISEDEV_SCHEMA_REGISTRY_URL}',
+    schema.registry.subject = 'sr_pb_options-value',
+    schema.registry.header = 'X-Test-A=1;X-Test-B=2',
+    schema.registry.wire.format = 'none',
+    message = 'test.User'
+);
+
+# The header is still expected by default.
+statement ok
+create table sr_pb_options_framed with (
+    ${RISEDEV_KAFKA_WITH_OPTIONS_COMMON},
+    topic = 'sr_pb_options',
+    scan.startup.mode = 'earliest')
+FORMAT plain ENCODE protobuf(
+    schema.registry = '${RISEDEV_SCHEMA_REGISTRY_URL}',
+    schema.registry.subject = 'sr_pb_options-value',
+    message = 'test.User'
+);
+
+query I retry 5 backoff 2s
+select id from sr_pb_options_plain;
+----
+42
+
+query IT retry 5 backoff 2s
+select id, name from sr_pb_options_framed;
+----
+0 User_0
+
+# `REFRESH SCHEMA` keeps using the same options. `age` is only in the new version of the subject.
+statement error
+select age from sr_pb_options_plain;
+
+system ok
+python3 e2e_test/source_inline/kafka/protobuf/pb.py "${RISEDEV_KAFKA_BOOTSTRAP_SERVERS}" "${RISEDEV_SCHEMA_REGISTRY_URL}" "sr_pb_options" 1 user_with_more_fields
+
+statement ok
+alter table sr_pb_options_plain refresh schema;
+
+# Produce `User { id: 43 }` without the header.
+system ok
+echo '082b' | rpk topic produce sr_pb_options_plain -f '%v{hex}\n'
+
+query II retry 5 backoff 2s
+select id, age from sr_pb_options_plain order by id;
+----
+42 NULL
+43 0
+
+statement ok
+drop table sr_pb_options_plain;
+
+statement ok
+drop table sr_pb_options_framed;
+
+system ok
+rpk topic delete sr_pb_options sr_pb_options_plain; \
+rpk sr subject delete 'sr_pb_options-value' && rpk sr subject delete 'sr_pb_options-value' --permanent

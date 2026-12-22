@@ -26,9 +26,12 @@ use crate::WithOptionsSecResolved;
 use crate::connector_common::AwsAuthProps;
 use crate::error::ConnectorResult;
 use crate::parser::PROTOBUF_MESSAGES_AS_JSONB;
-use crate::schema::AWS_GLUE_SCHEMA_ARN_KEY;
 use crate::schema::pulsar_schema::PulsarSchemaConfig;
 use crate::schema::schema_registry::SchemaRegistryConfig;
+use crate::schema::{
+    AWS_GLUE_SCHEMA_ARN_KEY, NAME_STRATEGY_KEY, SCHEMA_REGISTRY_SUBJECT_KEY,
+    SCHEMA_REGISTRY_WIRE_FORMAT_KEY,
+};
 use crate::source::cdc::CDC_MONGODB_STRONG_SCHEMA_KEY;
 use crate::source::{SourceColumnDesc, SourceEncode, SourceFormat, extract_source_struct};
 
@@ -56,6 +59,46 @@ fn parse_parquet_case_insensitive_option(
         ),
     };
     Ok(parsed)
+}
+
+/// Reads `schema.registry.subject`, which replaces the subject built by the name strategy.
+fn explicit_subject(
+    options: &BTreeMap<String, String>,
+    use_schema_registry: bool,
+) -> ConnectorResult<Option<String>> {
+    let Some(subject) = options.get(SCHEMA_REGISTRY_SUBJECT_KEY) else {
+        return Ok(None);
+    };
+    if !use_schema_registry {
+        bail!("`{SCHEMA_REGISTRY_SUBJECT_KEY}` only works with `schema.registry`");
+    }
+    if options.contains_key(NAME_STRATEGY_KEY) {
+        bail!("only one of `{SCHEMA_REGISTRY_SUBJECT_KEY}` and `{NAME_STRATEGY_KEY}` can be set");
+    }
+    if subject.is_empty() {
+        bail!("`{SCHEMA_REGISTRY_SUBJECT_KEY}` must not be empty");
+    }
+    Ok(Some(subject.clone()))
+}
+
+/// Reads `schema.registry.wire.format`. Returns true for `none`, false for `confluent` (default).
+fn wire_format_is_none(
+    options: &BTreeMap<String, String>,
+    use_schema_registry: bool,
+) -> ConnectorResult<bool> {
+    let Some(wire_format) = options.get(SCHEMA_REGISTRY_WIRE_FORMAT_KEY) else {
+        return Ok(false);
+    };
+    if !use_schema_registry {
+        bail!("`{SCHEMA_REGISTRY_WIRE_FORMAT_KEY}` only works with `schema.registry`");
+    }
+    match wire_format.as_str() {
+        "confluent" => Ok(false),
+        "none" => Ok(true),
+        other => bail!(
+            "`{SCHEMA_REGISTRY_WIRE_FORMAT_KEY}` must be `confluent` or `none`, but got `{other}`"
+        ),
+    }
 }
 
 impl ParserConfig {
@@ -177,6 +220,8 @@ impl SpecificParserConfig {
                     map_handling: MapHandling::from_options(&format_encode_options_with_secret)?,
                     ..Default::default()
                 };
+                let subject =
+                    explicit_subject(&format_encode_options_with_secret, info.use_schema_registry)?;
                 config.schema_location = if let Some(client_config) =
                     PulsarSchemaConfig::from_options(&format_encode_options_with_secret)?
                 {
@@ -210,6 +255,7 @@ impl SpecificParserConfig {
                         ),
                         name_strategy: PbSchemaRegistryNameStrategy::try_from(info.name_strategy)
                             .unwrap(),
+                        subject,
                         topic: get_kafka_topic(&options_with_secret)?.clone(),
                     }
                 } else {
@@ -243,8 +289,14 @@ impl SpecificParserConfig {
                     message_name: info.proto_message_name.clone(),
                     key_message_name: info.key_message_name.clone(),
                     messages_as_jsonb,
+                    wire_format_none: wire_format_is_none(
+                        &format_encode_options_with_secret,
+                        info.use_schema_registry,
+                    )?,
                     ..Default::default()
                 };
+                let subject =
+                    explicit_subject(&format_encode_options_with_secret, info.use_schema_registry)?;
                 config.schema_location = if info.use_schema_registry {
                     SchemaLocation::Confluent {
                         urls: info.row_schema_location.clone(),
@@ -253,6 +305,7 @@ impl SpecificParserConfig {
                         ),
                         name_strategy: PbSchemaRegistryNameStrategy::try_from(info.name_strategy)
                             .unwrap(),
+                        subject,
                         topic: get_kafka_topic(&options_with_secret)?.clone(),
                     }
                 } else {
@@ -283,6 +336,7 @@ impl SpecificParserConfig {
                         ),
                         name_strategy: PbSchemaRegistryNameStrategy::try_from(info.name_strategy)
                             .unwrap(),
+                        subject: None,
                         topic: get_kafka_topic(&options_with_secret).unwrap().clone(),
                     },
                     ..Default::default()
@@ -347,6 +401,8 @@ pub enum SchemaLocation {
         urls: String,
         client_config: SchemaRegistryConfig,
         name_strategy: PbSchemaRegistryNameStrategy,
+        /// When set, used as the value subject and `name_strategy` is ignored.
+        subject: Option<String>,
         topic: String,
     },
     /// <https://docs.aws.amazon.com/glue/latest/dg/schema-registry.html>
@@ -381,6 +437,8 @@ pub struct ProtobufProperties {
     pub message_name: String,
     pub key_message_name: Option<String>,
     pub messages_as_jsonb: HashSet<String>,
+    /// Messages are plain Protobuf without the Confluent header, even with a schema registry.
+    pub wire_format_none: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
