@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
 use std::ops::Deref;
 
 use fixedbitset::FixedBitSet;
 use itertools::{EitherOrBoth, Itertools};
 use pretty_xmlish::{Pretty, XmlNode};
-use risingwave_common::catalog::ColumnId;
 use risingwave_expr::bail;
 use risingwave_pb::expr::expr_node::PbType;
 use risingwave_pb::plan_common::{AsOfJoinDesc, JoinType, PbAsOfJoinInequalityType};
@@ -33,6 +33,7 @@ use super::{
     PlanBase, PlanTreeNodeBinary, PredicatePushdown, StreamHashJoin, StreamPlanRef, StreamProject,
     ToBatch, ToStream, generic, try_enforce_locality_requirement,
 };
+use crate::TableCatalog;
 use crate::error::{ErrorCode, Result, RwError};
 use crate::expr::{CollectInputRef, Expr, ExprImpl, ExprRewriter, ExprType, ExprVisitor, InputRef};
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
@@ -46,6 +47,7 @@ use crate::optimizer::plan_node::{
 };
 use crate::optimizer::plan_visitor::LogicalCardinalityExt;
 use crate::optimizer::property::{Distribution, RequiredDist};
+use crate::optimizer::rule::TableScanIoEstimator;
 use crate::utils::{ColIndexMapping, ColIndexMappingRewriteExt, Condition, ConditionDisplay};
 
 /// `LogicalJoin` combines two relations according to some condition.
@@ -58,6 +60,58 @@ use crate::utils::{ColIndexMapping, ColIndexMappingRewriteExt, Condition, Condit
 pub struct LogicalJoin {
     pub base: PlanBase<Logical>,
     core: generic::Join<PlanRef>,
+}
+
+/// What one lookup reads, to choose the table or index that a lookup join reads.
+struct LookupCost {
+    /// Positions of the given eq keys in the join predicate, in ascending order.
+    eq_keys: Vec<usize>,
+    /// Those of `eq_keys` that the rows are distributed by.
+    dist_keys: Vec<usize>,
+    /// The number of given eq keys that SST filters contain, or 0 if they can't be used.
+    filter_len: usize,
+    row_size: usize,
+}
+
+impl LookupCost {
+    /// Returns `None` if the eq keys of `predicate` can't be looked up in `scan`.
+    fn new(scan: &LogicalScan, predicate: &EqJoinPredicate) -> Option<Self> {
+        let mut eq_keys = LogicalJoin::lookup_prefix_reorder_idx(scan, predicate)?;
+        let dist_keys = LogicalJoin::dist_key_in_order_key_pos(scan.table())
+            .into_iter()
+            .map(|pos| eq_keys[pos])
+            .sorted_unstable()
+            .collect();
+        eq_keys.sort_unstable();
+        let filter_len = scan.table().read_prefix_len_hint;
+        Some(Self {
+            filter_len: if filter_len <= eq_keys.len() {
+                filter_len
+            } else {
+                0
+            },
+            row_size: TableScanIoEstimator::estimate_row_size(scan),
+            eq_keys,
+            dist_keys,
+        })
+    }
+
+    /// The number of eq keys decides first, because a lookup by fewer of them can read any number
+    /// of extra rows. Lookups by the same eq keys read the same rows, so the filters that skip the
+    /// most files and then the size of a row decide. Without statistics, it is unknown which of two
+    /// different eq keys has fewer rows, and which of two distributions is more even.
+    fn is_less_than(&self, other: &Self) -> bool {
+        match self.eq_keys.len().cmp(&other.eq_keys.len()) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => {
+                self.eq_keys == other.eq_keys
+                    && self.dist_keys == other.dist_keys
+                    && (Reverse(self.filter_len), self.row_size)
+                        < (Reverse(other.filter_len), other.row_size)
+            }
+        }
+    }
 }
 
 impl Distill for LogicalJoin {
@@ -287,51 +341,35 @@ impl LogicalJoin {
             return Ok(None);
         };
 
-        let mut result_plan = None;
-        // Lookup primary table.
-        if let Some(lookup_join) =
-            self.to_batch_lookup_join(predicate.clone(), batch_join.clone())?
-        {
-            result_plan = Some(lookup_join);
-        }
+        let Some(lookup_scan) = Self::choose_lookup_scan(logical_scan, &predicate) else {
+            return Ok(None);
+        };
+        Self::gen_batch_lookup_join(&lookup_scan, predicate, batch_join, self.is_asof_join())
+    }
 
-        if self
-            .core
-            .ctx()
-            .session_ctx()
-            .config()
-            .enable_index_selection()
-        {
-            let indexes = logical_scan.table_indexes();
-            for index in indexes {
-                if let Some(index_scan) = logical_scan.to_index_scan_if_index_covered(index) {
-                    let index_scan: PlanRef = index_scan.into();
-                    let that = self.clone_with_left_right(self.left(), index_scan.clone());
-                    let mut new_batch_join = batch_join.clone();
-                    new_batch_join.right =
-                        index_scan.to_batch().expect("index scan failed to batch");
-
-                    // Lookup covered index.
-                    if let Some(lookup_join) =
-                        that.to_batch_lookup_join(predicate.clone(), new_batch_join)?
-                    {
-                        match &result_plan {
-                            None => result_plan = Some(lookup_join),
-                            Some(prev_lookup_join) => {
-                                // Prefer to choose lookup join with longer lookup prefix len.
-                                if prev_lookup_join.lookup_prefix_len()
-                                    < lookup_join.lookup_prefix_len()
-                                {
-                                    result_plan = Some(lookup_join)
-                                }
-                            }
-                        }
-                    }
+    /// Chooses what a lookup join reads: the table of `scan` or one of its covering indexes.
+    /// Returns `None` if the eq keys can't be looked up in any of them.
+    fn choose_lookup_scan(scan: &LogicalScan, predicate: &EqJoinPredicate) -> Option<LogicalScan> {
+        let indexes = if scan.ctx().session_ctx().config().enable_index_selection() {
+            scan.table_indexes()
+        } else {
+            &[]
+        };
+        std::iter::once(scan.clone())
+            .chain(
+                indexes
+                    .iter()
+                    .filter_map(|index| scan.to_index_scan_if_index_covered(index)),
+            )
+            .filter_map(|scan| Some((LookupCost::new(&scan, predicate)?, scan)))
+            .reduce(|best, next| {
+                if next.0.is_less_than(&best.0) {
+                    next
+                } else {
+                    best
                 }
-            }
-        }
-
-        Ok(result_plan)
+            })
+            .map(|(_, scan)| scan)
     }
 
     /// Try to convert logical join into batch lookup join.
@@ -352,16 +390,19 @@ impl LogicalJoin {
     /// Decides the lookup prefix, as a reordering of the eq keys, by matching the lookup
     /// table's order-key columns. The executor binds eq keys to the order key positionally,
     /// so a repeated order-key column (e.g. an MV with `ORDER BY a, a`) ends the prefix.
+    ///
+    /// Returns `None` if the prefix does not contain the distribution key.
     fn lookup_prefix_reorder_idx(
+        scan: &LogicalScan,
         predicate: &EqJoinPredicate,
-        output_column_ids: &[ColumnId],
-        order_col_ids: &[ColumnId],
-    ) -> Vec<usize> {
+    ) -> Option<Vec<usize>> {
+        let output_column_ids = scan.output_column_ids();
+        let order_col_ids = scan.table().order_column_ids();
         let mut reorder_idx = Vec::with_capacity(order_col_ids.len());
         for order_col_id in order_col_ids {
             let mut found = false;
             for (i, eq_idx) in predicate.right_eq_indexes().into_iter().enumerate() {
-                if *order_col_id == output_column_ids[eq_idx] {
+                if order_col_id == output_column_ids[eq_idx] {
                     if !reorder_idx.contains(&i) {
                         reorder_idx.push(i);
                         found = true;
@@ -373,7 +414,23 @@ impl LogicalJoin {
                 break;
             }
         }
-        reorder_idx
+        Self::dist_key_in_order_key_pos(scan.table())
+            .into_iter()
+            .all(|pos| pos < reorder_idx.len())
+            .then_some(reorder_idx)
+    }
+
+    fn dist_key_in_order_key_pos(table: &TableCatalog) -> Vec<usize> {
+        table
+            .distribution_key
+            .iter()
+            .map(|d| {
+                table
+                    .order_column_indices()
+                    .position(|x| x == *d)
+                    .expect("dist_key must in order_key")
+            })
+            .collect()
     }
 
     pub fn gen_batch_lookup_join(
@@ -393,37 +450,15 @@ impl LogicalJoin {
         };
 
         let table = logical_scan.table();
-        let output_column_ids = logical_scan.output_column_ids();
-
-        // Verify that the right join key columns are the the prefix of the primary key and
-        // also contain the distribution key.
-        let order_col_ids = table.order_column_ids();
-        let dist_key = table.distribution_key.clone();
-        // The at least prefix of order key that contains distribution key.
-        let mut dist_key_in_order_key_pos = vec![];
-        for d in dist_key {
-            let pos = table
-                .order_column_indices()
-                .position(|x| x == d)
-                .expect("dist_key must in order_key");
-            dist_key_in_order_key_pos.push(pos);
-        }
-        // The shortest prefix of order key that contains distribution key.
-        //
-        // If the lookup table has a singleton distribution (i.e. an empty distribution key),
-        // any non-empty prefix of the order key can be used for the lookup, so we require a
-        // prefix of length at least 1.
-        let shortest_prefix_len = dist_key_in_order_key_pos
-            .iter()
-            .max()
-            .map_or(1, |pos| pos + 1);
 
         // Reorder the join equal predicate to match the order key.
-        let reorder_idx =
-            Self::lookup_prefix_reorder_idx(&predicate, &output_column_ids, &order_col_ids);
-        if reorder_idx.len() < shortest_prefix_len {
-            return Ok(None);
-        }
+        //
+        // If the lookup table has a singleton distribution (i.e. an empty distribution key), any
+        // non-empty prefix of the order key can be used for the lookup.
+        let reorder_idx = match Self::lookup_prefix_reorder_idx(logical_scan, &predicate) {
+            Some(reorder_idx) if !reorder_idx.is_empty() => reorder_idx,
+            _ => return Ok(None),
+        };
         let lookup_prefix_len = reorder_idx.len();
         let predicate = predicate.reorder(&reorder_idx);
 
@@ -1145,53 +1180,18 @@ impl LogicalJoin {
         predicate: EqJoinPredicate,
         ctx: &mut ToStreamContext,
     ) -> Result<StreamPlanRef> {
-        // Use primary table.
-        let mut result_plan: Result<StreamTemporalJoin> =
-            self.to_stream_temporal_join(logical_scan, predicate.clone(), ctx);
-        // Return directly if this temporal join can match the pk of its right table.
-        if let Ok(temporal_join) = &result_plan
-            && temporal_join.eq_join_predicate().eq_indexes().len()
-                == logical_scan.primary_key().len()
-        {
-            return result_plan.map(|x| x.into());
-        }
-        if self
-            .core
-            .ctx()
-            .session_ctx()
-            .config()
-            .enable_index_selection()
-        {
-            let indexes = logical_scan.table_indexes();
-            for index in indexes {
-                // Use index table
-                if let Some(index_scan) = logical_scan.to_index_scan_if_index_covered(index) {
-                    let index_scan: PlanRef = index_scan.into();
-                    let that = self.clone_with_left_right(self.left(), index_scan);
-                    if let Ok(temporal_join) = that.to_stream_temporal_join(
-                        that.temporal_join_on().expect(
-                            "index scan created from temporal join scan must also be temporal join",
-                        ),
-                        predicate.clone(),
-                        ctx,
-                    ) {
-                        match &result_plan {
-                            Err(_) => result_plan = Ok(temporal_join),
-                            Ok(prev_temporal_join) => {
-                                // Prefer to the temporal join with a longer lookup prefix len.
-                                if prev_temporal_join.eq_join_predicate().eq_indexes().len()
-                                    < temporal_join.eq_join_predicate().eq_indexes().len()
-                                {
-                                    result_plan = Ok(temporal_join)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        result_plan.map(|x| x.into())
+        // A lookup by the whole primary key reads at most one row from the primary table.
+        let lookup_by_pk = Self::lookup_prefix_reorder_idx(&logical_scan, &predicate)
+            .is_some_and(|eq_keys| eq_keys.len() == logical_scan.primary_key().len());
+        let chosen_scan = if lookup_by_pk {
+            None
+        } else {
+            Self::choose_lookup_scan(&logical_scan, &predicate)
+        };
+        let lookup_scan = chosen_scan.as_ref().map_or(logical_scan, TemporalJoinScan);
+        Ok(self
+            .to_stream_temporal_join(lookup_scan, predicate, ctx)?
+            .into())
     }
 
     fn temporal_join_scan_predicate_pull_up(
@@ -1273,32 +1273,8 @@ impl LogicalJoin {
 
         let is_broadcast = matches!(logical_scan.as_of(), Some(AsOf::ProcessTimeBroadcast));
 
-        let table = logical_scan.table();
-        let output_column_ids = logical_scan.output_column_ids();
-
-        // Verify that the right join key columns are the the prefix of the primary key and
-        // also contain the distribution key.
-        let order_col_ids = table.order_column_ids();
-        let dist_key = table.distribution_key.clone();
-
-        let mut dist_key_in_order_key_pos = vec![];
-        for d in dist_key {
-            let pos = table
-                .order_column_indices()
-                .position(|x| x == d)
-                .expect("dist_key must in order_key");
-            dist_key_in_order_key_pos.push(pos);
-        }
-        // The shortest prefix of order key that contains distribution key.
-        let shortest_prefix_len = dist_key_in_order_key_pos
-            .iter()
-            .max()
-            .map_or(0, |pos| pos + 1);
-
         // Reorder the join equal predicate to match the order key.
-        let reorder_idx =
-            Self::lookup_prefix_reorder_idx(&predicate, &output_column_ids, &order_col_ids);
-        if reorder_idx.len() < shortest_prefix_len {
+        let Some(reorder_idx) = Self::lookup_prefix_reorder_idx(&logical_scan, &predicate) else {
             return Err(RwError::from(ErrorCode::NotSupported(
                 "Temporal join requires the equivalence join condition includes the key columns that form the distribution key of the lookup table".into(),
                 concat!(
@@ -1306,10 +1282,11 @@ impl LogicalJoin {
                     "You can create an index on the lookup table to facilitate the temporal join if necessary."
                 ).into(),
             )));
-        }
+        };
         let lookup_prefix_len = reorder_idx.len();
         let predicate = predicate.reorder(&reorder_idx);
 
+        let dist_key_in_order_key_pos = Self::dist_key_in_order_key_pos(logical_scan.table());
         let required_dist = if dist_key_in_order_key_pos.is_empty() {
             RequiredDist::single()
         } else {

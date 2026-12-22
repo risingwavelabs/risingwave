@@ -1220,3 +1220,17 @@
     │     └─BatchScan { table: t, columns: [a, b] }
     └─BatchExchange { order: [], dist: Single }
       └─BatchScan { table: i_b, columns: [a], scan_ranges: [b = Int32(1)] }
+- name: lookup join by the same columns prefers the index with the best filters, then the one with the smallest rows, if the rows are distributed by the same columns
+  sql: |
+    create table p (a int, b int);
+    create table t (id int, a int, b int, x int, y int, z int, primary key (b, id));
+    create index i_ab on t(a, b);
+    create index i_a_x on t(a) include (x);
+    create index i_ab_xy on t(a, b) include (x, y);
+    create index i_ba_x on t(b, a) include (x);
+    select t.x from p join t on p.a = t.a and p.b = t.b;
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchLookupJoin { type: Inner, predicate: p.a = i_ab_xy.a AND p.b = i_ab_xy.b, output: [i_ab_xy.x], lookup table: i_ab_xy }
+      └─BatchExchange { order: [], dist: UpstreamHashShard(p.a) }
+        └─BatchScan { table: p, columns: [p.a, p.b], distribution: SomeShard }
