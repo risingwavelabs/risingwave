@@ -240,6 +240,22 @@ impl SplitEnumerator for KafkaSplitEnumerator {
         })
     }
 
+    async fn invalidate_cached_client(&mut self) {
+        // The worker still owns this client while constructing the replacement. Only remove
+        // our own entry, as another source may already have replaced the shared client.
+        let failed = Arc::downgrade(&self.client);
+        SHARED_KAFKA_CONSUMER
+            .entry_by_ref(&self.properties.connection)
+            .and_compute_with(|entry| async move {
+                if entry.is_some_and(|e| e.value().ptr_eq(&failed)) {
+                    Op::Remove
+                } else {
+                    Op::Nop
+                }
+            })
+            .await;
+    }
+
     async fn list_splits(&mut self) -> ConnectorResult<Vec<KafkaSplit>> {
         // `KafkaSplitEnumerator` uses `BaseConsumer`, which does not have a background polling
         // thread. Poll once per `list_splits` invocation so meta's periodic source-manager tick
@@ -667,6 +683,40 @@ fn sync_resolved_partitions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn test_refresh_replaces_only_the_failed_shared_client() {
+        use rdkafka::mocking::MockCluster;
+
+        use crate::source::{AnySplitEnumerator, SourceEnumeratorContext};
+
+        let cluster = MockCluster::new(1).unwrap();
+        let brokers = cluster.bootstrap_servers();
+        let context = Arc::new(SourceEnumeratorContext::dummy());
+        let new_enumerator = |topic: &str| {
+            let properties = serde_json::from_value(serde_json::json!({
+                "properties.bootstrap.server": brokers,
+                "topic": topic,
+            }))
+            .unwrap();
+            KafkaSplitEnumerator::new(properties, context.clone())
+        };
+
+        let mut first = new_enumerator("first").await.unwrap();
+        let mut second = new_enumerator("second").await.unwrap();
+        assert!(Arc::ptr_eq(&first.client, &second.client));
+
+        // The old enumerators remain alive while the worker builds their replacements.
+        AnySplitEnumerator::invalidate_cached_client(&mut first).await;
+        let refreshed = new_enumerator("first").await.unwrap();
+        assert!(!Arc::ptr_eq(&first.client, &refreshed.client));
+
+        // A delayed refresh of the second source must keep the replacement in the cache.
+        AnySplitEnumerator::invalidate_cached_client(&mut second).await;
+        let second_refreshed = new_enumerator("second").await.unwrap();
+        assert!(Arc::ptr_eq(&refreshed.client, &second_refreshed.client));
+    }
 
     #[test]
     fn test_sync_resolved_partitions() {

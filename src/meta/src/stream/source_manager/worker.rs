@@ -418,12 +418,24 @@ impl ConnectorSourceWorker {
                     }
                 }
                 _ = interval.tick() => {
-                    if self.fail_cnt > MAX_FAIL_CNT
-                        && let Err(e) = self.refresh().await {
-                            tracing::error!(error = %e.as_report(), "failed to refresh the connector source worker");
+                    if self.fail_cnt > MAX_FAIL_CNT {
+                        self.enumerator.invalidate_cached_client().await;
+                        if let Err(e) = self.refresh().await {
+                            tracing::error!(
+                                source_id = %self.source_id,
+                                source_name = %self.source_name,
+                                error = %e.as_report(),
+                                "failed to refresh the connector source worker"
+                            );
                         }
+                    }
                     if let Err(e) = self.run_tick().await {
-                        tracing::error!(error = %e.as_report(), "connector source worker tick failed");
+                        tracing::error!(
+                            source_id = %self.source_id,
+                            source_name = %self.source_name,
+                            error = %e.as_report(),
+                            "connector source worker tick failed"
+                        );
                     }
                 }
             }

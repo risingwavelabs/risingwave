@@ -228,6 +228,10 @@ pub trait SplitEnumerator: Sized + Send {
     async fn new(properties: Self::Properties, context: SourceEnumeratorContextRef)
     -> Result<Self>;
     async fn list_splits(&mut self) -> Result<Vec<Self::Split>>;
+    /// Called before rebuilding the enumerator after repeated split discovery failures.
+    /// Connectors that share clients can prevent the replacement from reusing the failed client.
+    async fn invalidate_cached_client(&mut self) {}
+
     /// Do some cleanup work when a fragment is dropped, e.g., drop Kafka consumer group.
     async fn on_drop_fragments(&mut self, _fragment_ids: Vec<FragmentId>) -> Result<()> {
         Ok(())
@@ -251,6 +255,7 @@ pub type SourceEnumeratorContextRef = Arc<SourceEnumeratorContext>;
 #[async_trait]
 pub trait AnySplitEnumerator: Send {
     async fn list_splits(&mut self) -> Result<Vec<SplitImpl>>;
+    async fn invalidate_cached_client(&mut self);
     async fn on_drop_fragments(&mut self, fragment_ids: Vec<FragmentId>) -> Result<()>;
     async fn on_finish_backfill(&mut self, fragment_ids: Vec<FragmentId>) -> Result<()>;
     async fn on_tick(&mut self) -> Result<()>;
@@ -262,6 +267,10 @@ impl<T: SplitEnumerator<Split: Into<SplitImpl>> + 'static> AnySplitEnumerator fo
         SplitEnumerator::list_splits(self)
             .await
             .map(|s| s.into_iter().map(|s| s.into()).collect())
+    }
+
+    async fn invalidate_cached_client(&mut self) {
+        SplitEnumerator::invalidate_cached_client(self).await
     }
 
     async fn on_drop_fragments(&mut self, fragment_ids: Vec<FragmentId>) -> Result<()> {
