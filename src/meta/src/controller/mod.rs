@@ -303,6 +303,10 @@ impl From<ObjectModel<table::Model>> for PbTable {
                 .0
                 .cdc_table_type
                 .map(|cdc_type| PbCdcTableType::from(cdc_type) as i32),
+            finish_epoch: value
+                .2
+                .and_then(|job| job.finish_epoch)
+                .map(|epoch| epoch as _),
         }
     }
 }

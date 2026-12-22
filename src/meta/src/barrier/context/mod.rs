@@ -128,6 +128,7 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
     fn finish_creating_job(
         &self,
         job: TrackingJob,
+        finish_epoch: u64,
     ) -> impl Future<Output = MetaResult<()>> + Send + '_;
 
     fn finish_cdc_table_backfill(

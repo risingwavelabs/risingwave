@@ -186,6 +186,7 @@ impl StreamVectorIndexWrite {
             initialized_at_epoch: None,
             create_type,
             stream_job_status: StreamJobStatus::Creating,
+            finish_epoch: None,
             description: None,
             initialized_at_cluster_version: None,
             created_at_cluster_version: None,

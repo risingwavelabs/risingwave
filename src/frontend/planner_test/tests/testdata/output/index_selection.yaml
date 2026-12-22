@@ -1205,3 +1205,18 @@
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchScan { table: m, columns: [m.cnt], distribution: Single }
+- name: time travel reads an index only if it was created before the queried time
+  sql: |
+    create table t (a int primary key, b int);
+    create index i_b on t(b);
+    explain select a from t for system_time as of '2000-02-20 12:13:14' where b = 1
+    union all
+    select a from t for system_time as of now() where b = 1;
+  explain_output: |
+    BatchUnion { all: true }
+    ├─BatchExchange { order: [], dist: Single }
+    │ └─BatchProject { exprs: [t.a] }
+    │   └─BatchFilter { predicate: (t.b = 1:Int32) }
+    │     └─BatchScan { table: t, columns: [a, b] }
+    └─BatchExchange { order: [], dist: Single }
+      └─BatchScan { table: i_b, columns: [a], scan_ranges: [b = Int32(1)] }
