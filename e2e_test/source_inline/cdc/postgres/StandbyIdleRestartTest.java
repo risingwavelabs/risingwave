@@ -109,7 +109,7 @@ public final class StandbyIdleRestartTest {
             throw new AssertionError("Failed to create the standby reader");
         }
         try {
-            if (!runner.start()) {
+            if (!runner.startGRPC()) {
                 throw new AssertionError("Standby reader failed to start without new WAL");
             }
             if (!StandbyOffsetStore.readOnlyHeartbeats) {
