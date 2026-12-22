@@ -75,6 +75,7 @@ pub async fn create_and_validate_table_impl(
     try_matches_arrow_schema(&sink_schema, &iceberg_arrow_schema)
         .map_err(|err| SinkError::Iceberg(anyhow!(err)))?;
 
+    super::commit::validate_schema(config, table.metadata(), sink_schema.fields())?;
     Ok(table)
 }
 

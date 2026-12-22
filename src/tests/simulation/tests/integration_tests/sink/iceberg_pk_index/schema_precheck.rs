@@ -20,15 +20,18 @@ mod failpoint_limited {
     use std::time::Duration;
 
     use anyhow::Result;
-    use iceberg::spec::{NestedField, PrimitiveType, Schema, TableMetadataBuilder, Type};
-    use iceberg::{TableCreation, TableIdent};
+    use iceberg::spec::{
+        NestedField, PrimitiveType, Schema, TableMetadataBuilder, Transform, Type,
+        UnboundPartitionSpec,
+    };
+    use iceberg::{Catalog, TableCreation, TableIdent};
     use risingwave_common::catalog::{ColumnCatalog, ColumnDesc, ColumnId};
     use risingwave_common::config::RwConfig;
     use risingwave_common::types::DataType;
     use risingwave_common::util::addr::HostAddr;
     use risingwave_common::util::meta_addr::MetaAddressStrategy;
     use risingwave_connector::sink::iceberg::mock_v3_catalog_registry::register;
-    use risingwave_meta_model::table;
+    use risingwave_meta_model::{pending_sink_state, table};
     use risingwave_pb::common::WorkerType;
     use risingwave_pb::common::worker_node::Property;
     use risingwave_pb::ddl_service::auto_schema_change_result::Outcome;
@@ -75,7 +78,8 @@ mod failpoint_limited {
         };
         let mut columns = vec![
             column("id", DataType::Int32),
-            column("name", DataType::Varchar),
+            column("a.b", DataType::Varchar),
+            column("event_time", DataType::Timestamp),
             column("added", DataType::Int32),
         ];
         if second_change {
@@ -132,7 +136,9 @@ mod failpoint_limited {
         let schema = Schema::builder()
             .with_fields(vec![
                 NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
-                NestedField::optional(2, "name", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::optional(2, "a.b", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::optional(3, "event_time", Type::Primitive(PrimitiveType::Timestamp))
+                    .into(),
             ])
             .build()?;
         let metadata = TableMetadataBuilder::from_table_creation(
@@ -142,15 +148,22 @@ mod failpoint_limited {
                 .location("memory://precheck".to_owned())
                 .build(),
         )?
+        .add_default_partition_spec(
+            UnboundPartitionSpec::builder()
+                .add_partition_field(3, "event_day", Transform::Day)?
+                .build(),
+        )?
+        .set_default_partition_spec(0)?
         .build()?
         .metadata;
-        let mock = MockIcebergV3Catalog::new(TableIdent::from_strs(["ns", "t"])?, metadata);
+        let ident = TableIdent::from_strs(["ns", "t"])?;
+        let mock = MockIcebergV3Catalog::new(ident.clone(), metadata);
         let _catalog_guard = register(Arc::new(mock.clone()));
         let mut session = cluster.start_session();
         session.run("SET streaming_parallelism = 1").await?;
         session.run("SET sink_decouple = true").await?;
         session
-            .run("CREATE TABLE precheck_table (id INT PRIMARY KEY, name VARCHAR)")
+            .run(r#"CREATE TABLE precheck_table (id INT PRIMARY KEY, "a.b" VARCHAR, event_time TIMESTAMP)"#)
             .await?;
         session
             .run(format!(
@@ -163,13 +176,10 @@ mod failpoint_limited {
             ))
             .await?;
         session
-            .run("INSERT INTO precheck_table VALUES (1, 'before')")
+            .run("INSERT INTO precheck_table VALUES (1, 'before', NULL)")
             .await?;
         session.run("FLUSH").await?;
         tokio::time::timeout(Duration::from_secs(60), mock.wait_for_event_count('I', 1)).await??;
-
-        // Exercise the CDC Meta/Frontend RPC path without requiring an external CDC connector.
-        bind_cdc_table(cluster.meta_sqlite_path()).await?;
 
         let apply_calls = Arc::new(AtomicUsize::new(0));
         let _probe_guard = ApplyProbeGuard;
@@ -185,6 +195,38 @@ mod failpoint_limited {
         let recoveries = recovery_count(&mut session).await?;
         let original_table = session.run("DESCRIBE precheck_table").await?;
         let original_sink = session.run("DESCRIBE precheck_sink").await?;
+        let original = mock.load_table(&ident).await?;
+        for (column, reason) in [
+            ("a STRUCT<b INT>", "multiple fields for name a.b"),
+            ("event_day DATE", "partition field name"),
+            (r#""other.name" INT"#, "contains a dot"),
+        ] {
+            let err = session
+                .run(format!("ALTER TABLE precheck_table ADD COLUMN {column}"))
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(reason), "{err:#}");
+        }
+        assert_eq!(
+            mock.load_table(&ident).await?.metadata().current_schema(),
+            original.metadata().current_schema()
+        );
+        let db = Database::connect(format!(
+            "sqlite://{}?mode=rw",
+            cluster.meta_sqlite_path().display()
+        ))
+        .await?;
+        assert!(
+            pending_sink_state::Entity::find()
+                .filter(pending_sink_state::Column::SchemaChange.is_not_null())
+                .one(&db)
+                .await?
+                .is_none()
+        );
+        db.close().await?;
+
+        // Exercise the CDC Meta/Frontend RPC path without requiring an external CDC connector.
+        bind_cdc_table(cluster.meta_sqlite_path()).await?;
         mock.set_err_rate_catalog_load(1.0);
 
         cluster
@@ -202,7 +244,7 @@ mod failpoint_limited {
         );
         assert_eq!(session.run("DESCRIBE precheck_sink").await?, original_sink);
         session
-            .run("INSERT INTO precheck_table VALUES (2, 'after')")
+            .run("INSERT INTO precheck_table VALUES (2, 'after', NULL)")
             .await?;
         session.run("FLUSH").await?;
         assert_eq!(
@@ -239,7 +281,7 @@ mod failpoint_limited {
             .run_on_client(request_schema_change(Outcome::Applied, 1, true))
             .await?;
         session
-            .run("INSERT INTO precheck_table VALUES (3, 'second change', 30, 'new value')")
+            .run("INSERT INTO precheck_table VALUES (3, 'second change', NULL, 30, 'new value')")
             .await?;
         session.run("FLUSH").await?;
         tokio::time::timeout(Duration::from_secs(60), mock.wait_for_event_count('I', 3)).await??;

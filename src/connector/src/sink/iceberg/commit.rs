@@ -19,13 +19,13 @@ use std::time::Duration;
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use iceberg::Catalog;
-use iceberg::arrow::schema_to_arrow_schema;
+use iceberg::arrow::{arrow_schema_to_schema_auto_assign_ids, schema_to_arrow_schema};
 use iceberg::spec::{DataFile, NestedField, Operation, SerializedDataFile, TableMetadata, Type};
 use iceberg::table::Table;
 use iceberg::transaction::{AddColumn, ApplyTransactionAction, FastAppendAction, Transaction};
 use itertools::Itertools;
 use risingwave_common::array::arrow::arrow_schema_iceberg::{
-    DataType as ArrowDataType, Field as ArrowField, Fields as ArrowFields,
+    DataType as ArrowDataType, Field as ArrowField, Fields as ArrowFields, Schema as ArrowSchema,
 };
 use risingwave_common::array::arrow::{IcebergArrowConvert, IcebergCreateTableArrowConvert};
 use risingwave_common::bail;
@@ -35,6 +35,7 @@ use risingwave_pb::connector_service::SinkMetadata;
 use risingwave_pb::connector_service::sink_metadata::Metadata::Serialized;
 use risingwave_pb::connector_service::sink_metadata::SerializedMetadata;
 use risingwave_pb::stream_plan::PbSinkSchemaChange;
+use risingwave_pb::stream_plan::sink_schema_change::Op;
 use serde::{Deserialize, Serialize};
 use serde_json::from_value;
 use thiserror_ext::AsReport;
@@ -240,7 +241,58 @@ fn schema_contains_same_fields(current: &ArrowFields, expected: &[ArrowField]) -
     })
 }
 
-/// Dropping a container also removes every field nested inside it.
+/// Validate a complete RisingWave schema against the existing Iceberg table metadata.
+pub(super) fn validate_schema(
+    config: &IcebergConfig,
+    metadata: &TableMetadata,
+    fields: &[Field],
+) -> Result<()> {
+    // ADD and DROP only affect top-level columns. A retained column keeps all
+    // its original Iceberg IDs, including those of its nested fields.
+    let base = metadata.current_schema();
+    let mut retained_ids = HashSet::new();
+    for field in fields {
+        if let Some(existing) = base.as_struct().field_by_name(&field.name) {
+            collect_field_ids(existing, &mut retained_ids);
+        }
+    }
+    let check_source = |id: i32, kind: &str| -> Result<()> {
+        if !retained_ids.contains(&id) {
+            let name = base
+                .name_by_field_id(id)
+                .with_context(|| format!("Missing Iceberg field name for ID {id}"))?;
+            bail!("Cannot delete Iceberg {kind}: {name}");
+        }
+        Ok(())
+    };
+    for id in base.identifier_field_ids() {
+        check_source(id, "identifier field")?;
+    }
+    for field in metadata.default_partition_spec().fields() {
+        check_source(field.source_id, "partition source column")?;
+    }
+    for field in &metadata.default_sort_order().fields {
+        check_source(field.source_id, "sort source column")?;
+    }
+    if let Some(order_key) = &config.order_key {
+        validate_order_key_columns(order_key, fields.iter().map(|field| field.name.as_str()))
+            .context("invalid order_key")
+            .map_err(SinkError::Config)?;
+    }
+
+    // Index all fields together so the SDK can detect a literal "a.b" colliding
+    // with child "b" of struct "a". The generated IDs are only for this check.
+    let arrow_fields = fields
+        .iter()
+        .map(|field| IcebergArrowConvert.to_arrow_field(&field.name, &field.data_type))
+        .try_collect::<_, Vec<_>, _>()?;
+    let schema = arrow_schema_to_schema_auto_assign_ids(&ArrowSchema::new(arrow_fields))?;
+    // Check names against every partition spec, including retired ones. Discard
+    // the clone so the temporary schema never becomes the table's current schema.
+    metadata.clone().into_builder(None).add_schema(schema)?;
+    Ok(())
+}
+
 fn collect_field_ids(field: &NestedField, ids: &mut HashSet<i32>) {
     ids.insert(field.id);
     match field.field_type.as_ref() {
@@ -381,27 +433,12 @@ impl SinglePhaseCommitCoordinator for IcebergSinkCommitter {
         epoch: u64,
         schema_change: PbSinkSchemaChange,
     ) -> Result<()> {
-        tracing::info!(
-            iceberg_component = "sink_committer",
-            iceberg_operation = "schema_change",
-            sink_id = %self.sink_id,
-            sink_name = %self.param.sink_name,
-            table = %self.table.identifier(),
-            epoch,
-            schema_change = ?schema_change,
-            "iceberg_sink_schema_change_commit_started",
-        );
-        self.commit_schema_change_impl(schema_change).await?;
-        tracing::info!(
-            iceberg_component = "sink_committer",
-            iceberg_operation = "schema_change",
-            sink_id = %self.sink_id,
-            table = %self.table.identifier(),
-            epoch,
-            "iceberg_sink_schema_change_commit_succeeded",
-        );
-
-        Ok(())
+        // An applied retry no longer matches the original schema used for validation.
+        if self.check_schema_change_applied(epoch, &schema_change)? {
+            return Ok(());
+        }
+        self.validate_schema_change(&schema_change)?;
+        self.commit_schema_change_impl(epoch, schema_change).await
     }
 }
 
@@ -559,40 +596,11 @@ impl TwoPhaseCommitCoordinator for IcebergSinkCommitter {
         epoch: u64,
         schema_change: PbSinkSchemaChange,
     ) -> Result<()> {
-        let schema_updated = self.check_schema_change_applied(&schema_change)?;
-        if schema_updated {
-            tracing::info!(
-                iceberg_component = "sink_committer",
-                iceberg_operation = "schema_change",
-                sink_id = %self.sink_id,
-                table = %self.table.identifier(),
-                epoch,
-                "iceberg_sink_schema_change_skipped_already_applied",
-            );
+        if self.check_schema_change_applied(epoch, &schema_change)? {
             return Ok(());
         }
-
-        tracing::info!(
-            iceberg_component = "sink_committer",
-            iceberg_operation = "schema_change",
-            sink_id = %self.sink_id,
-            sink_name = %self.param.sink_name,
-            table = %self.table.identifier(),
-            epoch,
-            schema_change = ?schema_change,
-            "iceberg_sink_schema_change_commit_started",
-        );
-        self.commit_schema_change_impl(schema_change).await?;
-        tracing::info!(
-            iceberg_component = "sink_committer",
-            iceberg_operation = "schema_change",
-            sink_id = %self.sink_id,
-            table = %self.table.identifier(),
-            epoch,
-            "iceberg_sink_schema_change_commit_succeeded",
-        );
-
-        Ok(())
+        // Pre-commit already validated the change before it was persisted.
+        self.commit_schema_change_impl(epoch, schema_change).await
     }
 
     async fn abort(&mut self, epoch: u64, _commit_metadata: Vec<u8>) {
@@ -860,9 +868,13 @@ impl IcebergSinkCommitter {
         Ok(self.table.metadata().snapshot_by_id(snapshot_id).is_some())
     }
 
-    /// Check if the specified columns already exist in the iceberg table's current schema.
-    /// This is used to determine if schema change has already been applied.
-    fn check_schema_change_applied(&self, schema_change: &PbSinkSchemaChange) -> Result<bool> {
+    /// Compare the cached table with the original and expected schemas to decide
+    /// whether to replay the change. Reject a table matching neither state.
+    fn check_schema_change_applied(
+        &self,
+        epoch: u64,
+        schema_change: &PbSinkSchemaChange,
+    ) -> Result<bool> {
         let current_schema = self.table.metadata().current_schema();
         let current_arrow_schema = schema_to_arrow_schema(current_schema.as_ref())
             .context("Failed to convert schema")
@@ -936,9 +948,14 @@ impl IcebergSinkCommitter {
 
         // If current schema equals the changed schema, then schema change is applied.
         if schema_matches(&expected_after_change) {
-            tracing::debug!(
-                "Current iceberg schema matches changed schema ({} columns); schema change already applied",
-                expected_after_change.len()
+            tracing::info!(
+                iceberg_component = "sink_committer",
+                iceberg_operation = "schema_change",
+                sink_id = %self.sink_id,
+                table = %self.table.identifier(),
+                epoch,
+                column_count = expected_after_change.len(),
+                "iceberg_sink_schema_change_skipped_already_applied",
             );
             return Ok(true);
         }
@@ -954,83 +971,38 @@ impl IcebergSinkCommitter {
         self.validate_schema_change(schema_change)
     }
 
-    fn validate_schema_change(&self, schema_change: &PbSinkSchemaChange) -> Result<()> {
-        let original_schema = RwSchema::new(
-            schema_change
-                .original_schema
-                .iter()
-                .map(Field::from)
-                .collect(),
-        );
+    fn validate_schema_change(&self, change: &PbSinkSchemaChange) -> Result<()> {
         let metadata = self.table.metadata();
-        let base_schema = metadata.current_schema();
-        let external_schema = schema_to_arrow_schema(base_schema)
-            .context("Failed to convert Iceberg schema")
-            .map_err(SinkError::Iceberg)?;
-        try_matches_arrow_schema(&original_schema, &external_schema)?;
-        match schema_change.op.as_ref() {
-            Some(risingwave_pb::stream_plan::sink_schema_change::Op::AddColumns(op)) => {
-                let mut added_names = HashSet::new();
-                for field in &op.fields {
-                    if field.name.contains('.')
-                        || base_schema.field_by_name(&field.name).is_some()
-                        || !added_names.insert(&field.name)
-                    {
+        let base = metadata.current_schema();
+        let mut expected = RwSchema::new(change.original_schema.iter().map(Field::from).collect());
+        try_matches_arrow_schema(&expected, &schema_to_arrow_schema(base)?)?;
+
+        match change.op.as_ref() {
+            Some(Op::AddColumns(add)) => {
+                for field in &add.fields {
+                    // The SDK only forbids literal dots when adding a column.
+                    if field.name.contains('.') {
                         bail!(
-                            "Cannot add duplicate, existing, or ambiguous Iceberg column: {}",
+                            "Cannot add Iceberg column `{}` because its name contains a dot",
                             field.name
                         );
                     }
+                    expected.fields.push(Field::from(field));
                 }
             }
-            Some(risingwave_pb::stream_plan::sink_schema_change::Op::DropColumns(
-                drop_columns_op,
-            )) => {
-                let mut removed_ids = HashSet::new();
-                for name in &drop_columns_op.column_names {
-                    let Some(field) = base_schema.field_by_name(name) else {
-                        bail!("Cannot delete missing Iceberg column: {}", name);
-                    };
-                    collect_field_ids(field, &mut removed_ids);
-                }
-
-                let check_source = |id: i32, kind: &str| -> Result<()> {
-                    if removed_ids.contains(&id) {
-                        let name = base_schema
-                            .name_by_field_id(id)
-                            .with_context(|| format!("Missing Iceberg field name for ID {id}"))?;
-                        bail!("Cannot delete Iceberg {kind}: {name}");
+            Some(Op::DropColumns(drop)) => {
+                for name in &drop.column_names {
+                    if base.as_struct().field_by_name(name).is_none() {
+                        bail!("Cannot delete missing Iceberg column: {name}");
                     }
-                    Ok(())
-                };
-                for id in base_schema.identifier_field_ids() {
-                    check_source(id, "identifier field")?;
                 }
-                for field in metadata.default_partition_spec().fields() {
-                    check_source(field.source_id, "partition source column")?;
-                }
-                for field in &metadata.default_sort_order().fields {
-                    check_source(field.source_id, "sort source column")?;
-                }
-                if let Some(order_key) = &self.config.order_key {
-                    let remaining = base_schema
-                        .as_struct()
-                        .fields()
-                        .iter()
-                        .filter(|field| !removed_ids.contains(&field.id))
-                        .map(|field| field.name.as_str());
-                    validate_order_key_columns(order_key, remaining)
-                        .context("invalid order_key after dropping columns")
-                        .map_err(SinkError::Config)?;
-                }
+                expected
+                    .fields
+                    .retain(|field| !drop.column_names.contains(&field.name));
             }
-            _ => bail!(
-                "Unsupported sink schema change op in iceberg sink: {:?}",
-                schema_change.op
-            ),
+            None => bail!("Missing Iceberg schema change operation"),
         }
-        Self::prepare_schema_change_on_table(&self.table, schema_change)?;
-        Ok(())
+        validate_schema(&self.config, metadata, expected.fields())
     }
 
     /// Prepare the existing schema update without introducing validation-only constraints.
@@ -1049,6 +1021,7 @@ impl IcebergSinkCommitter {
                 add_columns_op,
             )) => {
                 let add_columns = add_columns_op.fields.iter().map(Field::from).collect_vec();
+                let mut arrow_fields = Vec::with_capacity(add_columns.len());
                 for field in &add_columns {
                     // Convert RisingWave Field to Arrow Field using IcebergCreateTableArrowConvert
                     let arrow_field = iceberg_create_table_arrow_convert
@@ -1057,16 +1030,16 @@ impl IcebergSinkCommitter {
                             format!("Failed to convert field '{}' to arrow", field.name)
                         })
                         .map_err(SinkError::Iceberg)?;
+                    arrow_fields.push(arrow_field);
+                }
 
-                    // Convert Arrow DataType to Iceberg Type
-                    let iceberg_type = iceberg::arrow::arrow_type_to_type(arrow_field.data_type())
-                        .map_err(|err| {
-                            SinkError::Iceberg(
-                                anyhow!(err)
-                                    .context("Failed to convert Arrow type to Iceberg type"),
-                            )
-                        })?;
-
+                // Convert whole fields to preserve the VARIANT extension metadata.
+                let arrow_schema = ArrowSchema::new(arrow_fields);
+                let additions = iceberg::arrow::arrow_schema_to_schema(&arrow_schema)
+                    .context("Failed to convert Arrow schema to Iceberg schema")
+                    .map_err(SinkError::Iceberg)?;
+                for field in additions.as_struct().fields() {
+                    let iceberg_type = field.field_type.as_ref().clone();
                     new_fields.push(AddColumn::optional(&field.name, iceberg_type));
                     tracing::info!("Prepared field '{}' for schema change", field.name);
                 }
@@ -1099,21 +1072,36 @@ impl IcebergSinkCommitter {
             .map_err(SinkError::Iceberg)
     }
 
-    async fn commit_schema_change_impl(&mut self, schema_change: PbSinkSchemaChange) -> Result<()> {
+    async fn commit_schema_change_impl(
+        &mut self,
+        epoch: u64,
+        schema_change: PbSinkSchemaChange,
+    ) -> Result<()> {
         tracing::info!(
-            "Committing schema change to catalog for table {}",
-            self.table.identifier()
+            iceberg_component = "sink_committer",
+            iceberg_operation = "schema_change",
+            sink_id = %self.sink_id,
+            sink_name = %self.param.sink_name,
+            table = %self.table.identifier(),
+            epoch,
+            schema_change = ?schema_change,
+            "iceberg_sink_schema_change_commit_started",
         );
-        let updated_table = Self::prepare_schema_change_on_table(&self.table, &schema_change)?
+        self.table = Self::prepare_schema_change_on_table(&self.table, &schema_change)?
             .commit(self.catalog.as_ref())
             .await
             .context("Failed to commit table schema change")
             .map_err(SinkError::Iceberg)?;
-        self.table = updated_table;
+
         tracing::info!(
-            ?schema_change,
-            "Successfully committed schema change to iceberg table"
+            iceberg_component = "sink_committer",
+            iceberg_operation = "schema_change",
+            sink_id = %self.sink_id,
+            table = %self.table.identifier(),
+            epoch,
+            "iceberg_sink_schema_change_commit_succeeded",
         );
+
         Ok(())
     }
 
@@ -1374,6 +1362,166 @@ mod precheck_catalog_tests {
     }
 
     #[tokio::test]
+    async fn test_schema_precheck_validates_complete_additions() -> anyhow::Result<()> {
+        use iceberg::spec::{FormatVersion, Transform};
+        use iceberg::{NamespaceIdent, TableCreation};
+        use risingwave_common::types::{DataType, MapType, StructType as RwStructType};
+        use risingwave_pb::stream_plan::PbSinkAddColumnsOp;
+
+        let (catalog, _) = precheck_table().await;
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "event_time", Type::Primitive(PrimitiveType::Timestamp))
+                    .into(),
+                NestedField::optional(2, "a.b", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::optional(3, "items.element", Type::Primitive(PrimitiveType::String))
+                    .into(),
+                NestedField::optional(4, "attrs.value", Type::Primitive(PrimitiveType::String))
+                    .into(),
+            ])
+            .build()?;
+        let spec = UnboundPartitionSpec::builder()
+            .add_partition_field(1, "event_day", Transform::Day)?
+            .build();
+        let table = catalog
+            .create_table(
+                &NamespaceIdent::new("db".to_owned()),
+                TableCreation::builder()
+                    .name("nested".to_owned())
+                    .format_version(FormatVersion::V3)
+                    .schema(schema)
+                    .partition_spec(spec)
+                    .build(),
+            )
+            .await?;
+        let mut committer = precheck_committer(catalog.clone(), table.clone());
+        let add = |fields: &[Field]| PbSinkSchemaChange {
+            original_schema: vec![
+                Field::new("event_time", DataType::Timestamp).to_prost(),
+                Field::new("a.b", DataType::Varchar).to_prost(),
+                Field::new("items.element", DataType::Varchar).to_prost(),
+                Field::new("attrs.value", DataType::Varchar).to_prost(),
+            ],
+            op: Some(Op::AddColumns(PbSinkAddColumnsOp {
+                fields: fields.iter().map(Field::to_prost).collect(),
+            })),
+        };
+        let nested = |name| DataType::Struct(RwStructType::new(vec![(name, DataType::Int32)]));
+        let map = DataType::Map(MapType::from_kv(DataType::Varchar, DataType::Int32));
+        for (field, reason) in [
+            (Field::new("a", nested("b")), "multiple fields for name a.b"),
+            (
+                Field::new("items", DataType::list(DataType::Int32)),
+                "multiple fields for name items.element",
+            ),
+            (
+                Field::new("attrs", map.clone()),
+                "multiple fields for name attrs.value",
+            ),
+            (
+                Field::new("event_day", DataType::Date),
+                "partition field name",
+            ),
+            (
+                Field::new("x", DataType::Int32),
+                "multiple fields for name x",
+            ),
+        ] {
+            let change = add(&[Field::new("x", DataType::Int32), field]);
+            for err in [
+                SinglePhaseCommitCoordinator::check_schema_change(&mut committer, &change)
+                    .await
+                    .unwrap_err(),
+                TwoPhaseCommitCoordinator::pre_commit(
+                    &mut committer,
+                    1,
+                    vec![],
+                    Some(change.clone()),
+                )
+                .await
+                .unwrap_err(),
+                SinglePhaseCommitCoordinator::commit_schema_change(&mut committer, 1, change)
+                    .await
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    err.to_report_string().contains(reason),
+                    "{}",
+                    err.as_report()
+                );
+            }
+        }
+        assert_eq!(
+            catalog.load_table(table.identifier()).await?.metadata(),
+            table.metadata()
+        );
+
+        // A disjoint nested path is valid alongside the literal column "a.b".
+        let change = add(&[
+            Field::new("a", nested("c")),
+            Field::new("maps", DataType::list(map)),
+            Field::new("v", DataType::Variant),
+        ]);
+        TwoPhaseCommitCoordinator::check_schema_change(&mut committer, &change).await?;
+        SinglePhaseCommitCoordinator::commit_schema_change(&mut committer, 2, change.clone())
+            .await?;
+        let schema = committer.table.metadata().current_schema();
+        assert!(matches!(
+            schema.field_by_name("v").unwrap().field_type.as_ref(),
+            Type::Variant(_)
+        ));
+        for name in ["a.b", "a.c", "maps.element.value"] {
+            assert!(schema.field_by_name(name).is_some(), "{name}");
+        }
+        SinglePhaseCommitCoordinator::commit_schema_change(&mut committer, 2, change).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_schema_precheck_allows_historical_data_column_name() -> anyhow::Result<()> {
+        use iceberg::spec::Transform;
+        use risingwave_common::types::DataType;
+        use risingwave_pb::stream_plan::PbSinkAddColumnsOp;
+
+        let (catalog, table) = precheck_table().await;
+        // A name used by a previous data column can be reused even when a past
+        // partition spec used it too.
+        let spec = UnboundPartitionSpec::builder()
+            .add_partition_field(2, "payload", Transform::Identity)?
+            .build();
+        let current = Schema::builder()
+            .with_fields([table.metadata().current_schema().as_struct().fields()[0].clone()])
+            .with_identifier_field_ids([1])
+            .build()?;
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_default_partition_spec(spec)?
+            .set_default_partition_spec(0)?
+            .add_current_schema(current)?
+            .build()?
+            .metadata;
+        let table = Table::builder()
+            .identifier(table.identifier().clone())
+            .file_io(table.file_io().clone())
+            .runtime(iceberg::Runtime::try_current()?)
+            .metadata(metadata)
+            .build()?;
+        let change = PbSinkSchemaChange {
+            original_schema: vec![Field::new("id", DataType::Int64).to_prost()],
+            op: Some(Op::AddColumns(PbSinkAddColumnsOp {
+                fields: vec![Field::new("payload", DataType::Varchar).to_prost()],
+            })),
+        };
+        let mut committer = precheck_committer(catalog, table.clone());
+        committer.catalog = commit_retry::tests::stall_after_first_load(table);
+        TwoPhaseCommitCoordinator::check_schema_change(&mut committer, &change).await?;
+        TwoPhaseCommitCoordinator::pre_commit(&mut committer, 1, vec![], Some(change)).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_schema_precheck_and_precommit_reject_drops_of_referenced_fields() {
         use iceberg::spec::{NullOrder, SortDirection, SortField, StructType, Transform};
         use iceberg::{NamespaceIdent, TableCreation};
@@ -1484,21 +1632,21 @@ mod precheck_catalog_tests {
             let schema = Schema::builder()
                 .with_fields(vec![
                     NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, "payload", Type::Primitive(PrimitiveType::String))
+                        .into(),
                     NestedField::optional(
-                        2,
+                        3,
                         "event_time",
                         Type::Primitive(PrimitiveType::Timestamp),
                     )
                     .into(),
-                    NestedField::optional(3, "payload", Type::Primitive(PrimitiveType::String))
-                        .into(),
                 ])
                 .with_identifier_field_ids([1])
                 .build()
                 .unwrap();
             let spec: UnboundPartitionSpec = serde_json::from_value(serde_json::json!({
                 "fields": [{
-                    "source-id": 2,
+                    "source-id": 3,
                     "field-id": 1000,
                     "name": "event_partition",
                     "transform": transform,
@@ -1519,8 +1667,8 @@ mod precheck_catalog_tests {
             let mut change = PbSinkSchemaChange {
                 original_schema: vec![
                     Field::new("id", DataType::Int64).to_prost(),
-                    Field::new("event_time", DataType::Timestamp).to_prost(),
                     Field::new("payload", DataType::Varchar).to_prost(),
+                    Field::new("event_time", DataType::Timestamp).to_prost(),
                 ],
                 op: Some(Op::DropColumns(PbSinkDropColumnsOp {
                     column_names: vec!["event_time".to_owned()],
@@ -1555,6 +1703,8 @@ mod precheck_catalog_tests {
                     .contains("partition source column: event_time")
             );
 
+            // Dropping the middle field shifts event_time to position 2, but
+            // the partition still refers to its original Iceberg ID 3.
             change.op = Some(Op::DropColumns(PbSinkDropColumnsOp {
                 column_names: vec!["payload".to_owned()],
             }));
