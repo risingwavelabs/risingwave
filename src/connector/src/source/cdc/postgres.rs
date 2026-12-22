@@ -23,6 +23,11 @@ use crate::source::cdc::{
     CdcSourceTypeTrait, Postgres, check_alter_with_options_inner, check_common_with_options,
 };
 
+/// WAL received by a standby can be ahead of the rows visible to snapshot queries.
+/// Use the replay position for both the backfill boundary and local slot lag.
+pub(super) const CURRENT_LSN: &str =
+    "CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END";
+
 // ------- Runtime flags -------
 
 impl CdcSourceRuntimeFlags for Postgres {

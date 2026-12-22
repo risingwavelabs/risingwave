@@ -186,7 +186,7 @@ indexmap = { version = "2.12.0", features = ["serde"] }
 itertools = "0.14.0"
 jni = { version = "0.21.1", features = ["invocation"] }
 jsonbb = { version = "0.2.5", features = ["float_roundtrip"] }
-jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
 # Keep the direct Lance dependencies aligned with the version pinned by LanceDB.
 lance = { version = "=9.0.0", default-features = false }
 lancedb = { version = "=0.33.0", default-features = false }
@@ -203,10 +203,10 @@ mysql_async = { version = "0.37", features = [
 opendal = "0.59.5"
 opendal-http-transport-reqwest = "0.59.5"
 openssl = "0.10.80"
-opentelemetry = "0.31"
-opentelemetry-otlp = { version = "0.31", features = ["grpc-tonic"] }
-opentelemetry-semantic-conventions = "0.31"
-opentelemetry_sdk = { version = "0.31", default-features = false, features = [
+opentelemetry = "0.33"
+opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic"] }
+opentelemetry-semantic-conventions = "0.33"
+opentelemetry_sdk = { version = "0.33", default-features = false, features = [
     "trace",
 ] }
 otlp-embedded = "0.0.2"
@@ -325,7 +325,7 @@ tonic = { package = "madsim-tonic", git = "https://github.com/risingwavelabs/mad
     "zstd",
 ] }
 tonic-build = { package = "madsim-tonic-build", git = "https://github.com/risingwavelabs/madsim.git", rev = "d2758e24ac35947ea8673d61558681af5a6608a0" }
-tracing-opentelemetry = "=0.32.0"
+tracing-opentelemetry = "0.34.0"
 
 [workspace.lints.rust]
 # `forbid` will also prevent the misuse of `#[allow(unused)]`
@@ -466,11 +466,10 @@ getrandom = { git = "https://github.com/madsim-rs/getrandom.git", rev = "e79a7ae
 # Don't patch `tokio-stream`, but only use the madsim version for **direct** dependencies.
 # Imagine an unpatched dependency depends on the original `tokio` and the patched `tokio-stream`.
 # tokio-stream = { git = "https://github.com/madsim-rs/tokio.git", rev = "0dd1055" }
-tokio-postgres = { git = "https://github.com/madsim-rs/rust-postgres.git", rev = "ac00d88" }
+tokio-postgres = { git = "https://github.com/madsim-rs/rust-postgres.git", rev = "7084b4bce468be4d79db7713c5e05c0a2c94cbd1" }
 tokio-retry = { git = "https://github.com/madsim-rs/rust-tokio-retry.git", rev = "95e2fd3" }
 # sqlx version: v0.8.2
-# patch diffs: https://github.com/madsim-rs/sqlx/pull/4, https://github.com/madsim-rs/sqlx/pull/5
-sqlx = { git = "https://github.com/madsim-rs/sqlx.git", rev = "d43f1f28c0a2ec28144d81fdf78706ce30002b59" }
+sqlx = { git = "https://github.com/madsim-rs/sqlx.git", rev = "573762c38d31347ad43b1612fa61c5c7fd5ee367" }
 # patch to remove preserve_order from serde_json
 bson = { git = "https://github.com/risingwavelabs/bson-rust", tag = "v2.15.0-json-no-preserve_order" }
 # patch to print positive exponents as `e` instead of `e+`, matching ryu

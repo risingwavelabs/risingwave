@@ -42,6 +42,7 @@ use crate::source::cdc::external::{
     CDC_TABLE_SPLIT_ID_START, CdcOffset, CdcOffsetParseFunc, CdcTableSnapshotSplitOption,
     DebeziumOffset, ExternalTableConfig, ExternalTableReader, SchemaTableName,
 };
+use crate::source::cdc::postgres::CURRENT_LSN;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PostgresOffset {
@@ -200,23 +201,21 @@ impl PostgresTextOrdering {
 
 impl ExternalTableReader for PostgresExternalTableReader {
     async fn current_cdc_offset(&self) -> ConnectorResult<CdcOffset> {
-        let mut client = self.client.lock().await;
-        // start a transaction to read current lsn and txid
-        let trxn = client.transaction().await?;
-        let row = trxn.query_one("SELECT pg_current_wal_lsn()", &[]).await?;
-        let mut pg_offset = PostgresOffset::default();
-        let pg_lsn = row.get::<_, PgLsn>(0);
-        tracing::debug!("current lsn: {}", pg_lsn);
-        pg_offset.lsn = pg_lsn.into();
-
-        let txid_row = trxn.query_one("SELECT txid_current()", &[]).await?;
-        let txid: i64 = txid_row.get::<_, i64>(0);
-        pg_offset.txid = txid;
-
-        // commit the transaction
-        trxn.commit().await?;
-
-        Ok(CdcOffset::Postgres(pg_offset))
+        let client = self.client.lock().await;
+        // A standby cannot assign an XID. Use zero for this snapshot-only
+        // offset because PostgreSQL offset ordering uses only LSNs.
+        let query = format!(
+            "SELECT {CURRENT_LSN}, CASE WHEN pg_is_in_recovery() THEN 0::bigint ELSE txid_current() END"
+        );
+        let row = client.query_one(&query, &[]).await?;
+        let lsn: PgLsn = row
+            .try_get(0)
+            .context("PostgreSQL WAL position is unavailable")?;
+        Ok(CdcOffset::Postgres(PostgresOffset {
+            lsn: lsn.into(),
+            txid: row.try_get(1)?,
+            ..Default::default()
+        }))
     }
 
     fn snapshot_read(
@@ -1361,6 +1360,9 @@ pub fn type_name_to_pg_type(ty_name: &str) -> Option<PgType> {
             "bit" => Some(PgType::BIT),
             "int" | "int4" => Some(PgType::INT4),
             "int8" => Some(PgType::INT8),
+            "smallserial" => Some(PgType::INT2),
+            "serial" => Some(PgType::INT4),
+            "bigserial" => Some(PgType::INT8),
             "float4" => Some(PgType::FLOAT4),
             "float8" => Some(PgType::FLOAT8),
             "numeric" => Some(PgType::NUMERIC),
