@@ -1,0 +1,106 @@
+# Restarting the SQL Server CDC reader partway through one upstream transaction
+# must not skip the rest of that transaction.
+
+control substitution on
+
+# Recreate the database in case a previous run failed before cleanup.
+system ok
+sqlcmd -C -d master -b -Q "
+    IF DB_ID('mid_tx_db') IS NOT NULL
+    BEGIN
+        ALTER DATABASE mid_tx_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+        DROP DATABASE mid_tx_db;
+    END;
+    CREATE DATABASE mid_tx_db;
+"
+
+# Seed 10,000 rows for backfill, then enable CDC to capture subsequent changes.
+system ok
+sqlcmd -C -d mid_tx_db -b -Q "
+    SET NOCOUNT ON;
+    EXEC sys.sp_cdc_enable_db;
+    CREATE TABLE dbo.mid_tx (
+        id INT PRIMARY KEY,
+        ver INT NOT NULL
+    );
+    INSERT INTO dbo.mid_tx (id, ver)
+    SELECT value, 0
+    FROM GENERATE_SERIES(1, 10000);
+    EXEC sys.sp_cdc_enable_table
+        @source_schema = 'dbo',
+        @source_name = 'mid_tx',
+        @role_name = NULL;
+"
+
+# Slow the CDC stream so we can restart the reader mid-update. Backfill has its own limit.
+statement ok
+CREATE SOURCE mssql_mid_tx_source WITH (
+    connector = 'sqlserver-cdc',
+    hostname = '${SQLCMDSERVER:sqlserver-server}',
+    port = '${SQLCMDPORT:1433}',
+    username = '${SQLCMDUSER:SA}',
+    password = '${SQLCMDPASSWORD}',
+    database.name = 'mid_tx_db',
+    source_rate_limit = '100'
+);
+
+# Start backfilling the SQL Server table into RisingWave.
+statement ok
+CREATE TABLE rw_mid_tx (
+    id INT PRIMARY KEY,
+    ver INT
+) FROM mssql_mid_tx_source TABLE 'mid_tx_db.dbo.mid_tx';
+
+# Wait until all 10,000 rows are visible at version 0.
+query II retry 60 backoff 1s
+SELECT COUNT(*), SUM(ver)
+FROM rw_mid_tx;
+----
+10000 0
+
+# Update all rows in a single SQL Server transaction.
+system ok
+sqlcmd -C -d mid_tx_db -b -Q "UPDATE dbo.mid_tx SET ver = 1;"
+
+# Wait until RisingWave has applied some, but not all, of the updates.
+query T retry 60 backoff 1s
+SELECT COUNT(*) BETWEEN 1 AND 9999
+FROM rw_mid_tx
+WHERE ver = 1;
+----
+t
+
+# Removing the rate limit restarts the reader from its saved offset.
+statement ok
+ALTER SOURCE mssql_mid_tx_source SET SOURCE_RATE_LIMIT TO DEFAULT;
+
+# Insert a marker in a later transaction.
+system ok
+sqlcmd -C -d mid_tx_db -b -Q "INSERT INTO dbo.mid_tx VALUES (10001, 2);"
+
+# Wait for the marker to confirm the reader has moved past the update.
+query I retry 60 backoff 1s
+SELECT COUNT(*)
+FROM rw_mid_tx
+WHERE id = 10001;
+----
+1
+
+# Check that the restart didn't skip any updates, even though the marker arrived.
+query II retry 10 backoff 1s
+SELECT
+    COUNT(*) FILTER (WHERE ver = 1),
+    COUNT(*)
+FROM rw_mid_tx;
+----
+10000 10001
+
+# Stop the reader before dropping the upstream database.
+statement ok
+DROP SOURCE mssql_mid_tx_source CASCADE;
+
+system ok
+sqlcmd -C -d master -b -Q "
+    ALTER DATABASE mid_tx_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE mid_tx_db;
+"
