@@ -27,7 +27,6 @@
 #![feature(proc_macro_hygiene, stmt_expr_attributes)]
 #![feature(iterator_try_collect)]
 #![recursion_limit = "256"]
-#![feature(allocator_api)]
 #![feature(iter_from_coroutine)]
 #![feature(used_with_arg)]
 

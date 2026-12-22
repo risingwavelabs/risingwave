@@ -38,12 +38,12 @@ futures-async-stream = { workspace = true }
 futures-util = "0.3"
 ginepro = { git = "https://github.com/risingwavelabs/ginepro.git", rev = "eb9f4db63dd27aedce55657ed29fceeb5c68511c", optional = true }
 hex = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 iceberg = { workspace = true }
 itertools = { workspace = true }
 jsonbb = { workspace = true }
 linkme = { workspace = true }
-md5 = { package = "md-5", version = "0.10.6" }
+md5 = { package = "md-5", version = "0.11" }
 moka = { version = "0.12.0", features = ["sync"] }
 num-traits = "0.2"
 openssl = { workspace = true }
@@ -60,8 +60,8 @@ rust_decimal = { version = "1", features = ["db-postgres", "maths"] }
 self_cell = "1.2.0"
 serde = { workspace = true }
 serde_json = "1"
-sha1 = "0.10"
-sha2 = "0.10"
+sha1 = "0.11"
+sha2 = "0.11"
 smallvec = { workspace = true }
 sql-json-path = { version = "0.1.1", features = ["jsonbb"] }
 thiserror = { workspace = true }

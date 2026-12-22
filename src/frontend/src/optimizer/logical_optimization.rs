@@ -868,7 +868,10 @@ impl LogicalOptimizer {
 
         if ctx.session_ctx().config().enable_mv_selection() {
             let query_relations =
-                RelationCollectorVisitor::collect_with(HashSet::new(), plan.clone());
+                RelationCollectorVisitor::collect_with(HashSet::new(), plan.clone())
+                    .into_iter()
+                    .map_into()
+                    .collect();
             Self::register_batch_mview_candidates(ctx.session_ctx(), &ctx, &query_relations);
             plan = plan.optimize_by_rules(&BATCH_MV_SELECTION)?;
         }
@@ -1042,7 +1045,7 @@ impl LogicalOptimizer {
                 let Ok(plan_root) = planner.plan_query(bound_query) else {
                     continue;
                 };
-                context.add_batch_mview_candidate(mv.clone(), plan_root.plan.clone());
+                context.add_batch_mview_candidate(mv.clone(), plan_root.plan);
             }
         }
     }

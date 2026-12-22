@@ -166,7 +166,7 @@ impl Binder {
         // The pattern is expanded eagerly into NFA states, on the compute node, when the actor is
         // built. Validate the bounds here so an unusable pattern is a rejected statement rather than
         // a committed materialized view whose actors die on creation and on every recovery.
-        validate_pattern(pattern)?;
+        let pattern_variables = validate_pattern(pattern)?;
         self.push_context();
 
         // Bind the input. This registers the input's columns in the current context.
@@ -309,11 +309,6 @@ impl Binder {
             .collect();
 
         let input_col_num = input_columns.len();
-        let pattern_variables = {
-            let mut vars = BTreeSet::new();
-            collect_from_pattern(pattern, &mut vars);
-            vars
-        };
         // A DEFINE for a symbol that never appears in PATTERN is dead: no row can be labeled with
         // it, so its predicate is never evaluated. Accepting it silently turns a typo into a
         // pattern that matches something other than what the author wrote (the standard requires
@@ -328,9 +323,8 @@ impl Binder {
                 .into());
             }
         }
-        let variables = collect_pattern_variables(pattern, symbols);
-        for var in &variables {
-            // `collect_pattern_variables` deduplicates, so the only way this registration can fail
+        for var in &pattern_variables {
+            // The set deduplicates names, so the only way this registration can fail
             // is a collision with a relation name already in scope — in practice the MATCH_RECOGNIZE
             // input itself (`FROM t ... PATTERN (t ...)`). Left unmapped that surfaces as
             // "internal error: Duplicated table name", which blames the engine for a user-visible
@@ -348,7 +342,7 @@ impl Binder {
         // SUBSET union variables: each must be made of declared pattern variables, and is registered
         // as a further alias block (after the base variables) so `U.col` type-checks. `alias_names`
         // records the registration order so a measure InputRef can be decoded back to its variable.
-        let mut alias_names = variables.clone();
+        let mut alias_names: Vec<_> = pattern_variables.iter().cloned().collect();
         let mut subset_defs: Vec<(String, Vec<String>)> = Vec::with_capacity(subsets.len());
         for s in subsets {
             let name = s.name.real_value();
@@ -362,7 +356,7 @@ impl Binder {
             }
             let members: Vec<String> = s.members.iter().map(|m| m.real_value()).collect();
             for m in &members {
-                if !variables.contains(m) {
+                if !pattern_variables.contains(m) {
                     // A plain user error (typo), not a missing feature: SQL:2016 requires SUBSET
                     // members to be declared pattern variables.
                     return Err(crate::error::ErrorCode::InvalidInputSyntax(format!(
@@ -1009,6 +1003,10 @@ const MAX_QUANTIFIER_BOUND: u32 = 1000;
 /// compute node's memory while the actor is being built.
 const MAX_PATTERN_NFA_STATES: u64 = 100_000;
 
+/// The executor assigns a `u16` `VarId` to every distinct name, including those inside `{0}`
+/// that contribute no consuming states to the expanded NFA.
+const MAX_PATTERN_VARIABLES: usize = u16::MAX as usize + 1;
+
 /// Operational cap on a physical `PREV` offset in `DEFINE`.
 ///
 /// The offset is not just a wire value: `PREV(col, k)` requires the variable to sit at least `k`
@@ -1038,18 +1036,18 @@ fn reject_oversized_permute(count: usize) -> RwResult<()> {
     Ok(())
 }
 
-/// Validates that a pattern can be expanded into an NFA, at bind time.
+/// Validates that a pattern can be compiled into an NFA and returns its distinct variables.
 ///
-/// Three hazards, all of which otherwise survive planning: an inverted range (`{5,3}`) expands to an
-/// empty optional tail and silently degrades to `{5}`; a large bound (or a product of nested bounds)
+/// An inverted range (`{5,3}`) expands to an empty optional tail and silently degrades to `{5}`;
+/// a large bound (or a product of nested bounds)
 /// expands to an NFA that exhausts the compute node's memory; and `PERMUTE` grows factorially in its
-/// arity. The expansion happens in `Nfa::compile`, which runs when the actor is built — after the DDL
+/// arity. The expansion happens in `Nfa::try_compile`, which runs when the actor is built — after the DDL
 /// has been committed in meta — so the only place these can be reported to the author is here.
 ///
 /// The arity and per-bound checks run before the whole-pattern budget so that the specific cause is
 /// named: a `PERMUTE` of 8 variables is over the budget too, but "PERMUTE supports at most 6
 /// variables" is the useful thing to say about it.
-fn validate_pattern(pattern: &MatchRecognizePattern) -> RwResult<()> {
+fn validate_pattern(pattern: &MatchRecognizePattern) -> RwResult<BTreeSet<String>> {
     check_pattern_bounds(pattern)?;
     let states = estimate_nfa_states(pattern);
     if states > MAX_PATTERN_NFA_STATES {
@@ -1062,7 +1060,19 @@ fn validate_pattern(pattern: &MatchRecognizePattern) -> RwResult<()> {
         )
         .into());
     }
-    Ok(())
+    let mut vars = BTreeSet::new();
+    collect_from_pattern(pattern, &mut vars);
+    if vars.len() > MAX_PATTERN_VARIABLES {
+        return Err(crate::error::ErrorCode::NotSupported(
+            format!(
+                "a MATCH_RECOGNIZE pattern with {} distinct variables",
+                vars.len()
+            ),
+            format!("use at most {MAX_PATTERN_VARIABLES} distinct pattern variables"),
+        )
+        .into());
+    }
+    Ok(vars)
 }
 
 /// Per-node bound checks: `PERMUTE` arity, `min <= max`, and each bound within
@@ -1668,21 +1678,6 @@ impl ExprRewriter for DefineSlotRewriter<'_> {
     }
 }
 
-/// Collect the distinct pattern-variable names appearing in a pattern, unioned with the `DEFINE`
-/// symbols. The union is defensive: `bind_match_recognize` rejects any `DEFINE` symbol absent from
-/// the pattern before this runs, so the two sets are equal there.
-fn collect_pattern_variables(
-    pattern: &MatchRecognizePattern,
-    symbols: &[SymbolDefinition],
-) -> Vec<String> {
-    let mut vars: BTreeSet<String> = BTreeSet::new();
-    collect_from_pattern(pattern, &mut vars);
-    for s in symbols {
-        vars.insert(s.symbol.real_value());
-    }
-    vars.into_iter().collect()
-}
-
 /// Per pattern variable: the minimum number of rows a match has necessarily consumed before a row
 /// can be labeled with that variable — its minimum distance from the match start.
 ///
@@ -2177,6 +2172,16 @@ mod tests {
         );
         assert!(check_pattern_bounds(&nested).is_ok());
         assert!(validate_pattern(&nested).is_err());
+    }
+
+    #[test]
+    fn zero_repetitions_still_count_toward_the_distinct_variable_limit() {
+        let names = (0..=u16::MAX).map(|i| var(&format!("v{i}"))).collect();
+        let zero = rep(MatchRecognizePattern::Concat(names), Q::Exactly(0));
+        let pattern = |last| MatchRecognizePattern::Concat(vec![zero.clone(), var(last)]);
+        assert!(validate_pattern(&pattern("v0")).is_ok());
+        let err = validate_pattern(&pattern("a")).unwrap_err().to_string();
+        assert!(err.contains("65536 distinct pattern variables"), "{err}");
     }
 
     #[test]

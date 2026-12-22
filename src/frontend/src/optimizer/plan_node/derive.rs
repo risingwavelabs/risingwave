@@ -77,12 +77,16 @@ pub(crate) fn derive_columns(
 }
 
 /// Derive the pk and the stream key for tables and sinks.
+///
+/// The pk is the order key given by the user, followed by the rest of the stream key to make it
+/// unique. Returns the pk, the number of its columns that belong to the order key, and the stream
+/// key.
 pub(crate) fn derive_pk(
     input: StreamPlanRef,
     user_distributed_by: RequiredDist,
     user_order_by: Order,
     columns: &[ColumnCatalog],
-) -> (Vec<ColumnOrder>, Vec<usize>) {
+) -> (Vec<ColumnOrder>, usize, Vec<usize>) {
     // Note(congyi): avoid pk duplication
 
     // Add distribution key columns to stream key
@@ -144,9 +148,10 @@ pub(crate) fn derive_pk(
         }
     }
 
+    let order_key_len = pk.len();
     for &idx in &remaining_stream_key {
         pk.push(ColumnOrder::new(idx, OrderType::ascending()));
     }
 
-    (pk, stream_key)
+    (pk, order_key_len, stream_key)
 }

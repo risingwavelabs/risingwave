@@ -206,6 +206,7 @@
 //!   an observable V3 state transition.
 
 mod mock_catalog;
+mod schema_precheck;
 mod utils;
 
 // Tests live in `mod failpoint_limited` so their fully-qualified nextest names

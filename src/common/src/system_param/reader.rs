@@ -182,8 +182,8 @@ where
             .unwrap()
     }
 
-    fn backup_storage_url(&self) -> &str {
-        self.inner().backup_storage_url.as_ref().unwrap()
+    fn backup_storage_url(&self) -> StateStoreUrlRef<'_> {
+        self.inner().backup_storage_url.as_deref().unwrap().into()
     }
 
     fn backup_storage_directory(&self) -> &str {

@@ -17,11 +17,12 @@ use std::iter::empty;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use bytes::Bytes;
+use futures::StreamExt;
+use futures::stream::{self, BoxStream};
 use futures_async_stream::try_stream;
 use itertools::{Either, Itertools};
 use prometheus::core::Atomic;
-use risingwave_common::array::{Array, DataChunk, RowRef};
+use risingwave_common::array::{Array, BoolArray, DataChunk, RowRef};
 use risingwave_common::bitmap::{Bitmap, FilterByBitmap};
 use risingwave_common::catalog::Schema;
 use risingwave_common::hash::{HashKey, HashKeyDispatcher, PrecomputedBuildHasher};
@@ -30,11 +31,10 @@ use risingwave_common::metrics::TrAdderAtomic;
 use risingwave_common::row::Row;
 use risingwave_common::types::{DataType, DefaultOrd};
 use risingwave_common::util::chunk_coalesce::DataChunkBuilder;
+use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common_estimate_size::EstimateSize;
 use risingwave_expr::expr::{BoxedExpression, build_from_prost};
-use risingwave_pb::Message;
 use risingwave_pb::batch_plan::plan_node::NodeBody;
-use risingwave_pb::data::DataChunk as PbDataChunk;
 
 use super::{AsOfDesc, AsOfInequalityType, ChunkedData, JoinType, RowId};
 use crate::error::{BatchError, Result};
@@ -43,11 +43,13 @@ use crate::executor::{
     WrapStreamExecutor,
 };
 use crate::monitor::BatchSpillMetrics;
-use crate::risingwave_common::hash::NullBitmap;
-use crate::spill::spill_op::SpillBackend::Disk;
-use crate::spill::spill_op::{
-    DEFAULT_SPILL_PARTITION_NUM, SPILL_AT_LEAST_MEMORY, SpillBackend, SpillBuildHasher, SpillOp,
+use crate::spill::partition::{
+    PARTITION_NUM, PartitionWriter, key_hash, partition_of, read_coalesced,
 };
+use crate::spill::spill_file::{SpillDir, SpillFile, SpillFileWriter};
+use crate::spill::spill_op::SpillBackend;
+use crate::spill::spill_op::SpillBackend::Disk;
+use crate::spill::{MIN_WORKING_SET_BYTES, Reservation, admission_limit, hash_table_bytes};
 use crate::task::ShutdownToken;
 
 /// Hash Join Executor
@@ -60,42 +62,16 @@ use crate::task::ShutdownToken;
 ///    it into the data chunk builder.
 /// 4. Yield chunks from the builder.
 pub struct HashJoinExecutor<K> {
-    /// Join type e.g. inner, left outer, ...
-    join_type: JoinType,
+    join: PartitionedJoin<K>,
     /// Output schema without applying `output_indices`
     #[expect(dead_code)]
     original_schema: Schema,
     /// Output schema after applying `output_indices`
     schema: Schema,
-    /// `output_indices` are the indices of the columns that we needed.
-    output_indices: Vec<usize>,
     /// Left child executor
     probe_side_source: BoxedExecutor,
     /// Right child executor
     build_side_source: BoxedExecutor,
-    /// Column indices of left keys in equi join
-    probe_key_idxs: Vec<usize>,
-    /// Column indices of right keys in equi join
-    build_key_idxs: Vec<usize>,
-    /// Non-equi join condition (optional)
-    cond: Option<Arc<BoxedExpression>>,
-    /// Whether or not to enable 'IS NOT DISTINCT FROM' semantics for a specific probe/build key
-    /// column
-    null_matched: Vec<bool>,
-    identity: String,
-    chunk_size: usize,
-    /// Whether the join is an as-of join
-    asof_desc: Option<AsOfDesc>,
-
-    spill_backend: Option<SpillBackend>,
-    spill_metrics: Arc<BatchSpillMetrics>,
-    /// The upper bound of memory usage for this executor.
-    memory_upper_bound: Option<u64>,
-
-    shutdown_rx: ShutdownToken,
-
-    mem_ctx: MemoryContext,
-    _phantom: PhantomData<K>,
 }
 
 impl<K: HashKey> Executor for HashJoinExecutor<K> {
@@ -104,7 +80,7 @@ impl<K: HashKey> Executor for HashJoinExecutor<K> {
     }
 
     fn identity(&self) -> &str {
-        &self.identity
+        &self.join.identity
     }
 
     fn execute(self: Box<Self>) -> BoxedDataChunkStream {
@@ -272,6 +248,11 @@ impl JoinOutput {
         }
     }
 
+    /// What to output for the rows of `side`, [`BUILD`] or [`PROBE`].
+    fn rows(self, side: usize) -> RowOutput {
+        [self.build_rows, self.probe_rows][side]
+    }
+
     /// Whether all candidates of a probe row are needed. If not, only whether the probe row
     /// matched matters, and its remaining candidates are skipped once it has.
     fn needs_every_candidate(self) -> bool {
@@ -366,485 +347,69 @@ impl PairRowIds {
     }
 }
 
-pub struct JoinSpillManager {
-    op: SpillOp,
-    partition_num: usize,
-    probe_side_writers: Vec<opendal::Writer>,
-    build_side_writers: Vec<opendal::Writer>,
-    probe_side_chunk_builders: Vec<DataChunkBuilder>,
-    build_side_chunk_builders: Vec<DataChunkBuilder>,
-    spill_build_hasher: SpillBuildHasher,
-    probe_side_data_types: Vec<DataType>,
-    build_side_data_types: Vec<DataType>,
-    spill_chunk_size: usize,
-    spill_metrics: Arc<BatchSpillMetrics>,
+/// The build rows read into memory for a hash table, with the memory charged for them.
+struct BuildRows {
+    /// The rows to build a hash table of.
+    chunks: Vec<DataChunk, MonitoredGlobalAlloc>,
+    /// The chunk that did not fit and ended the reading, if the input did not end.
+    rejected: Option<DataChunk>,
+    /// Charged for `chunks` and `rejected`.
+    rows: Reservation,
+    /// Reserved for the hash table of `chunks`: until it is built, all of it; then what its
+    /// allocator does not see.
+    table: Reservation,
+    /// The rows of `chunks` whose keys enter the table.
+    in_table_rows: usize,
 }
 
-/// `JoinSpillManager` is used to manage how to write spill data file and read them back.
-/// The spill data first need to be partitioned. Each partition contains 2 files: `join_probe_side_file` and `join_build_side_file`.
-/// The spill file consume a data chunk and serialize the chunk into a protobuf bytes.
-/// Finally, spill file content will look like the below.
-/// The file write pattern is append-only and the read pattern is sequential scan.
-/// This can maximize the disk IO performance.
-///
-/// ```text
-/// [proto_len]
-/// [proto_bytes]
-/// ...
-/// [proto_len]
-/// [proto_bytes]
-/// ```
-impl JoinSpillManager {
-    pub fn new(
-        spill_backend: SpillBackend,
-        join_identity: &String,
-        partition_num: usize,
-        probe_side_data_types: Vec<DataType>,
-        build_side_data_types: Vec<DataType>,
-        spill_chunk_size: usize,
-        spill_metrics: Arc<BatchSpillMetrics>,
-    ) -> Result<Self> {
-        let suffix_uuid = uuid::Uuid::new_v4();
-        let dir = format!("{}-{}/", join_identity, suffix_uuid);
-        let op = SpillOp::create(dir, spill_backend)?;
-        let probe_side_writers = Vec::with_capacity(partition_num);
-        let build_side_writers = Vec::with_capacity(partition_num);
-        let probe_side_chunk_builders = Vec::with_capacity(partition_num);
-        let build_side_chunk_builders = Vec::with_capacity(partition_num);
-        let spill_build_hasher = SpillBuildHasher(suffix_uuid.as_u64_pair().1);
-        Ok(Self {
-            op,
-            partition_num,
-            probe_side_writers,
-            build_side_writers,
-            probe_side_chunk_builders,
-            build_side_chunk_builders,
-            spill_build_hasher,
-            probe_side_data_types,
-            build_side_data_types,
-            spill_chunk_size,
-            spill_metrics,
-        })
-    }
-
-    pub async fn init_writers(&mut self) -> Result<()> {
-        for i in 0..self.partition_num {
-            let join_probe_side_partition_file_name = format!("join-probe-side-p{}", i);
-            let w = self
-                .op
-                .writer_with(&join_probe_side_partition_file_name)
-                .await?;
-            self.probe_side_writers.push(w);
-
-            let join_build_side_partition_file_name = format!("join-build-side-p{}", i);
-            let w = self
-                .op
-                .writer_with(&join_build_side_partition_file_name)
-                .await?;
-            self.build_side_writers.push(w);
-            self.probe_side_chunk_builders.push(DataChunkBuilder::new(
-                self.probe_side_data_types.clone(),
-                self.spill_chunk_size,
-            ));
-            self.build_side_chunk_builders.push(DataChunkBuilder::new(
-                self.build_side_data_types.clone(),
-                self.spill_chunk_size,
-            ));
+/// The visible rows of `chunk` whose keys can match: those without a NULL in a key column that does
+/// not match NULLs.
+fn matchable_rows(chunk: &DataChunk, key_idxs: &[usize], null_matched: &[bool]) -> Bitmap {
+    let mut matchable = chunk.visibility().clone();
+    for (key_idx, null_matched) in key_idxs.iter().zip_eq_fast(null_matched) {
+        if !null_matched {
+            matchable = &matchable & chunk.column_at(*key_idx).null_bitmap();
         }
-        Ok(())
     }
-
-    pub async fn write_probe_side_chunk(
-        &mut self,
-        chunk: DataChunk,
-        hash_codes: Vec<u64>,
-    ) -> Result<()> {
-        let (columns, vis) = chunk.into_parts_v2();
-        for partition in 0..self.partition_num {
-            let new_vis = vis.clone()
-                & Bitmap::from_iter(
-                    hash_codes
-                        .iter()
-                        .map(|hash_code| (*hash_code as usize % self.partition_num) == partition),
-                );
-            let new_chunk = DataChunk::from_parts(columns.clone(), new_vis);
-            for output_chunk in self.probe_side_chunk_builders[partition].append_chunk(new_chunk) {
-                let chunk_pb: PbDataChunk = output_chunk.to_protobuf();
-                let buf = Message::encode_to_vec(&chunk_pb);
-                let len_bytes = Bytes::copy_from_slice(&(buf.len() as u32).to_le_bytes());
-                self.spill_metrics
-                    .batch_spill_write_bytes
-                    .inc_by((buf.len() + len_bytes.len()) as u64);
-                self.probe_side_writers[partition].write(len_bytes).await?;
-                self.probe_side_writers[partition].write(buf).await?;
-            }
-        }
-        Ok(())
-    }
-
-    pub async fn write_build_side_chunk(
-        &mut self,
-        chunk: DataChunk,
-        hash_codes: Vec<u64>,
-    ) -> Result<()> {
-        let (columns, vis) = chunk.into_parts_v2();
-        for partition in 0..self.partition_num {
-            let new_vis = vis.clone()
-                & Bitmap::from_iter(
-                    hash_codes
-                        .iter()
-                        .map(|hash_code| (*hash_code as usize % self.partition_num) == partition),
-                );
-            let new_chunk = DataChunk::from_parts(columns.clone(), new_vis);
-            for output_chunk in self.build_side_chunk_builders[partition].append_chunk(new_chunk) {
-                let chunk_pb: PbDataChunk = output_chunk.to_protobuf();
-                let buf = Message::encode_to_vec(&chunk_pb);
-                let len_bytes = Bytes::copy_from_slice(&(buf.len() as u32).to_le_bytes());
-                self.spill_metrics
-                    .batch_spill_write_bytes
-                    .inc_by((buf.len() + len_bytes.len()) as u64);
-                self.build_side_writers[partition].write(len_bytes).await?;
-                self.build_side_writers[partition].write(buf).await?;
-            }
-        }
-        Ok(())
-    }
-
-    pub async fn close_writers(&mut self) -> Result<()> {
-        for partition in 0..self.partition_num {
-            if let Some(output_chunk) = self.probe_side_chunk_builders[partition].consume_all() {
-                let chunk_pb: PbDataChunk = output_chunk.to_protobuf();
-                let buf = Message::encode_to_vec(&chunk_pb);
-                let len_bytes = Bytes::copy_from_slice(&(buf.len() as u32).to_le_bytes());
-                self.spill_metrics
-                    .batch_spill_write_bytes
-                    .inc_by((buf.len() + len_bytes.len()) as u64);
-                self.probe_side_writers[partition].write(len_bytes).await?;
-                self.probe_side_writers[partition].write(buf).await?;
-            }
-
-            if let Some(output_chunk) = self.build_side_chunk_builders[partition].consume_all() {
-                let chunk_pb: PbDataChunk = output_chunk.to_protobuf();
-                let buf = Message::encode_to_vec(&chunk_pb);
-                let len_bytes = Bytes::copy_from_slice(&(buf.len() as u32).to_le_bytes());
-                self.spill_metrics
-                    .batch_spill_write_bytes
-                    .inc_by((buf.len() + len_bytes.len()) as u64);
-                self.build_side_writers[partition].write(len_bytes).await?;
-                self.build_side_writers[partition].write(buf).await?;
-            }
-        }
-
-        for mut w in self.probe_side_writers.drain(..) {
-            w.close().await?;
-        }
-        for mut w in self.build_side_writers.drain(..) {
-            w.close().await?;
-        }
-        Ok(())
-    }
-
-    async fn read_probe_side_partition(
-        &mut self,
-        partition: usize,
-    ) -> Result<BoxedDataChunkStream> {
-        let join_probe_side_partition_file_name = format!("join-probe-side-p{}", partition);
-        let r = self
-            .op
-            .reader_with(&join_probe_side_partition_file_name)
-            .await?;
-        Ok(SpillOp::read_stream(r, self.spill_metrics.clone()))
-    }
-
-    async fn read_build_side_partition(
-        &mut self,
-        partition: usize,
-    ) -> Result<BoxedDataChunkStream> {
-        let join_build_side_partition_file_name = format!("join-build-side-p{}", partition);
-        let r = self
-            .op
-            .reader_with(&join_build_side_partition_file_name)
-            .await?;
-        Ok(SpillOp::read_stream(r, self.spill_metrics.clone()))
-    }
-
-    pub async fn estimate_partition_size(&self, partition: usize) -> Result<u64> {
-        let join_probe_side_partition_file_name = format!("join-probe-side-p{}", partition);
-        let probe_size = self
-            .op
-            .stat(&join_probe_side_partition_file_name)
-            .await?
-            .content_length();
-        let join_build_side_partition_file_name = format!("join-build-side-p{}", partition);
-        let build_size = self
-            .op
-            .stat(&join_build_side_partition_file_name)
-            .await?
-            .content_length();
-        Ok(probe_size + build_size)
-    }
-
-    async fn clear_partition(&mut self, partition: usize) -> Result<()> {
-        let join_probe_side_partition_file_name = format!("join-probe-side-p{}", partition);
-        self.op.delete(&join_probe_side_partition_file_name).await?;
-        let join_build_side_partition_file_name = format!("join-build-side-p{}", partition);
-        self.op.delete(&join_build_side_partition_file_name).await?;
-        Ok(())
-    }
+    matchable
 }
 
 impl<K: HashKey> HashJoinExecutor<K> {
     #[try_stream(boxed, ok = DataChunk, error = BatchError)]
     async fn do_execute(self: Box<Self>) {
-        // This invocation owns its accounting. Its private context releases remaining charges
-        // on completion, errors, or cancellation, even if the shared parent stays alive.
-        let mem_ctx = MemoryContext::new(Some(self.mem_ctx.clone()), TrAdderAtomic::new(0));
-        let mut need_to_spill = false;
-        // If the memory upper bound is less than 1MB, we don't need to check memory usage.
-        let check_memory = match self.memory_upper_bound {
-            Some(upper_bound) => upper_bound > SPILL_AT_LEAST_MEMORY,
-            None => true,
-        };
-
-        let probe_schema = self.probe_side_source.schema().clone();
-        let build_schema = self.build_side_source.schema().clone();
-        let probe_data_types = self.probe_side_source.schema().data_types();
-        let build_data_types = self.build_side_source.schema().data_types();
-        let full_data_types = [probe_data_types.clone(), build_data_types.clone()].concat();
-
-        let mut build_side = Vec::new_in(mem_ctx.global_allocator());
-        let mut build_row_count = 0;
-        let mut build_side_stream = self.build_side_source.execute();
+        let Self {
+            join,
+            probe_side_source,
+            build_side_source,
+            ..
+        } = *self;
+        let mut partitions = vec![];
         #[for_await]
-        for build_chunk in &mut build_side_stream {
-            // Unmatched build rows are emitted by walking all physical rows, so drop invisible rows
-            // here to keep them out of right outer/anti and full outer join results.
-            let build_chunk = build_chunk?.compact_vis();
-            if build_chunk.cardinality() > 0 {
-                build_row_count += build_chunk.cardinality();
-                let chunk_estimated_heap_size = build_chunk.estimated_heap_size();
-                // push build_chunk to build_side before checking memory limit, otherwise we will lose that chunk when spilling.
-                build_side.push(build_chunk);
-                mem_ctx.add_unchecked(chunk_estimated_heap_size as i64);
-                if check_memory && !mem_ctx.check_memory_usage() {
-                    if self.spill_backend.is_some() {
-                        need_to_spill = true;
-                        break;
-                    } else {
-                        Err(BatchError::OutOfMemory(self.mem_ctx.mem_limit()))?;
-                    }
-                }
-            }
+        for chunk in join
+            .join(
+                build_side_source.execute(),
+                probe_side_source,
+                None,
+                &mut partitions,
+            )
+            .await?
+        {
+            yield chunk?;
         }
-        let mut hash_map = JoinHashMap::with_capacity_and_hasher_in(
-            build_row_count,
-            PrecomputedBuildHasher,
-            mem_ctx.global_allocator(),
-        );
-        let mut next_build_row_with_same_key =
-            ChunkedData::with_chunk_sizes(build_side.iter().map(|c| c.capacity()))?;
-
-        let null_matched = K::Bitmap::from_bool_vec(self.null_matched.clone());
-
-        let mut mem_added_by_hash_table = 0;
-        if !need_to_spill {
-            // Build hash map
-            'build: for (build_chunk_id, build_chunk) in build_side.iter().enumerate() {
-                let build_keys = K::build_many(&self.build_key_idxs, build_chunk);
-
-                for (build_row_id, build_key) in build_keys
-                    .into_iter()
-                    .enumerate()
-                    .filter_by_bitmap(build_chunk.visibility())
-                {
-                    self.shutdown_rx.check()?;
-                    // Only insert key to hash map if it is consistent with the null safe restriction.
-                    if build_key.null_bitmap().is_subset(&null_matched) {
-                        let row_id = RowId::new(build_chunk_id, build_row_id);
-                        let build_key_size = build_key.estimated_heap_size() as i64;
-                        next_build_row_with_same_key[row_id] = hash_map.insert(build_key, row_id);
-                        // Retain and charge the key before deciding whether to spill the table.
-                        mem_added_by_hash_table += build_key_size;
-                        mem_ctx.add_unchecked(build_key_size);
-                        if check_memory && !mem_ctx.check_memory_usage() {
-                            if self.spill_backend.is_some() {
-                                need_to_spill = true;
-                                break 'build;
-                            } else {
-                                Err(BatchError::OutOfMemory(self.mem_ctx.mem_limit()))?;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if need_to_spill {
-            // A spilling version of hash join based on the RFC: Spill Hash Join https://github.com/risingwavelabs/rfcs/pull/91
-            // When HashJoinExecutor told memory is insufficient, JoinSpillManager will start to partition the hash table and spill to disk.
-            // After spilling the hash table, JoinSpillManager will consume all chunks from its build side input executor and probe side input executor.
-            // Finally, we would get e.g. 20 partitions. Each partition should contain a portion of the original build side input and probr side input data.
-            // A sub HashJoinExecutor would be used to consume each partition one by one.
-            // If memory is still not enough in the sub HashJoinExecutor, it will spill its inputs recursively.
-            info!(
-                "batch hash join executor {} starts to spill out",
-                &self.identity
-            );
-            let mut join_spill_manager = JoinSpillManager::new(
-                self.spill_backend.clone().unwrap(),
-                &self.identity,
-                DEFAULT_SPILL_PARTITION_NUM,
-                probe_data_types.clone(),
-                build_data_types.clone(),
-                self.chunk_size,
-                self.spill_metrics.clone(),
-            )?;
-            join_spill_manager.init_writers().await?;
-
-            // Release memory occupied by the hash map
-            drop(hash_map);
-            drop(next_build_row_with_same_key);
-            mem_ctx.add_unchecked(-mem_added_by_hash_table);
-
-            // Spill buffered build side chunks
-            for chunk in build_side {
-                // Release the memory occupied by the buffered chunks
-                let chunk_size = chunk.estimated_heap_size() as i64;
-                let hash_codes = chunk.get_hash_values(
-                    self.build_key_idxs.as_slice(),
-                    join_spill_manager.spill_build_hasher,
-                );
-                join_spill_manager
-                    .write_build_side_chunk(
-                        chunk,
-                        hash_codes
-                            .into_iter()
-                            .map(|hash_code| hash_code.value())
-                            .collect(),
-                    )
-                    .await?;
-                mem_ctx.add_unchecked(-chunk_size);
-            }
-
-            // Spill build side chunks
+        while let Some(partition) = partitions.pop() {
+            let (build, probe) = (join.read(&partition, BUILD), join.probe_input(&partition));
             #[for_await]
-            for chunk in build_side_stream {
-                let chunk = chunk?;
-                let hash_codes = chunk.get_hash_values(
-                    self.build_key_idxs.as_slice(),
-                    join_spill_manager.spill_build_hasher,
-                );
-                join_spill_manager
-                    .write_build_side_chunk(
-                        chunk,
-                        hash_codes
-                            .into_iter()
-                            .map(|hash_code| hash_code.value())
-                            .collect(),
-                    )
-                    .await?;
+            for chunk in join
+                .join(build, probe, Some(&partition), &mut partitions)
+                .await?
+            {
+                yield chunk?;
             }
-
-            // Spill probe side chunks
-            #[for_await]
-            for chunk in self.probe_side_source.execute() {
-                let chunk = chunk?;
-                let hash_codes = chunk.get_hash_values(
-                    self.probe_key_idxs.as_slice(),
-                    join_spill_manager.spill_build_hasher,
-                );
-                join_spill_manager
-                    .write_probe_side_chunk(
-                        chunk,
-                        hash_codes
-                            .into_iter()
-                            .map(|hash_code| hash_code.value())
-                            .collect(),
-                    )
-                    .await?;
-            }
-
-            join_spill_manager.close_writers().await?;
-
-            // Process each partition one by one.
-            for i in 0..join_spill_manager.partition_num {
-                let partition_size = join_spill_manager.estimate_partition_size(i).await?;
-                let probe_side_stream = join_spill_manager.read_probe_side_partition(i).await?;
-                let build_side_stream = join_spill_manager.read_build_side_partition(i).await?;
-
-                let sub_hash_join_executor: HashJoinExecutor<K> = HashJoinExecutor::new_inner(
-                    self.join_type,
-                    self.output_indices.clone(),
-                    Box::new(WrapStreamExecutor::new(
-                        probe_schema.clone(),
-                        probe_side_stream,
-                    )),
-                    Box::new(WrapStreamExecutor::new(
-                        build_schema.clone(),
-                        build_side_stream,
-                    )),
-                    self.probe_key_idxs.clone(),
-                    self.build_key_idxs.clone(),
-                    self.null_matched.clone(),
-                    self.cond.clone(),
-                    format!("{}-sub{}", self.identity.clone(), i),
-                    self.chunk_size,
-                    self.asof_desc.clone(),
-                    self.spill_backend.clone(),
-                    self.spill_metrics.clone(),
-                    Some(partition_size),
-                    self.shutdown_rx.clone(),
-                    self.mem_ctx.clone(),
-                );
-
-                debug!(
-                    "create sub_hash_join {} for hash_join {} to spill",
-                    sub_hash_join_executor.identity, self.identity
-                );
-
-                let sub_hash_join_executor = Box::new(sub_hash_join_executor).execute();
-
-                #[for_await]
-                for chunk in sub_hash_join_executor {
-                    let chunk = chunk?;
-                    yield chunk;
-                }
-
-                // Clear files of the current partition.
-                join_spill_manager.clear_partition(i).await?;
-            }
-        } else {
-            let params = EquiJoinParams::new(
-                self.probe_side_source,
-                probe_data_types,
-                self.probe_key_idxs,
-                build_side,
-                build_data_types,
-                full_data_types,
-                hash_map,
-                next_build_row_with_same_key,
-                self.chunk_size,
-                self.shutdown_rx.clone(),
-                self.asof_desc,
-            );
-
-            #[for_await]
-            for chunk in Self::probe_and_project(
-                params,
-                self.join_type,
-                self.cond.as_deref(),
-                &self.output_indices,
-                self.schema.data_types(),
-            ) {
-                yield chunk?
-            }
-            // Build data can be reused throughout the join. The private context releases its
-            // remaining charges when this invocation exits.
         }
     }
 
     /// Probes the hash table, projects the output to `output_indices`, and yields chunks of
-    /// `params.chunk_size` rows.
+    /// `params.chunk_size` rows. See [`Self::do_probe`] for `block_matched`.
     ///
     /// AS OF joins apply their condition through `asof_desc`, so `cond` is ignored for them.
     #[try_stream(boxed, ok = DataChunk, error = BatchError)]
@@ -854,10 +419,11 @@ impl<K: HashKey> HashJoinExecutor<K> {
         cond: Option<&'a BoxedExpression>,
         output_indices: &'a [usize],
         output_data_types: Vec<DataType>,
+        block_matched: Option<&'a mut ProbeMatched>,
     ) {
         let cond = cond.filter(|_| !params.is_asof_join());
         let chunk_size = params.chunk_size;
-        let stream = Self::do_probe(params, join_type, cond);
+        let stream = Self::do_probe(params, join_type, cond, block_matched);
         if cond.is_some() {
             // Evaluating the condition hides rows and leaves partial chunks behind, so realign
             // the output chunks.
@@ -901,8 +467,13 @@ impl<K: HashKey> HashJoinExecutor<K> {
     /// chunk of them at a time. Probe rows are output per probe chunk: if the join outputs them,
     /// all candidates of a probe chunk are evaluated before moving on to the next one, so that
     /// they have their final match state. Build rows are output after the last probe chunk.
+    ///
+    /// With `block_matched`, the probe input is one of several passes over the same probe rows, each
+    /// against a different part of the build side. Probe rows then are not output: their match
+    /// state is read from and written to `block_matched` in the order of the probe input, and the
+    /// caller outputs them after the last pass.
     #[try_stream(boxed, ok = DataChunk, error = BatchError)]
-    async fn do_probe(
+    async fn do_probe<'a>(
         EquiJoinParams {
             probe_side,
             probe_data_types,
@@ -917,7 +488,8 @@ impl<K: HashKey> HashJoinExecutor<K> {
             asof_desc,
         }: EquiJoinParams<K>,
         join_type: JoinType,
-        cond: Option<&BoxedExpression>,
+        cond: Option<&'a BoxedExpression>,
+        mut block_matched: Option<&'a mut ProbeMatched>,
     ) {
         let output = JoinOutput::new(join_type);
         let mut pair_builder = DataChunkBuilder::new(full_data_types.clone(), chunk_size);
@@ -942,8 +514,10 @@ impl<K: HashKey> HashJoinExecutor<K> {
             let probe_chunk = probe_chunk?;
             let probe_keys = K::build_many(&probe_key_idxs, &probe_chunk);
             if let Some(probe_matched) = &mut matched.probe {
-                probe_matched.clear();
-                probe_matched.resize(probe_chunk.capacity(), false);
+                *probe_matched = match &mut block_matched {
+                    Some(block_matched) => block_matched.load(probe_chunk.capacity()).await?,
+                    None => vec![false; probe_chunk.capacity()],
+                };
             }
 
             for (probe_row_id, probe_key) in probe_keys
@@ -1029,6 +603,10 @@ impl<K: HashKey> HashJoinExecutor<K> {
                 yield chunk
             }
             if let Some(probe_matched) = &matched.probe {
+                if let Some(block_matched) = &mut block_matched {
+                    block_matched.store(probe_matched).await?;
+                    continue;
+                }
                 for probe_row_id in probe_chunk.visibility().iter_ones() {
                     if output.probe_rows.emits(probe_matched[probe_row_id])
                         && let Some(chunk) = Self::append_probe_row_output(
@@ -1217,6 +795,472 @@ impl<K: HashKey> HashJoinExecutor<K> {
     }
 }
 
+/// The sides of a join, as indexes of what is kept for each.
+const BUILD: usize = 0;
+const PROBE: usize = 1;
+
+/// A partition at this level is not split again even if its build rows have several keys, so that the
+/// join ends whatever they are. Two keys share a partition up to here with a probability of 1 in 20^8.
+const MAX_LEVEL: u32 = 8;
+
+/// A spilled partition: its build and probe files.
+struct JoinPartition {
+    dir: SpillDir,
+    files: [SpillFile; 2],
+    /// Spills that produced the partition.
+    level: u32,
+    /// Whether to partition it again if it does not fit in memory: its build rows have several keys,
+    /// and it is below [`MAX_LEVEL`].
+    splittable: bool,
+}
+
+/// The key hashes of the build rows written to one partition: the first, and whether others differ.
+#[derive(Clone, Copy, Default)]
+struct KeyHashes {
+    first: Option<u64>,
+    several: bool,
+}
+
+/// The match state of the probe rows of a partition joined in blocks: whether each has matched a
+/// build row of an earlier block. Each block reads it along with the probe rows, in a chunk of flags
+/// per probe chunk, and writes it anew, so that it takes a chunk of memory rather than a flag for
+/// every probe row.
+pub(super) struct ProbeMatched {
+    /// Written by the last block. In the first, no probe row has matched.
+    previous: Option<BoxedDataChunkStream>,
+    next: SpillFileWriter,
+}
+
+impl ProbeMatched {
+    /// The match state of the next probe chunk, of `rows` rows.
+    async fn load(&mut self, rows: usize) -> Result<Vec<bool>> {
+        let Some(previous) = &mut self.previous else {
+            return Ok(vec![false; rows]);
+        };
+        let flags = previous.next().await.expect("one per probe chunk")?;
+        assert_eq!(flags.capacity(), rows);
+        Ok(Self::flags(&flags).collect())
+    }
+
+    async fn store(&mut self, matched: &[bool]) -> Result<()> {
+        let flags = BoolArray::from_iter(matched.iter().map(|matched| Some(*matched)));
+        self.next
+            .write_chunk(&DataChunk::new(vec![flags.into_ref()], matched.len()))
+            .await
+    }
+
+    fn flags(chunk: &DataChunk) -> impl Iterator<Item = bool> + '_ {
+        let flags = chunk.column_at(0).as_bool();
+        flags.iter().map(|flag| flag == Some(true))
+    }
+}
+
+/// A hash join of the inputs of a [`HashJoinExecutor`], and of the partitions it splits them into.
+///
+/// Inputs whose build side fits in memory with its hash table are joined there. Others are
+/// partitioned by the join key into spill files, so that rows that can match meet in the same
+/// partition, and the partitions are joined the same way, one at a time (a Grace hash join). Rows
+/// with a NULL in a key column that does not match NULLs can match nothing, so they are output (if
+/// the join outputs unmatched rows of their side) or dropped instead.
+///
+/// A partition that does not fit and is not to be split, see [`JoinPartition::splittable`], is joined
+/// in blocks: each block of build rows that fits in memory with its hash table is joined with all its
+/// probe rows. An AS OF join cannot be joined in blocks, and fails.
+struct PartitionedJoin<K> {
+    identity: String,
+    /// Join type e.g. inner, left outer, ...
+    join_type: JoinType,
+    output: JoinOutput,
+    /// `output_indices` are the indices of the columns that we needed.
+    output_indices: Vec<usize>,
+    output_data_types: Vec<DataType>,
+    /// Of the probe and build columns.
+    full_data_types: Vec<DataType>,
+    /// The input schema of each side.
+    schemas: [Schema; 2],
+    /// Column indices of the keys of each side in equi join
+    key_idxs: [Vec<usize>; 2],
+    /// Whether or not to enable 'IS NOT DISTINCT FROM' semantics for a specific probe/build key
+    /// column
+    null_matched: Vec<bool>,
+    /// Non-equi join condition (optional)
+    cond: Option<Arc<BoxedExpression>>,
+    /// Whether the join is an as-of join
+    asof_desc: Option<AsOfDesc>,
+    chunk_size: usize,
+    spill_backend: Option<SpillBackend>,
+    spill_metrics: Arc<BatchSpillMetrics>,
+    shutdown_rx: ShutdownToken,
+    mem_ctx: MemoryContext,
+    _phantom: PhantomData<K>,
+}
+
+impl<K: HashKey> PartitionedJoin<K> {
+    /// Joins `probe` with the rows of `build_stream`: the inputs of the executor, or those of
+    /// `partition`. The partitions they are split into, if any, are added to `partitions`.
+    async fn join<'a>(
+        &'a self,
+        mut build_stream: BoxedDataChunkStream,
+        probe: BoxedExecutor,
+        partition: Option<&'a JoinPartition>,
+        partitions: &'a mut Vec<JoinPartition>,
+    ) -> Result<BoxStream<'a, Result<DataChunk>>> {
+        let build = self
+            .read_rows(&mut build_stream, None, partition.is_some())
+            .await?;
+        if build.rejected.is_none() {
+            return Ok(self.join_in_memory(build, probe, None));
+        }
+        Ok(match partition {
+            Some(partition) if !partition.splittable => self.join_in_blocks(partition),
+            _ => self.split(build, build_stream, probe.execute(), partition, partitions),
+        })
+    }
+
+    /// Reads rows from `first` and then `build_stream` while they fit in memory with their hash
+    /// table, until the stream ends. The chunk that does not fit is read too and ends the reading,
+    /// apart from the rows. Once the join has `spilled`, the first chunk is taken regardless, and
+    /// others within the minimum working set.
+    async fn read_rows(
+        &self,
+        build_stream: &mut BoxedDataChunkStream,
+        mut first: Option<DataChunk>,
+        spilled: bool,
+    ) -> Result<BuildRows> {
+        let mut rows = BuildRows {
+            chunks: Vec::new_in(self.mem_ctx.global_allocator()),
+            rejected: None,
+            rows: Reservation::new(self.mem_ctx.clone()),
+            table: Reservation::new(self.mem_ctx.clone()),
+            in_table_rows: 0,
+        };
+        loop {
+            let chunk = match first.take() {
+                Some(chunk) => chunk,
+                // Unmatched build rows are emitted by walking all physical rows, so drop invisible
+                // rows here to keep them out of right outer/anti and full outer join results.
+                None => match build_stream.next().await {
+                    Some(chunk) => chunk?.compact_vis(),
+                    None => break,
+                },
+            };
+            if chunk.cardinality() == 0 {
+                continue;
+            }
+            let floor = match (spilled, rows.chunks.is_empty()) {
+                (false, _) => 0,
+                (true, true) => u64::MAX,
+                (true, false) => MIN_WORKING_SET_BYTES,
+            };
+            let held = rows.rows.bytes() + rows.table.bytes();
+            let limit = admission_limit(&self.mem_ctx, held, floor);
+            rows.rows.grow(chunk.estimated_heap_size());
+
+            let in_table = matchable_rows(&chunk, &self.key_idxs[BUILD], &self.null_matched);
+            let in_table_rows = rows.in_table_rows + in_table.count_ones();
+            let table_growth = hash_table_bytes::<(K, RowId)>(in_table_rows)
+                - hash_table_bytes::<(K, RowId)>(rows.in_table_rows)
+                + self.rows_table_bytes(&chunk, &in_table);
+            if (rows.rows.bytes() + rows.table.bytes() + table_growth) as u64 > limit {
+                rows.rejected = Some(chunk);
+                break;
+            }
+            rows.chunks.push(chunk);
+            rows.in_table_rows = in_table_rows;
+            rows.table.grow(table_growth);
+        }
+        Ok(rows)
+    }
+
+    /// The bytes that the hash table takes besides its buckets for the rows of `chunk`: a link in
+    /// the same-key chain for each, a match flag if the join outputs build rows by it, and the heap
+    /// of the keys of the rows `in_table`. Keys that need no dropping own no heap, so only the
+    /// others are built here, to size it.
+    fn rows_table_bytes(&self, chunk: &DataChunk, in_table: &Bitmap) -> usize {
+        let match_flag = usize::from(self.output.build_rows != RowOutput::Omit);
+        let mut bytes = chunk.capacity() * (size_of::<Option<RowId>>() + match_flag);
+        if std::mem::needs_drop::<K>() {
+            bytes += K::build_many(&self.key_idxs[BUILD], chunk)
+                .iter()
+                .enumerate()
+                .filter_by_bitmap(in_table)
+                .map(|(_, key)| key.estimated_heap_size())
+                .sum::<usize>();
+        }
+        bytes
+    }
+
+    /// Builds the hash table of `rows.chunks`. Its allocator charges the buckets.
+    fn build_table(
+        &self,
+        rows: &mut BuildRows,
+    ) -> Result<(JoinHashMap<K>, ChunkedData<Option<RowId>>)> {
+        (rows.table).shrink(hash_table_bytes::<(K, RowId)>(rows.in_table_rows));
+        let mut hash_map = JoinHashMap::with_capacity_and_hasher_in(
+            rows.in_table_rows,
+            PrecomputedBuildHasher,
+            self.mem_ctx.global_allocator(),
+        );
+        let mut next_build_row_with_same_key =
+            ChunkedData::with_chunk_sizes(rows.chunks.iter().map(|chunk| chunk.capacity()))?;
+        for (chunk_id, chunk) in rows.chunks.iter().enumerate() {
+            self.shutdown_rx.check()?;
+            let in_table = matchable_rows(chunk, &self.key_idxs[BUILD], &self.null_matched);
+            for (row_id, key) in K::build_many(&self.key_idxs[BUILD], chunk)
+                .into_iter()
+                .enumerate()
+                .filter_by_bitmap(&in_table)
+            {
+                self.shutdown_rx.check()?;
+                let row_id = RowId::new(chunk_id, row_id);
+                next_build_row_with_same_key[row_id] = hash_map.insert(key, row_id);
+            }
+        }
+        Ok((hash_map, next_build_row_with_same_key))
+    }
+
+    /// Joins `probe` with the rows of `build` through their hash table. See
+    /// [`HashJoinExecutor::do_probe`] for `block_matched`.
+    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
+    async fn join_in_memory<'a>(
+        &'a self,
+        mut build: BuildRows,
+        probe: BoxedExecutor,
+        block_matched: Option<&'a mut ProbeMatched>,
+    ) {
+        let (hash_map, next_build_row_with_same_key) = self.build_table(&mut build)?;
+        let BuildRows {
+            chunks,
+            rows: _rows,
+            table: _table,
+            ..
+        } = build;
+        let params = EquiJoinParams::new(
+            probe,
+            self.schemas[PROBE].data_types(),
+            self.key_idxs[PROBE].clone(),
+            chunks,
+            self.schemas[BUILD].data_types(),
+            self.full_data_types.clone(),
+            hash_map,
+            next_build_row_with_same_key,
+            self.chunk_size,
+            self.shutdown_rx.clone(),
+            self.asof_desc.clone(),
+        );
+        #[for_await]
+        for chunk in HashJoinExecutor::<K>::probe_and_project(
+            params,
+            self.join_type,
+            self.cond.as_deref(),
+            &self.output_indices,
+            self.output_data_types.clone(),
+            block_matched,
+        ) {
+            yield chunk?;
+        }
+    }
+
+    /// Splits the build rows that `build` holds, the rest of `build_stream` and `probe_stream`, the
+    /// rows of `parent` if any, into `partitions` by the hash of their keys. Yields the output for the
+    /// rows that can match nothing.
+    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
+    async fn split<'a>(
+        &'a self,
+        build: BuildRows,
+        build_stream: BoxedDataChunkStream,
+        probe_stream: BoxedDataChunkStream,
+        parent: Option<&'a JoinPartition>,
+        partitions: &'a mut Vec<JoinPartition>,
+    ) {
+        let dir = match (parent, &self.spill_backend) {
+            (Some(parent), _) => parent.dir.clone(),
+            (None, Some(spill_backend)) => {
+                info!(
+                    identity = self.identity,
+                    "batch hash join executor starts to spill"
+                );
+                SpillDir::create(spill_backend.clone(), self.spill_metrics.clone())?
+            }
+            (None, None) => {
+                return Err(BatchError::OutOfMemory {
+                    limit: self.mem_ctx.mem_limit(),
+                    reason: None,
+                });
+            }
+        };
+        let level = parent.map_or(0, |parent| parent.level);
+        let data_types = [BUILD, PROBE].map(|side| self.schemas[side].data_types());
+        let mut writer = PartitionWriter::new(&dir, data_types, self.chunk_size, &self.mem_ctx)?;
+        let mut build_hashes = [KeyHashes::default(); PARTITION_NUM];
+        let BuildRows {
+            chunks,
+            rejected,
+            mut rows,
+            table,
+            ..
+        } = build;
+        drop(table);
+        let held = chunks.into_iter().chain(rejected).map(move |chunk| {
+            // From here only the partition writer charges these rows.
+            rows.shrink(chunk.estimated_heap_size());
+            Ok(chunk)
+        });
+        let build_stream = stream::iter(held).chain(build_stream);
+        #[for_await]
+        for (side, chunk) in (build_stream.map(|chunk| (BUILD, chunk)))
+            .chain(probe_stream.map(|chunk| (PROBE, chunk)))
+        {
+            if let Some(output) = self
+                .write_rows(&mut writer, &mut build_hashes, level, chunk?, side)
+                .await?
+            {
+                yield output;
+            }
+        }
+
+        for (files, hashes) in writer.finish().await?.into_iter().zip_eq_fast(build_hashes) {
+            // The rows of a side alone only give the output for unmatched rows.
+            let has_output = |side: usize| {
+                files[side].rows() > 0
+                    && (files[1 - side].rows() > 0 || self.output.rows(side).emits(false))
+            };
+            if has_output(BUILD) || has_output(PROBE) {
+                partitions.push(JoinPartition {
+                    dir: dir.clone(),
+                    files,
+                    level: level + 1,
+                    splittable: hashes.several && level + 1 < MAX_LEVEL,
+                });
+            }
+        }
+    }
+
+    /// Writes the rows of `chunk` from `side` that can match to their partitions, and returns the
+    /// output for the others.
+    async fn write_rows(
+        &self,
+        writer: &mut PartitionWriter,
+        build_hashes: &mut [KeyHashes],
+        level: u32,
+        chunk: DataChunk,
+        side: usize,
+    ) -> Result<Option<DataChunk>> {
+        self.shutdown_rx.check()?;
+        let matchable = matchable_rows(&chunk, &self.key_idxs[side], &self.null_matched);
+        let output = (self.output.rows(side).emits(false))
+            .then(|| self.rows_output(&chunk, chunk.visibility() & &!&matchable, side))
+            .flatten();
+        let chunk = chunk.with_visibility(matchable).compact_vis();
+        let partitions = K::build_many(&self.key_idxs[side], &chunk)
+            .iter()
+            .map(|key| {
+                let hash = key_hash(level, key);
+                let partition = partition_of(hash);
+                if side == BUILD {
+                    let hashes = &mut build_hashes[usize::from(partition)];
+                    hashes.several |= *hashes.first.get_or_insert(hash) != hash;
+                }
+                partition
+            })
+            .collect();
+        writer.write(side, chunk, partitions).await?;
+        Ok(output)
+    }
+
+    /// The output for `rows` of `chunk` from `side`, if there are any, as [`RowOutput`] says.
+    fn rows_output(&self, chunk: &DataChunk, rows: Bitmap, side: usize) -> Option<DataChunk> {
+        if !rows.any() {
+            return None;
+        }
+        let rows = chunk.with_visibility(rows).compact_vis();
+        let mut columns = rows.columns().to_vec();
+        if self.output.rows(side) == RowOutput::UnmatchedWithNulls {
+            let nulls = self.schemas[1 - side].fields().iter().map(|field| {
+                let mut builder = field.data_type.create_array_builder(rows.capacity());
+                builder.append_n_null(rows.capacity());
+                builder.finish().into()
+            });
+            // The probe columns come first.
+            let position = if side == PROBE { columns.len() } else { 0 };
+            columns.splice(position..position, nulls);
+        }
+        Some(DataChunk::new(columns, rows.capacity()).project(&self.output_indices))
+    }
+
+    fn read(&self, partition: &JoinPartition, side: usize) -> BoxedDataChunkStream {
+        read_coalesced(
+            partition.files[side].clone(),
+            self.schemas[side].data_types(),
+            self.chunk_size,
+            self.mem_ctx.clone(),
+        )
+    }
+
+    fn probe_input(&self, partition: &JoinPartition) -> BoxedExecutor {
+        Box::new(WrapStreamExecutor::new(
+            self.schemas[PROBE].clone(),
+            self.read(partition, PROBE),
+        ))
+    }
+
+    /// Joins a partition whose build side does not fit in memory in blocks: each block of build rows
+    /// that fits with its hash table is joined with all probe rows. Probe rows are output after the
+    /// last block, by their match state across all blocks.
+    #[try_stream(boxed, ok = DataChunk, error = BatchError)]
+    async fn join_in_blocks<'a>(&'a self, partition: &'a JoinPartition) {
+        if self.asof_desc.is_some() {
+            return Err(BatchError::OutOfMemory {
+                limit: self.mem_ctx.mem_limit(),
+                reason: Some("the rows of one AS OF join key need more on their own"),
+            });
+        }
+        // The match state of the probe rows after the blocks joined so far, if the join outputs them.
+        let mut matched_file: Option<SpillFile> = None;
+        let mut build_stream = self.read(partition, BUILD);
+        // The chunk that did not fit in the last block, which starts the next.
+        let mut next = None;
+        loop {
+            let mut block = self.read_rows(&mut build_stream, next, true).await?;
+            if block.chunks.is_empty() {
+                break;
+            }
+            next = block.rejected.take();
+            let mut block_matched = None;
+            if self.output.probe_rows != RowOutput::Omit {
+                block_matched = Some(ProbeMatched {
+                    previous: matched_file.as_ref().map(|file| file.read(&self.mem_ctx)),
+                    next: partition.dir.create_file(&self.mem_ctx)?,
+                });
+            }
+            #[for_await]
+            for chunk in
+                self.join_in_memory(block, self.probe_input(partition), block_matched.as_mut())
+            {
+                yield chunk?;
+            }
+            if let Some(block_matched) = block_matched {
+                matched_file = Some(block_matched.next.finish().await?);
+            }
+        }
+
+        if let Some(matched_file) = matched_file {
+            #[for_await]
+            for (chunk, flags) in self
+                .read(partition, PROBE)
+                .zip(matched_file.read(&self.mem_ctx))
+            {
+                let rows = ProbeMatched::flags(&flags?)
+                    .map(|matched| self.output.probe_rows.emits(matched))
+                    .collect();
+                if let Some(output) = self.rows_output(&chunk?, rows, PROBE) {
+                    yield output;
+                }
+            }
+        }
+    }
+}
+
 impl BoxedExecutorBuilder for HashJoinExecutor<()> {
     async fn new_boxed_executor(
         context: &ExecutorBuilder<'_>,
@@ -1360,45 +1404,6 @@ impl<K> HashJoinExecutor<K> {
         shutdown_rx: ShutdownToken,
         mem_ctx: MemoryContext,
     ) -> Self {
-        Self::new_inner(
-            join_type,
-            output_indices,
-            probe_side_source,
-            build_side_source,
-            probe_key_idxs,
-            build_key_idxs,
-            null_matched,
-            cond,
-            identity,
-            chunk_size,
-            asof_desc,
-            spill_backend,
-            spill_metrics,
-            None,
-            shutdown_rx,
-            mem_ctx,
-        )
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    fn new_inner(
-        join_type: JoinType,
-        output_indices: Vec<usize>,
-        probe_side_source: BoxedExecutor,
-        build_side_source: BoxedExecutor,
-        probe_key_idxs: Vec<usize>,
-        build_key_idxs: Vec<usize>,
-        null_matched: Vec<bool>,
-        cond: Option<Arc<BoxedExpression>>,
-        identity: String,
-        chunk_size: usize,
-        asof_desc: Option<AsOfDesc>,
-        spill_backend: Option<SpillBackend>,
-        spill_metrics: Arc<BatchSpillMetrics>,
-        memory_upper_bound: Option<u64>,
-        shutdown_rx: ShutdownToken,
-        mem_ctx: MemoryContext,
-    ) -> Self {
         assert_eq!(probe_key_idxs.len(), build_key_idxs.len());
         assert_eq!(probe_key_idxs.len(), null_matched.len());
         let original_schema = match join_type {
@@ -1418,52 +1423,73 @@ impl<K> HashJoinExecutor<K> {
                 .iter()
                 .map(|&idx| original_schema[idx].clone()),
         );
-        Self {
+        let schemas = [&build_side_source, &probe_side_source].map(|input| input.schema().clone());
+        let join = PartitionedJoin {
+            identity,
             join_type,
-            original_schema,
-            schema,
+            output: JoinOutput::new(join_type),
             output_indices,
-            probe_side_source,
-            build_side_source,
-            probe_key_idxs,
-            build_key_idxs,
+            output_data_types: schema.data_types(),
+            full_data_types: [schemas[PROBE].data_types(), schemas[BUILD].data_types()].concat(),
+            schemas,
+            key_idxs: [build_key_idxs, probe_key_idxs],
             null_matched,
             cond,
-            identity,
-            chunk_size,
             asof_desc,
-            shutdown_rx,
+            chunk_size,
             spill_backend,
             spill_metrics,
-            memory_upper_bound,
-            mem_ctx,
+            shutdown_rx,
+            // The join owns its accounting. Its private context releases remaining charges on
+            // completion, errors, or cancellation, even if the shared parent stays alive.
+            mem_ctx: MemoryContext::new(Some(mem_ctx), TrAdderAtomic::new(0)),
             _phantom: PhantomData,
+        };
+        Self {
+            join,
+            original_schema,
+            schema,
+            probe_side_source,
+            build_side_source,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use futures::StreamExt;
     use futures_async_stream::for_await;
     use itertools::Itertools;
-    use risingwave_common::array::{ArrayBuilderImpl, DataChunk};
+    use prometheus::IntCounter;
+    use risingwave_common::array::{
+        Array, ArrayBuilderImpl, DataChunk, I32Array, I64Array, Utf8Array,
+    };
     use risingwave_common::catalog::{Field, Schema};
-    use risingwave_common::hash::Key32;
+    use risingwave_common::hash::{
+        HashKey, Key32, PrecomputedBuildHasher, SerializedKey, StackNullBitmap,
+    };
     use risingwave_common::memory::MemoryContext;
     use risingwave_common::metrics::LabelGuardedIntGauge;
+    use risingwave_common::row::Row;
     use risingwave_common::test_prelude::DataChunkTestExt;
     use risingwave_common::types::DataType;
     use risingwave_common::util::iter_util::ZipEqDebug;
     use risingwave_common::util::memcmp_encoding::encode_chunk;
     use risingwave_common::util::sort_util::{ColumnOrder, OrderType};
+    use risingwave_common_estimate_size::EstimateSize;
     use risingwave_expr::expr::{BoxedExpression, build_from_pretty};
 
-    use super::{AsOfDesc, AsOfInequalityType, ChunkedData, HashJoinExecutor, JoinType, RowId};
-    use crate::error::Result;
-    use crate::executor::test_utils::MockExecutor;
+    use super::{
+        AsOfDesc, AsOfInequalityType, ChunkedData, HashJoinExecutor, JoinHashMap, JoinType, RowId,
+    };
+    use crate::error::{BatchError, Result};
+    use crate::executor::test_utils::{MockExecutor, PeakCounter};
     use crate::executor::{BoxedExecutor, Executor};
     use crate::monitor::BatchSpillMetrics;
+    use crate::spill::hash_table_bytes;
+    use crate::spill::partition::{CHUNK_BYTES, PARTITION_NUM};
     use crate::spill::spill_op::SpillBackend;
     use crate::task::ShutdownToken;
 
@@ -2572,5 +2598,332 @@ mod tests {
         let test_fixture = TestFixture::with_join_type(JoinType::RightSemi);
         test_fixture.do_test_shutdown(false).await;
         test_fixture.do_test_shutdown(true).await;
+    }
+
+    /// The probe value is less than the build value.
+    const LESS_THAN: &str = "(less_than:boolean $1:int8 $4:int8)";
+
+    /// Rows of a key and a value.
+    fn spill_probe_chunks(rows: impl IntoIterator<Item = (Option<i32>, i64)>) -> Vec<DataChunk> {
+        let rows = rows.into_iter().collect_vec();
+        rows.chunks(CHUNK_SIZE)
+            .map(|rows| {
+                let keys = I32Array::from_iter(rows.iter().map(|(key, _)| *key));
+                let values = I64Array::from_iter(rows.iter().map(|(_, value)| Some(*value)));
+                DataChunk::new(vec![keys.into_ref(), values.into_ref()], rows.len())
+            })
+            .collect()
+    }
+
+    /// Rows of a text of `width(key)` bytes, a key and a value.
+    fn spill_build_chunks(
+        width: impl Fn(Option<i32>) -> usize,
+        rows: impl IntoIterator<Item = (Option<i32>, i64)>,
+    ) -> Vec<DataChunk> {
+        spill_probe_chunks(rows)
+            .into_iter()
+            .map(|chunk| {
+                let keys = chunk.column_at(0).as_int32().iter();
+                let texts = keys.map(|key| "x".repeat(width(key))).collect_vec();
+                let texts = Utf8Array::from_iter(texts.iter().map(String::as_str));
+                let mut columns = vec![texts.into_ref()];
+                columns.extend_from_slice(chunk.columns());
+                DataChunk::new(columns, chunk.capacity())
+            })
+            .collect()
+    }
+
+    /// The join of `probe` and `build` by their keys, `null_safe` or not, or with `asof` their AS OF
+    /// join by it on their values, in chunks of 64 rows. Without `mem_context` it cannot spill.
+    fn spill_test_join<K: HashKey>(
+        join_type: JoinType,
+        probe: &[DataChunk],
+        build: &[DataChunk],
+        null_safe: bool,
+        cond: Option<&str>,
+        asof: Option<AsOfInequalityType>,
+        mem_context: Option<MemoryContext>,
+    ) -> HashJoinExecutor<K> {
+        let mock = |chunks: &[DataChunk]| {
+            let data_types = chunks[0].data_types();
+            let fields = data_types.into_iter().map(Field::unnamed).collect();
+            let mut executor = MockExecutor::new(Schema::new(fields));
+            for chunk in chunks {
+                executor.add(chunk.clone());
+            }
+            Box::new(executor)
+        };
+        // All columns but the text.
+        let output_indices = match join_type {
+            JoinType::LeftSemi | JoinType::LeftAnti => vec![0, 1],
+            JoinType::RightSemi | JoinType::RightAnti => vec![1, 2],
+            _ => vec![0, 1, 3, 4],
+        };
+        HashJoinExecutor::new(
+            join_type,
+            output_indices,
+            mock(probe),
+            mock(build),
+            vec![0],
+            vec![1],
+            vec![null_safe],
+            cond.map(|cond| Arc::new(build_from_pretty(cond))),
+            "HashJoinExecutor".to_owned(),
+            64,
+            asof.map(|inequality_type| AsOfDesc {
+                left_idx: 1,
+                right_idx: 2,
+                inequality_type,
+            }),
+            mem_context.is_some().then_some(SpillBackend::Memory),
+            Arc::new(BatchSpillMetrics {
+                batch_spill_read_bytes: IntCounter::new("read", "read").unwrap(),
+                batch_spill_write_bytes: IntCounter::new("written", "written").unwrap(),
+            }),
+            ShutdownToken::empty(),
+            mem_context.unwrap_or_else(MemoryContext::none),
+        )
+    }
+
+    /// Output rows of `join`, sorted. It has the key type that production picks for an int4 key.
+    async fn run_spill_test(join: HashJoinExecutor<Key32<StackNullBitmap>>) -> Result<Vec<String>> {
+        let mut rows = vec![];
+        let mut stream = Box::new(join).execute();
+        while let Some(chunk) = stream.next().await {
+            rows.extend(chunk?.rows().map(|row| format!("{:?}", row.to_owned_row())));
+        }
+        rows.sort();
+        Ok(rows)
+    }
+
+    /// Checks that a join gives the same rows as in memory when it spills and splits every partition
+    /// larger than the minimum working set again: for all join types, or with `asof` for both AS OF
+    /// joins.
+    async fn check_spilled_join(
+        probe: &[DataChunk],
+        build: &[DataChunk],
+        null_safe: bool,
+        cond: Option<&str>,
+        asof: Option<AsOfInequalityType>,
+    ) {
+        let join_types = [
+            JoinType::Inner,
+            JoinType::LeftOuter,
+            JoinType::RightOuter,
+            JoinType::FullOuter,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+            JoinType::RightSemi,
+            JoinType::RightAnti,
+        ];
+        for join_type in join_types.into_iter().take(asof.as_ref().map_or(8, |_| 2)) {
+            let run = |mem_context| {
+                let asof = asof.clone();
+                let join =
+                    spill_test_join(join_type, probe, build, null_safe, cond, asof, mem_context);
+                run_spill_test(join)
+            };
+            let expected = run(None).await.unwrap();
+            let actual = run(Some(MemoryContext::for_spill_test())).await.unwrap();
+            assert!(
+                actual == expected,
+                "{join_type:?} with {cond:?} {asof:?}: {} rows spilled, {} in memory",
+                actual.len(),
+                expected.len()
+            );
+        }
+    }
+
+    /// Each build row of key 1 takes more than the minimum working set. Its partition is split until
+    /// it has no other key, and is then joined in blocks of one row, each with several chunks of probe
+    /// rows. The second block has the largest value, so some probe rows match there only. An AS OF
+    /// join cannot be joined in blocks.
+    #[tokio::test]
+    async fn test_spill_skewed_key() {
+        let width = |key: Option<i32>| if key == Some(1) { 1 << 20 } else { 0 };
+        let skewed = [5, 15, 10].map(|value| (Some(1), value));
+        let others = |n: i64| (0..n).map(|i| (Some(i as i32 + 2), i));
+        let build = spill_build_chunks(width, skewed.into_iter().chain(others(3000)));
+        let probe = spill_probe_chunks(
+            (0..150)
+                .map(|i| (Some(1), i % 20))
+                .chain([(None, 1), (Some(-1), 1)])
+                .chain(others(500)),
+        );
+        check_spilled_join(&probe, &build, false, None, None).await;
+        check_spilled_join(&probe, &build, false, Some(LESS_THAN), None).await;
+
+        let join = spill_test_join(
+            JoinType::Inner,
+            &probe,
+            &build,
+            false,
+            None,
+            Some(AsOfInequalityType::Ge),
+            Some(MemoryContext::for_spill_test()),
+        );
+        let result = run_spill_test(join).await;
+        assert!(matches!(result, Err(BatchError::OutOfMemory { .. })));
+    }
+
+    /// Rows with NULL keys do not match unless the key is null-safe.
+    #[tokio::test]
+    async fn test_spill_null_keys() {
+        let side = |seed: i64| {
+            (0..2000).map(move |i| {
+                let key = ((i * 7 + seed) % 20 != 0).then_some(((i * 13 + seed) % 300) as i32);
+                (key, i)
+            })
+        };
+        let (probe, build) = (
+            spill_probe_chunks(side(1)),
+            spill_build_chunks(|_| 0, side(2)),
+        );
+        for (null_safe, cond) in [(false, None), (false, Some(LESS_THAN)), (true, None)] {
+            check_spilled_join(&probe, &build, null_safe, cond, None).await;
+        }
+    }
+
+    /// A partition joined in blocks stays within the memory limit, its hash tables included. As its
+    /// build rows have a single key, it is not split again, and they are written once.
+    #[tokio::test]
+    async fn test_spill_blocks_fit_in_memory() {
+        let limit = 8 << 20;
+        let build = spill_build_chunks(|_| 0, (0..400_000).map(|i| (Some(1), i)));
+        let probe = spill_probe_chunks([(Some(1), 0)]);
+        let counter = PeakCounter::default();
+        let ctx = MemoryContext::root(counter.clone(), limit);
+        let join = spill_test_join(
+            JoinType::Inner,
+            &probe,
+            &build,
+            false,
+            None,
+            None,
+            Some(ctx),
+        );
+        let metrics = join.join.spill_metrics.clone();
+        assert_eq!(run_spill_test(join).await.unwrap().len(), 400_000);
+        let written = metrics.batch_spill_write_bytes.get() as usize;
+        let rows: usize = build.iter().map(DataChunk::estimated_heap_size).sum();
+        assert!(written < 2 * rows, "{written} bytes written for {rows}");
+        // The limit, one input chunk, and the rows a partition writer holds and a chunk it writes.
+        let bound = limit as i64 + build[0].estimated_heap_size() as i64 + 2 * CHUNK_BYTES as i64;
+        let peak = counter.peak();
+        assert!(peak <= bound, "peak {peak} bytes, bound {bound}");
+    }
+
+    /// Before it spills, a join holds no more than the free memory: with another query holding the
+    /// whole limit, it spills rather than keep a minimum working set of build rows in memory.
+    #[tokio::test]
+    async fn test_spill_first_build_without_free_memory() {
+        let limit = 4 << 20;
+        let counter = PeakCounter::default();
+        let ctx = MemoryContext::root(counter.clone(), limit);
+        let other = MemoryContext::new(Some(ctx.clone()), PeakCounter::default());
+        other.add_unchecked(limit as i64);
+        let rows = (0..20_000).map(|i| (Some(i % 100), i64::from(i)));
+        let build = spill_build_chunks(|_| 0, rows);
+        let probe = spill_probe_chunks((0..100).map(|i| (Some(i), 0)));
+        let join = spill_test_join(
+            JoinType::Inner,
+            &probe,
+            &build,
+            false,
+            None,
+            None,
+            Some(ctx),
+        );
+        assert_eq!(run_spill_test(join).await.unwrap().len(), 20_000);
+        // The rows a partition writer holds and a chunk it writes.
+        let held = counter.peak() - limit as i64;
+        assert!(held <= 2 * CHUNK_BYTES as i64, "held {held} bytes");
+    }
+
+    /// Building a table allocates no more than it is charged in advance, and from 15 rows on, where
+    /// hashbrown sizes its buckets by the load factor alone, at most a group of control bytes less.
+    #[test]
+    fn test_hash_table_bytes() {
+        for rows in [1, 14, 15, 1000, 1 << 20] {
+            let mem_ctx = MemoryContext::root(PeakCounter::default(), u64::MAX);
+            let table = JoinHashMap::<Key32>::with_capacity_and_hasher_in(
+                rows,
+                PrecomputedBuildHasher,
+                mem_ctx.global_allocator(),
+            );
+            let (allocated, charged) = (
+                mem_ctx.get_bytes_used(),
+                hash_table_bytes::<(Key32, RowId)>(rows) as i64,
+            );
+            assert!(
+                allocated <= charged && (rows < 15 || charged - allocated <= 16),
+                "{rows} rows: allocated {allocated} bytes, charged {charged}"
+            );
+            drop(table);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_spill_asof_join() {
+        let side = |seed: i64, n: i64| {
+            (0..n).map(move |i| {
+                let key = ((i * 7 + seed) % 11 != 0).then_some(((i * 13 + seed) % 500) as i32);
+                (key, (i * 31 + seed) % 1000)
+            })
+        };
+        let probe = spill_probe_chunks(side(1, 5000));
+        let build = spill_build_chunks(|_| 0, side(2, 15_000));
+        for inequality_type in [
+            AsOfInequalityType::Le,
+            AsOfInequalityType::Lt,
+            AsOfInequalityType::Ge,
+            AsOfInequalityType::Gt,
+        ] {
+            check_spilled_join(&probe, &build, false, None, Some(inequality_type)).await;
+        }
+    }
+
+    /// The build rows of an AS OF join are split until each partition fits in the minimum working set.
+    /// The row of one key fits in it here and those of two do not, and there are more keys than
+    /// partitions, so some keys share a partition and have to be separated at a later level.
+    #[tokio::test]
+    async fn test_spill_asof_keys_separated() {
+        let keys = || 0..PARTITION_NUM as i32 + 1;
+        let build = spill_build_chunks(|_| 600 << 10, keys().map(|key| (Some(key), 0)));
+        let probe = spill_probe_chunks(keys().map(|key| (Some(key), 1)));
+        check_spilled_join(&probe, &build, false, None, Some(AsOfInequalityType::Ge)).await;
+    }
+
+    /// A hash table is charged before it is built for what it allocates: buckets for the rows whose
+    /// keys can match, a link and a match flag for every row, and the heap of the keys in it. Here 90%
+    /// of the keys have a NULL that the join does not match, so the rows fit under a limit that
+    /// buckets for all of them would exceed.
+    #[tokio::test]
+    async fn test_table_charged_before_build() {
+        let rows = (0..102_400).map(|i| ((i % 10 == 0).then_some(i), i64::from(i)));
+        let build = spill_build_chunks(|_| 0, rows);
+        let mem_ctx = MemoryContext::root(PeakCounter::default(), 4 << 20);
+        let join = spill_test_join::<SerializedKey>(
+            JoinType::RightOuter,
+            &spill_probe_chunks([(Some(0), 0)]),
+            &build,
+            false,
+            None,
+            None,
+            Some(mem_ctx.clone()),
+        );
+        let mut build = join.build_side_source.execute();
+        let join = join.join;
+        let mut rows = join.read_rows(&mut build, None, false).await.unwrap();
+        assert!(rows.rejected.is_none());
+        assert_eq!(rows.in_table_rows, 10_240);
+        let charged = mem_ctx.get_bytes_used();
+        let (hash_map, _) = join.build_table(&mut rows).unwrap();
+        let keys_heap: usize = hash_map.keys().map(|key| key.estimated_heap_size()).sum();
+        assert!(keys_heap > 0);
+        assert_eq!(hash_map.len(), 10_240);
+        let row_bytes = size_of::<Option<RowId>>() + size_of::<bool>();
+        assert_eq!(rows.table.bytes(), 102_400 * row_bytes + keys_heap);
+        assert!(mem_ctx.get_bytes_used() <= charged);
     }
 }

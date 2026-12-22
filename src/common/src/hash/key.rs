@@ -23,7 +23,7 @@
 
 use std::default::Default;
 use std::fmt::Debug;
-use std::hash::{BuildHasher, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::marker::PhantomData;
 
 use bytes::{Buf, BufMut};
@@ -52,7 +52,7 @@ pub static MAX_GROUP_KEYS_ON_STACK: usize = 64;
 /// if they exceed 64 bits.
 /// NOTE(kwannoel): This is not really optimized as it is an edge case.
 #[repr(transparent)]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct HeapNullBitmap {
     inner: FixedBitSet,
 }
@@ -68,7 +68,7 @@ impl HeapNullBitmap {
 /// Null Bitmap on stack.
 /// This is specialized for the common case where group keys (<= 64).
 #[repr(transparent)]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct StackNullBitmap {
     inner: Set64,
 }
@@ -98,7 +98,9 @@ const_assert_eq!(
 /// Then `A<StackNullBitmap>` occupies 64 bytes,
 /// and in cases which require it,
 /// `A<HeapNullBitmap>` will occupy 4 * usize bytes (on 64 bit arch that would be 256 bytes).
-pub trait NullBitmap: EstimateSize + Clone + PartialEq + Debug + Send + Sync + 'static {
+pub trait NullBitmap:
+    EstimateSize + Clone + PartialEq + Hash + Debug + Send + Sync + 'static
+{
     fn empty() -> Self;
 
     fn is_empty(&self) -> bool;

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 #![feature(coroutines)]
-#![feature(proc_macro_hygiene, stmt_expr_attributes)]
+#![feature(stmt_expr_attributes)]
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;

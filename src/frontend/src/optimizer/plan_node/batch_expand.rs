@@ -19,7 +19,7 @@ use risingwave_pb::batch_plan::plan_node::NodeBody;
 
 use super::batch::prelude::*;
 use super::utils::impl_distill_by_unit;
-use super::{BatchPlanRef as PlanRef, ExprRewritable, generic};
+use super::{BatchPlanRef as PlanRef, ExprRewritable, LocalPlan, generic};
 use crate::error::Result;
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
 use crate::optimizer::plan_node::{
@@ -92,9 +92,12 @@ fn subset_to_protobuf(subset: &[usize]) -> Subset {
 }
 
 impl ToLocalBatch for BatchExpand {
-    fn to_local(&self) -> Result<PlanRef> {
-        let new_input = self.input().to_local()?;
-        Ok(self.clone_with_input(new_input).into())
+    fn to_local(&self) -> Result<LocalPlan> {
+        let LocalPlan { plan, location } = self.input().to_local()?;
+        Ok(LocalPlan {
+            plan: self.clone_with_input(plan).into(),
+            location,
+        })
     }
 }
 

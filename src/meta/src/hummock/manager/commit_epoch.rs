@@ -548,11 +548,9 @@ fn rewrite_commit_sstables_to_sub_level(
             accumulated_size += sst.sst_size;
             ssts.push(sst);
             if accumulated_size > sub_level_size_limit {
-                level.push(ssts);
+                level.push(std::mem::take(&mut ssts));
 
-                // reset the accumulated size and ssts
                 accumulated_size = 0;
-                ssts = vec![];
             }
         }
 

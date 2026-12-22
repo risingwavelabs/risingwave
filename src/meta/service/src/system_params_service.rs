@@ -31,6 +31,7 @@ use tonic::{Request, Response, Status};
 pub struct SystemParamsServiceImpl {
     system_params_manager: SystemParamsControllerRef,
     metadata_manager: MetadataManager,
+    compute_client_config: RpcClientConfig,
 
     /// Whether the license key is managed by license key file, i.e., `--license-key-path` is set.
     managed_license_key: bool,
@@ -40,11 +41,13 @@ impl SystemParamsServiceImpl {
     pub fn new(
         system_params_manager: SystemParamsControllerRef,
         metadata_manager: MetadataManager,
+        compute_client_config: RpcClientConfig,
         managed_license_key: bool,
     ) -> Self {
         Self {
             system_params_manager,
             metadata_manager,
+            compute_client_config,
             managed_license_key,
         }
     }
@@ -106,7 +109,7 @@ impl SystemParamsService for SystemParamsServiceImpl {
                 .get_host()
                 .map_err(|e| Status::internal(e.to_report_string()))?
                 .clone();
-            let client = ComputeClient::new((&host).into(), &RpcClientConfig::default())
+            let client = ComputeClient::new((&host).into(), &self.compute_client_config)
                 .await
                 .map_err(|e| {
                     Status::internal(format!(

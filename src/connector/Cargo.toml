@@ -31,7 +31,7 @@ sink-bigquery = [
     "dep:gcloud-googleapis",
 ]
 sink-deltalake = ["dep:deltalake"]
-sink-lancedb = ["dep:lancedb", "dep:lance", "dep:lance-table"]
+sink-lancedb = ["dep:lancedb", "dep:lance"]
 # TODO: pubsub source is not feature-gated, thus `gcloud-pubsub` cannot be optional.
 sink-google_pubsub = ["dep:gcloud-googleapis"]
 sink-clickhouse = ["dep:clickhouse", "dep:clickhouse-types"]
@@ -81,7 +81,7 @@ easy-ext = "1"
 either = "1"
 elasticsearch = { version = "8.17.0-alpha.1", features = ["rustls-tls"] }
 enum-as-inner = "0.7"
-firestore = "0.57"
+firestore = { version = "0.58", features = ["admin"] }
 futures = { version = "0.3", default-features = false, features = ["alloc"] }
 futures-async-stream = { workspace = true }
 gcloud-bigquery = { version = "1.6", features = ["auth"], optional = true }
@@ -91,7 +91,6 @@ gcloud-googleapis = { version = "1", features = [
     "bigquery",
 ], optional = true }
 gcloud-pubsub = "1.5"
-gcloud-sdk = { version = "0.32", features = ["google-firestore-admin-v1"] }
 gcp-bigquery-client = { version = "0.28.0", optional = true }
 glob = "0.3"
 iceberg = { workspace = true }
@@ -103,7 +102,6 @@ itertools = { workspace = true }
 jni = { workspace = true }
 jsonbb = { workspace = true }
 lance = { workspace = true, optional = true }
-lance-table = { workspace = true, optional = true }
 lancedb = { workspace = true, optional = true }
 maplit = "1.0.2"
 moka = { version = "0.12.10", features = ["future"] }
@@ -120,7 +118,7 @@ opendal = { workspace = true, features = [
     "services-s3",
     "services-webhdfs",
 ] }
-opensearch = { version = "2.3.0", features = ["rustls-tls"] }
+opensearch = { version = "2.3.0", features = ["rustls-tls", "aws-auth"] }
 openssl = { workspace = true }
 parking_lot = { workspace = true }
 parquet = { version = "58", features = ["async"] }
@@ -204,7 +202,7 @@ tiberius = { git = "https://github.com/risingwavelabs/tiberius.git", rev = "35ae
 ] }
 time = "0.3.47"
 tokio = { workspace = true, features = ["fs"] }
-tokio-postgres = { version = "0.7", features = ["with-uuid-1"] }
+tokio-postgres = { version = "0.7.18", features = ["with-uuid-1"] }
 tokio-retry = "0.3"
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true, features = ["codec", "io"] }
@@ -224,14 +222,9 @@ workspace-hack = { path = "../workspace-hack" }
 assert_matches = "1"
 axum = { workspace = true }
 criterion = { workspace = true, features = ["async_tokio", "async"] }
-deltalake = { workspace = true }
 expect-test = "1"
 fs-err = "3"
-lance = { workspace = true }
-lance-table = { workspace = true }
-lancedb = { workspace = true }
 mysql_async = { workspace = true, features = ["binlog"] }
-mysql_common = { version = "0.37", default-features = false }
 paste = "1"
 pretty_assertions = "1"
 proc-macro2 = "1.0"

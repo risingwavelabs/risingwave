@@ -19,6 +19,7 @@ use rand::rngs::ChaCha20Rng;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use risingwave_sqlparser::ast::Statement;
+use thiserror_ext::AsReport;
 use tokio::time::{Duration, sleep, timeout};
 use tokio_postgres::error::Error as PgError;
 use tokio_postgres::{Client, SimpleQueryMessage};
@@ -133,8 +134,11 @@ pub(super) async fn test_population_count(
     let mut actual_count = 0;
     for t in base_tables {
         let q = format!("select * from {};", t.name);
-        let rows = client.simple_query(&q).await.unwrap();
-        actual_count += rows.len();
+        let messages = client.simple_query(&q).await.unwrap();
+        actual_count += messages
+            .iter()
+            .filter(|m| matches!(m, SimpleQueryMessage::Row(_)))
+            .count();
     }
     if actual_count < expected_count / 2 {
         panic!(
@@ -352,7 +356,7 @@ pub(super) fn validate_response(
             }
             // consolidate error reason for deterministic test
             tracing::info!("[UNEXPECTED ERROR]: {:#?}", e);
-            Err(anyhow!("Encountered unexpected error: {e}"))
+            Err(anyhow!("Encountered unexpected error: {}", e.as_report()))
         }
     }
 }

@@ -55,6 +55,8 @@ pub const CDC_CONNECTOR_NAME_SUFFIX: &str = "-cdc";
 pub const CDC_SNAPSHOT_MODE_KEY: &str = "debezium.snapshot.mode";
 pub const CDC_SNAPSHOT_BACKFILL: &str = "rw_cdc_backfill";
 pub const CDC_SHARING_MODE_KEY: &str = "rw.sharing.mode.enable";
+/// Internal validation property for RisingWave's per-table backfill setting.
+pub const RW_TABLE_BACKFILL_ENABLE_KEY: &str = "rw.table.backfill.enable";
 // User can set snapshot='false' to disable cdc backfill
 pub const CDC_BACKFILL_ENABLE_KEY: &str = "snapshot";
 pub const CDC_BACKFILL_SNAPSHOT_INTERVAL_KEY: &str = "snapshot.interval";
@@ -128,9 +130,14 @@ pub trait CdcSourceRuntimeFlags: CdcSourceTypeTrait {
     /// checkpoint via a JNI call. The CDC reader passes the flag to the Java engine, which then
     /// holds back Debezium's acknowledgement of each record until that commit.
     const NEEDS_OFFSET_COMMIT_ON_CHECKPOINT: bool = false;
-    /// When true, the Debezium JSON parser accepts a numeric value that arrives as a JSON string,
-    /// such as `"42"` for an integer column or `"123.45"` for a decimal column, and converts it to
-    /// the column type instead of rejecting it.
+    /// When true, the Debezium JSON parser accepts an integer or floating-point value that arrives
+    /// as a JSON string, such as `"42"` for an integer column or `"123.45"` for a float column, and
+    /// converts it to the column type. When false, it only converts a JSON number, such as `42` or
+    /// `123.45`, to the column type and rejects a string.
+    ///
+    /// A decimal column accepts a string regardless of this flag. How an upstream decimal is
+    /// written in the JSON event is decided by Debezium's `decimal.handling.mode`, which
+    /// RisingWave requires to be `string`.
     const NEEDS_PARSING_NUMBER_IN_DEBEZIUM_EVENT_AS_STRING: bool = false;
 }
 
