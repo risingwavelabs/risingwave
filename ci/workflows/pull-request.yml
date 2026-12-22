@@ -912,6 +912,7 @@ steps:
           - "4"
     # Older releases are upgraded through every intermediate release line.
     timeout_in_minutes: 60
+    retry: *auto-retry
 
   # Sqlsmith differential testing
   - label: "Sqlsmith Differential Testing"
@@ -924,6 +925,7 @@ steps:
           <<: *docker-compose
           run: ci-flamegraph-env
     timeout_in_minutes: 40
+    retry: *auto-retry
 
   - label: "Backfill tests"
     command: "BUILDKITE=${BUILDKITE:-} ci/scripts/backfill-test.sh -p ci-dev"
@@ -936,6 +938,7 @@ steps:
           run: source-test-env
       - ./ci/plugins/upload-failure-logs
     timeout_in_minutes: 35
+    retry: *auto-retry
 
   - label: "e2e standalone binary test"
     command: "ci/scripts/e2e-test-serial.sh -p ci-dev -m standalone"
