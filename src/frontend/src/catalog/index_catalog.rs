@@ -379,6 +379,13 @@ impl IndexCatalog {
     pub fn is_created(&self) -> bool {
         self.index_table().is_created()
     }
+
+    /// Whether the index is complete at `epoch`, so that a time travel query can read it there.
+    pub fn is_complete_at(&self, epoch: Epoch) -> bool {
+        self.index_table()
+            .finish_epoch
+            .is_some_and(|finish_epoch| finish_epoch <= epoch)
+    }
 }
 
 pub struct IndexDisplay {

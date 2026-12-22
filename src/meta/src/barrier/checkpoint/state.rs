@@ -2139,6 +2139,7 @@ mod tests {
             specific_resource_group: Some("replacement".to_owned()),
             is_serverless_backfill: false,
             refresh_interval_sec: None,
+            finish_epoch: None,
         };
         let fragments = StreamJobFragmentsToCreate {
             inner: StreamJobFragments::new(

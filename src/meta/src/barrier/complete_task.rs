@@ -61,7 +61,8 @@ pub(super) enum CompletingTask {
 #[derive(Default)]
 pub(super) struct CompleteBarrierTask {
     pub(super) commit_info: CommitEpochInfo,
-    pub(super) finished_jobs: Vec<TrackingJob>,
+    /// The finished jobs, each with the epoch that completed it.
+    pub(super) finished_jobs: Vec<(TrackingJob, u64)>,
     pub(super) finished_cdc_table_backfill: Vec<JobId>,
     /// `partial_graph_id` -> barrier info for post-collect processing
     pub(super) epoch_infos: HashMap<PartialGraphId, PartialGraphBarrierInfo>,
@@ -187,7 +188,7 @@ impl CompleteBarrierTask {
             try_join_all(
                 self.finished_jobs
                     .into_iter()
-                    .map(|finished_job| context.finish_creating_job(finished_job)),
+                    .map(|(finished_job, epoch)| context.finish_creating_job(finished_job, epoch)),
             )
             .await?;
             try_join_all(

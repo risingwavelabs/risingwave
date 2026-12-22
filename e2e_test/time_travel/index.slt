@@ -37,4 +37,16 @@ statement ok
 DROP INDEX idx_t_k;
 
 statement ok
+CREATE INDEX idx_t_k on t (k);
+
+# The new index did not exist 5 seconds ago.
+query I
+SELECT *  FROM t FOR SYSTEM_TIME AS OF now() - '5' second WHERE k=1;
+----
+1
+
+statement ok
+DROP INDEX idx_t_k;
+
+statement ok
 DROP TABLE t;

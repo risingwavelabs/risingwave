@@ -740,3 +740,12 @@
     select * from m;
   expected_outputs:
   - batch_plan
+- name: time travel reads an index only if it was created before the queried time
+  sql: |
+    create table t (a int primary key, b int);
+    create index i_b on t(b);
+    explain select a from t for system_time as of '2000-02-20 12:13:14' where b = 1
+    union all
+    select a from t for system_time as of now() where b = 1;
+  expected_outputs:
+  - explain_output

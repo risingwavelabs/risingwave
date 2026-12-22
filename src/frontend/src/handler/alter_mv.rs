@@ -206,6 +206,7 @@ async fn handle_alter_mv_bound(
             initialized_at_cluster_version,
             create_type,
             stream_job_status,
+            finish_epoch,
             conflict_behavior,
         );
 

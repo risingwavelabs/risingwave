@@ -1061,7 +1061,7 @@ impl DatabaseCheckpointControl {
                         let resps = resps.into_values().collect_vec();
                         if let Some(tracking_job) = tracking_job {
                             let task = task.get_or_insert_default();
-                            task.finished_jobs.push(tracking_job);
+                            task.finished_jobs.push((tracking_job, epoch));
                         }
                         independent_jobs_task.push((*job_id, epoch, resps, info, None));
                     }
@@ -1072,7 +1072,7 @@ impl DatabaseCheckpointControl {
                     {
                         if let Some(tracking_job) = tracking_job {
                             let task = task.get_or_insert_default();
-                            task.finished_jobs.push(tracking_job);
+                            task.finished_jobs.push((tracking_job, epoch));
                         }
                         independent_jobs_task.push((
                             *job_id,
@@ -1161,7 +1161,12 @@ impl DatabaseCheckpointControl {
                     self.collect_backfill_pinned_upstream_tables(),
                 );
                 self.completing_barrier = Some(info.barrier_info.epoch());
-                task.finished_jobs.extend(staging_commit_info.finished_jobs);
+                task.finished_jobs.extend(
+                    staging_commit_info
+                        .finished_jobs
+                        .into_iter()
+                        .map(|job| (job, epoch)),
+                );
                 task.finished_cdc_table_backfill
                     .extend(staging_commit_info.finished_cdc_table_backfill);
                 task.epoch_infos

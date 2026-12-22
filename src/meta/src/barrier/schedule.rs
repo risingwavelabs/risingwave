@@ -887,6 +887,7 @@ mod tests {
         async fn finish_creating_job(
             &self,
             _job: crate::barrier::progress::TrackingJob,
+            _finish_epoch: u64,
         ) -> MetaResult<()> {
             unimplemented!()
         }

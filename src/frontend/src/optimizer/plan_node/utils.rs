@@ -32,6 +32,7 @@ use risingwave_common::constants::log_store::v2::{
 use risingwave_common::hash::VnodeCount;
 use risingwave_common::license::Feature;
 use risingwave_common::types::{DataType, Interval, ScalarImpl, Timestamptz};
+use risingwave_common::util::epoch::Epoch;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common::util::scan_range::{ScanRange, is_full_range};
 use risingwave_common::util::sort_util::{ColumnOrder, OrderType};
@@ -213,6 +214,7 @@ impl TableCatalogBuilder {
             // It should be ignored for internal tables.
             create_type: CreateType::Foreground,
             stream_job_status: StreamJobStatus::Creating,
+            finish_epoch: None,
             description: None,
             initialized_at_cluster_version: None,
             created_at_cluster_version: None,
@@ -498,11 +500,12 @@ pub(crate) fn plan_can_use_background_ddl(plan: &StreamPlanRef) -> bool {
     }
 }
 
-pub fn unix_timestamp_sec_to_epoch(ts: i64) -> risingwave_common::util::epoch::Epoch {
-    let ts = ts.checked_add(1).unwrap();
-    risingwave_common::util::epoch::Epoch::from_unix_millis_or_earliest(
-        u64::try_from(ts).unwrap_or(0).checked_mul(1000).unwrap(),
-    )
+pub fn unix_timestamp_sec_to_epoch(ts: i64) -> Result<Epoch> {
+    let millis = u64::try_from(ts.saturating_add(1).saturating_mul(1000)).unwrap_or(0);
+    if millis > Epoch(u64::MAX).as_unix_millis() {
+        bail!("timestamp out of range: {ts} seconds since 1970-01-01");
+    }
+    Ok(Epoch::from_unix_millis_or_earliest(millis))
 }
 
 pub fn to_batch_query_epoch(a: &Option<AsOf>) -> Result<Option<PbBatchQueryEpoch>> {
@@ -510,7 +513,16 @@ pub fn to_batch_query_epoch(a: &Option<AsOf>) -> Result<Option<PbBatchQueryEpoch
         return Ok(None);
     };
     Feature::TimeTravel.check_available()?;
-    let timestamp = match a {
+    Ok(Some(PbBatchQueryEpoch {
+        epoch: Some(batch_query_epoch::PbEpoch::TimeTravel(
+            unix_timestamp_sec_to_epoch(to_unix_timestamp_sec(a)?)?.0,
+        )),
+    }))
+}
+
+/// Returns the time that a time travel query reads. `TIME_ZONE` is used if `a` has no time zone.
+pub fn to_unix_timestamp_sec(a: &AsOf) -> Result<i64> {
+    Ok(match a {
         AsOf::ProcessTime | AsOf::ProcessTimeBroadcast => {
             return Err(ErrorCode::NotSupported(
                 "AS OF PROCTIME is not supported".to_owned(),
@@ -566,12 +578,7 @@ pub fn to_batch_query_epoch(a: &Option<AsOf>) -> Result<Option<PbBatchQueryEpoch
                 .checked_sub(interval_sec)
                 .ok_or_else(|| anyhow!("invalid timestamp"))?
         }
-    };
-    Ok(Some(PbBatchQueryEpoch {
-        epoch: Some(batch_query_epoch::PbEpoch::TimeTravel(
-            unix_timestamp_sec_to_epoch(timestamp).0,
-        )),
-    }))
+    })
 }
 
 pub fn to_iceberg_time_travel_as_of(
