@@ -424,7 +424,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
         context: &C,
         entering_recovery: &DatabaseStatusAction<'_, EnterReset>,
         err: impl Into<MetaError>,
-    ) -> MetaResult<()> {
+    ) {
         context
             .abort_and_mark_blocked(
                 RecoveryStart::Database {
@@ -738,7 +738,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                         // Mark ready only after the refill runtime state is refreshed.
                                         self.context
                                             .mark_ready(MarkReadyOptions::Database(database_id), HashSet::new())
-                                            .await?;
+                                            .await;
                                     }
                                     Err(e) => {
                                         entering_initializing.fail_reload_runtime_info(e);
@@ -753,7 +753,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                     .await?;
                                 self.context
                                     .mark_ready(MarkReadyOptions::Database(database_id), running_job_ids)
-                                    .await?;
+                                    .await;
                             }
                             CheckpointControlEvent::BatchRefreshTrigger { database_id, job_id } => {
                                 self.handle_batch_refresh_trigger(database_id, job_id).await?;
@@ -799,7 +799,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                                 &entering_recovery,
                                                 anyhow!("reset database: {}", database_id),
                                             )
-                                            .await?;
+                                            .await;
                                             self.context.notify_creating_job_failed(Some(database_id), format!("database {} reset due to node {} failure: {}", database_id, worker_id, err.as_report())).await;
                                             // TODO: add log on blocking time
                                             let output = self.completing_task.wait_completing_task().await?;
@@ -831,7 +831,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                                 &entering_recovery,
                                                 anyhow!("reset database: {}", database_id),
                                             )
-                                            .await?;
+                                            .await;
                                             // TODO: add log on blocking time
                                             let output = self.completing_task.wait_completing_task().await?;
                                             entering_recovery.enter(output, &mut self.partial_graph_manager)?;
@@ -924,7 +924,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                     &entering_recovery,
                                     anyhow!(e).context("inject barrier failure"),
                                 )
-                                .await?;
+                                .await;
                                 // TODO: add log on blocking time
                                 let output = self.completing_task.wait_completing_task().await?;
                                 entering_recovery.enter(output, &mut self.partial_graph_manager)?;
@@ -1178,8 +1178,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
         };
         self.context
             .abort_and_mark_blocked(RecoveryStart::Global, &recovery_reason)
-            .await
-            .expect("sink coordinator manager should be running during global recovery");
+            .await;
 
         // Dropping control streams can make old sink writers reconnect. Install the global fence
         // and wait for existing coordinators to stop before opening that retry window.
@@ -1191,8 +1190,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                 MarkReadyOptions::Global { failed_databases },
                 running_job_ids,
             )
-            .await
-            .expect("sink coordinator manager should be running after global recovery");
+            .await;
 
         if let RecoveryReason::Bootstrap(tx) = recovery_reason {
             // recovery_inner installs the successful attempt's placement snapshot. Send it

@@ -48,7 +48,7 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::time::sleep;
 use tokio_retry::strategy::jitter;
 use tonic::Status;
-use tracing::{error, warn};
+use tracing::warn;
 
 use crate::manager::exactly_once_util::{
     clean_aborted_records, commit_and_prune_epoch, list_sink_states_ordered_by_epoch,
@@ -99,27 +99,6 @@ impl CoordinatorRequest {
     }
 }
 
-/// Terminal request that stops a coordinator worker.
-///
-/// It is sent on its own oneshot channel and observed only in
-/// `CoordinationHandleManager::next_event`, alongside the writer events. Every wait of the
-/// coordination loop goes through that method, including the nested waits for writers to align
-/// during initialization or rescaling, so the request interrupts all of them. Initialization,
-/// external commits and metadata updates in progress finish before the request is observed.
-pub(super) enum CoordinatorStopRequest {
-    /// Stop the worker. Uncommitted epochs stay in `pending_sink_state` for recovery.
-    Stop,
-    /// Commit every pending epoch of the sink, which must not exceed `target_epoch`, then stop.
-    ///
-    /// Used for the old sink of `REPLACE SINK` after the cutover barrier has been committed to
-    /// Hummock. If `reply_tx` is dropped before the drain finishes, the worker abandons the drain and
-    /// stops.
-    DrainAndStop {
-        target_epoch: u64,
-        reply_tx: oneshot::Sender<anyhow::Result<()>>,
-    },
-}
-
 /// Error of the coordination loop.
 ///
 /// `Stop` is not a failure. It carries the terminal request observed by the handle manager, which
@@ -127,7 +106,8 @@ pub(super) enum CoordinatorStopRequest {
 enum CoordinationError {
     Internal(anyhow::Error),
     Sink(SinkError),
-    Stop(CoordinatorStopRequest),
+    /// Drain through the requested epoch, or leave pending epochs for recovery.
+    Stop(Option<u64>),
 }
 
 type CoordinationResult<T> = Result<T, CoordinationError>;
@@ -141,12 +121,6 @@ impl From<anyhow::Error> for CoordinationError {
 impl From<SinkError> for CoordinationError {
     fn from(e: SinkError) -> Self {
         Self::Sink(e)
-    }
-}
-
-impl From<CoordinatorStopRequest> for CoordinationError {
-    fn from(request: CoordinatorStopRequest) -> Self {
-        Self::Stop(request)
     }
 }
 
@@ -354,7 +328,7 @@ struct CoordinationHandleManager {
     new_writer_rx: UnboundedReceiver<SinkWriterCoordinationHandle>,
     /// Receiver of the terminal stop request. It is polled only in `next_event` and never again
     /// once the request is observed, because the request ends the coordination loop.
-    stop_rx: oneshot::Receiver<CoordinatorStopRequest>,
+    stop_rx: oneshot::Receiver<Option<u64>>,
 }
 
 // Field equality ignores names, but the sink maps columns by name and position.
@@ -493,8 +467,8 @@ impl CoordinationHandleManager {
     ) -> CoordinationResult<(HandleId, CoordinationHandleManagerEvent)> {
         select! {
             // The manager dropping the sender without a request also means stop.
-            stop_request = &mut self.stop_rx => {
-                Err(stop_request.unwrap_or(CoordinatorStopRequest::Stop).into())
+            target_epoch = &mut self.stop_rx => {
+                Err(CoordinationError::Stop(target_epoch.unwrap_or(None)))
             }
             handle = self.new_writer_rx.recv() => {
                 let handle = handle.ok_or_else(|| anyhow!("end of writer request stream"))?;
@@ -644,36 +618,15 @@ impl CoordinatorWorker {
         param: SinkParam,
         new_writer_rx: UnboundedReceiver<SinkWriterCoordinationHandle>,
         control_rx: UnboundedReceiver<CoordinatorRequest>,
-        stop_rx: oneshot::Receiver<CoordinatorStopRequest>,
+        stop_rx: oneshot::Receiver<Option<u64>>,
         db: DatabaseConnection,
         subscriber: SinkCommittedEpochSubscriber,
         iceberg_compact_stat_sender: UnboundedSender<IcebergSinkCompactionUpdate>,
-    ) {
-        let sink = match build_sink(param.clone()) {
-            Ok(sink) => sink,
-            Err(e) => {
-                error!(
-                    error = %e.as_report(),
-                    "unable to build sink with param {:?}",
-                    param
-                );
-                return;
-            }
-        };
-
+    ) -> anyhow::Result<()> {
+        let sink = build_sink(param.clone())?;
         dispatch_sink!(sink, sink, {
             let coordinator =
-                match Box::pin(sink.new_coordinator(Some(iceberg_compact_stat_sender))).await {
-                    Ok(coordinator) => coordinator,
-                    Err(e) => {
-                        error!(
-                            error = %e.as_report(),
-                            "unable to build coordinator with param {:?}",
-                            param
-                        );
-                        return;
-                    }
-                };
+                Box::pin(sink.new_coordinator(Some(iceberg_compact_stat_sender))).await?;
             Self::execute_coordinator(
                 db,
                 param,
@@ -684,7 +637,7 @@ impl CoordinatorWorker {
                 subscriber,
             )
             .await
-        });
+        })
     }
 
     pub async fn execute_coordinator(
@@ -692,10 +645,10 @@ impl CoordinatorWorker {
         param: SinkParam,
         new_writer_rx: UnboundedReceiver<SinkWriterCoordinationHandle>,
         control_rx: UnboundedReceiver<CoordinatorRequest>,
-        stop_rx: oneshot::Receiver<CoordinatorStopRequest>,
+        stop_rx: oneshot::Receiver<Option<u64>>,
         mut coordinator: SinkCommitCoordinator,
         subscriber: SinkCommittedEpochSubscriber,
-    ) {
+    ) -> anyhow::Result<()> {
         let mut worker = CoordinatorWorker {
             control_rx,
             handle_manager: CoordinationHandleManager {
@@ -718,12 +671,11 @@ impl CoordinatorWorker {
             .run_coordination(&db, &mut coordinator, subscriber)
             .await
         {
-            Ok(()) => return,
-            Err(CoordinationError::Stop(stop_request)) => {
-                worker
-                    .handle_stop_request(&db, &mut coordinator, stop_request)
+            Ok(()) => return Err(anyhow!("sink coordinator exited without a stop request")),
+            Err(CoordinationError::Stop(target_epoch)) => {
+                return worker
+                    .handle_stop_request(&db, &mut coordinator, target_epoch)
                     .await;
-                return;
             }
             Err(CoordinationError::Internal(e)) => e,
             Err(CoordinationError::Sink(e)) => e.into(),
@@ -734,51 +686,22 @@ impl CoordinatorWorker {
                 error.as_report()
             )))
         }
+        Err(error)
     }
 
     async fn handle_stop_request(
         mut self,
         db: &DatabaseConnection,
         coordinator: &mut SinkCommitCoordinator,
-        stop_request: CoordinatorStopRequest,
-    ) {
-        match stop_request {
-            CoordinatorStopRequest::Stop => {
+        target_epoch: Option<u64>,
+    ) -> anyhow::Result<()> {
+        match target_epoch {
+            Some(epoch) => self.drain_and_stop(db, coordinator, epoch).await,
+            None => {
                 for handle in self.handle_manager.writer_handles.into_values() {
                     handle.abort(Status::internal("sink coordinator is stopped"));
                 }
-            }
-            CoordinatorStopRequest::DrainAndStop {
-                target_epoch,
-                mut reply_tx,
-            } => {
-                // The caller gives up after a timeout, which fails the replacement and triggers
-                // recovery, and recovery waits for this worker to exit. Abandon the drain once the
-                // caller is gone, so that a hanging external commit cannot block recovery. This
-                // may cancel an in-flight commit of the drain. The worker then exits without
-                // reusing the coordinator, as after a crash, and the epochs left pending are
-                // committed in recovery.
-                let sink_id = self.handle_manager.sink_id;
-                let result = select! {
-                    result = self.drain_and_stop(db, coordinator, target_epoch) => result,
-                    _ = reply_tx.closed() => {
-                        warn!(
-                            %sink_id,
-                            target_epoch,
-                            "drain request was abandoned by the caller, stop the coordinator"
-                        );
-                        return;
-                    }
-                };
-                if let Err(e) = &result {
-                    error!(
-                        error = %e.as_report(),
-                        %sink_id,
-                        target_epoch,
-                        "failed to drain sink commits before stopping the coordinator"
-                    );
-                }
-                let _ = reply_tx.send(result);
+                Ok(())
             }
         }
     }
@@ -1397,7 +1320,7 @@ mod precheck_tests {
         CoordinatorWorker,
         TwoPhaseCommitHandler,
         tokio::sync::mpsc::UnboundedSender<SinkWriterCoordinationHandle>,
-        oneshot::Sender<CoordinatorStopRequest>,
+        oneshot::Sender<Option<u64>>,
     ) {
         let param = test_sink_param();
         let (new_writer_tx, new_writer_rx) = unbounded_channel();

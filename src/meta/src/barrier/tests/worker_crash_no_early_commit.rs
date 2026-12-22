@@ -81,7 +81,7 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
         &self,
         recovery: crate::manager::sink_coordination::RecoveryStart,
         recovery_reason: &RecoveryReason,
-    ) -> MetaResult<()> {
+    ) {
         assert!(matches!(
             recovery,
             crate::manager::sink_coordination::RecoveryStart::Global
@@ -89,21 +89,15 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
         self.0
             .send(ContextRequest::AbortAndMarkBlocked(recovery_reason.into()))
             .unwrap();
-        Ok(())
     }
 
-    async fn mark_ready(
-        &self,
-        options: MarkReadyOptions,
-        running_job_ids: HashSet<JobId>,
-    ) -> MetaResult<()> {
+    async fn mark_ready(&self, options: MarkReadyOptions, running_job_ids: HashSet<JobId>) {
         let MarkReadyOptions::Global { failed_databases } = options else {
             unreachable!()
         };
         assert!(failed_databases.is_empty());
         assert!(running_job_ids.is_empty()); // Test jobs belong to the main graph.
         self.0.send(ContextRequest::MarkReady).unwrap();
-        Ok(())
     }
 
     async fn resolve_log_store_epoch<'a>(
