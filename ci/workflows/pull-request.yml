@@ -93,7 +93,7 @@ steps:
     retry: *auto-retry
 
   - label: "build other components"
-    command: "ci/scripts/build-other.sh"
+    command: "ci/scripts/build-other.sh --skip-java-binding"
     key: "build-other"
     plugins:
       - *cargo-cache
@@ -109,9 +109,34 @@ steps:
     timeout_in_minutes: 20
     retry: *auto-retry
 
+  # Both consumers use the same generators. Build the package once per selected PR.
+  - label: "build java binding test package"
+    key: "build-java-binding"
+    command: "ci/scripts/build-other.sh --java-binding-only"
+    if: |
+      build.pull_request.labels includes "ci/run-connector-node-integration-tests"
+      || build.pull_request.labels includes "ci/run-java-binding-tests"
+      || build.env("CI_STEPS") =~ /(^|,)java-(connector-node-integration|binding)-tests?(,|$$)/
+    plugins:
+      - *cargo-cache
+      - ./ci/plugins/debezium-submodule-commit
+      - *maven-cache
+      - docker-compose#v5.5.0: *docker-compose
+    timeout_in_minutes: 20
+    retry: *auto-retry
+
   - label: "build (deterministic simulation)"
     command: "ci/scripts/build-simulation.sh"
     key: "build-simulation"
+    # Keep this selector in sync with the jobs depending on this artifact.
+    if: |
+      !(build.pull_request.labels includes "ci/pr/run-selected") && build.env("CI_STEPS") == null
+      || build.pull_request.labels includes "ci/run-integration-test-deterministic-simulation"
+      || build.pull_request.labels includes "ci/run-e2e-test-deterministic-simulation"
+      || build.pull_request.labels includes "ci/run-recovery-test-deterministic-simulation"
+      || build.pull_request.labels includes "ci/run-preload-memory-tests"
+      || build.pull_request.labels includes "ci/run-deterministic-sqlsmith-fuzzing-tests"
+      || build.env("CI_STEPS") =~ /(^|,)((integration|e2e|recovery)-tests?-deterministic-simulation|deterministic-sqlsmith-fuzzing-tests?)(,|$$)/
     plugins:
       - *cargo-cache
       - docker-compose#v5.5.0: *docker-compose
@@ -120,6 +145,12 @@ steps:
   - label: "docslt"
     command: "ci/scripts/docslt.sh"
     key: "docslt"
+    # Keep this selector in sync with the jobs depending on this artifact.
+    if: |
+      !(build.pull_request.labels includes "ci/pr/run-selected") && build.env("CI_STEPS") == null
+      || build.pull_request.labels includes "ci/run-e2e-meta-backup-test"
+      || build.pull_request.labels includes "ci/run-e2e-tests"
+      || build.env("CI_STEPS") =~ /(^|,)e2e-parallel-tests?(,|$$)/
     plugins:
       - *cargo-cache
       - docker-compose#v5.5.0: *docker-compose
@@ -251,21 +282,29 @@ steps:
 
 
   - label: "end-to-end cdc source test"
-    command: "ci/scripts/e2e-source-cdc-test.sh -p ci-dev"
-    if: |
+    command: "ci/scripts/e2e-source-cdc-test.sh -p ci-dev inline"
+    if: &cdc-selected |
       !(build.pull_request.labels includes "ci/pr/run-selected") && build.env("CI_STEPS") == null
       || build.pull_request.labels includes "ci/run-e2e-cdc-source-tests"
       || build.env("CI_STEPS") =~ /(^|,)e2e-cdc-source-tests?(,|$$)/
     depends_on:
       - "build"
       - "build-other"
-    plugins:
+    plugins: &cdc-plugins
       - docker-compose#v5.5.0:
           <<: *docker-compose
           run: source-cdc-test-env
       - ./ci/plugins/upload-failure-logs
     timeout_in_minutes: 40
     parallelism: 2
+    retry: *auto-retry
+
+  - label: "CDC integration and recovery"
+    command: "ci/scripts/e2e-source-cdc-test.sh -p ci-dev legacy"
+    if: *cdc-selected
+    depends_on: ["build", "build-other"]
+    plugins: *cdc-plugins
+    timeout_in_minutes: 40
     retry: *auto-retry
 
   - label: "end-to-end pulsar source test"
@@ -418,6 +457,7 @@ steps:
     depends_on:
       - "build"
       - "build-other"
+      - "build-java-binding"
     plugins:
       - docker-compose#v5.5.0: *docker-compose
       - ./ci/plugins/upload-failure-logs
@@ -522,7 +562,6 @@ steps:
     depends_on:
       - "build"
       - "build-other"
-      - "docslt"
     plugins:
       - docker-compose#v5.5.0: *docker-compose
       - ./ci/plugins/upload-failure-logs
@@ -536,7 +575,6 @@ steps:
     depends_on:
       - "build"
       - "build-other"
-      - "docslt"
     plugins:
       - docker-compose#v5.5.0: *docker-compose
       - ./ci/plugins/upload-failure-logs
@@ -661,6 +699,7 @@ steps:
     depends_on:
       - "build"
       - "build-other"
+      - "build-java-binding"
     plugins:
       - docker-compose#v5.5.0: *docker-compose
       - ./ci/plugins/upload-failure-logs
@@ -761,13 +800,28 @@ steps:
     parallelism: 4
     retry: *auto-retry
 
-  - label: "end-to-end test (deterministic simulation)"
-    command: "TEST_NUM=4 ci/scripts/deterministic-e2e-test.sh"
-    if: |
+  - label: "pin SQLSmith snapshots"
+    command: "ci/scripts/pin-sqlsmith.sh"
+    if: &sqlsmith-selected |
       !(build.pull_request.labels includes "ci/pr/run-selected") && build.env("CI_STEPS") == null
       || build.pull_request.labels includes "ci/run-e2e-test-deterministic-simulation"
       || build.env("CI_STEPS") =~ /(^|,)e2e-tests?-deterministic-simulation(,|$$)/
-    depends_on: "build-simulation"
+    key: "sqlsmith-snapshot"
+    plugins:
+      - seek-oss/aws-sm#v2.3.2:
+          env:
+            GITHUB_TOKEN: github-token
+      - docker-compose#v5.5.0:
+          <<: *docker-compose
+          environment:
+          - GITHUB_TOKEN
+    timeout_in_minutes: 5
+    retry: *auto-retry
+
+  - label: "end-to-end test (deterministic simulation)"
+    command: "TEST_NUM=4 ci/scripts/deterministic-e2e-test.sh --shard-queries"
+    if: *sqlsmith-selected
+    depends_on: ["build-simulation", "sqlsmith-snapshot"]
     plugins:
       - seek-oss/aws-sm#v2.3.2:
           env:
@@ -979,7 +1033,6 @@ steps:
     if: build.pull_request.labels includes "ci/run-sqlsmith-fuzzing-tests" || build.env("CI_STEPS") =~ /(^|,)sqlsmith-fuzzing-tests?(,|$$)/
     depends_on:
       - "build"
-      - "build-simulation"
     plugins:
       - ./ci/plugins/swapfile
       - docker-compose#v5.5.0: *docker-compose
