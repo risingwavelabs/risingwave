@@ -29,6 +29,46 @@ statement ok
 DROP SINK s6;
 
 statement ok
+SET sink_decouple = true;
+
+statement ok
+CREATE SECRET ch_url WITH (backend = 'meta') AS 'http://clickhouse-server:8123';
+
+statement ok
+CREATE SINK ch_secret FROM mv6 WITH (
+    connector = 'clickhouse',
+    type = 'append-only',
+    force_append_only = 'true',
+    snapshot = 'false',
+    clickhouse.url = SECRET ch_url,
+    clickhouse.user = 'default',
+    clickhouse.password = 'default',
+    clickhouse.database = 'default',
+    clickhouse.table = 'demo_test',
+    commit_checkpoint_interval = '10'
+);
+
+statement ok
+ALTER SINK ch_secret CONNECTOR WITH (commit_checkpoint_interval = '4');
+
+query I
+SELECT count(*) FROM rw_sinks
+WHERE name = 'ch_secret'
+  AND definition ILIKE '%clickhouse.url = SECRET ch_url%'
+  AND definition NOT LIKE '%clickhouse-server%'
+  AND connector_props->'clickhouse.url'->>'type' = 'secret'
+  AND connector_props->'clickhouse.url'->'value'->>'value' = 'ch_url'
+  AND connector_props->'commit_checkpoint_interval'->>'value' = '4';
+----
+1
+
+statement ok
+DROP SINK ch_secret;
+
+statement ok
+DROP SECRET ch_url;
+
+statement ok
 DROP MATERIALIZED VIEW mv6;
 
 statement ok

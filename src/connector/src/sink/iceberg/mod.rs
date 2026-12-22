@@ -1057,12 +1057,6 @@ impl Sink for IcebergSink {
                     "`compaction-interval-sec` must be greater than 0 when `enable-compaction` is true"
                 );
             }
-
-            // log compaction_interval
-            tracing::info!(
-                "Alter config compaction_interval set to {} seconds",
-                compaction_interval
-            );
         }
 
         // Validate max snapshots
