@@ -199,8 +199,9 @@ pub struct SessionConfig {
     #[parameter(default = ConfigParallelism::Default, flags = "SESSION_INIT")]
     streaming_parallelism: ConfigParallelism,
 
-    /// Specific parallelism for backfill. Only `default` and a fixed positive integer are
-    /// supported here. Adaptive backfill strategies are deferred to a later change.
+    /// Parallelism during backfill. Use `default` to inherit the job's normal parallelism,
+    /// `adaptive` to use the available parallelism in its resource group within job and plan
+    /// limits, or a positive integer for fixed parallelism.
     #[parameter(
         default = ConfigBackfillParallelism::Default,
         check_hook = check_streaming_parallelism_for_backfill,
@@ -629,11 +630,11 @@ fn check_streaming_max_parallelism(val: &usize) -> Result<(), String> {
 
 fn check_streaming_parallelism_for_backfill(val: &ConfigBackfillParallelism) -> Result<(), String> {
     match val {
-        ConfigBackfillParallelism::Default | ConfigBackfillParallelism::Fixed(_) => Ok(()),
-        ConfigBackfillParallelism::Adaptive
-        | ConfigBackfillParallelism::Bounded(_)
-        | ConfigBackfillParallelism::Ratio(_) => Err(
-            "Only `default` or fixed backfill parallelism is supported here; adaptive backfill strategy is deferred to a later change.".to_owned(),
+        ConfigBackfillParallelism::Default
+        | ConfigBackfillParallelism::Fixed(_)
+        | ConfigBackfillParallelism::Adaptive => Ok(()),
+        ConfigBackfillParallelism::Bounded(_) | ConfigBackfillParallelism::Ratio(_) => Err(
+            "Backfill parallelism must be `default`, `adaptive`, or a positive integer.".to_owned(),
         ),
     }
 }
@@ -1043,38 +1044,25 @@ mod test {
             "default"
         );
     }
+
     #[test]
-    fn test_streaming_parallelism_for_backfill_accepts_default_and_fixed() {
+    fn test_streaming_parallelism_for_backfill_round_trip() {
         let mut config = SessionConfig::default();
+        let name = "streaming_parallelism_for_backfill";
 
-        config
-            .set(
-                "streaming_parallelism_for_backfill",
-                "default".to_owned(),
-                &mut (),
-            )
-            .unwrap();
-        assert_eq!(
-            config.get("streaming_parallelism_for_backfill").unwrap(),
-            "default"
-        );
-
-        config
-            .set(
-                "streaming_parallelism_for_backfill",
-                "2".to_owned(),
-                &mut (),
-            )
-            .unwrap();
-        assert_eq!(config.streaming_parallelism_for_backfill().to_string(), "2");
+        for value in ["2", "default", "adaptive"] {
+            config.set(name, value.to_owned(), &mut ()).unwrap();
+            assert_eq!(config.get(name).unwrap(), value);
+        }
+        assert_eq!(config.reset(name, &mut ()).unwrap(), "default");
     }
 
     #[test]
-    fn test_streaming_parallelism_for_backfill_rejects_adaptive_modes() {
+    fn test_streaming_parallelism_for_backfill_rejects_bounded_and_ratio() {
         let mut config = SessionConfig::default();
-        let expected = "Only `default` or fixed backfill parallelism is supported here; adaptive backfill strategy is deferred to a later change.";
+        let expected = "Backfill parallelism must be `default`, `adaptive`, or a positive integer.";
 
-        for value in ["adaptive", "bounded(2)", "ratio(0.5)"] {
+        for value in ["bounded(2)", "ratio(0.5)"] {
             let err = config
                 .set(
                     "streaming_parallelism_for_backfill",
