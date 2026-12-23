@@ -449,12 +449,14 @@ impl<S: StateStore> OverWindowExecutor<S> {
         // Build final changes partition by partition.
         for (part_key, (delta, no_effect_delta)) in deltas {
             vars.stats.cache_lookup += 1;
-            if !vars.cached_partitions.contains(&part_key.0) {
+            let mut cache = if let Some(cache) = vars.cached_partitions.get_mut(&part_key) {
+                cache
+            } else {
                 vars.stats.cache_miss += 1;
                 vars.cached_partitions
                     .put(part_key.0.clone(), PartitionCache::new());
-            }
-            let mut cache = vars.cached_partitions.get_mut(&part_key).unwrap();
+                vars.cached_partitions.get_mut(&part_key).unwrap()
+            };
 
             // First, handle `Update`s that don't affect window function outputs.
             // Be careful that changes in `delta` may (though we believe unlikely) affect the

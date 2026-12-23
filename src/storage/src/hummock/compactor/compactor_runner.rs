@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::mem::DropGuard;
 use std::sync::Arc;
 
 use await_tree::{InstrumentAwait, SpanExt};
@@ -451,7 +452,7 @@ pub async fn compact_with_agent(
         .compact_task_pending_parallelism
         .add(parallelism as _);
     let _release_metrics_guard =
-        scopeguard::guard((parallelism, context.clone()), |(parallelism, context)| {
+        DropGuard::new((parallelism, context.clone()), |(parallelism, context)| {
             context.compactor_metrics.compact_task_pending_num.dec();
             context
                 .compactor_metrics

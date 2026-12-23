@@ -972,10 +972,7 @@ where
                 .expect("compute node should return affected rows in output");
 
             assert!(matches!(res.row_cnt_format(), Some(Format::Text)));
-            let affected_rows_cnt = String::from_utf8(affected_rows_str.to_vec())
-                .unwrap()
-                .parse()
-                .unwrap_or_default();
+            let affected_rows_cnt = i32::from_ascii_bytes(affected_rows_str).unwrap_or_default();
 
             // Run the callback before sending the `CommandComplete` message.
             res.run_callback().await?;

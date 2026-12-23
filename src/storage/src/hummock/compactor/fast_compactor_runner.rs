@@ -15,6 +15,7 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::marker::PhantomData;
+use std::mem::DropGuard;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, atomic};
 use std::time::Instant;
@@ -94,7 +95,7 @@ impl BlockStreamIterator {
 
     pub(crate) async fn download_next_block(&mut self) -> HummockResult<Option<(Bytes, usize)>> {
         let now = Instant::now();
-        let _time_stat = scopeguard::guard(self.stats_ptr.clone(), |stats_ptr: Arc<AtomicU64>| {
+        let _time_stat = DropGuard::new(self.stats_ptr.clone(), |stats_ptr: Arc<AtomicU64>| {
             let add = (now.elapsed().as_secs_f64() * 1000.0).ceil();
             stats_ptr.fetch_add(add as u64, atomic::Ordering::Relaxed);
         });

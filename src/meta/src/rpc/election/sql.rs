@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -679,7 +680,7 @@ where
             }
         });
 
-        let _guard = scopeguard::guard(handle, |handle| handle.abort());
+        let _guard = DropGuard::new(handle, |handle| handle.abort());
 
         self.is_leader_sender.send_replace(false);
 
