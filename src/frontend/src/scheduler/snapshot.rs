@@ -20,7 +20,8 @@ use risingwave_common::catalog::TableId;
 use risingwave_common::util::epoch::{Epoch, INVALID_EPOCH};
 use risingwave_hummock_sdk::version::HummockVersionStateTableInfo;
 use risingwave_hummock_sdk::{
-    FrontendHummockVersion, FrontendHummockVersionDelta, HummockVersionId, INVALID_VERSION_ID,
+    FrontendHummockVersion, FrontendHummockVersionDelta, HummockEpoch, HummockVersionId,
+    INVALID_VERSION_ID,
 };
 use risingwave_pb::batch_plan::plan_node::NodeBody;
 use risingwave_pb::common::{
@@ -32,8 +33,8 @@ use tokio::sync::watch;
 use crate::error::{ErrorCode, RwError};
 use crate::expr::InlineNowProcTime;
 use crate::meta_client::FrontendMetaClient;
+use crate::scheduler::SchedulerResult;
 use crate::scheduler::plan_fragmenter::{ExecutionPlanNode, Query};
-use crate::scheduler::{SchedulerError, SchedulerResult};
 
 /// The storage snapshot to read from in a query, which can be freely cloned.
 #[derive(Clone)]
@@ -51,40 +52,36 @@ pub enum ReadSnapshot {
 }
 
 impl ReadSnapshot {
-    /// Get the [`BatchQueryEpoch`] for this snapshot.
-    fn batch_query_epoch(
-        &self,
-        read_storage_tables: &HashSet<TableId>,
-    ) -> Result<BatchQueryEpoch, SchedulerError> {
-        Ok(match self {
-            ReadSnapshot::FrontendPinned { snapshot } => BatchQueryEpoch {
-                epoch: Some(batch_query_epoch::Epoch::Committed(
-                    BatchQueryCommittedEpoch {
-                        epoch: snapshot.batch_query_epoch(read_storage_tables)?.0,
-                        hummock_version_id: snapshot.value.id,
-                    },
-                )),
-            },
-            ReadSnapshot::LatestCommitted { hummock_version_id } => BatchQueryEpoch {
-                epoch: Some(batch_query_epoch::Epoch::LatestCommitted(
-                    BatchQueryLatestCommittedEpoch {
-                        hummock_version_id: *hummock_version_id,
-                    },
-                )),
-            },
-            ReadSnapshot::Backup(e) => BatchQueryEpoch {
-                epoch: Some(batch_query_epoch::Epoch::Backup(e.0)),
-            },
-        })
+    /// Get the [`BatchQueryEpoch`] to read `table_id` from this snapshot.
+    fn batch_query_epoch(&self, table_id: TableId) -> SchedulerResult<BatchQueryEpoch> {
+        let epoch = match self {
+            ReadSnapshot::FrontendPinned { snapshot } => {
+                // Tables of different databases and views with a refresh interval are not committed
+                // together. Each table is read at its own last commit, which includes everything
+                // that was flushed before the snapshot was taken.
+                batch_query_epoch::Epoch::Committed(BatchQueryCommittedEpoch {
+                    epoch: snapshot.committed_epoch(table_id)?,
+                    hummock_version_id: snapshot.value.id,
+                })
+            }
+            ReadSnapshot::LatestCommitted { hummock_version_id } => {
+                batch_query_epoch::Epoch::LatestCommitted(BatchQueryLatestCommittedEpoch {
+                    hummock_version_id: *hummock_version_id,
+                })
+            }
+            ReadSnapshot::Backup(e) => batch_query_epoch::Epoch::Backup(e.0),
+        };
+        Ok(BatchQueryEpoch { epoch: Some(epoch) })
     }
 
+    /// Fills in the epoch at which each node of the query reads its table, unless it already has one.
     pub fn fill_batch_query_epoch(&self, query: &mut Query) -> SchedulerResult<()> {
         fn on_node(
+            snapshot: &ReadSnapshot,
             execution_plan_node: &mut ExecutionPlanNode,
-            f: &mut impl FnMut(&mut Option<BatchQueryEpoch>, TableId),
-        ) {
+        ) -> SchedulerResult<()> {
             for node in &mut execution_plan_node.children {
-                on_node(node, f);
+                on_node(snapshot, node)?;
             }
             let (query_epoch, table_id) = match &mut execution_plan_node.node {
                 NodeBody::RowSeqScan(scan) => (
@@ -104,33 +101,18 @@ impl ReadSnapshot {
                     vector_index_read.reader_desc.as_ref().unwrap().table_id,
                 ),
                 _ => {
-                    return;
+                    return Ok(());
                 }
             };
-            f(query_epoch, table_id);
-        }
-
-        fn on_query(query: &mut Query, mut f: impl FnMut(&mut Option<BatchQueryEpoch>, TableId)) {
-            for stage in query.stage_graph.stages.values_mut() {
-                on_node(&mut stage.root, &mut f);
-            }
-        }
-
-        let mut unspecified_epoch_table_ids = HashSet::new();
-        on_query(query, |query_epoch, table_id| {
             if query_epoch.is_none() {
-                unspecified_epoch_table_ids.insert(table_id);
+                *query_epoch = Some(snapshot.batch_query_epoch(table_id)?);
             }
-        });
+            Ok(())
+        }
 
-        let query_epoch = self.batch_query_epoch(&unspecified_epoch_table_ids)?;
-
-        on_query(query, |node_query_epoch, _| {
-            if node_query_epoch.is_none() {
-                *node_query_epoch = Some(query_epoch);
-            }
-        });
-
+        for stage in query.stage_graph.stages.values_mut() {
+            on_node(self, &mut stage.root)?;
+        }
         Ok(())
     }
 
@@ -165,34 +147,13 @@ impl std::fmt::Debug for PinnedSnapshot {
 pub type PinnedSnapshotRef = Arc<PinnedSnapshot>;
 
 impl PinnedSnapshot {
-    fn batch_query_epoch(
-        &self,
-        read_storage_tables: &HashSet<TableId>,
-    ) -> Result<Epoch, SchedulerError> {
-        // use the min committed epoch of tables involved in the scan
-        let epoch = read_storage_tables
-            .iter()
-            .map(|table_id| {
-                self.value
-                    .state_table_info
-                    .info()
-                    .get(table_id)
-                    .map(|info| Epoch(info.committed_epoch))
-                    .ok_or_else(|| anyhow!("table id {table_id} may have been dropped"))
-            })
-            .try_fold(None, |prev_min_committed_epoch, committed_epoch| {
-                committed_epoch.map(|committed_epoch| {
-                    if let Some(prev_min_committed_epoch) = prev_min_committed_epoch
-                        && prev_min_committed_epoch <= committed_epoch
-                    {
-                        Some(prev_min_committed_epoch)
-                    } else {
-                        Some(committed_epoch)
-                    }
-                })
-            })?
-            .unwrap_or_else(Epoch::now);
-        Ok(epoch)
+    fn committed_epoch(&self, table_id: TableId) -> SchedulerResult<HummockEpoch> {
+        self.value
+            .state_table_info
+            .info()
+            .get(&table_id)
+            .map(|info| info.committed_epoch)
+            .ok_or_else(|| anyhow!("table id {table_id} may have been dropped").into())
     }
 
     pub fn version(&self) -> &FrontendHummockVersion {
