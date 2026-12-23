@@ -96,6 +96,12 @@ INSERT INTO t_batch VALUES (3);
 statement ok
 FLUSH;
 
+# The table is read at its own last commit, not at the last refresh of the view.
+query IB
+SELECT (SELECT count(*) FROM t_batch), (SELECT count(*) > 0 FROM mv_batch);
+----
+3 t
+
 query I rowsort retry 5 backoff 1s
 SELECT * FROM mv_up;
 ----
