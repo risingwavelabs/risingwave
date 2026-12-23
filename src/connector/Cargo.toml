@@ -237,7 +237,7 @@ tonic-prost = "0.14"
 tracing-subscriber = "0.3"
 tracing-test = "0.2"
 typetag = "0.2"
-walkdir = "2"
+walkdir = "3"
 
 [[bench]]
 name = "debezium_json_parser"

@@ -36,7 +36,7 @@ libtest-mimic = "0.8"
 matches = "0.1"
 serde_with = "3"
 serde_yaml = "0.9"
-walkdir = "2"
+walkdir = "3"
 
 [[bin]]
 name = "sqlparser"
