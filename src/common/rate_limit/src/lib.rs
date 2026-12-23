@@ -155,6 +155,11 @@ pub trait RateLimiterTrait: Send + Sync + 'static {
     /// On failure, [`Check::Retry`] or [`Check::RetryAfter`] is returned.
     /// The caller is supposed to retry the check after the given duration or retry after receiving the signal.
     fn check(&self, quota: u64) -> Check;
+
+    /// Return whether [`RateLimiterTrait::check`] would allow the request with the given quota at the moment.
+    ///
+    /// The quota is never consumed.
+    fn check_only(&self, quota: u64) -> bool;
 }
 
 /// A rate limiter that supports multiple rate limit policy and online policy switch.
@@ -210,6 +215,13 @@ impl RateLimiter {
         self.inner.load().check(quota)
     }
 
+    /// Return whether [`RateLimiter::check`] would allow the request with the given quota at the moment.
+    ///
+    /// The quota is never consumed.
+    pub fn check_only(&self, quota: u64) -> bool {
+        self.inner.load().check_only(quota)
+    }
+
     pub async fn wait(&self, quota: u64) {
         loop {
             match self.check(quota) {
@@ -245,6 +257,13 @@ impl RateLimiterTrait for RateLimiter {
     fn check(&self, quota: u64) -> Check {
         self.check(quota)
     }
+
+    /// Return whether [`RateLimiterTrait::check`] would allow the request with the given quota at the moment.
+    ///
+    /// The quota is never consumed.
+    fn check_only(&self, quota: u64) -> bool {
+        self.check_only(quota)
+    }
 }
 
 /// A rate limiter that supports multiple rate limit policy, online policy switch and metrics support.
@@ -274,6 +293,10 @@ impl RateLimiterTrait for MonitoredRateLimiter {
         }
         check
     }
+
+    fn check_only(&self, quota: u64) -> bool {
+        self.inner.check_only(quota)
+    }
 }
 
 impl MonitoredRateLimiter {
@@ -299,6 +322,10 @@ impl RateLimiterTrait for InfiniteRatelimiter {
 
     fn check(&self, _: u64) -> Check {
         Check::Ok
+    }
+
+    fn check_only(&self, _: u64) -> bool {
+        true
     }
 }
 
@@ -333,6 +360,10 @@ impl RateLimiterTrait for PausedRateLimiter {
         self.waiters.lock().push(tx);
         Check::RetryAfter(rx)
     }
+
+    fn check_only(&self, _: u64) -> bool {
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -358,6 +389,10 @@ impl RateLimiterTrait for FixedRateLimiter {
             Ok(()) => Check::Ok,
             Err(duration) => Check::Retry(duration),
         }
+    }
+
+    fn check_only(&self, quota: u64) -> bool {
+        self.inner.check_only(quota)
     }
 }
 
@@ -462,6 +497,16 @@ impl LeakBucket {
             .fetch_sub(tnow.saturating_sub(tat) as i64, Ordering::Relaxed);
 
         Ok(())
+    }
+
+    /// Return whether `check()` would allow the request with the given quota at the moment.
+    ///
+    /// The quota is never consumed.
+    fn check_only(&self, quota: u64) -> bool {
+        let tnow = self.origin.elapsed().as_nanos() as u64;
+        let weight = quota * self.scale.load(Ordering::Relaxed);
+
+        self.ltat.load(Ordering::Acquire) + weight <= tnow + Self::DEBT_CAP
     }
 
     // // TODO(MrCroxx): Reserved for adaptive rate limiter.
