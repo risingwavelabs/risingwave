@@ -22,6 +22,7 @@ use futures_async_stream::try_stream;
 use gcloud_pubsub::subscriber::SubscriberConfig;
 use gcloud_pubsub::subscription::{MessageStream, SubscribeConfig, Subscription};
 use risingwave_common::ensure;
+use risingwave_pb::plan_common::additional_column::ColumnType as AdditionalColumnType;
 
 use crate::error::{ConnectorError, ConnectorResult as Result};
 use crate::parser::ParserConfig;
@@ -88,6 +89,12 @@ impl PubsubSplitReader {
             (col_desc.additional_column.column_type.as_ref())
                 .is_some_and(GooglePubsubMeta::contains_column)
         });
+        let require_header = self.parser_config.common.rw_columns.iter().any(|col_desc| {
+            matches!(
+                col_desc.additional_column.column_type,
+                Some(AdditionalColumnType::Headers(_) | AdditionalColumnType::HeaderInner(_))
+            )
+        });
 
         loop {
             let subscribe_config = self.build_subscribe_config();
@@ -104,6 +111,7 @@ impl PubsubSplitReader {
                     self.split_id.clone(),
                     first,
                     require_meta,
+                    require_header,
                 ));
 
                 // Drain remaining ready messages without blocking
@@ -114,6 +122,7 @@ impl PubsubSplitReader {
                                 self.split_id.clone(),
                                 msg,
                                 require_meta,
+                                require_header,
                             ));
                         }
                         _ => break,

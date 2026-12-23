@@ -31,6 +31,7 @@ const TOPIC: &str = "test-topic";
 const OBSERVATION_TOPIC: &str = "test-observation-topic";
 const OBSERVATION_SUBSCRIPTION: &str = "test-observation-subscription";
 const METADATA_TOPIC: &str = "test-metadata-topic";
+const METADATA_DEAD_LETTER_TOPIC: &str = "test-metadata-dead-letter-topic";
 const METADATA_SUBSCRIPTION: &str = "test-metadata-subscription";
 const METADATA_PK_SUBSCRIPTION: &str = "test-metadata-pk-subscription";
 
@@ -76,11 +77,15 @@ async fn main() -> anyhow::Result<()> {
 
         // `delivery_attempt` is only set for subscriptions with a dead-letter policy.
         let dead_letter_policy = DeadLetterPolicy {
-            dead_letter_topic: topic.fully_qualified_name().to_owned(),
+            dead_letter_topic: client
+                .topic(METADATA_DEAD_LETTER_TOPIC)
+                .fully_qualified_name()
+                .to_owned(),
             max_delivery_attempts: 100,
         };
         for (topic_name, subscriptions) in [
             (OBSERVATION_TOPIC, vec![(OBSERVATION_SUBSCRIPTION, None)]),
+            (METADATA_DEAD_LETTER_TOPIC, vec![]),
             (
                 METADATA_TOPIC,
                 vec![

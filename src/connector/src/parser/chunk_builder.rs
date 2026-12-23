@@ -679,9 +679,7 @@ mod tests {
     use std::collections::HashMap;
 
     use risingwave_common::array::{JsonbArray, ListValue, MapValue};
-    use risingwave_common::catalog::{
-        CDC_OFFSET_COLUMN_NAME, ColumnId, KAFKA_TIMESTAMP_COLUMN_NAME,
-    };
+    use risingwave_common::catalog::ColumnId;
     use risingwave_common::row::Row;
     use risingwave_common::types::{DataType, JsonbVal, MapType, ScalarImpl, Timestamptz};
 
@@ -895,52 +893,86 @@ mod tests {
     }
 
     #[test]
-    fn test_kafka_additional_columns_with_internal_names() {
-        let columns = [
-            ("offset", CDC_OFFSET_COLUMN_NAME),
-            ("partition", "_rw_kafka_timestamp_1"),
-            ("timestamp", KAFKA_TIMESTAMP_COLUMN_NAME),
-        ]
-        .map(|(col_type, name)| {
-            let desc = build_additional_column_desc(
-                ColumnId::from(0),
+    fn test_additional_columns_with_internal_names() {
+        let timestamp = Timestamptz::from_secs(1_700_000_000).unwrap();
+        let kafka_meta = SourceMeta::Kafka(KafkaMeta {
+            timestamp: rdkafka::Timestamp::CreateTime(timestamp.timestamp_millis()),
+            headers: None,
+        });
+        let pubsub_meta = SourceMeta::GooglePubsub(Box::new(GooglePubsubMeta {
+            publish_time: Some(timestamp),
+            attributes: HashMap::new(),
+            ordering_key: Some("order-1".to_owned()),
+            message_id: "42".to_owned(),
+            delivery_attempt: Some(3),
+        }));
+
+        for (connector, source_meta, columns) in [
+            (
                 KAFKA_CONNECTOR,
-                col_type,
-                Some(name.to_owned()),
-                None,
-                None,
-                true,
-                false,
-            )
-            .unwrap();
-            SourceColumnDesc::from(&desc)
-        })
-        .to_vec();
-        let mut builder = SourceStreamChunkBuilder::new(columns, SourceCtrlOpts::for_test());
+                kafka_meta,
+                vec![
+                    ("partition", "_rw_offset", ScalarRefImpl::Utf8("0")),
+                    ("offset", "_rw_table_name_1", ScalarRefImpl::Utf8("100")),
+                    (
+                        "timestamp",
+                        "_rw_kafka_timestamp",
+                        ScalarRefImpl::Timestamptz(timestamp),
+                    ),
+                ],
+            ),
+            (
+                GOOGLE_PUBSUB_CONNECTOR,
+                pubsub_meta,
+                vec![
+                    ("delivery_attempt", "_rw_offset", ScalarRefImpl::Int32(3)),
+                    ("message_id", "_row_id", ScalarRefImpl::Utf8("42")),
+                    ("key", "_rw_table_name", ScalarRefImpl::Bytea(b"order-1")),
+                    (
+                        "offset",
+                        "_rw_kafka_timestamp_1",
+                        ScalarRefImpl::Utf8("100"),
+                    ),
+                ],
+            ),
+        ] {
+            let descs = columns
+                .iter()
+                .map(|(col_type, name, _)| {
+                    let desc = build_additional_column_desc(
+                        ColumnId::from(1),
+                        connector,
+                        col_type,
+                        Some(name.to_string()),
+                        None,
+                        None,
+                        true,
+                        false,
+                    )
+                    .unwrap();
+                    SourceColumnDesc::from(&desc)
+                })
+                .collect();
+            let mut builder = SourceStreamChunkBuilder::new(descs, SourceCtrlOpts::for_test());
 
-        builder
-            .row_writer()
-            .with_meta(MessageMeta {
-                source_meta: &SourceMeta::Kafka(KafkaMeta {
-                    timestamp: rdkafka::Timestamp::CreateTime(1_700_000_000_000),
-                    headers: None,
-                }),
-                split_id: "0",
-                offset: "100",
-            })
-            .do_insert(|desc| -> AccessResult<Datum> {
-                panic!("column {} should be read from the metadata", desc.name)
-            })
-            .unwrap();
-        builder.finish_current_chunk();
+            builder
+                .row_writer()
+                .with_meta(MessageMeta {
+                    source_meta: &source_meta,
+                    split_id: "0",
+                    offset: "100",
+                })
+                .do_insert(|desc| -> AccessResult<Datum> {
+                    panic!("column {} should be read from the metadata", desc.name)
+                })
+                .unwrap();
+            builder.finish_current_chunk();
 
-        let chunk = builder.consume_ready_chunks().next().unwrap();
-        let row = chunk.row_at(0).1;
-        assert_eq!(row.datum_at(0), Some(ScalarRefImpl::Utf8("100")));
-        assert_eq!(row.datum_at(1), Some(ScalarRefImpl::Utf8("0")));
-        assert_eq!(
-            row.datum_at(2),
-            Timestamptz::from_secs(1_700_000_000).map(ScalarRefImpl::Timestamptz)
-        );
+            let chunk = builder.consume_ready_chunks().next().unwrap();
+            let row = chunk.row_at(0).1;
+            for (i, (_, name, expected)) in columns.into_iter().enumerate() {
+                assert_eq!(row.datum_at(i), Some(expected), "{connector} {name}");
+            }
+        }
     }
 }

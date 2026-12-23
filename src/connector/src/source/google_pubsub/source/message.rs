@@ -31,6 +31,7 @@ use crate::source::{SourceMessage, SourceMeta, SplitId};
 pub struct GooglePubsubMeta {
     /// The time at which the server received the message. `None` if it is missing or invalid.
     pub publish_time: Option<Timestamptz>,
+    /// Empty if no column needs the attributes.
     pub attributes: HashMap<String, String>,
     /// `None` if the message has no ordering key.
     ///
@@ -145,11 +146,12 @@ fn parse_publish_time(seconds: i64, nanos: i32) -> Option<Timestamptz> {
 
 impl SourceMessage {
     /// `split_id` is virtual, because Pub/Sub has no partitions. The metadata is only kept if
-    /// `require_meta` is set.
+    /// `require_meta` is set, and its attributes only if `require_header` is set as well.
     pub(crate) fn from_pubsub_message(
         split_id: SplitId,
         received: ReceivedMessage,
         require_meta: bool,
+        require_header: bool,
     ) -> Self {
         let message = received.message;
 
@@ -158,7 +160,11 @@ impl SourceMessage {
                 publish_time: message
                     .publish_time
                     .and_then(|t| parse_publish_time(t.seconds, t.nanos)),
-                attributes: message.attributes,
+                attributes: if require_header {
+                    message.attributes
+                } else {
+                    HashMap::new()
+                },
                 ordering_key: Some(message.ordering_key).filter(|key| !key.is_empty()),
                 message_id: message.message_id,
                 delivery_attempt: received
@@ -310,7 +316,7 @@ mod tests {
 
     #[cfg(not(madsim))]
     fn into_source_message(received: ReceivedMessage) -> (SourceMessage, GooglePubsubMeta) {
-        let message = SourceMessage::from_pubsub_message("0".into(), received, true);
+        let message = SourceMessage::from_pubsub_message("0".into(), received, true, true);
         let SourceMeta::GooglePubsub(meta) = message.meta.clone() else {
             panic!("unexpected meta: {:?}", message.meta);
         };
@@ -365,10 +371,25 @@ mod tests {
         received.message.data = b"{}".to_vec();
         received.message.message_id = "42".to_owned();
 
-        let message = SourceMessage::from_pubsub_message("0".into(), received, false);
+        let message = SourceMessage::from_pubsub_message("0".into(), received, false, false);
         assert_eq!(message.payload.as_deref(), Some(b"{}".as_slice()));
         assert_eq!(message.offset, "ack-1");
         assert!(matches!(message.meta, SourceMeta::Empty));
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn test_drop_unused_attributes() {
+        let mut received = empty_received_message().await;
+        received.message.attributes = HashMap::from([("a".to_owned(), "1".to_owned())]);
+        received.message.message_id = "42".to_owned();
+
+        let message = SourceMessage::from_pubsub_message("0".into(), received, true, false);
+        let SourceMeta::GooglePubsub(meta) = message.meta else {
+            panic!("unexpected meta: {:?}", message.meta);
+        };
+        assert_eq!(meta.message_id, "42");
+        assert!(meta.attributes.is_empty());
     }
 
     #[cfg(not(madsim))]

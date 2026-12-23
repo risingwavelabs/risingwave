@@ -223,7 +223,7 @@ select
     count(distinct message_id) = 3,
     bool_and(publish_time is not null and publish_time between now() - interval '1 hour' and now() + interval '1 hour'),
     bool_and(delivery_attempt is not null and delivery_attempt >= 1),
-    bool_and(split is not null),
+    bool_and(split is not null and split like '%test-metadata-subscription-%'),
     bool_and(ack_id is not null and ack_id <> ''),
     bool_and(payload is not null and (payload->>'v1')::int = v1)
 from s_metadata;
@@ -252,10 +252,19 @@ WITH (
 ) FORMAT PLAIN ENCODE JSON;
 
 query ITBB retry 60 backoff 1s
-select v1, source, _rw_offset <> '', _rw_table_name_1 is not null from s_metadata_pk order by v1;
+select v1, source, _rw_offset <> '', _rw_table_name_1 like '%test-metadata-pk-subscription-%' from s_metadata_pk order by v1;
 ----
 1 app t t
 3 (empty) t t
+
+# The order of messages is not guaranteed, so check again that the message without the key is skipped.
+sleep 5s
+
+query I
+select v1 from s_metadata_pk order by v1;
+----
+1
+3
 
 statement ok
 DROP TABLE s_metadata_pk;

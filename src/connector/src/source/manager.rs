@@ -31,9 +31,8 @@ pub struct SourceColumnDesc {
     pub name: String,
     pub data_type: DataType,
     pub column_id: ColumnId,
-    /// `additional_column` and `column_type` are orthogonal
-    /// `additional_column` is used to indicate the column is from which part of the message
-    /// `column_type` is used to indicate the type of the column, only used in cdc scenario
+    /// `additional_column` is used to indicate the column is from which part of the message.
+    /// If it is set, `column_type` is always [`SourceColumnType::Normal`].
     pub additional_column: AdditionalColumn,
     // ------
     // Fields above are the same in `ColumnDesc`.
@@ -50,7 +49,7 @@ pub struct SourceColumnDesc {
 
 /// `SourceColumnType` is used to indicate the type of a column emitted by the Source.
 /// There are 4 types of columns:
-/// - `Normal`: a visible column
+/// - `Normal`: a column of the schema or an additional column
 /// - `RowId`: internal column to uniquely identify a row
 /// - `Meta`: internal column to store source related metadata
 /// - `Offset`: internal column to store upstream offset for a row, used in CDC source
