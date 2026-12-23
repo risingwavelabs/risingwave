@@ -31,6 +31,17 @@ use crate::executor::prelude::*;
 
 type DedupCache = ManagedLruCache<CompactedRow, Box<[i64]>>;
 
+/// The cache key is value-encoded, which keeps the raw bits of `-0.0` and `-NaN`, while the
+/// dedup table key and `Datum` equality treat them as `0.0` and `NaN`. Normalize them so that
+/// both signs of zero (or NaN) map to one cache entry.
+fn normalize_float(datum: DatumRef<'_>) -> DatumRef<'_> {
+    match datum {
+        Some(ScalarRefImpl::Float32(f)) => Some(ScalarRefImpl::Float32(f.normalized())),
+        Some(ScalarRefImpl::Float64(f)) => Some(ScalarRefImpl::Float64(f.normalized())),
+        other => other,
+    }
+}
+
 /// Deduplicater for one distinct column.
 struct ColumnDeduplicater<S: StateStore> {
     cache: DedupCache,
@@ -89,8 +100,11 @@ impl<S: StateStore> ColumnDeduplicater<S> {
             // get counts of the distinct key of all agg calls that distinct on this column
             let row_prefix = group_key.map(GroupKey::table_row).chain(row::once(datum));
             let table_pk = group_key.map(GroupKey::table_pk).chain(row::once(datum));
-            let cache_key =
-                CompactedRow::from(group_key.map(GroupKey::cache_key).chain(row::once(datum)));
+            let cache_key = CompactedRow::from(
+                group_key
+                    .map(GroupKey::cache_key)
+                    .chain(row::once(normalize_float(datum))),
+            );
 
             self.metrics.agg_distinct_total_cache_count.inc();
             let mut counts = if let Some(counts) = self.cache.get_mut(&cache_key) {
@@ -157,8 +171,11 @@ impl<S: StateStore> ColumnDeduplicater<S> {
             .into_iter()
             .for_each(|(datum, prev_counts)| {
                 let row_prefix = group_key.map(GroupKey::table_row).chain(row::once(datum));
-                let cache_key =
-                    CompactedRow::from(group_key.map(GroupKey::cache_key).chain(row::once(datum)));
+                let cache_key = CompactedRow::from(
+                    group_key
+                        .map(GroupKey::cache_key)
+                        .chain(row::once(normalize_float(datum))),
+                );
                 let new_counts = OwnedRow::new(
                     self.cache
                         .get(&cache_key)
@@ -763,5 +780,46 @@ mod tests {
         for table in dedup_tables.values_mut() {
             table.commit_for_test(epoch).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn test_distinct_deduplicater_signed_zero() {
+        // count(distinct a) where a: real, with `0` and `-0` in the same chunk
+        let agg_calls = [AggCall::from_pretty(
+            "(count:int8 $0:float4 distinct)", // count(distinct a)
+        )];
+
+        let store = MemoryStateStore::new();
+        let epoch = EpochPair::new_test_epoch(test_epoch(1));
+        let mut dedup_tables = infer_dedup_tables(&agg_calls, &[], store).await;
+        for table in dedup_tables.values_mut() {
+            table.init_epoch(epoch).await.unwrap()
+        }
+
+        let mut deduplicater = DistinctDeduplicater::new(
+            &agg_calls,
+            Arc::new(AtomicU64::new(0)),
+            &dedup_tables,
+            &ActorContext::for_test(0),
+        );
+
+        let chunk = StreamChunk::from_pretty(
+            " f
+            + 0
+            + -0",
+        );
+        let (ops, columns, visibility) = chunk.into_inner();
+
+        let visibilities = std::iter::repeat_n(visibility, agg_calls.len()).collect_vec();
+        let visibilities = deduplicater
+            .dedup_chunk(&ops, &columns, visibilities, &mut dedup_tables, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            visibilities[0].iter().collect_vec(),
+            vec![true, false] // `-0` is a duplicate of `0`
+        );
+
+        deduplicater.flush(&mut dedup_tables).unwrap();
     }
 }
