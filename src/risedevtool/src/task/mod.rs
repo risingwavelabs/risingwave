@@ -247,7 +247,7 @@ where
         self.log_file.as_ref().unwrap().as_path()
     }
 
-    pub fn wait_tcp(&mut self, server: impl AsRef<str>) -> anyhow::Result<()> {
+    pub fn wait_tcp(&mut self, server: impl AsRef<str>, timeout: Duration) -> anyhow::Result<()> {
         let addr = server
             .as_ref()
             .to_socket_addrs()?
@@ -263,7 +263,7 @@ where
             &mut self.log,
             self.status_file.as_ref().unwrap(),
             self.id.as_ref().unwrap(),
-            Some(Duration::from_secs(30)),
+            Some(timeout),
             true,
         )?;
         Ok(())
