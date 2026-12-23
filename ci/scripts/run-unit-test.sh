@@ -17,16 +17,16 @@ export RW_BUILD_INSTRUMENT_COVERAGE=1
 # https://github.com/taiki-e/cargo-llvm-cov/issues/335#issuecomment-1890349373
 export LLVM_PROFILE_FILE="${CARGO_LLVM_COV_TARGET_DIR}/risingwave-unit-test-%4m.profraw"
 
-if [[ "${RW_ENTERPRISE_PR:-}" == 1 ]]; then
-    # Exercise HTTP schema resolution without an external request.
-    python3 -m http.server 18325 --bind 127.0.0.1 --directory src/connector/codec/tests/test_data &
-    export RW_SCHEMA_FIXTURE_URL=http://127.0.0.1:18325/id_type.json
-    curl -fsS --retry 5 --retry-connrefused "$RW_SCHEMA_FIXTURE_URL" >/dev/null
-fi
-
 echo "+++ Run unit tests"
+# The fixture wrapper owns readiness and cleanup; common.sh still owns the EXIT trap.
+fixture_command=()
+if [[ "${RW_ENTERPRISE_PR:-}" == 1 ]]; then
+    fixture_command=(python3 ci/scripts/http-fixture.py
+        --file src/connector/codec/tests/test_data/id_type.json
+        --env RW_SCHEMA_FIXTURE_URL --)
+fi
 # use tee to disable progress bar
-NEXTEST_PROFILE=ci cargo nextest run --features failpoints,sync_point,datafusion --workspace --exclude risingwave_simulation
+NEXTEST_PROFILE=ci "${fixture_command[@]}" cargo nextest run --features failpoints,sync_point,datafusion --workspace --exclude risingwave_simulation
 
 echo "--- Show sccache stats"
 sccache --show-stats

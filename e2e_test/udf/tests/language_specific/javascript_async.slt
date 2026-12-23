@@ -13,26 +13,22 @@ select int_42();
 statement ok
 drop function int_42;
 
-# Serve a deterministic response on loopback. Stop after one request,
-# or after a timeout if the test fails before calling fetch.
-system ok
-python3 -c 'from http.server import HTTPServer, SimpleHTTPRequestHandler; import os; os.chdir("e2e_test/udf/http_fixture"); server = HTTPServer(("127.0.0.1", 18326), SimpleHTTPRequestHandler); server.timeout = 60; server.handle_request()' </dev/null >/dev/null 2>&1 &
-
-sleep 1s
-
 statement ok
-create function fetch_todo(id int) returns varchar language javascript as $$
-export async function fetch_todo(id) {
-    const response = await fetch('http://127.0.0.1:18326/todos/' + id);
+create function fetch_todo(url varchar) returns varchar language javascript as $$
+export async function fetch_todo(url) {
+    const response = await fetch(url);
     const data = await response.json();
     return data.todo;
 }
 $$ WITH (async = true);
 
-query I retry 3 backoff 5s
-select fetch_todo(1);
+# Keep the server alive across retries and close it even when psql fails.
+# Each invocation binds its own ephemeral port and verifies the response before psql starts.
+system ok
+python3 ci/scripts/http-fixture.py --file e2e_test/udf/http_fixture/todos/1 --env RW_UDF_FIXTURE_URL --attempts 3 -- psql -X -A -t -v ON_ERROR_STOP=1 -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -c "select fetch_todo('{url}');"
 ----
 Do something nice for someone you care about
+
 
 statement ok
 drop function fetch_todo;
