@@ -504,7 +504,11 @@ pub async fn run_slt_task(cluster: Arc<Cluster>, glob: &str, opts: Opts) {
                         .iter()
                         .any(|c| matches!(c, Condition::OnlyIf{ label} if label != "madsim" )) =>
                 {
-                    extract_sql_command(sql).unwrap_or(SqlCmd::Others)
+                    tester
+                        .substitute_sql(sql)
+                        .ok()
+                        .and_then(|sql| extract_sql_command(&sql).ok())
+                        .unwrap_or(SqlCmd::Others)
                 }
                 _ => SqlCmd::Others,
             };
