@@ -24,11 +24,15 @@ $$ WITH (async = true);
 
 # Keep the server alive across retries and close it even when psql fails.
 # Each invocation binds its own ephemeral port and verifies the response before psql starts.
+control substitution on
+
 system ok
-python3 ci/scripts/http-fixture.py --file e2e_test/udf/http_fixture/todos/1 --env RW_UDF_FIXTURE_URL --attempts 3 -- psql -X -A -t -v ON_ERROR_STOP=1 -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -c "select fetch_todo('{url}');"
+python3 ci/scripts/http-fixture.py --file e2e_test/udf/http_fixture/todos/1 --env RW_UDF_FIXTURE_URL --attempts 3 -- psql -X -A -t -v ON_ERROR_STOP=1 -h "$SLT_HOST" -p "$SLT_PORT" -d "$__DATABASE__" -U root -c "select fetch_todo('{url}');"
 ----
 Do something nice for someone you care about
 
+
+control substitution off
 
 statement ok
 drop function fetch_todo;

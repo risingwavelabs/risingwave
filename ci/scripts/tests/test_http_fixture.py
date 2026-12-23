@@ -84,6 +84,30 @@ if not marker.exists():
                     child.kill()
                     child.wait()
 
+    def test_slt_uses_file_database(self):
+        slt = (ROOT / "e2e_test/udf/tests/language_specific/javascript_async.slt").read_text()
+        setup, command = slt.split("system ok\n", 1)
+        self.assertIn("control substitution on", setup)
+        self.assertIn("control substitution off", command)
+        command = command.splitlines()[0]
+        self.assertIn('$__DATABASE__', command)
+        with tempfile.TemporaryDirectory() as td:
+            client = Path(td) / 'psql'
+            client.write_text(f"#!{sys.executable}\n" + """
+import json, sys
+from urllib.request import urlopen
+assert sys.argv[sys.argv.index('-d') + 1] == 'slt_parallel_database'
+url = sys.argv[-1].split("'")[1]
+print(json.load(urlopen(url))['todo'])
+""")
+            client.chmod(0o755)
+            env = dict(os.environ, PATH=td + os.pathsep + os.environ['PATH'],
+                       SLT_HOST='localhost', SLT_PORT='4566', SLT_DB='dev')
+            result = subprocess.run(['bash', '-c', command.replace('$__DATABASE__', 'slt_parallel_database')],
+                                    cwd=ROOT, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), 'Do something nice for someone you care about')
+
     def test_missing_fixture_never_starts_command(self):
         with tempfile.TemporaryDirectory() as td:
             marker = Path(td) / 'marker'
