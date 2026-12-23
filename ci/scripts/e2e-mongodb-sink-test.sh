@@ -32,11 +32,14 @@ if command -v docker >/dev/null 2>&1; then
 fi
 
 # install the mongo shell
-wget --no-verbose http://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb
-wget --no-verbose https://repo.mongodb.org/apt/ubuntu/dists/focal/mongodb-org/4.4/multiverse/binary-amd64/mongodb-org-shell_4.4.28_amd64.deb
-dpkg -i libssl1.1_1.1.1f-1ubuntu2_amd64.deb
-dpkg -i mongodb-org-shell_4.4.28_amd64.deb
-
+if [[ "${RW_ENTERPRISE_PR:-}" == 1 ]]; then
+  dpkg -i /seed/libssl.deb /seed/mongo.deb
+else
+  wget --no-verbose https://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb
+  wget --no-verbose https://repo.mongodb.org/apt/ubuntu/dists/focal/mongodb-org/4.4/multiverse/binary-amd64/mongodb-org-shell_4.4.28_amd64.deb
+  dpkg -i libssl1.1_1.1.1f-1ubuntu2_amd64.deb
+  dpkg -i mongodb-org-shell_4.4.28_amd64.deb
+fi
 echo '> ping mongodb'
 echo 'db.runCommand({ping: 1})' | mongo mongodb://mongodb:27017
 echo '> rs config'

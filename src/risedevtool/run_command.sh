@@ -20,12 +20,13 @@ CLICOLOR_FORCE=1 "${@:3}" 2>&1 | tee -i >(strip_ansi > "$1")
 # Retrieve the return status.
 RET_STATUS="${PIPESTATUS[0]}"
 
-# If the status file exists, write the return status to it.
-#
-# The status file is used to detect early exits. Once `risedev-dev` finishes launching successfully,
-# it will clean up the status file, so it's safe to ignore it then.
-if [ -f "$2" ]; then
-    echo "status ${RET_STATUS}" > "$2"
+# Publish only when RiseDev still owns the parent directory. Readiness
+# checks use file existence as the early-exit signal, so publish it atomically.
+if status_tmp=$(mktemp -- "$2.XXXXXX" 2>/dev/null); then
+    if ! printf 'status %s\n' "$RET_STATUS" > "$status_tmp" ||
+        ! mv -f -- "$status_tmp" "$2" 2>/dev/null; then
+        rm -f -- "$status_tmp"
+    fi
 fi
 
 # Show the return status in both outputs.

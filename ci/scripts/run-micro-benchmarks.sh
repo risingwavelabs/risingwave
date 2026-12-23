@@ -44,7 +44,12 @@ main() {
   # Microbenchmarks need to be namespaced by instance types,
   # the result upload endpoint needs to be parameterized by instance type as well to support this.
   echo "--- Getting aws instance type"
-  local instance_type=$(get_instance_type)
+  local instance_type
+  if [[ "${RW_ENTERPRISE_PR:-}" == 1 ]]; then
+    instance_type="${RW_CI_INSTANCE_TYPE:?Enterprise worker must supply the EC2 instance type}"
+  else
+    instance_type="$(get_instance_type)"
+  fi
   echo "instance_type: $instance_type"
   echo "$instance_type" > microbench_instance_type.txt
   buildkite-agent artifact upload ./microbench_instance_type.txt
@@ -53,15 +58,19 @@ main() {
     exit 0
   fi
 
-  # We need cargo criterion to generate machine-readable benchmark results from
-  # microbench.
-  echo "--- Installing cargo criterion"
-  cargo install --version "1.1.0" cargo-criterion
+  if [[ -x /seed/bin/cargo-criterion && "${RW_ENTERPRISE_PR:-}" == 1 ]]; then
+    export PATH="/seed/bin:$PATH"
+  else
+    # We need cargo criterion to generate machine-readable benchmark results from
+    # microbench.
+    echo "--- Installing cargo criterion"
+    cargo install --version "1.1.0" cargo-criterion
 
-  echo ">>> Installing jq"
-  wget https://github.com/stedolan/jq/releases/download/jq-1.6/jq-linux64
-  chmod +x jq-linux64
-  mv jq-linux64 /usr/local/bin/jq
+    echo ">>> Installing jq"
+    wget https://github.com/stedolan/jq/releases/download/jq-1.6/jq-linux64
+    chmod +x jq-linux64
+    mv jq-linux64 /usr/local/bin/jq
+  fi
 
   echo '[' > results.json
   for BENCHMARK in $BENCHMARKS

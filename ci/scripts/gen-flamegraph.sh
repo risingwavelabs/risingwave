@@ -8,7 +8,8 @@ source ci/scripts/common.sh
 
 RUST_TOOLCHAIN=$(cat rust-toolchain)
 QUERY_DIR="/risingwave/ci/scripts/sql/nexmark"
-LATEST_KAFKA_VERSION=$(get_latest_kafka_version)
+# start_kafka uses ZooKeeper, which was removed in Kafka 4.
+LATEST_KAFKA_VERSION=3.9.1
 KAFKA_DIR="./kafka_2.13-${LATEST_KAFKA_VERSION}"
 
 # TODO(kwannoel): This is a workaround since workdir is `/risingwave` in the docker container.
@@ -66,27 +67,51 @@ install_aws_cli() {
 
 # NOTE(kwannoel) we can mirror the artifacts here in an s3 bucket if there are errors with access.
 install_all() {
+  if [[ "${RW_ENTERPRISE_PR:-}" == 1 ]]; then
+    buildkite-agent artifact download nexmark-server /usr/local/bin
+    chmod +x /usr/local/bin/nexmark-server
+    tar -xzf /seed/kafka.tgz
+    tar -xzf /seed/nperf.tgz
+    tar -xzf /seed/promql.tgz
+    mv promql /usr/local/bin/
+    mkdir -p /risingwave/.risingwave/bin/tempo
+    tar -xzf /seed/tempo.tgz -C /risingwave/.risingwave/bin/tempo
+    touch /risingwave/.risingwave/bin/tempo/RISEDEV-VERSION-2.3.1
+    tar -xzf /seed/prometheus.tgz -C /risingwave/.risingwave/bin
+    tar -xzf /seed/grafana.tgz -C /risingwave/.risingwave/bin
+    mv /risingwave/.risingwave/bin/prometheus-* /risingwave/.risingwave/bin/prometheus
+    mv /risingwave/.risingwave/bin/grafana-* /risingwave/.risingwave/bin/grafana
+    touch /risingwave/.risingwave/bin/grafana/RISEDEV-VERSION-10.4.3
+    if [[ "$FL_TYPE" == heap ]]; then
+      cp /seed/bin/flamegraph.pl ./flamegraph.pl
+      chmod +x ./flamegraph.pl
+    fi
+    return
+  fi
   # jq used to parse nexmark labels.
   echo ">>> Installing jq"
   wget https://github.com/stedolan/jq/releases/download/jq-1.6/jq-linux64
   chmod +x jq-linux64
   mv jq-linux64 /usr/local/bin/jq
 
-  # flamegraph.pl used to generate heap flamegraph
-  echo ">>> Installing flamegraph.pl"
-  wget https://raw.githubusercontent.com/brendangregg/FlameGraph/master/flamegraph.pl
-  chmod +x ./flamegraph.pl
+  if [[ "$FL_TYPE" == heap ]]; then
+    # flamegraph.pl used to generate heap flamegraph
+    echo ">>> Installing flamegraph.pl"
+    wget https://raw.githubusercontent.com/brendangregg/FlameGraph/master/flamegraph.pl
+    chmod +x ./flamegraph.pl
 
-  # faster addr2line to speed up heap flamegraph analysis by jeprof
-  echo ">>> Installing addr2line"
-  git clone https://github.com/gimli-rs/addr2line
-  pushd addr2line
-  git checkout 0.20.0
-  echo "$RUST_TOOLCHAIN" > rust-toolchain
-  cargo b --examples -r
-  mv ./target/release/examples/addr2line $(which addr2line)
-  popd
-  rm -rf addr2line
+    # faster addr2line to speed up heap flamegraph analysis by jeprof
+    echo ">>> Installing addr2line"
+    git clone https://github.com/gimli-rs/addr2line
+    pushd addr2line
+    git checkout 0.20.0
+    echo "$RUST_TOOLCHAIN" > rust-toolchain
+    cargo b --examples -r
+    mv ./target/release/examples/addr2line $(which addr2line)
+    popd
+    rm -rf addr2line
+
+  fi
 
   echo ">>> Installing PromQL cli client"
   # Download promql
@@ -98,7 +123,8 @@ install_all() {
   promql --version
 
   echo ">>> Installing Kafka"
-  wget $(get_latest_kafka_download_url) -O kafka_latest.tgz
+  wget "https://archive.apache.org/dist/kafka/$LATEST_KAFKA_VERSION/$KAFKA_DIR.tgz" -O kafka_latest.tgz
+  echo "1ea204ba73411737a275429ca976d440f007ff0957b90b19be41dc5a4bae52617267769be9f0b5791714d0b3c4c760605bd426faea39edd90763585523fa2cfe  kafka_latest.tgz" | sha512sum -c -
   tar -zxvf kafka_latest.tgz
 
   echo ">>> Installing nexmark bench"

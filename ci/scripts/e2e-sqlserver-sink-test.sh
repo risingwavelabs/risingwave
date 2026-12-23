@@ -24,11 +24,7 @@ shift $((OPTIND -1))
 sink_test_env_setup "$profile" --need-connector
 
 echo "--- create SQL Server table"
-curl https://packages.microsoft.com/keys/microsoft.asc | sudo apt-key add -
-curl https://packages.microsoft.com/config/ubuntu/20.04/prod.list | sudo tee /etc/apt/sources.list.d/msprod.list
-apt-get update -y
-ACCEPT_EULA=Y DEBIAN_FRONTEND=noninteractive apt-get install -y mssql-tools unixodbc-dev
-export PATH="/opt/mssql-tools/bin/:$PATH"
+install_sqlserver_client
 sleep 2
 
 sqlcmd -S sqlserver-server -U SA -P SomeTestOnly@SA -Q "
