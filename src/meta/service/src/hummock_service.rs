@@ -662,6 +662,18 @@ impl HummockManagerService for HummockServiceImpl {
         return Ok(response);
     }
 
+    async fn get_last_commits(
+        &self,
+        request: Request<GetLastCommitsRequest>,
+    ) -> Result<Response<GetLastCommitsResponse>, Status> {
+        let reads = request.into_inner().reads;
+        let committed_epochs = self
+            .hummock_manager
+            .last_commits_until(reads.iter().map(|read| (read.table_id, read.epoch)))
+            .await?;
+        Ok(Response::new(GetLastCommitsResponse { committed_epochs }))
+    }
+
     async fn get_version_by_epoch(
         &self,
         request: Request<GetVersionByEpochRequest>,

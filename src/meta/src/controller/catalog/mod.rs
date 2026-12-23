@@ -1457,11 +1457,7 @@ impl CatalogControllerInner {
     pub async fn list_time_travel_table_ids(&self) -> MetaResult<Vec<TableId>> {
         let table_ids: Vec<TableId> = Table::find()
             .select_only()
-            .filter(table::Column::TableType.is_in(vec![
-                TableType::Table,
-                TableType::MaterializedView,
-                TableType::Index,
-            ]))
+            .filter(table::Column::TableType.ne(TableType::Internal))
             .column(table::Column::TableId)
             .into_tuple()
             .all(&self.db)

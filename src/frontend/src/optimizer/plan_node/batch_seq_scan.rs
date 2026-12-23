@@ -214,7 +214,7 @@ impl TryToBatchPb for BatchSeqScan {
             vnode_bitmap: None,
             ordered: !self.order().is_any(),
             limit: *self.limit(),
-            query_epoch: to_batch_query_epoch(&self.as_of)?,
+            query_epoch: to_batch_query_epoch(&self.as_of, &self.base.ctx())?,
         }))
     }
 }

@@ -14,10 +14,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::anyhow;
+use moka::policy::EvictionPolicy;
+use moka::sync::Cache;
 use risingwave_common::catalog::TableId;
 use risingwave_common::util::epoch::{Epoch, INVALID_EPOCH};
+use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_hummock_sdk::version::HummockVersionStateTableInfo;
 use risingwave_hummock_sdk::{
     FrontendHummockVersion, FrontendHummockVersionDelta, HummockEpoch, HummockVersionId,
@@ -33,8 +37,9 @@ use tokio::sync::watch;
 use crate::error::{ErrorCode, RwError};
 use crate::expr::InlineNowProcTime;
 use crate::meta_client::FrontendMetaClient;
-use crate::scheduler::SchedulerResult;
 use crate::scheduler::plan_fragmenter::{ExecutionPlanNode, Query};
+use crate::scheduler::{SchedulerError, SchedulerResult};
+use crate::session::SessionImpl;
 
 /// The storage snapshot to read from in a query, which can be freely cloned.
 #[derive(Clone)]
@@ -74,44 +79,41 @@ impl ReadSnapshot {
         Ok(BatchQueryEpoch { epoch: Some(epoch) })
     }
 
-    /// Fills in the epoch at which each node of the query reads its table, unless it already has one.
-    pub fn fill_batch_query_epoch(&self, query: &mut Query) -> SchedulerResult<()> {
-        fn on_node(
-            snapshot: &ReadSnapshot,
-            execution_plan_node: &mut ExecutionPlanNode,
-        ) -> SchedulerResult<()> {
-            for node in &mut execution_plan_node.children {
-                on_node(snapshot, node)?;
-            }
-            let (query_epoch, table_id) = match &mut execution_plan_node.node {
-                NodeBody::RowSeqScan(scan) => (
-                    &mut scan.query_epoch,
-                    scan.table_desc.as_ref().unwrap().table_id,
-                ),
-                NodeBody::DistributedLookupJoin(join) => (
-                    &mut join.query_epoch,
-                    join.inner_side_table_desc.as_ref().unwrap().table_id,
-                ),
-                NodeBody::LocalLookupJoin(join) => (
-                    &mut join.query_epoch,
-                    join.inner_side_table_desc.as_ref().unwrap().table_id,
-                ),
-                NodeBody::VectorIndexNearest(vector_index_read) => (
-                    &mut vector_index_read.query_epoch,
-                    vector_index_read.reader_desc.as_ref().unwrap().table_id,
-                ),
-                _ => {
-                    return Ok(());
-                }
+    /// Decides which commit of its table each node of the query reads.
+    ///
+    /// Only the meta node knows which commit was the last one at a past time, because the other
+    /// nodes may miss commits. After this, the query reads exactly the commits that are decided
+    /// here.
+    async fn fill_batch_query_epoch(
+        &self,
+        query: &mut Query,
+        snapshot_manager: &HummockSnapshotManager,
+    ) -> SchedulerResult<()> {
+        let mut time_travel_reads = vec![];
+        for (table_id, query_epoch) in table_reads(query) {
+            let Some(BatchQueryEpoch { epoch }) = query_epoch else {
+                *query_epoch = Some(self.batch_query_epoch(table_id)?);
+                continue;
             };
-            if query_epoch.is_none() {
-                *query_epoch = Some(snapshot.batch_query_epoch(table_id)?);
+            if let Some(batch_query_epoch::Epoch::TimeTravel(time)) = *epoch {
+                time_travel_reads.push(((table_id, time), epoch));
             }
-            Ok(())
+        }
+        if time_travel_reads.is_empty() {
+            return Ok(());
         }
 
-        for stage in query.stage_graph.stages.values_mut() {
-            on_node(self, &mut stage.root)?;
+        let hummock_version_id = snapshot_manager.acquire().value.id;
+        let commits = snapshot_manager
+            .last_commits_until(time_travel_reads.iter().map(|(read, _)| *read).collect())
+            .await?;
+        for (read, epoch) in time_travel_reads {
+            *epoch = Some(batch_query_epoch::Epoch::Committed(
+                BatchQueryCommittedEpoch {
+                    epoch: commits[&read],
+                    hummock_version_id,
+                },
+            ));
         }
         Ok(())
     }
@@ -129,6 +131,77 @@ impl ReadSnapshot {
         };
         InlineNowProcTime::new(epoch)
     }
+}
+
+/// Decides which commit of each table the query reads.
+///
+/// This may have to ask the meta node. Like the execution, it ends when the query is cancelled or
+/// after `timeout`.
+pub async fn resolve_read_epochs(
+    session: &SessionImpl,
+    query: &mut Query,
+    snapshot_override: Option<ReadSnapshot>,
+    timeout: Option<Duration>,
+) -> SchedulerResult<()> {
+    // TODO: if there's no table scan, we don't need to acquire snapshot.
+    let snapshot = snapshot_override.unwrap_or_else(|| session.pinned_snapshot());
+    let resolve = async {
+        tokio::select! {
+            biased;
+            result = snapshot
+                .fill_batch_query_epoch(query, session.env().hummock_snapshot_manager()) => result,
+            _ = async { session.reset_cancel_query_flag().cancelled().await } => {
+                Err(SchedulerError::QueryCancelled("Cancelled by user".to_owned()))
+            }
+        }
+    };
+    let Some(timeout) = timeout else {
+        return resolve.await;
+    };
+    tokio::time::timeout(timeout, resolve)
+        .await
+        .unwrap_or_else(|_| {
+            let reason = format!("timeout after {} seconds", timeout.as_secs());
+            Err(SchedulerError::QueryCancelled(reason))
+        })
+}
+
+/// Returns the table and the epoch of each node of the query that reads a table.
+fn table_reads(query: &mut Query) -> Vec<(TableId, &mut Option<BatchQueryEpoch>)> {
+    fn on_node<'a>(
+        execution_plan_node: &'a mut ExecutionPlanNode,
+        reads: &mut Vec<(TableId, &'a mut Option<BatchQueryEpoch>)>,
+    ) {
+        for node in &mut execution_plan_node.children {
+            on_node(node, reads);
+        }
+        let (query_epoch, table_id) = match &mut execution_plan_node.node {
+            NodeBody::RowSeqScan(scan) => (
+                &mut scan.query_epoch,
+                scan.table_desc.as_ref().unwrap().table_id,
+            ),
+            NodeBody::DistributedLookupJoin(join) => (
+                &mut join.query_epoch,
+                join.inner_side_table_desc.as_ref().unwrap().table_id,
+            ),
+            NodeBody::LocalLookupJoin(join) => (
+                &mut join.query_epoch,
+                join.inner_side_table_desc.as_ref().unwrap().table_id,
+            ),
+            NodeBody::VectorIndexNearest(vector_index_read) => (
+                &mut vector_index_read.query_epoch,
+                vector_index_read.reader_desc.as_ref().unwrap().table_id,
+            ),
+            _ => return,
+        };
+        reads.push((table_id, query_epoch));
+    }
+
+    let mut reads = vec![];
+    for stage in query.stage_graph.stages.values_mut() {
+        on_node(&mut stage.root, &mut reads);
+    }
+    reads
 }
 
 // DO NOT implement `Clone` for `PinnedSnapshot` because it's a "resource" that should always be a
@@ -169,6 +242,9 @@ fn invalid_snapshot() -> FrontendHummockVersion {
     }
 }
 
+/// How many answers of [`HummockSnapshotManager::last_commits_until`] are remembered.
+const LAST_COMMITS_CAPACITY: u64 = 10000;
+
 /// Cache of hummock snapshot in meta.
 pub struct HummockSnapshotManager {
     /// The latest snapshot synced from the meta service.
@@ -177,12 +253,17 @@ pub struct HummockSnapshotManager {
     latest_snapshot: watch::Sender<PinnedSnapshotRef>,
 
     version_update_notification_sender: watch::Sender<()>,
+
+    meta_client: Arc<dyn FrontendMetaClient>,
+
+    /// Answers of the meta node to [`Self::last_commits_until`] that will never change.
+    last_commits: Cache<(TableId, HummockEpoch), HummockEpoch>,
 }
 
 pub type HummockSnapshotManagerRef = Arc<HummockSnapshotManager>;
 
 impl HummockSnapshotManager {
-    pub fn new(_meta_client: Arc<dyn FrontendMetaClient>) -> Self {
+    pub fn new(meta_client: Arc<dyn FrontendMetaClient>) -> Self {
         let latest_snapshot = Arc::new(PinnedSnapshot {
             value: invalid_snapshot(),
         });
@@ -194,12 +275,56 @@ impl HummockSnapshotManager {
         Self {
             latest_snapshot,
             version_update_notification_sender,
+            meta_client,
+            // The default policy prefers frequent keys, but the times that are asked for move on.
+            last_commits: Cache::builder()
+                .max_capacity(LAST_COMMITS_CAPACITY)
+                .eviction_policy(EvictionPolicy::lru())
+                .build(),
         }
     }
 
     /// Acquire the latest snapshot by increasing its reference count.
     pub fn acquire(&self) -> PinnedSnapshotRef {
         self.latest_snapshot.borrow().clone()
+    }
+
+    /// For each table and time, returns the epoch of the last commit of the table that is not after
+    /// the time.
+    async fn last_commits_until(
+        &self,
+        reads: HashSet<(TableId, HummockEpoch)>,
+    ) -> SchedulerResult<HashMap<(TableId, HummockEpoch), HummockEpoch>> {
+        // Must be acquired before asking the meta node. If the table already has a commit after the
+        // time, the answer will never change.
+        let snapshot = self.acquire();
+        let mut commits = HashMap::with_capacity(reads.len());
+        let mut unknown = vec![];
+        for read in reads {
+            match self.last_commits.get(&read) {
+                Some(commit) => {
+                    commits.insert(read, commit);
+                }
+                None => unknown.push(read),
+            }
+        }
+        if !unknown.is_empty() {
+            let answers = self
+                .meta_client
+                .get_hummock_last_commits(unknown.clone())
+                .await?;
+            for (read, commit) in unknown.into_iter().zip_eq_fast(answers) {
+                let (table_id, epoch) = read;
+                if snapshot
+                    .committed_epoch(table_id)
+                    .is_ok_and(|latest| latest > epoch)
+                {
+                    self.last_commits.insert(read, commit);
+                }
+                commits.insert(read, commit);
+            }
+        }
+        Ok(commits)
     }
 
     pub fn init(&self, version: FrontendHummockVersion) {
@@ -226,6 +351,10 @@ impl HummockSnapshotManager {
     }
 
     pub fn add_table_for_test(&self, table_id: TableId) {
+        self.commit_for_test(table_id, INVALID_EPOCH);
+    }
+
+    fn commit_for_test(&self, table_id: TableId, committed_epoch: HummockEpoch) {
         self.update_inner(|version| {
             let mut version = version.clone();
             version.id += 1;
@@ -233,7 +362,7 @@ impl HummockSnapshotManager {
                 &HashMap::from_iter([(
                     table_id,
                     StateTableInfoDelta {
-                        committed_epoch: INVALID_EPOCH,
+                        committed_epoch,
                         compaction_group_id: 0.into(),
                     },
                 )]),
@@ -308,10 +437,10 @@ impl HummockSnapshotManager {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use thiserror_ext::AsReport;
 
     use super::*;
-    use crate::test_utils::MockFrontendMetaClient;
+    use crate::test_utils::{LocalFrontend, MockFrontendMetaClient};
 
     #[test]
     fn test_latest_committed_inlines_wall_clock() {
@@ -383,11 +512,23 @@ mod tests {
         let snapshot = ReadSnapshot::LatestCommitted {
             hummock_version_id: 123.into(),
         };
-        snapshot.fill_batch_query_epoch(&mut query).unwrap();
+        let snapshot_manager = HummockSnapshotManager::new(Arc::new(MockFrontendMetaClient {}));
+        snapshot
+            .fill_batch_query_epoch(&mut query, &snapshot_manager)
+            .await
+            .unwrap();
         let latest = Some(BatchQueryEpoch {
             epoch: Some(batch_query_epoch::Epoch::LatestCommitted(
                 BatchQueryLatestCommittedEpoch {
                     hummock_version_id: 123.into(),
+                },
+            )),
+        });
+        let last_commit = Some(BatchQueryEpoch {
+            epoch: Some(batch_query_epoch::Epoch::Committed(
+                BatchQueryCommittedEpoch {
+                    epoch: 120,
+                    hummock_version_id: INVALID_VERSION_ID,
                 },
             )),
         });
@@ -405,8 +546,52 @@ mod tests {
                     }
                     _ => unreachable!(),
                 };
-                assert_eq!(epoch, if i == 4 { Some(historical) } else { latest });
+                assert_eq!(epoch, if i == 4 { last_commit } else { latest });
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_last_commits_until() {
+        let manager = HummockSnapshotManager::new(Arc::new(MockFrontendMetaClient {}));
+        let table_id = TableId::new(1);
+        manager.add_table_for_test(table_id);
+        manager.commit_for_test(table_id, 50);
+        // The answer is remembered only if the table has a later commit.
+        for (time, commit, is_remembered) in [(45, 40, true), (57, 50, false)] {
+            let read = (table_id, time);
+            let commits = manager.last_commits_until(HashSet::from([read])).await;
+            assert_eq!(commits.unwrap(), HashMap::from([(read, commit)]));
+            assert_eq!(manager.last_commits.contains_key(&read), is_remembered);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_resolving_read_epochs_does_not_wait_forever() {
+        let session = LocalFrontend::new(Default::default()).await.session_ref();
+        for (timeout, reason) in [
+            (Some(Duration::from_millis(50)), "timeout"),
+            (None, "Cancelled by user"),
+        ] {
+            // The mocked meta node never answers which commit was the last one at a future time.
+            let mut query = crate::scheduler::distributed::tests::create_query().await;
+            for (_, query_epoch) in table_reads(&mut query) {
+                *query_epoch = Some(BatchQueryEpoch {
+                    epoch: Some(batch_query_epoch::Epoch::TimeTravel(u64::MAX)),
+                });
+            }
+            let cancel = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                session.cancel_current_query();
+            };
+            let snapshot = ReadSnapshot::Backup(Epoch::now());
+            let resolve = resolve_read_epochs(&session, &mut query, Some(snapshot), timeout);
+            let both = futures::future::join(resolve, cancel);
+            let (result, _) = tokio::time::timeout(Duration::from_secs(10), both)
+                .await
+                .expect("still waiting for the meta node");
+            let error = result.unwrap_err().to_report_string();
+            assert!(error.contains(reason), "{error}");
         }
     }
 
@@ -418,21 +603,7 @@ mod tests {
         let table_id = TableId::new(1);
         let committed_epoch = 42;
         manager.add_table_for_test(table_id);
-        manager.update_inner(|version| {
-            let mut version = version.clone();
-            version.id += 1;
-            version.state_table_info.apply_delta(
-                &HashMap::from_iter([(
-                    table_id,
-                    StateTableInfoDelta {
-                        committed_epoch,
-                        compaction_group_id: 0.into(),
-                    },
-                )]),
-                &HashSet::new(),
-            );
-            Some(version)
-        });
+        manager.commit_for_test(table_id, committed_epoch);
 
         tokio::time::timeout(
             Duration::from_secs(1),

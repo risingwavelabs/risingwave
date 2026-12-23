@@ -1052,7 +1052,21 @@ message CancelCompactTaskResponse {
   bool ret = 1;
 }
 
+message GetLastCommitsRequest {
+  message Read {
+    uint32 table_id = 1;
+    uint64 epoch = 2;
+  }
+  repeated Read reads = 1;
+}
+
+message GetLastCommitsResponse {
+  // For each read, the epoch of the last commit of the table that is not after the given epoch.
+  repeated uint64 committed_epochs = 1;
+}
+
 message GetVersionByEpochRequest {
+  // The epoch of a commit of the table.
   uint64 epoch = 1;
   uint32 table_id = 2;
 }
@@ -1099,6 +1113,7 @@ service HummockManagerService {
   rpc ListCompactTaskAssignment(ListCompactTaskAssignmentRequest) returns (ListCompactTaskAssignmentResponse);
   rpc ListCompactTaskProgress(ListCompactTaskProgressRequest) returns (ListCompactTaskProgressResponse);
   rpc CancelCompactTask(CancelCompactTaskRequest) returns (CancelCompactTaskResponse);
+  rpc GetLastCommits(GetLastCommitsRequest) returns (GetLastCommitsResponse);
   rpc GetVersionByEpoch(GetVersionByEpochRequest) returns (GetVersionByEpochResponse);
   rpc MergeCompactionGroup(MergeCompactionGroupRequest) returns (MergeCompactionGroupResponse);
   rpc GetTableChangeLogs(GetTableChangeLogsRequest) returns (GetTableChangeLogsResponse);

@@ -537,7 +537,6 @@ impl ReadOptions {
             Some(HummockReadEpoch::Backup(_)) => true,
             Some(HummockReadEpoch::Committed(_))
             | Some(HummockReadEpoch::BatchQueryCommitted(_, _))
-            | Some(HummockReadEpoch::TimeTravel(_))
             | Some(HummockReadEpoch::LatestCommitted(_)) => false,
         };
         TracedReadOptions {

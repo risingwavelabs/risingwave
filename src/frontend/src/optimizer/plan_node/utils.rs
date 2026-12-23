@@ -43,6 +43,7 @@ use risingwave_sqlparser::ast::AsOf;
 
 use super::generic::{self, GenericPlanRef, PhysicalPlanRef};
 use super::{BatchPlanRef, StreamPlanRef, pretty_config};
+use crate::OptimizerContext;
 use crate::catalog::table_catalog::TableType;
 use crate::catalog::{ColumnId, FragmentId, TableCatalog, TableId};
 use crate::error::{ErrorCode, Result};
@@ -505,7 +506,10 @@ pub fn unix_timestamp_sec_to_epoch(ts: i64) -> risingwave_common::util::epoch::E
     )
 }
 
-pub fn to_batch_query_epoch(a: &Option<AsOf>) -> Result<Option<PbBatchQueryEpoch>> {
+pub fn to_batch_query_epoch(
+    a: &Option<AsOf>,
+    ctx: &OptimizerContext,
+) -> Result<Option<PbBatchQueryEpoch>> {
     let Some(a) = a else {
         return Ok(None);
     };
@@ -561,8 +565,7 @@ pub fn to_batch_query_epoch(a: &Option<AsOf>) -> Result<Option<PbBatchQueryEpoch
             )
             .map_err(|_| anyhow!("failed to parse the interval"))?;
             let interval_sec = (interval.epoch_in_micros() / 1_000_000) as i64;
-            chrono::Utc::now()
-                .timestamp()
+            ctx.as_of_now()
                 .checked_sub(interval_sec)
                 .ok_or_else(|| anyhow!("invalid timestamp"))?
         }
