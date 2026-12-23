@@ -297,10 +297,15 @@ impl StreamSink {
         mut properties: WithOptionsSecResolved,
         format_desc: Option<SinkFormatDesc>,
         partition_info: Option<PartitionComputeInfo>,
+        upsert_requires_retract: bool,
         auto_refresh_schema_from_table: Option<Arc<TableCatalog>>,
     ) -> Result<Self> {
-        let (sink_type, ignore_delete) =
-            Self::derive_sink_type(input.stream_kind(), &properties, format_desc.as_ref())?;
+        let (sink_type, ignore_delete) = Self::derive_sink_type(
+            input.stream_kind(),
+            &properties,
+            format_desc.as_ref(),
+            upsert_requires_retract,
+        )?;
 
         let mut emit_pk_extension_notice: Option<String> = None;
         let mut columns = derive_columns(input.schema(), out_names, &user_cols)?;
@@ -679,13 +684,16 @@ impl StreamSink {
         Ok(sink)
     }
 
-    fn sink_type_in_prop(properties: &WithOptionsSecResolved) -> Result<Option<SinkType>> {
+    fn sink_type_in_prop(
+        properties: &WithOptionsSecResolved,
+        upsert_requires_retract: bool,
+    ) -> Result<Option<SinkType>> {
         if let Some(sink_type) = properties.get(SINK_TYPE_OPTION) {
             let sink_type = match sink_type.as_str() {
                 SINK_TYPE_APPEND_ONLY => SinkType::AppendOnly,
                 SINK_TYPE_UPSERT => {
-                    if properties.is_iceberg_connector() {
-                        // Iceberg sink must use retract to represent deletes
+                    // Iceberg sink must use retract to represent deletes
+                    if properties.is_iceberg_connector() || upsert_requires_retract {
                         SinkType::Retract
                     } else {
                         SinkType::Upsert
@@ -744,6 +752,7 @@ impl StreamSink {
     /// - the derived stream kind of the plan, from the optimizer
     /// - sink format required by [`SinkFormatDesc`], if any
     /// - user-specified sink type in WITH options, if any
+    /// - whether the downstream of an upsert sink needs retract, from the connector
     /// - user-specified `ignore_delete` (`force_append_only`) in WITH options, if any
     ///
     /// Returns the `sink_type` and `ignore_delete`.
@@ -751,6 +760,7 @@ impl StreamSink {
         derived_stream_kind: StreamKind,
         properties: &WithOptionsSecResolved,
         format_desc: Option<&SinkFormatDesc>,
+        upsert_requires_retract: bool,
     ) -> Result<(SinkType, bool)> {
         let (user_defined_sink_type, user_ignore_delete, syntax_legacy) = match format_desc {
             Some(f) => (
@@ -765,7 +775,7 @@ impl StreamSink {
                 false,
             ),
             None => (
-                Self::sink_type_in_prop(properties)?,
+                Self::sink_type_in_prop(properties, upsert_requires_retract)?,
                 Self::is_user_ignore_delete(properties)?,
                 true,
             ),
@@ -788,8 +798,8 @@ impl StreamSink {
                 SinkType::Retract => {
                     if user_ignore_delete {
                         bail_invalid_input_syntax!(
-                            "Retract sink type does not support `ignore_delete`. \
-                             Please use `type = 'append-only'` or `type = 'upsert'` instead.",
+                            "The sink needs the old row of each update, so it does not support `ignore_delete`. \
+                             Please remove `ignore_delete` or use `type = 'append-only'` instead.",
                         );
                     }
                     if derived_stream_kind == StreamKind::Upsert {

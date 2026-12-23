@@ -48,7 +48,8 @@ pub enum SinkType {
     /// The data written into the sink connector can be INSERT, UPDATE, or DELETE.
     /// When updating a row, an UPDATE pair (U- then U+) will be written.
     ///
-    /// Currently only used by DEBEZIUM format.
+    /// Used by the DEBEZIUM format, and by upsert sinks whose downstream needs the old row of an
+    /// update: Iceberg, and `ClickHouse` tables with a collapsing engine.
     Retract,
 }
 
