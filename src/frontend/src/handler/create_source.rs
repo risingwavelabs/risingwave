@@ -2186,31 +2186,6 @@ pub mod tests {
         assert_eq!(columns["delivery_attempt"], DataType::Int32);
         drop(catalog_reader);
 
-        for (column, alias) in [
-            ("delivery_attempt", "_rw_offset"),
-            ("offset", "_rw_offset"),
-            ("message_id", "_row_id"),
-            ("key", "_rw_kafka_timestamp"),
-            ("key", "_rw_table_name"),
-        ] {
-            let err = frontend
-                .run_sql(format!("CREATE SOURCE s_reserved (v1 int) include {column} as {alias} with (connector = 'google_pubsub') format plain encode json"))
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(
-                err.contains(&format!(
-                    "column name {alias:?} is reserved and cannot be used for INCLUDE {column}"
-                )),
-                "{err}"
-            );
-        }
-        // This name matches the column type.
-        frontend
-            .run_sql("CREATE SOURCE s_internal_name (v1 int) include timestamp as _rw_kafka_timestamp with (connector = 'google_pubsub') format plain encode json")
-            .await
-            .unwrap();
-
         let sql =
             "CREATE SOURCE s3 (v1 int) include timestamp 'header1' as header_col with (connector = 'kafka') format plain encode json".to_owned();
         match frontend.run_sql(sql).await {

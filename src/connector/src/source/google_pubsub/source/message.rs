@@ -22,6 +22,7 @@ use risingwave_common::types::{
 };
 use risingwave_pb::data::DataType as PbDataType;
 use risingwave_pb::data::data_type::TypeName as PbTypeName;
+use risingwave_pb::plan_common::additional_column::ColumnType as AdditionalColumnType;
 
 use crate::parser::additional_columns::get_kafka_header_item_datatype;
 use crate::source::{SourceMessage, SourceMeta, SplitId};
@@ -30,7 +31,6 @@ use crate::source::{SourceMessage, SourceMeta, SplitId};
 pub struct GooglePubsubMeta {
     /// The time at which the server received the message. `None` if it is missing or invalid.
     pub publish_time: Option<Timestamptz>,
-    /// Empty if no column needs the attributes.
     pub attributes: HashMap<String, String>,
     /// `None` if the message has no ordering key.
     ///
@@ -43,6 +43,33 @@ pub struct GooglePubsubMeta {
 }
 
 impl GooglePubsubMeta {
+    /// Whether the column is extracted from [`GooglePubsubMeta`].
+    pub fn contains_column(column_type: &AdditionalColumnType) -> bool {
+        matches!(
+            column_type,
+            AdditionalColumnType::Timestamp(_)
+                | AdditionalColumnType::Key(_)
+                | AdditionalColumnType::Headers(_)
+                | AdditionalColumnType::HeaderInner(_)
+                | AdditionalColumnType::MessageId(_)
+                | AdditionalColumnType::DeliveryAttempt(_)
+        )
+    }
+
+    /// Whether the column would be `NULL` because the message does not have the metadata.
+    pub fn is_missing(&self, column_type: &AdditionalColumnType) -> bool {
+        match column_type {
+            AdditionalColumnType::Timestamp(_) => self.publish_time.is_none(),
+            AdditionalColumnType::Key(_) => self.ordering_key.is_none(),
+            AdditionalColumnType::Headers(_) => self.attributes.is_empty(),
+            AdditionalColumnType::HeaderInner(header) => {
+                !self.attributes.contains_key(&header.inner_field)
+            }
+            AdditionalColumnType::DeliveryAttempt(_) => self.delivery_attempt.is_none(),
+            _ => false,
+        }
+    }
+
     pub fn extract_timestamp(&self) -> DatumRef<'_> {
         self.publish_time.map(ScalarRefImpl::Timestamptz)
     }
@@ -117,29 +144,29 @@ fn parse_publish_time(seconds: i64, nanos: i32) -> Option<Timestamptz> {
 }
 
 impl SourceMessage {
-    /// `split_id` is virtual, because Pub/Sub has no partitions. The attributes are only kept if
-    /// `require_header` is set.
+    /// `split_id` is virtual, because Pub/Sub has no partitions. The metadata is only kept if
+    /// `require_meta` is set.
     pub(crate) fn from_pubsub_message(
         split_id: SplitId,
         received: ReceivedMessage,
-        require_header: bool,
+        require_meta: bool,
     ) -> Self {
         let message = received.message;
 
-        let meta = GooglePubsubMeta {
-            publish_time: message
-                .publish_time
-                .and_then(|t| parse_publish_time(t.seconds, t.nanos)),
-            attributes: if require_header {
-                message.attributes
-            } else {
-                HashMap::new()
-            },
-            ordering_key: Some(message.ordering_key).filter(|key| !key.is_empty()),
-            message_id: message.message_id,
-            delivery_attempt: received
-                .delivery_attempt
-                .and_then(|attempt| attempt.try_into().ok()),
+        let meta = if require_meta {
+            SourceMeta::GooglePubsub(Box::new(GooglePubsubMeta {
+                publish_time: message
+                    .publish_time
+                    .and_then(|t| parse_publish_time(t.seconds, t.nanos)),
+                attributes: message.attributes,
+                ordering_key: Some(message.ordering_key).filter(|key| !key.is_empty()),
+                message_id: message.message_id,
+                delivery_attempt: received
+                    .delivery_attempt
+                    .and_then(|attempt| attempt.try_into().ok()),
+            }))
+        } else {
+            SourceMeta::Empty
         };
 
         Self {
@@ -147,7 +174,7 @@ impl SourceMessage {
             payload: Some(message.data).filter(|data| !data.is_empty()),
             offset: received.ack_id,
             split_id,
-            meta: SourceMeta::GooglePubsub(Box::new(meta)),
+            meta,
         }
     }
 }
@@ -333,15 +360,15 @@ mod tests {
 
     #[cfg(not(madsim))]
     #[tokio::test]
-    async fn test_drop_unused_attributes() {
+    async fn test_drop_unused_metadata() {
         let mut received = empty_received_message().await;
-        received.message.attributes = HashMap::from([("a".to_owned(), "1".to_owned())]);
+        received.message.data = b"{}".to_vec();
+        received.message.message_id = "42".to_owned();
 
         let message = SourceMessage::from_pubsub_message("0".into(), received, false);
-        let SourceMeta::GooglePubsub(meta) = message.meta else {
-            panic!("unexpected meta: {:?}", message.meta);
-        };
-        assert!(meta.attributes.is_empty());
+        assert_eq!(message.payload.as_deref(), Some(b"{}".as_slice()));
+        assert_eq!(message.offset, "ack-1");
+        assert!(matches!(message.meta, SourceMeta::Empty));
     }
 
     #[cfg(not(madsim))]

@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use risingwave_common::catalog::{CDC_OFFSET_COLUMN_NAME, CDC_TABLE_NAME_COLUMN_NAME};
-
 use super::*;
 
 // check the additional column compatibility with the format and encode
@@ -32,23 +30,6 @@ fn check_additional_column_compatibility(
             "Only header column can have inner field, but got {:?}",
             column_def.column_type.real_value(),
         ))));
-    }
-
-    // The source executor recognizes these internal columns by name, and ignores the column type.
-    if let Some(alias) = &column_def.column_alias {
-        let alias = alias.real_value();
-        let column_type = column_def.column_type.real_value();
-        let is_reserved = match alias.as_str() {
-            ROW_ID_COLUMN_NAME | CDC_OFFSET_COLUMN_NAME => true,
-            CDC_TABLE_NAME_COLUMN_NAME => !column_type.eq_ignore_ascii_case("table_name"),
-            KAFKA_TIMESTAMP_COLUMN_NAME => !column_type.eq_ignore_ascii_case("timestamp"),
-            _ => false,
-        };
-        if is_reserved {
-            return Err(RwError::from(ProtocolError(format!(
-                "column name {alias:?} is reserved and cannot be used for INCLUDE {column_type}",
-            ))));
-        }
     }
 
     // Payload column only allowed when encode is JSON

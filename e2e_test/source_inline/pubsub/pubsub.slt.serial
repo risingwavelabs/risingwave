@@ -56,15 +56,6 @@ WITH (
     pubsub.subscription = 'test-subscription-1',
 ) FORMAT PLAIN ENCODE JSON;
 
-# internal column names cannot be used for other columns
-statement error column name "_rw_offset" is reserved and cannot be used for INCLUDE delivery_attempt
-CREATE TABLE s (v1 int)
-INCLUDE delivery_attempt AS _rw_offset
-WITH (
-    ${RISEDEV_PUBSUB_WITH_OPTIONS_COMMON},
-    pubsub.subscription = 'test-subscription-1',
-) FORMAT PLAIN ENCODE JSON;
-
 statement ok
 CREATE DATABASE pubsub_input_db WITH CHECKPOINT_FREQUENCY = 114514;
 
@@ -179,7 +170,7 @@ DROP DATABASE pubsub_observer_db;
 # test begin: include metadata columns
 
 statement ok
-CREATE TABLE s_metadata (v1 int)
+CREATE TABLE s_metadata (v1 int, prev_id varchar)
 INCLUDE header AS attributes
 INCLUDE header 'source' AS source_bytes
 INCLUDE header 'source' VARCHAR AS source_app
@@ -201,6 +192,7 @@ select c.name, c.data_type from rw_catalog.rw_columns c join rw_catalog.rw_table
 where t.name = 's_metadata' and not c.is_hidden order by c.position;
 ----
 v1 integer
+prev_id character varying
 payload jsonb
 ack_id character varying
 split character varying
@@ -238,8 +230,35 @@ from s_metadata;
 ----
 3 t t t t t t
 
+# Each message contains the ID of the previous one.
+query II
+select distinct a.v1, b.v1 from s_metadata a join s_metadata b on a.message_id = b.prev_id order by a.v1;
+----
+1 2
+2 3
+
 statement ok
 DROP TABLE s_metadata;
+
+# Messages without the primary key are skipped. The names of internal columns can be used as aliases.
+statement ok
+CREATE TABLE s_metadata_pk (v1 int, PRIMARY KEY (source))
+INCLUDE header 'source' VARCHAR AS source
+INCLUDE offset AS _rw_offset
+INCLUDE partition AS _rw_table_name_1
+WITH (
+    ${RISEDEV_PUBSUB_WITH_OPTIONS_COMMON},
+    pubsub.subscription = 'test-metadata-pk-subscription'
+) FORMAT PLAIN ENCODE JSON;
+
+query ITBB retry 60 backoff 1s
+select v1, source, _rw_offset <> '', _rw_table_name_1 is not null from s_metadata_pk order by v1;
+----
+1 app t t
+3 (empty) t t
+
+statement ok
+DROP TABLE s_metadata_pk;
 
 # `test-subscription-2` has the messages published above, but no dead-letter policy.
 statement ok
