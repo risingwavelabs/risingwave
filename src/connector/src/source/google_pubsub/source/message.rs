@@ -30,6 +30,7 @@ use crate::source::{SourceMessage, SourceMeta, SplitId};
 pub struct GooglePubsubMeta {
     /// The time at which the server received the message. `None` if it is missing or invalid.
     pub publish_time: Option<Timestamptz>,
+    /// Empty if no column needs the attributes.
     pub attributes: HashMap<String, String>,
     /// `None` if the message has no ordering key.
     ///
@@ -104,24 +105,36 @@ impl GooglePubsubMeta {
 
 /// Converts the fields of a protobuf timestamp. Returns `None` if they are out of range.
 fn parse_publish_time(seconds: i64, nanos: i32) -> Option<Timestamptz> {
+    // A protobuf timestamp is between years 0001 and 9999. `chrono` accepts a wider range, and
+    // nanoseconds over one second as leap seconds.
+    if !(-62_135_596_800..=253_402_300_799).contains(&seconds)
+        || !(0..1_000_000_000).contains(&nanos)
+    {
+        return None;
+    }
     let time = DateTime::from_timestamp(seconds, nanos.try_into().ok()?)?;
     Timestamptz::from_micros(time.timestamp_micros())
 }
 
-/// Tag a `ReceivedMessage` from cloud pubsub so we can inject the virtual split-id into the
-/// `SourceMessage`
-pub(crate) struct TaggedReceivedMessage(pub(crate) SplitId, pub(crate) ReceivedMessage);
-
-impl From<TaggedReceivedMessage> for SourceMessage {
-    fn from(tagged_message: TaggedReceivedMessage) -> Self {
-        let TaggedReceivedMessage(split_id, received) = tagged_message;
+impl SourceMessage {
+    /// `split_id` is virtual, because Pub/Sub has no partitions. The attributes are only kept if
+    /// `require_header` is set.
+    pub(crate) fn from_pubsub_message(
+        split_id: SplitId,
+        received: ReceivedMessage,
+        require_header: bool,
+    ) -> Self {
         let message = received.message;
 
         let meta = GooglePubsubMeta {
             publish_time: message
                 .publish_time
                 .and_then(|t| parse_publish_time(t.seconds, t.nanos)),
-            attributes: message.attributes,
+            attributes: if require_header {
+                message.attributes
+            } else {
+                HashMap::new()
+            },
             ordering_key: Some(message.ordering_key).filter(|key| !key.is_empty()),
             message_id: message.message_id,
             delivery_attempt: received
@@ -134,7 +147,7 @@ impl From<TaggedReceivedMessage> for SourceMessage {
             payload: Some(message.data).filter(|data| !data.is_empty()),
             offset: received.ack_id,
             split_id,
-            meta: SourceMeta::GooglePubsub(meta),
+            meta: SourceMeta::GooglePubsub(Box::new(meta)),
         }
     }
 }
@@ -200,6 +213,13 @@ mod tests {
         assert_eq!(parse_publish_time(i64::MAX, 0), None);
         assert_eq!(parse_publish_time(0, -1), None);
         assert_eq!(parse_publish_time(0, i32::MAX), None);
+        // `chrono` would accept these as a leap second and as years 0 and 10000.
+        assert_eq!(parse_publish_time(59, 1_500_000_000), None);
+        assert_eq!(parse_publish_time(-62_135_596_801, 0), None);
+        assert_eq!(parse_publish_time(253_402_300_800, 0), None);
+
+        assert!(parse_publish_time(-62_135_596_800, 0).is_some());
+        assert!(parse_publish_time(253_402_300_799, 999_999_999).is_some());
     }
 
     #[test]
@@ -263,11 +283,11 @@ mod tests {
 
     #[cfg(not(madsim))]
     fn into_source_message(received: ReceivedMessage) -> (SourceMessage, GooglePubsubMeta) {
-        let message = SourceMessage::from(TaggedReceivedMessage("0".into(), received));
+        let message = SourceMessage::from_pubsub_message("0".into(), received, true);
         let SourceMeta::GooglePubsub(meta) = message.meta.clone() else {
             panic!("unexpected meta: {:?}", message.meta);
         };
-        (message, meta)
+        (message, *meta)
     }
 
     #[cfg(not(madsim))]
@@ -309,6 +329,19 @@ mod tests {
         assert!(message.is_cdc_heartbeat());
         assert_eq!(meta.publish_time, None);
         assert_eq!(meta.delivery_attempt, None);
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn test_drop_unused_attributes() {
+        let mut received = empty_received_message().await;
+        received.message.attributes = HashMap::from([("a".to_owned(), "1".to_owned())]);
+
+        let message = SourceMessage::from_pubsub_message("0".into(), received, false);
+        let SourceMeta::GooglePubsub(meta) = message.meta else {
+            panic!("unexpected meta: {:?}", message.meta);
+        };
+        assert!(meta.attributes.is_empty());
     }
 
     #[cfg(not(madsim))]

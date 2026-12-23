@@ -38,10 +38,10 @@ CREATE TABLE s (v1 int, v2 varchar) WITH (
     pubsub.start_snapshot = 'snapshot-that-doesnt-exist'
 ) FORMAT PLAIN ENCODE JSON;
 
-# `payload` is not a metadata column of Pub/Sub
-statement error additional column type payload is not supported for connector google_pubsub
+# `subject` is only supported by NATS
+statement error additional column type subject is not supported for connector google_pubsub
 CREATE TABLE s (v1 int)
-INCLUDE payload
+INCLUDE subject
 WITH (
     ${RISEDEV_PUBSUB_WITH_OPTIONS_COMMON},
     pubsub.subscription = 'test-subscription-1',
@@ -51,6 +51,15 @@ WITH (
 statement error Only header column can have inner field
 CREATE TABLE s (v1 int)
 INCLUDE message_id 'id'
+WITH (
+    ${RISEDEV_PUBSUB_WITH_OPTIONS_COMMON},
+    pubsub.subscription = 'test-subscription-1',
+) FORMAT PLAIN ENCODE JSON;
+
+# internal column names cannot be used for other columns
+statement error column name "_rw_offset" is reserved and cannot be used for INCLUDE delivery_attempt
+CREATE TABLE s (v1 int)
+INCLUDE delivery_attempt AS _rw_offset
 WITH (
     ${RISEDEV_PUBSUB_WITH_OPTIONS_COMMON},
     pubsub.subscription = 'test-subscription-1',
@@ -181,6 +190,7 @@ INCLUDE message_id AS message_id
 INCLUDE delivery_attempt AS delivery_attempt
 INCLUDE partition AS split
 INCLUDE offset AS ack_id
+INCLUDE payload AS payload
 WITH (
     ${RISEDEV_PUBSUB_WITH_OPTIONS_COMMON},
     pubsub.subscription = 'test-metadata-subscription'
@@ -191,6 +201,7 @@ select c.name, c.data_type from rw_catalog.rw_columns c join rw_catalog.rw_table
 where t.name = 's_metadata' and not c.is_hidden order by c.position;
 ----
 v1 integer
+payload jsonb
 ack_id character varying
 split character varying
 delivery_attempt integer
@@ -214,17 +225,18 @@ select distinct v1, attributes, source_bytes, source_app, unknown, ordering_key 
 3 {"(source,\"\\\\x\")"} \x (empty) NULL NULL
 
 # The subscription has a dead-letter policy, so `delivery_attempt` starts from 1.
-query IBBBBB
+query IBBBBBB
 select
     count(distinct v1),
     count(distinct message_id) = 3,
-    bool_and(publish_time between now() - interval '1 hour' and now() + interval '1 hour'),
-    min(delivery_attempt) >= 1,
+    bool_and(publish_time is not null and publish_time between now() - interval '1 hour' and now() + interval '1 hour'),
+    bool_and(delivery_attempt is not null and delivery_attempt >= 1),
     bool_and(split is not null),
-    bool_and(ack_id <> '')
+    bool_and(ack_id is not null and ack_id <> ''),
+    bool_and(payload is not null and (payload->>'v1')::int = v1)
 from s_metadata;
 ----
-3 t t t t t
+3 t t t t t t
 
 statement ok
 DROP TABLE s_metadata;

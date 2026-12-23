@@ -363,7 +363,17 @@ impl SourceStreamChunkRowWriter<'_> {
                         self.row_meta.map(|ele| ele.source_meta) =>
                 {
                     // The ordering key is not passed to the parser as the message key.
-                    Ok(A::output_for(pubsub_meta.extract_ordering_key()))
+                    let ordering_key = pubsub_meta.extract_ordering_key();
+                    // Reject the message like the parser does for a missing message key. Otherwise
+                    // all messages without an ordering key would overwrite each other. Invisible
+                    // rows are kept, because their offsets are needed to acknowledge messages.
+                    if ordering_key.is_none() && desc.is_pk && self.visible {
+                        return Err(AccessError::Undefined {
+                            name: desc.name.clone(),
+                            path: String::new(),
+                        });
+                    }
+                    Ok(A::output_for(ordering_key))
                 }
                 (_, &Some(AdditionalColumnType::CollectionName(_))) => {
                     // collection name for `mongodb-cdc` should be parsed from the message payload
@@ -752,7 +762,7 @@ mod tests {
             builder
                 .row_writer()
                 .with_meta(MessageMeta {
-                    source_meta: &SourceMeta::GooglePubsub(meta),
+                    source_meta: &SourceMeta::GooglePubsub(Box::new(meta)),
                     split_id: "0",
                     offset: "ack-1",
                 })
@@ -780,5 +790,71 @@ mod tests {
         assert_eq!(row.datum_at(2), Some(ScalarRefImpl::Utf8("43")));
         assert_eq!(row.datum_at(3), None);
         assert_eq!(row.datum_at(4), None);
+    }
+
+    #[test]
+    fn test_google_pubsub_ordering_key_as_primary_key() {
+        let columns = ["key", "offset"]
+            .map(|col_type| {
+                let desc = build_additional_column_desc(
+                    ColumnId::from(0),
+                    GOOGLE_PUBSUB_CONNECTOR,
+                    col_type,
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                )
+                .unwrap();
+                SourceColumnDesc {
+                    is_pk: col_type == "key",
+                    ..SourceColumnDesc::from(&desc)
+                }
+            })
+            .to_vec();
+        let mut builder = SourceStreamChunkBuilder::new(columns, SourceCtrlOpts::for_test());
+
+        let source_meta = |ordering_key: Option<&str>| {
+            SourceMeta::GooglePubsub(Box::new(GooglePubsubMeta {
+                publish_time: None,
+                attributes: HashMap::new(),
+                ordering_key: ordering_key.map(Into::into),
+                message_id: "42".to_owned(),
+                delivery_attempt: None,
+            }))
+        };
+        let mut insert = |ordering_key: Option<&str>| {
+            builder
+                .row_writer()
+                .with_meta(MessageMeta {
+                    source_meta: &source_meta(ordering_key),
+                    split_id: "0",
+                    offset: "ack-1",
+                })
+                .do_insert(|_| Ok(Datum::None))
+        };
+        assert!(matches!(insert(None), Err(AccessError::Undefined { .. })));
+        insert(Some("order-1")).unwrap();
+
+        // A message without data still needs a row to be acknowledged.
+        builder.heartbeat(MessageMeta {
+            source_meta: &source_meta(None),
+            split_id: "0",
+            offset: "ack-2",
+        });
+
+        let chunks = builder.consume_ready_chunks().collect::<Vec<_>>();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].capacity(), 1);
+        let (_, row) = chunks[0].rows().next().unwrap();
+        assert_eq!(row.datum_at(0), Some(ScalarRefImpl::Bytea(b"order-1")));
+
+        assert_eq!(chunks[1].capacity(), 1);
+        assert_eq!(chunks[1].cardinality(), 0);
+        assert_eq!(
+            chunks[1].column_at(1).value_at(0),
+            Some(ScalarRefImpl::Utf8("ack-2"))
+        );
     }
 }

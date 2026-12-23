@@ -80,6 +80,7 @@ pub static COMPATIBLE_ADDITIONAL_COLUMNS: LazyLock<HashMap<&'static str, HashSet
                     "partition",
                     "offset",
                     "header",
+                    "payload",
                     "message_id",
                     "delivery_attempt",
                 ]),
@@ -548,6 +549,7 @@ mod test {
             ("partition", DataType::Varchar),
             ("offset", DataType::Varchar),
             ("header", DataType::list(get_kafka_header_item_datatype())),
+            ("payload", DataType::Jsonb),
             ("message_id", DataType::Varchar),
             ("delivery_attempt", DataType::Int32),
         ] {
@@ -556,10 +558,10 @@ mod test {
             assert_eq!(col.data_type, data_type);
         }
 
-        let err = build("payload").unwrap_err().to_string();
+        let err = build("subject").unwrap_err().to_string();
         assert!(
             err.contains(
-                "additional column type payload is not supported for connector google_pubsub"
+                "additional column type subject is not supported for connector google_pubsub"
             ),
             "{err}"
         );
