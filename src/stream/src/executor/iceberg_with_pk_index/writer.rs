@@ -14,7 +14,7 @@
 
 use anyhow::Context;
 use futures::FutureExt;
-use futures::stream::{self, StreamExt};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use iceberg::writer::PositionDeleteInput;
 use itertools::Itertools;
 use risingwave_common::array::stream_record::Record;
@@ -206,7 +206,7 @@ where
     //
     // `pk_index_state_table` and `delete_position_buffer` live until the next barrier, so a later
     // batch in the same checkpoint observes earlier writes/deletes via the state table.
-    #[try_stream(ok = Message, error = StreamExecutorError)]
+    #[try_stream(ok = DataChunk, error = StreamExecutorError)]
     async fn process_chunks(&mut self, chunks: Vec<StreamChunk>) {
         let Some(first) = chunks.first() else {
             return Ok(());
@@ -268,7 +268,7 @@ where
                 && let Some(chunk) =
                     self.delete_index_row(index_row, &mut delete_position_buffer)?
             {
-                yield Message::Chunk(chunk.into());
+                yield chunk;
             }
             if let Some(new_row) = new_row {
                 let overflow = insert_chunk.append_one_row(new_row);
@@ -467,12 +467,9 @@ where
                     task_id,
                     begin_epoch
                 )),
-                WriterInputMode::AligningReplacementInput { task_id, barrier } => {
-                    yield_from!(
-                        self.execute_aligning_replacement_input(&mut input, task_id, barrier)
-                    );
-                    WriterInputMode::Normal
-                }
+                WriterInputMode::AligningReplacementInput { task_id, barrier } => yield_from!(
+                    self.execute_aligning_replacement_input(&mut input, task_id, barrier)
+                ),
             }
         }
     }
@@ -515,7 +512,10 @@ where
                             None => break,
                         }
                     }
-                    yield_from!(self.process_chunks(chunks));
+                    yield_from!(
+                        self.process_chunks(chunks)
+                            .map_ok(|chunk| Message::Chunk(chunk.into()))
+                    );
                 }
                 Message::Watermark(watermark) => {
                     yield Message::Watermark(watermark);
@@ -585,10 +585,11 @@ where
         );
     }
 
-    #[try_stream(ok = Message, error = StreamExecutorError)]
-    async fn execute_aligning_replacement_input<'a>(
-        &'a mut self,
-        input: &'a mut BoxedMessageStream,
+    /// Returns the next input mode.
+    #[try_stream(ok = Message, error = StreamExecutorError, ret = WriterInputMode)]
+    async fn execute_aligning_replacement_input(
+        &mut self,
+        input: &mut BoxedMessageStream,
         task_id: IcebergCompactionTaskId,
         expected: Barrier,
     ) {
@@ -608,7 +609,7 @@ where
                 Message::Barrier(barrier) => {
                     self.validate_aligned_barriers(&barrier, &expected)?;
                     yield_from!(self.checkpoint_barrier(barrier));
-                    return Ok(());
+                    return Ok(WriterInputMode::Normal);
                 }
             }
         }
