@@ -68,22 +68,16 @@ public class DbzCdcEngineRunner {
                                 }
                             });
 
-            runner = new DbzCdcEngineRunner(config);
-            runner.withEngine(engine);
+            runner = new DbzCdcEngineRunner(config, engine);
         } catch (Exception e) {
             LOG.error("failed to create the CDC engine", e);
         }
         return runner;
     }
 
-    /**
-     * Creates the runner for the JNI path. A failure to build the engine propagates to the caller.
-     */
-    public static DbzCdcEngineRunner create(
-            CdcSource source, DbzConnectorConfig config, CdcSourceChannel channel) {
-        var runner = new DbzCdcEngineRunner(config);
-        var sourceId = config.getSourceId();
-        var engine =
+    void initializeJNI(CdcSource source, CdcSourceChannel channel) {
+        var sourceId = this.config.getSourceId();
+        this.engine =
                 new DbzCdcEngine(
                         source,
                         config,
@@ -106,7 +100,7 @@ public class DbzCdcEngineRunner {
                                 }
                                 // We need to stop the engine runner on debezium engine failure
                                 try {
-                                    runner.stop();
+                                    this.stop();
                                 } catch (Exception e) {
                                     LOG.warn("failed to stop the engine#{}", sourceId, e);
                                 }
@@ -114,13 +108,9 @@ public class DbzCdcEngineRunner {
                                 LOG.info("engine#{} stopped normally. {}", sourceId, message);
                             }
                         });
-
-        runner.withEngine(engine);
-        return runner;
     }
 
-    // private constructor
-    private DbzCdcEngineRunner(DbzConnectorConfig config) {
+    DbzCdcEngineRunner(DbzConnectorConfig config) {
         this.config = config;
         long sourceId = config.getSourceId();
         this.executor =
@@ -136,10 +126,6 @@ public class DbzCdcEngineRunner {
                         DbzCdcEngineRunner.this.termination.complete(null);
                     }
                 };
-    }
-
-    private void withEngine(DbzCdcEngine engine) {
-        this.engine = engine;
     }
 
     DbzCdcEngineRunner(DbzConnectorConfig config, DbzCdcEngine engine) {
@@ -168,7 +154,7 @@ public class DbzCdcEngineRunner {
             this.executor.execute(this.engine);
         } catch (RuntimeException | Error e) {
             this.running.set(false);
-            this.executor.shutdownNow();
+            this.abortStartup(e);
             throw e;
         }
 
@@ -183,6 +169,18 @@ public class DbzCdcEngineRunner {
         startOk = startOk && isRunning();
         LOG.info("engine#{} start ok: {}", engine.getId(), startOk);
         return startOk;
+    }
+
+    void abortStartup(Throwable failure) {
+        try {
+            if (this.engine != null) {
+                this.engine.stop();
+            }
+        } catch (Exception e) {
+            failure.addSuppressed(e);
+        } finally {
+            this.executor.shutdownNow();
+        }
     }
 
     public void stop() throws Exception {

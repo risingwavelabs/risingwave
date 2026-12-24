@@ -41,14 +41,16 @@ public class JniDbzSourceHandler {
     private static final ConcurrentHashMap<Long, DbzCdcEngineRunner> sourceOwners =
             new ConcurrentHashMap<>();
 
+    private final CdcSource source;
     private final DbzConnectorConfig config;
     private final DbzCdcEngineRunner runner;
     private final CdcSourceChannel channel;
 
     public JniDbzSourceHandler(
             CdcSource source, DbzConnectorConfig config, CdcSourceChannel channel) {
+        this.source = source;
         this.config = config;
-        this.runner = DbzCdcEngineRunner.create(source, config, channel);
+        this.runner = new DbzCdcEngineRunner(config);
         this.channel = channel;
     }
 
@@ -118,9 +120,10 @@ public class JniDbzSourceHandler {
             }
 
             try {
+                this.runner.initializeJNI(this.source, this.channel);
                 JniDbzSourceRegistry.register(this);
             } catch (RuntimeException | Error e) {
-                sourceOwners.remove(this.getSourceId(), this.runner);
+                this.runner.abortStartup(e);
                 throw e;
             }
 
