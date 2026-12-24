@@ -265,7 +265,7 @@ impl ObjectIndexAdds {
     }
 }
 
-/// Returns the index table written by an object index writer in the new job.
+/// Returns the index table written by a vector or full-text index writer in the new job.
 fn collect_new_object_index_table(info: &CreateStreamingJobCommandInfo) -> Option<&PbTable> {
     let mut index_table = None;
     for fragment in info.stream_job_fragments.fragments.values() {
@@ -274,6 +274,12 @@ fn collect_new_object_index_table(info: &CreateStreamingJobCommandInfo) -> Optio
                 NodeBody::VectorIndexWrite(write) => {
                     let table = write.table.as_ref().unwrap();
                     assert_eq!(table.table_type(), PbTableType::VectorIndex);
+                    index_table = Some(table);
+                    false
+                }
+                NodeBody::FullTextIndexWrite(write) => {
+                    let table = write.table.as_ref().unwrap();
+                    assert_eq!(table.table_type(), PbTableType::FullTextIndex);
                     index_table = Some(table);
                     false
                 }
