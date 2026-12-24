@@ -26,9 +26,12 @@ install_sqlserver_client
 export SQLCMDSERVER=sqlserver-server SQLCMDUSER=SA SQLCMDPASSWORD="SomeTestOnly@SA" SQLCMDDBNAME=mydb SQLCMDPORT=1433
 
 echo "--- Install mongosh"
-wget --no-verbose https://repo.mongodb.org/apt/ubuntu/dists/noble/mongodb-org/8.0/multiverse/binary-amd64/mongodb-mongosh_2.5.8_amd64.deb
-dpkg -i mongodb-mongosh_2.5.8_amd64.deb
-
+if [[ "${RW_ENTERPRISE_PR:-}" == 1 ]]; then
+  dpkg -i /seed/mongosh.deb
+else
+  wget --no-verbose https://repo.mongodb.org/apt/ubuntu/dists/noble/mongodb-org/8.0/multiverse/binary-amd64/mongodb-mongosh_2.5.8_amd64.deb
+  dpkg -i mongodb-mongosh_2.5.8_amd64.deb
+fi
 echo "--- Run inline CDC source tests"
 risedev slt './e2e_test/source_inline/cdc/**/*.slt' --skip 'cron_only' -j1 --label "can-use-recover"
 risedev slt './e2e_test/source_inline/cdc/**/*.slt.serial' --skip 'cron_only' --label "can-use-recover"

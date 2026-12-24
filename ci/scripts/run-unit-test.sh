@@ -18,8 +18,15 @@ export RW_BUILD_INSTRUMENT_COVERAGE=1
 export LLVM_PROFILE_FILE="${CARGO_LLVM_COV_TARGET_DIR}/risingwave-unit-test-%4m.profraw"
 
 echo "+++ Run unit tests"
+# The fixture wrapper owns readiness and cleanup; common.sh still owns the EXIT trap.
+fixture_command=()
+if [[ "${RW_ENTERPRISE_PR:-}" == 1 ]]; then
+    fixture_command=(python3 ci/scripts/http-fixture.py
+        --file src/connector/codec/tests/test_data/id_type.json
+        --env RW_SCHEMA_FIXTURE_URL --)
+fi
 # use tee to disable progress bar
-NEXTEST_PROFILE=ci cargo nextest run --features failpoints,sync_point,datafusion --workspace --exclude risingwave_simulation
+NEXTEST_PROFILE=ci "${fixture_command[@]}" cargo nextest run --features failpoints,sync_point,datafusion --workspace --exclude risingwave_simulation
 
 echo "--- Show sccache stats"
 sccache --show-stats

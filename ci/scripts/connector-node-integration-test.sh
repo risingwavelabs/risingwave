@@ -30,24 +30,18 @@ shift $((OPTIND -1))
 RISINGWAVE_ROOT=${PWD}
 
 echo "--- install java"
-sudo apt-get update -y
-if [ "$VERSION" = "21" ]; then
-  echo "The test image default java version is 11, need to install java $VERSION"
-  sudo apt install openjdk-"$VERSION"-jdk openjdk-"$VERSION"-jre -y
-else
-  echo "Error: Java version $VERSION is not supported"
+if [[ "$VERSION" != 21 ]]; then
+  echo "Unsupported Java version: $VERSION" >&2
   exit 1
 fi
-java_version=$(java --version 2>&1)
-echo "$java_version"
-
-# echo "--- build connector node"
-# cd ${RISINGWAVE_ROOT}/java
-# mvn --batch-mode --update-snapshots clean package -DskipTests
-
-echo "--- install postgresql server"
+sudo apt-get update -y
+sudo apt install openjdk-"$VERSION"-jdk openjdk-"$VERSION"-jre -y
 DEBIAN_FRONTEND=noninteractive TZ=America/New_York apt-get -y install tzdata
 sudo apt install postgresql postgresql-contrib libpq-dev -y
+java --version
+java --version | grep -E "^(openjdk|java) $VERSION[.]"
+
+echo "--- Start PostgreSQL"
 sudo service postgresql start || sudo pg_ctlcluster 14 main start
 # disable password encryption
 sudo -u postgres psql -c "CREATE ROLE test LOGIN SUPERUSER PASSWORD 'connector';"
@@ -58,12 +52,12 @@ echo "--- starting minio"
 echo "setting up minio"
 # Download minio and mc from the RisingWave CI mirror instead of dl.minio.io,
 # which is no longer serving binaries (returns HTTP 410 Gone).
-wget --no-verbose "${MINIO_DOWNLOAD_BIN}" > /dev/null
+curl -fsSL "$MINIO_DOWNLOAD_BIN" -o minio
 chmod +x minio
 sudo ./minio server /tmp/minio &
 # wait for minio to start
 sleep 3
-wget --no-verbose "${MCLI_DOWNLOAD_BIN}" > /dev/null
+curl -fsSL "$MCLI_DOWNLOAD_BIN" -o mc
 chmod +x mc
 MC_PATH=${PWD}/mc
 ${MC_PATH} alias set minio http://127.0.0.1:9000 minioadmin minioadmin
