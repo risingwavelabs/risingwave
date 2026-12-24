@@ -23,8 +23,9 @@ use risingwave_hummock_sdk::HummockVectorFileId;
 use risingwave_hummock_sdk::vector_index::{HnswFlatIndex, VectorFileInfo};
 use risingwave_object_store::object::ObjectStreamingUploader;
 
+use crate::hummock::store::object_index_writer::{ObjectIndexFileIdManagerRef, object_created_at};
 use crate::hummock::vector::monitor::VectorStoreCacheStats;
-use crate::hummock::vector::writer::{VectorObjectIdManagerRef, new_vector_file_builder};
+use crate::hummock::vector::writer::new_vector_file_builder;
 use crate::hummock::vector::{EnumVectorAccessor, get_vector_block, search_vector};
 use crate::hummock::{
     HummockError, HummockResult, SstableStoreRef, xxhash64_checksum, xxhash64_verify,
@@ -430,6 +431,7 @@ impl VectorFileBuilder {
             let encoded_footer = meta.encode_footer(meta_offset);
             let file_size = meta_offset + encoded_footer.len();
             uploader.write_bytes(encoded_footer).await?;
+            let created_at = object_created_at();
             uploader.finish().await?;
             let file_info = VectorFileInfo {
                 object_id,
@@ -437,6 +439,7 @@ impl VectorFileBuilder {
                 start_vector_id,
                 vector_count: self.blocks.iter().map(|b| b.count()).sum::<usize>(),
                 meta_offset,
+                created_at,
             };
             self.next_block_offset = 0;
             Ok(Some((file_info, take(&mut self.blocks), meta)))
@@ -523,7 +526,7 @@ impl FileVectorStore {
         index: &HnswFlatIndex,
         dimension: usize,
         sstable_store: SstableStoreRef,
-        object_id_manager: VectorObjectIdManagerRef,
+        object_id_manager: ObjectIndexFileIdManagerRef,
         storage_opts: &StorageOpts,
     ) -> Self {
         let next_vector_id = index.vector_store_info.next_vector_id;

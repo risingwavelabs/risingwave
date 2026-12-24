@@ -486,7 +486,8 @@ impl HummockManager {
                     version_delta
                         .vector_index_delta
                         .values()
-                        .flat_map(|delta| delta.newly_added_objects()),
+                        .flat_map(|delta| delta.newly_added_objects())
+                        .map(|object| (object.object_id, object.file_size)),
                 )
             {
                 object_sizes.insert(object_id, file_size);
