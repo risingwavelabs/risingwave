@@ -296,6 +296,9 @@ impl VectorIndex {
             HummockObjectId::Sstable(_) => {}
             HummockObjectId::VectorFile(_) => {}
             HummockObjectId::HnswGraphFile(_) => {}
+            HummockObjectId::FullTextSegment(_) => {}
+            HummockObjectId::FullTextDeleteFile(_) => {}
+            HummockObjectId::FullTextDeletionVector(_) => {}
         };
         let vector_files = match &self.inner {
             VectorIndexImpl::Flat(flat) => &flat.vector_store_info.vector_files,
@@ -421,6 +424,9 @@ impl VectorIndexAdd {
             HummockObjectId::Sstable(_) => {}
             HummockObjectId::VectorFile(_) => {}
             HummockObjectId::HnswGraphFile(_) => {}
+            HummockObjectId::FullTextSegment(_) => {}
+            HummockObjectId::FullTextDeleteFile(_) => {}
+            HummockObjectId::FullTextDeletionVector(_) => {}
         };
         let (vector_store_delta, graph_file) = match self {
             VectorIndexAdd::Flat(add) => (&add.vector_store_info_delta, None),
