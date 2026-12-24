@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
+use itertools::Itertools;
 use risingwave_common::config::RwConfig;
 use risingwave_common::error::AsReport;
 use risingwave_common::util::addr::HostAddr;
@@ -579,7 +580,7 @@ async fn test_ddl_cancel() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_cancel_snapshot_backfill_unregisters_table_ids() -> Result<()> {
+async fn test_cancel_snapshot_backfill_cleans_up_table_ids_and_actor_placements() -> Result<()> {
     init_logger();
     let mut cluster = Cluster::start(Configuration::for_background_ddl()).await?;
     let mut session = cluster.start_session();
@@ -619,10 +620,32 @@ async fn test_cancel_snapshot_backfill_unregisters_table_ids() -> Result<()> {
         .find(|line| !line.trim().is_empty())
         .and_then(|line| line.split_whitespace().next())
         .ok_or_else(|| anyhow!("failed to parse job id from show jobs output: {running_jobs}"))?;
+
+    let fragment_ids = session
+        .run(format!(
+            "select fragment_id from rw_catalog.rw_fragments where table_id = {job_id}"
+        ))
+        .await?;
+    assert!(!fragment_ids.is_empty(), "no fragments for job {job_id}");
+    let fragment_ids = fragment_ids.lines().join(",");
+
+    let actor_query =
+        format!("select * from rw_catalog.rw_actors where fragment_id in ({fragment_ids})");
+    assert!(
+        !session.run(&actor_query).await?.is_empty(),
+        "no actor placements for job {job_id}"
+    );
+
     let cancel_result = session.run(format!("cancel job {job_id};")).await?;
     assert!(
         cancel_result.contains(job_id),
         "unexpected cancel result: {cancel_result}"
+    );
+
+    let remaining_actors = session.run(&actor_query).await?;
+    assert!(
+        remaining_actors.is_empty(),
+        "cancelled job {job_id} retained actor placements: {remaining_actors}"
     );
 
     wait_for_jobs_cleared(&mut session).await?;
