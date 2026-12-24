@@ -207,7 +207,7 @@ fn test_map_error() {
     async fn outer() {
         let context = "context".to_owned();
         yield yield_from!(inner(false).map_error(|e| format!("{context}: {e:?}")));
-        yield_from!(inner(true).map_error(|e| format!("{context}: {e:?}")));
+        let _ = yield_from!(inner(true).map_error(|e| format!("{context}: {e:?}")));
     }
 
     assert_eq!(

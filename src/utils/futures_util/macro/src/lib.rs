@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use proc_macro2::{Group, Ident, Span, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, Ident, Span, TokenStream, TokenTree};
 use quote::{ToTokens, quote, quote_spanned};
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
@@ -28,10 +28,16 @@ use syn::{Expr, Item, ItemFn, Result, ReturnType, Token, Type, parse_quote, pars
 /// with `?`, and evaluates to its return value. `<generator>` is either a fallible stream, which
 /// returns `()`, or a function with `ret` as described below.
 ///
+/// Discarding a return value other than `()` with `yield_from!(..);` is reported as a warning. Write
+/// `let _ = yield_from!(..);` if this is intended.
+///
 /// # `ret`
 ///
 /// A function with a `ret = <type>` argument returns a value of that type when it finishes. It
 /// creates a `TryGenerator` instead of a `Stream`, so it can only be consumed by `yield_from!`.
+///
+/// Such a function must end with an explicit `Ok(<value>)`. Without `ret`, the final `Ok(())` is
+/// added automatically.
 ///
 /// ```ignore
 /// #[try_stream(ok = Message, error = StreamExecutorError)]
@@ -91,8 +97,15 @@ fn is_punct(token: &TokenTree, ch: char) -> bool {
 fn expand_yield_from(input: TokenStream) -> TokenStream {
     let mut output = TokenStream::new();
     let mut tokens = input.into_iter().peekable();
+    // Whether the next token may start a statement.
+    let mut at_stmt_start = true;
 
     while let Some(token) = tokens.next() {
+        let is_stmt_start = std::mem::replace(
+            &mut at_stmt_start,
+            is_punct(&token, ';')
+                || matches!(&token, TokenTree::Group(group) if group.delimiter() == Delimiter::Brace),
+        );
         match token {
             TokenTree::Ident(ident) if ident == "yield_from" => {
                 let Some(bang) = tokens.next_if(|t| is_punct(t, '!')) else {
@@ -100,10 +113,14 @@ fn expand_yield_from(input: TokenStream) -> TokenStream {
                     continue;
                 };
                 match tokens.next_if(|t| matches!(t, TokenTree::Group(_))) {
-                    Some(TokenTree::Group(generator)) => output.extend(yield_from(
-                        ident.span(),
-                        expand_yield_from(generator.stream()),
-                    )),
+                    Some(TokenTree::Group(generator)) => {
+                        let mut expanded =
+                            yield_from(ident.span(), expand_yield_from(generator.stream()));
+                        if is_stmt_start && tokens.peek().is_some_and(|t| is_punct(t, ';')) {
+                            expanded = warn_if_discarded(ident.span(), expanded);
+                        }
+                        output.extend(expanded);
+                    }
                     _ => output.extend([TokenTree::Ident(ident), bang]),
                 }
             }
@@ -131,6 +148,23 @@ fn yield_from(span: Span, generator: TokenStream) -> TokenStream {
                 }
             }
             ::std::unreachable!()
+        }
+    }
+}
+
+/// Expands `yield_from!(..);`, which discards the return value, to report it unless it is `()`.
+fn warn_if_discarded(span: Span, yield_from: TokenStream) -> TokenStream {
+    // Unlike `#[must_use]`, `unused_results` ignores `()`. The statement needs the span of the user
+    // code, because lints are not reported in the expansion of external macros.
+    let ret = Ident::new("ret", hygienic(span));
+    let discard = quote_spanned! {span=>
+        #[warn(unused_results)]
+        ::std::convert::identity(#ret);
+    };
+    quote_spanned! {hygienic(span)=>
+        {
+            let #ret = #yield_from;
+            #discard
         }
     }
 }
@@ -320,5 +354,40 @@ impl VisitMut for CoroutineBody {
 
     fn visit_item_mut(&mut self, _: &mut Item) {
         // Do not recurse into nested items.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_warn_if_discarded() {
+        let warns = |input| {
+            expand_yield_from(input)
+                .to_string()
+                .contains("unused_results")
+        };
+
+        assert!(warns(quote!({
+            yield_from!(a);
+        })));
+        assert!(warns(quote!({
+            b;
+            yield_from!(a);
+        })));
+        assert!(warns(quote!({
+            if b {}
+            yield_from!(a);
+        })));
+
+        assert!(!warns(quote!({ yield_from!(a) })));
+        assert!(!warns(quote!({
+            let _ = yield_from!(a);
+        })));
+        assert!(!warns(quote!({
+            return yield_from!(a);
+        })));
+        assert!(!warns(quote!({ while yield_from!(a) {} })));
     }
 }
