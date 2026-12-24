@@ -21,6 +21,7 @@ use super::prelude::{PlanRef, *};
 use crate::expr::{Expr, ExprImpl, ExprType, FunctionCall, InputRef};
 use crate::optimizer::plan_node::generic::{Agg, GenericPlanNode, GenericPlanRef};
 use crate::optimizer::plan_node::*;
+
 pub struct GroupingSetsToExpandRule {}
 
 impl GroupingSetsToExpandRule {
@@ -35,6 +36,20 @@ impl Rule<Logical> for GroupingSetsToExpandRule {
         if agg.grouping_sets().is_empty() {
             return None;
         }
+
+        if agg.group_key().is_empty() {
+            let num_sets = agg.grouping_sets().len();
+            let global_agg: PlanRef = agg.core().clone().with_grouping_sets(vec![]).into();
+            if num_sets == 1 {
+                return Some(global_agg);
+            }
+
+            let width = global_agg.schema().len();
+            let expand = LogicalExpand::create(global_agg, vec![vec![]; num_sets]);
+            // Keep only the original aggregate columns between the NULL-filled columns and the flag.
+            return Some(LogicalProject::with_out_col_idx(expand, width..2 * width).into());
+        }
+
         let (old_agg_calls, old_group_keys, grouping_sets, input, enable_two_phase) =
             agg.clone().decompose();
 

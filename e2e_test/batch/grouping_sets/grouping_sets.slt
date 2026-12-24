@@ -4,6 +4,18 @@ SET RW_IMPLICIT_FLUSH TO true;
 statement ok
 create table items_sold (brand varchar, size varchar, sales int);
 
+query III
+SELECT count(*), sum(sales), count(DISTINCT sales)
+FROM items_sold GROUP BY GROUPING SETS (());
+----
+0 NULL 0
+
+query I
+SELECT 7 FROM items_sold GROUP BY GROUPING SETS ((), ());
+----
+7
+7
+
 statement ok
 insert into items_sold values ('Foo', 'L', 10),('Foo', 'M', 20),('Bar', 'M', 15),('Bar', 'L', '5');
 
@@ -21,6 +33,21 @@ SELECT count(*) FROM items_sold GROUP BY GROUPING SETS ((), ());
 ----
 4
 4
+
+statement error GROUPING requires at least one argument
+SELECT GROUPING() FROM items_sold GROUP BY GROUPING SETS ((), ());
+
+query III
+SELECT count(*), sum(sales), count(DISTINCT sales)
+FROM items_sold WHERE sales < 0 GROUP BY GROUPING SETS ((), ());
+----
+0 NULL 0
+0 NULL 0
+
+query I
+SELECT count(*) FROM items_sold WHERE sales < 0
+GROUP BY GROUPING SETS ((), ()) HAVING count(*) > 0;
+----
 
 query TII rowsort
 SELECT brand, sum(sales), sum(sales) FILTER (WHERE size = 'L')

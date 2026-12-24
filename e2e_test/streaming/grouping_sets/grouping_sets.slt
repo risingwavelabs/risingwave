@@ -43,10 +43,72 @@ statement ok
 drop materialized view v_brand;
 
 statement ok
-drop materialized view v_flag_only;
+drop materialized view v;
 
 statement ok
-drop materialized view v;
+create materialized view v_single_empty as
+SELECT count(*) AS c, sum(sales) AS s
+FROM items_sold WHERE sales < 0 GROUP BY GROUPING SETS (());
+
+statement ok
+create materialized view v_duplicate_empty as
+SELECT count(*) AS c, sum(sales) AS s, count(DISTINCT sales) AS d,
+       count(*) FILTER (WHERE sales < -2) AS f
+FROM items_sold WHERE sales < 0 GROUP BY GROUPING SETS ((), ());
+
+query II
+select * from v_single_empty;
+----
+0 NULL
+
+query IIII
+select * from v_duplicate_empty;
+----
+0 NULL 0 0
+0 NULL 0 0
+
+statement ok
+insert into items_sold values ('Bar', 'M', -2), ('Bar', 'L', -2), ('Foo', 'M', -3);
+
+query II
+select * from v_single_empty;
+----
+3 -7
+
+query IIII
+select * from v_duplicate_empty;
+----
+3 -7 2 1
+3 -7 2 1
+
+statement ok
+delete from items_sold;
+
+query II
+select * from v_single_empty;
+----
+0 NULL
+
+query IIII
+select * from v_duplicate_empty;
+----
+0 NULL 0 0
+0 NULL 0 0
+
+query I
+select * from v_flag_only;
+----
+0
+0
+
+statement ok
+drop materialized view v_duplicate_empty;
+
+statement ok
+drop materialized view v_single_empty;
+
+statement ok
+drop materialized view v_flag_only;
 
 statement ok
 drop table items_sold;

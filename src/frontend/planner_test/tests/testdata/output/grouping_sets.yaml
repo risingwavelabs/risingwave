@@ -77,6 +77,10 @@
         └─StreamExchange { dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
           └─StreamExpand { column_subsets: [[items_sold.brand], [items_sold.size], []] }
             └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+- name: grouping without arguments
+  sql: |
+    SELECT GROUPING();
+  planner_error: 'Invalid input syntax: GROUPING requires at least one argument'
 - name: too many arguments for grouping error
   sql: |
     create table items_sold (brand varchar, size varchar, sales int);
@@ -197,3 +201,53 @@
         └─StreamExchange { dist: HashShard(items_sold.brand, 0:Int64) }
           └─StreamProject { exprs: [items_sold.brand, items_sold.sales, 0:Int64, items_sold._row_id] }
             └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+- name: single empty grouping set on filtered input
+  sql: |
+    create table t(v int);
+    SELECT count(*), sum(v) FROM t WHERE v < 0 GROUP BY GROUPING SETS (());
+  batch_plan: |-
+    BatchSimpleAgg { aggs: [sum0(count), sum(sum(t.v))] }
+    └─BatchExchange { order: [], dist: Single }
+      └─BatchSimpleAgg { aggs: [count, sum(t.v)] }
+        └─BatchFilter { predicate: (t.v < 0:Int32) }
+          └─BatchScan { table: t, columns: [t.v], distribution: SomeShard }
+  stream_plan: |-
+    StreamMaterialize { columns: [count, sum], stream_key: [], pk_columns: [], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [sum0(count), Case((sum0(count(t.v)) = 0:Int64), null:Int64, sum(sum(t.v))) as $expr1] }
+      └─StreamSimpleAgg [append_only] { aggs: [sum0(count), sum(sum(t.v)), sum0(count(t.v)), count] }
+        └─StreamExchange { dist: Single }
+          └─StreamStatelessSimpleAgg { aggs: [count, sum(t.v), count(t.v)] }
+            └─StreamFilter { predicate: (t.v < 0:Int32) }
+              └─StreamTableScan { table: t, columns: [t.v, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: duplicate empty grouping sets on filtered input
+  sql: |
+    create table t(v int);
+    SELECT count(*) FROM t WHERE v < 0 GROUP BY GROUPING SETS ((), ());
+  batch_plan: |-
+    BatchProject { exprs: [sum0(count)] }
+    └─BatchExpand { column_subsets: [[], []] }
+      └─BatchSimpleAgg { aggs: [sum0(count)] }
+        └─BatchExchange { order: [], dist: Single }
+          └─BatchSimpleAgg { aggs: [count] }
+            └─BatchProject { exprs: [] }
+              └─BatchFilter { predicate: (t.v < 0:Int32) }
+                └─BatchScan { table: t, columns: [t.v], distribution: SomeShard }
+  stream_plan: |-
+    StreamMaterialize { columns: [count, flag(hidden)], stream_key: [flag], pk_columns: [flag], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [sum0(count), flag] }
+      └─StreamExpand { column_subsets: [[], []] }
+        └─StreamProject { exprs: [sum0(count)] }
+          └─StreamSimpleAgg [append_only] { aggs: [sum0(count), count] }
+            └─StreamExchange { dist: Single }
+              └─StreamStatelessSimpleAgg { aggs: [count] }
+                └─StreamProject { exprs: [t._row_id] }
+                  └─StreamFilter { predicate: (t.v < 0:Int32) }
+                    └─StreamTableScan { table: t, columns: [t._row_id, t.v], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: duplicate empty grouping sets without aggregate calls
+  sql: |
+    create table t(v int);
+    SELECT 7 AS c FROM t GROUP BY GROUPING SETS ((), ());
+  batch_plan: 'BatchValues { rows: [[7:Int32], [7:Int32]] }'
+  stream_plan: |-
+    StreamMaterialize { columns: [c, _row_id(hidden)], stream_key: [_row_id], pk_columns: [_row_id], pk_conflict: NoCheck }
+    └─StreamValues { rows: [[7:Int32, 0:Int64], [7:Int32, 1:Int64]] }
