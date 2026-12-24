@@ -599,6 +599,13 @@ impl CheckpointControl {
                         .remove(&independent_job_id)
                     {
                         Some(independent_job) => {
+                            let mut writer = database
+                                .database_info
+                                .shared_actor_infos
+                                .start_writer(database_id);
+                            writer.remove_job(independent_job_id);
+                            writer.finish();
+
                             database
                                 .pending_independent_job_subscriptions_to_drop
                                 .extend(independent_job.on_partial_graph_reset());
