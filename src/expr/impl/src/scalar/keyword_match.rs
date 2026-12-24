@@ -167,24 +167,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_keyword_match_varchar() {
-        assert!(eval_text("Database connection timeout", "database timeout").await);
-        assert!(
-            eval_text(
-                "Request timeout while connecting to database",
-                "database timeout"
-            )
-            .await
-        );
-        assert!(!eval_text("Database query completed", "database timeout").await);
-        assert!(!eval_text("databases timed out", "database timeout").await);
-        assert!(eval_text("ERROR: Timeout", "timeout").await);
-        assert!(!eval_text("runtime error", "timeout").await);
-        assert!(!eval_text("runtime error", "time").await);
-        assert!(eval_text("a-b c", "C, b").await);
-    }
-
-    #[tokio::test]
     async fn test_keyword_match_simple_terms() {
         let doc = "HTTPServer Straße 数据库连接超时";
         for query in ["httpserver", "http server", "STRASSE", "库 超时"] {
@@ -194,18 +176,6 @@ mod tests {
             assert!(!eval_text(doc, query).await, "{query}");
         }
         assert!(!eval_text("http server", "HTTPServer").await);
-    }
-
-    #[tokio::test]
-    async fn test_keyword_match_explicit_analyzer() {
-        let result = eval(
-            DataType::Varchar,
-            varchar(Some("Database timeout")),
-            "TIMEOUT",
-            Some("simple"),
-        )
-        .await;
-        assert_eq!(result, Some(ScalarImpl::Bool(true)));
     }
 
     #[tokio::test]

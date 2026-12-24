@@ -1,0 +1,46 @@
+# NFD and NFC match in both directions; ASCII matches fullwidth text.
+query I rowsort
+select id from ft_analyzer_docs where keyword_match(body, 'café');
+----
+1
+2
+
+query I rowsort
+select id from ft_analyzer_docs where keyword_match(body, 'cafe' || chr(769));
+----
+1
+2
+
+query I
+select id from ft_analyzer_docs where keyword_match(body, 'error503');
+----
+3
+
+# A combining mark must not split the word.
+query I
+select id from ft_analyzer_docs where keyword_match(body, 'क्ष');
+----
+8
+
+query I
+select count(*) from ft_analyzer_docs where keyword_match(body, 'क');
+----
+0
+
+# A hash longer than the old limit stays searchable.
+query I
+select id from ft_analyzer_docs where keyword_match(body, repeat('0123456789ABCDEF', 4));
+----
+4
+
+# Truncation stops before the first character that would cross the byte limit.
+query I
+select id from ft_analyzer_docs where keyword_match(body, repeat('中', 682));
+----
+5
+
+# An over-limit query token is truncated, not dropped. The marker-only row must not match.
+query I
+select id from ft_analyzer_docs where keyword_match(body, 'marker ' || repeat('a', 2047) || 'y');
+----
+6
