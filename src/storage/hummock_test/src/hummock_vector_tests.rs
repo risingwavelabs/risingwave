@@ -292,6 +292,56 @@ async fn test_flat_vector() {
 }
 
 #[tokio::test]
+async fn test_vector_gc_watermark() {
+    let test_env = prepare_hummock_test_env().await;
+    let storage = &test_env.storage;
+    let base_epoch = test_epoch(233);
+    let epoch = base_epoch.next_epoch();
+    let table_ids = [TableId::new(233), TableId::new(234)];
+
+    let mut writers = vec![];
+    let mut watermarks = vec![];
+    for table_id in table_ids {
+        test_env
+            .register_vector_index(
+                table_id,
+                base_epoch,
+                PbVectorIndexInit {
+                    info: Some(PbVectorIndexInfo {
+                        dimension: 4,
+                        distance_type: PbDistanceType::InnerProduct as _,
+                        config: Some(vector_index_info::PbConfig::Flat(PbFlatIndexConfig {})),
+                    }),
+                },
+            )
+            .await;
+        storage.start_epoch(epoch, HashSet::from([table_id]));
+        let mut writer = storage
+            .new_vector_writer(NewVectorWriterOptions { table_id })
+            .await;
+        writer.init_for_test(epoch).await.unwrap();
+        writer.insert(gen_vector(4).to_ref(), gen_info(0)).unwrap();
+        writer.flush().await.unwrap();
+        writer.seal_current_epoch(epoch.next_epoch(), SealCurrentEpochOptions::for_test());
+        writers.push(writer);
+        watermarks.push(storage.min_uncommitted_object_id().await.unwrap());
+    }
+
+    // The watermark stays at the oldest pending file, until its table is reset.
+    assert_eq!(watermarks[0], watermarks[1]);
+    storage.clear_tables(HashSet::from([table_ids[0]])).await;
+    assert!(storage.min_uncommitted_object_id().await.unwrap() > watermarks[0]);
+
+    // After sync, meta decides on commit whether the file is still safe from GC.
+    let synced = storage
+        .seal_and_sync_epoch(epoch, HashSet::from([table_ids[1]]))
+        .await
+        .unwrap();
+    assert_eq!(synced.object_index_adds.len(), 1);
+    assert_eq!(storage.min_uncommitted_object_id().await, None);
+}
+
+#[tokio::test]
 async fn test_hnsw_vector() {
     const TEST_TABLE_ID: TableId = TableId::new(233);
     const VECTOR_DIM: usize = 128;

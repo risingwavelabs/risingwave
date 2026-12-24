@@ -471,22 +471,13 @@ impl HummockManager {
         // adding each delta's objects below preserves that key set without a separate object-id set.
         let mut object_sizes = version_object_size_map(old_checkpoint_version.as_ref());
         for version_delta in &version_deltas {
-            // DO NOT REMOVE THIS LINE
-            // This is to ensure that when adding new variant to `HummockObjectId`,
-            // the compiler will warn us if we forget to handle it here.
-            match HummockObjectId::Sstable(0.into()) {
-                HummockObjectId::Sstable(_) => {}
-                HummockObjectId::VectorFile(_) => {}
-                HummockObjectId::HnswGraphFile(_) => {}
-            };
             for (object_id, file_size) in version_delta
                 .newly_added_sst_infos()
                 .map(|sst| (HummockObjectId::Sstable(sst.object_id), sst.file_size))
                 .chain(
                     version_delta
-                        .vector_index_delta
-                        .values()
-                        .flat_map(|delta| delta.newly_added_objects()),
+                        .newly_added_index_objects()
+                        .map(|object| (object.object_id, object.file_size)),
                 )
             {
                 object_sizes.insert(object_id, file_size);

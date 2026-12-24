@@ -790,10 +790,7 @@ async fn full_gc_records_only_unreferenced_objects(retained_by: RetainedBy) {
         .await
         .unwrap();
     assert_eq!(history.len(), 1);
-    assert_eq!(
-        history[0].object_id.as_raw_id(),
-        garbage_id.as_raw().as_raw_id()
-    );
+    assert_eq!(history[0].object_id, garbage_id.as_raw());
 }
 
 #[tokio::test]
