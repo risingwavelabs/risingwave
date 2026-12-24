@@ -64,6 +64,23 @@ impl KeywordMatchQuery {
 /// Returns true if the document contains every query term. The selected analyzer (`simple` by
 /// default) may emit extra document terms for recall. Matching is by term, not by phrase or
 /// substring. A query that produces no terms matches nothing.
+///
+/// ```slt
+/// query T
+/// select keyword_match('Database connection timeout', 'TIMEOUT database');
+/// ----
+/// t
+///
+/// query T
+/// select keyword_match('runtime error', 'time');
+/// ----
+/// f
+///
+/// query T
+/// select keyword_match('{"msg": "Database timeout", "code": 504}'::jsonb, 'database timeout', 'simple');
+/// ----
+/// t
+/// ```
 #[function(
     "keyword_match(varchar, varchar) -> boolean",
     prebuild = "KeywordMatchQuery::with_default_analyzer($1)"

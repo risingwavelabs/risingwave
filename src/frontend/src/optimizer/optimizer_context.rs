@@ -110,6 +110,7 @@ pub struct OptimizerContext {
     view_scanned_relations: RefCell<HashMap<ViewId, HashSet<RelationId>>>,
     /// Batch materialized view candidates for exact-match rewriting.
     batch_mview_candidates: RefCell<Vec<MaterializedViewCandidate>>,
+    batch_full_text_epoch: Cell<Option<u64>>,
 
     /// Last assigned plan node ID.
     last_plan_node_id: Cell<i32>,
@@ -177,6 +178,7 @@ impl OptimizerContext {
             iceberg_snapshot_info_map: RefCell::new(HashMap::new()),
             view_scanned_relations: RefCell::new(HashMap::new()),
             batch_mview_candidates: RefCell::new(Vec::new()),
+            batch_full_text_epoch: Cell::new(None),
 
             last_plan_node_id: Cell::new(RESERVED_ID_NUM.into()),
             last_share_id: Cell::new(0),
@@ -207,6 +209,7 @@ impl OptimizerContext {
             iceberg_snapshot_info_map: RefCell::new(HashMap::new()),
             view_scanned_relations: RefCell::new(HashMap::new()),
             batch_mview_candidates: RefCell::new(Vec::new()),
+            batch_full_text_epoch: Cell::new(None),
 
             last_plan_node_id: Cell::new(0),
             last_share_id: Cell::new(0),
@@ -432,6 +435,14 @@ impl OptimizerContext {
 
     pub fn batch_mview_candidates(&self) -> std::cell::Ref<'_, Vec<MaterializedViewCandidate>> {
         self.batch_mview_candidates.borrow()
+    }
+
+    pub(crate) fn set_batch_full_text_epoch(&self, epoch: Option<u64>) {
+        self.batch_full_text_epoch.set(epoch);
+    }
+
+    pub(crate) fn batch_full_text_epoch(&self) -> Option<u64> {
+        self.batch_full_text_epoch.get()
     }
 
     pub fn session_ctx(&self) -> &Arc<SessionImpl> {
