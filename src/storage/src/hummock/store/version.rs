@@ -15,6 +15,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::collections::vec_deque::VecDeque;
+use std::mem::DropGuard;
 use std::ops::Bound::{self};
 use std::sync::Arc;
 use std::time::Instant;
@@ -1177,7 +1178,7 @@ impl HummockVersionReader {
                 |(sstable_info, kind)| async move {
                     // Discard unconsumed statistics on error or cancellation. Cache-owned I/O may
                     // continue after this future is dropped.
-                    let mut stats = scopeguard::guard(
+                    let mut stats = DropGuard::new(
                         StoreLocalStatistic::default(),
                         StoreLocalStatistic::discard,
                     );

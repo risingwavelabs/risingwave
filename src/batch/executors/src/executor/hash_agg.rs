@@ -28,12 +28,12 @@ use risingwave_common::row::{OwnedRow, Row, RowExt};
 use risingwave_common::types::{DataType, ToOwnedDatum};
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common_estimate_size::EstimateSize;
-use risingwave_expr::aggregate::{AggCall, AggregateState, BoxedAggregateFunction};
+use risingwave_expr::aggregate::{AggCall, AggregateState};
 use risingwave_pb::batch_plan::HashAggNode;
 use risingwave_pb::batch_plan::plan_node::NodeBody;
 
 use crate::error::{BatchError, Result};
-use crate::executor::aggregation::build as build_agg;
+use crate::executor::aggregation::{Aggregate, agg_inputs, build as build_agg};
 use crate::executor::{
     BoxedDataChunkStream, BoxedExecutor, BoxedExecutorBuilder, Executor, ExecutorBuilder,
 };
@@ -75,7 +75,7 @@ impl HashKeyDispatcher for HashAggExecutorBuilder {
 }
 
 pub struct HashAggExecutorBuilder {
-    aggs: Vec<BoxedAggregateFunction>,
+    aggs: Vec<Aggregate>,
     group_key_columns: Vec<usize>,
     group_key_types: Vec<DataType>,
     child: BoxedExecutor,
@@ -124,7 +124,7 @@ impl HashAggExecutorBuilder {
         let fields = group_key_types
             .iter()
             .cloned()
-            .chain(aggs.iter().map(|e| e.return_type()))
+            .chain(aggs.iter().map(|e| e.function.return_type()))
             .map(Field::unnamed)
             .collect::<Vec<Field>>();
 
@@ -184,7 +184,7 @@ impl BoxedExecutorBuilder for HashAggExecutorBuilder {
 /// `HashAggExecutor` implements the hash aggregate algorithm.
 pub struct HashAggExecutor<K> {
     /// Aggregate functions.
-    aggs: Arc<Vec<BoxedAggregateFunction>>,
+    aggs: Arc<Vec<Aggregate>>,
     /// Column indexes that specify a group
     group_key_columns: Vec<usize>,
     /// Data types of group key columns
@@ -204,7 +204,7 @@ pub struct HashAggExecutor<K> {
 impl<K> HashAggExecutor<K> {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
-        aggs: Arc<Vec<BoxedAggregateFunction>>,
+        aggs: Arc<Vec<Aggregate>>,
         group_key_columns: Vec<usize>,
         group_key_types: Vec<DataType>,
         schema: Schema,
@@ -256,7 +256,7 @@ const GROUP_TOO_LARGE: &str = "one group of the aggregation needs more on its ow
 
 /// What the passes of an aggregation share.
 struct Aggregation<'a> {
-    aggs: &'a [BoxedAggregateFunction],
+    aggs: &'a [Aggregate],
     group_key_columns: &'a [usize],
     group_key_types: &'a [DataType],
     input_data_types: Vec<DataType>,
@@ -329,7 +329,7 @@ impl<K: HashKey + Send + Sync> HashAggExecutor<K> {
             input_data_types: child.schema().data_types(),
             state_key_columns: (0..group_key_types.len()).collect(),
             state_data_types: (group_key_types.iter().cloned())
-                .chain(aggs.iter().map(|agg| agg.return_type()))
+                .chain(aggs.iter().map(|agg| agg.function.return_type()))
                 .collect(),
             chunk_size,
             // A private context releases the remaining charges on completion, errors and
@@ -369,7 +369,7 @@ impl<K: HashKey + Send + Sync> HashAggExecutor<K> {
 
                 let mut agg_builders: Vec<_> = aggs
                     .iter()
-                    .map(|agg| agg.return_type().create_array_builder(chunk_size))
+                    .map(|agg| agg.function.return_type().create_array_builder(chunk_size))
                     .collect();
 
                 let mut has_next = false;
@@ -383,7 +383,7 @@ impl<K: HashKey + Send + Sync> HashAggExecutor<K> {
                         .zip_eq_fast(states)
                         .zip_eq_fast(&mut agg_builders)
                     {
-                        let result = agg.get_result(state).await?;
+                        let result = agg.function.get_result(state).await?;
                         builder.append(result);
                     }
                 }
@@ -557,7 +557,7 @@ impl<K: HashKey + Send + Sync> Pass<K> {
                 let mut states = Vec::with_capacity(agg.aggs.len());
                 for (i, aggregate) in agg.aggs.iter().enumerate() {
                     let state = row.datum_at(agg.state_key_columns.len() + i);
-                    states.push(aggregate.decode_state(state.to_owned_datum())?);
+                    states.push(aggregate.function.decode_state(state.to_owned_datum())?);
                 }
                 let size = group_heap_size(&key, &states);
                 if (self.holds() + growth + size + self.new_table_bytes()) as u64 <= limit {
@@ -588,6 +588,7 @@ impl<K: HashKey + Send + Sync> Pass<K> {
     ) -> Result<()> {
         let over = self.over_limit(agg);
         let limit = admission_limit(&agg.mem_context, self.holds(), self.floor());
+        let inputs = agg_inputs(agg.aggs, &chunk).await?;
         let mut growth = 0;
         let mut rejected = None;
         for (row_id, key) in K::build_many(agg.group_key_columns, &chunk)
@@ -602,7 +603,7 @@ impl<K: HashKey + Send + Sync> Pass<K> {
                     if self.writer.is_none() {
                         let mut states = Vec::with_capacity(agg.aggs.len());
                         for aggregate in agg.aggs {
-                            states.push(aggregate.create_state()?);
+                            states.push(aggregate.function.create_state()?);
                         }
                         let size = group_heap_size(&key, &states);
                         let held = (self.holds() as i64 + growth) as usize + self.new_table_bytes();
@@ -623,10 +624,10 @@ impl<K: HashKey + Send + Sync> Pass<K> {
                     self.groups.try_insert(key, states).unwrap()
                 }
             };
-            for (aggregate, state) in agg.aggs.iter().zip_eq_fast(states) {
+            for ((function, input), state) in inputs.iter().zip_eq_fast(states) {
                 let before = state.estimated_size() as i64;
-                aggregate
-                    .update_range(state, &chunk, row_id..row_id + 1)
+                function
+                    .update_range(state, input, row_id..row_id + 1)
                     .await?;
                 growth += state.estimated_size() as i64 - before;
             }
@@ -697,7 +698,7 @@ impl<K: HashKey + Send + Sync> Pass<K> {
         for (key, states) in &self.groups {
             let encoded: Vec<_> = (agg.aggs.iter())
                 .zip_eq_fast(states)
-                .map(|(aggregate, state)| aggregate.encode_state(state))
+                .map(|(aggregate, state)| aggregate.function.encode_state(state))
                 .try_collect()?;
             partitions.push(partition_of(key_hash(self.level, key)));
             let row = key
@@ -1163,7 +1164,10 @@ mod tests {
         let aggs = calls.iter().map(|call| pass_test_agg(call)).collect_vec();
         let group_key_type = input[0].column_at(0).data_type();
         let fields = std::iter::once(Field::unnamed(group_key_type.clone()))
-            .chain(aggs.iter().map(|agg| Field::unnamed(agg.return_type())))
+            .chain(
+                aggs.iter()
+                    .map(|agg| Field::unnamed(agg.function.return_type())),
+            )
             .collect();
         let mut child = MockExecutor::new(Schema::new(
             input[0]
@@ -1325,14 +1329,14 @@ mod tests {
         assert!(counter.peak() >= 1_000_000, "peak {} bytes", counter.peak());
     }
 
-    fn pass_test_agg(call: &str) -> BoxedAggregateFunction {
+    fn pass_test_agg(call: &str) -> Aggregate {
         build_agg(&risingwave_expr::aggregate::AggCall::from_pretty(call)).unwrap()
     }
 
     const PASS_TEST_KEY_TYPES: &[DataType] = &[DataType::Int32];
 
     /// An aggregation of `aggs` over strings, grouped by an int4 key, with no memory free.
-    fn pass_test_aggregation(aggs: &[BoxedAggregateFunction]) -> Aggregation<'_> {
+    fn pass_test_aggregation(aggs: &[Aggregate]) -> Aggregation<'_> {
         Aggregation {
             aggs,
             group_key_columns: &[0],
@@ -1340,7 +1344,7 @@ mod tests {
             input_data_types: vec![DataType::Int32, DataType::Varchar, DataType::Varchar],
             state_key_columns: vec![0],
             state_data_types: (PASS_TEST_KEY_TYPES.iter().cloned())
-                .chain(aggs.iter().map(|agg| agg.return_type()))
+                .chain(aggs.iter().map(|agg| agg.function.return_type()))
                 .collect(),
             chunk_size: CHUNK_SIZE,
             mem_context: MemoryContext::for_spill_test(),
@@ -1387,7 +1391,7 @@ mod tests {
             if pass.holds() as u64 > MIN_WORKING_SET_BYTES {
                 break;
             }
-            let states = vec![aggs[0].create_state().unwrap()];
+            let states = vec![aggs[0].function.create_state().unwrap()];
             pass.held.grow(group_heap_size(&key, &states));
             pass.groups.insert(key, states);
         }
@@ -1402,7 +1406,7 @@ mod tests {
     async fn test_spill_pass_restores_first_group() {
         let aggs = [pass_test_agg("(string_agg:varchar $1:varchar $2:varchar)")];
         let agg = pass_test_aggregation(&aggs);
-        let empty = aggs[0].decode_state(Some("".into())).unwrap();
+        let empty = aggs[0].function.decode_state(Some("".into())).unwrap();
         let fitting = MIN_WORKING_SET_BYTES as usize
             - hash_table_bytes::<(Key32, Vec<AggregateState>)>(1)
             - empty.estimated_size();

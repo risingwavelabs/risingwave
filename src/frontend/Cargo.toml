@@ -84,7 +84,6 @@ risingwave_sqlparser = { workspace = true }
 risingwave_storage = { workspace = true }
 risingwave_variables = { workspace = true }
 rw_futures_util = { workspace = true }
-scopeguard = "1.2.0"
 serde = { workspace = true }
 serde_json = { version = "1", features = ["raw_value"] }
 serde_yaml = "0.9"

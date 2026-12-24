@@ -78,7 +78,7 @@ pub struct FeStartupMessage {
 impl FeStartupMessage {
     pub fn build_with_payload(payload: &[u8]) -> Result<Self> {
         let config = match std::str::from_utf8(payload) {
-            Ok(v) => Ok(v.strip_suffix('\0').unwrap_or(v)),
+            Ok(v) => Ok(v.trim_suffix('\0')),
             Err(err) => Err(Error::new(
                 ErrorKind::InvalidInput,
                 anyhow!(err).context("Input end error"),

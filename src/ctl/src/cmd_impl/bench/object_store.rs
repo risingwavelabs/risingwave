@@ -321,7 +321,7 @@ pub async fn run(args: ObjectStoreArgs, shutdown: CancellationToken) -> Result<(
     let store_from_env = args.store.is_none();
     let store_url = args.store.or_else(|| std::env::var("RW_HUMMOCK_URL").ok())
         .context("provide --store s3://bucket or RW_HUMMOCK_URL; credentials and endpoint use the existing RW environment")?;
-    let store_url = store_url.strip_prefix("hummock+").unwrap_or(&store_url);
+    let store_url = store_url.trim_prefix("hummock+");
     ensure!(
         store_url.starts_with("s3://") || store_url.starts_with("minio://"),
         "this benchmark supports S3/MinIO URLs"

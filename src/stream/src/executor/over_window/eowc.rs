@@ -43,7 +43,7 @@ use risingwave_storage::store::PrefetchOptions;
 use tracing::debug;
 
 use super::watermark_trigger::{TriggerEntry, WatermarkTriggers};
-use crate::cache::ManagedLruCache;
+use crate::cache::{ManagedLruCache, MutGuard};
 use crate::common::metrics::MetricsInfo;
 use crate::consistency::consistency_panic;
 use crate::executor::prelude::*;
@@ -610,21 +610,23 @@ impl<S: StateStore> EowcOverWindowExecutor<S> {
         Ok(())
     }
 
-    async fn ensure_partition_in_cache(
+    /// Return the partition, loading it into the cache on a miss.
+    async fn ensure_partition_in_cache<'a>(
         this: &mut ExecutorInner<S>,
-        cache: &mut PartitionCache,
+        cache: &'a mut PartitionCache,
         encoded_partition_key: &MemcmpEncoded,
         partition_key: &OwnedRow,
-    ) -> StreamExecutorResult<()> {
-        if cache.contains(encoded_partition_key) {
-            return Ok(());
+    ) -> StreamExecutorResult<MutGuard<'a, Partition>> {
+        if let Some(partition) = cache.get_mut(encoded_partition_key) {
+            return Ok(partition);
         }
         Self::ensure_partitions_in_cache(
             this,
             cache,
             &[(encoded_partition_key.clone(), partition_key)],
         )
-        .await
+        .await?;
+        Ok(cache.get_mut(encoded_partition_key).unwrap())
     }
 
     /// Load the partitions not in the cache concurrently, and put them into the cache.
@@ -832,15 +834,14 @@ impl<S: StateStore> EowcOverWindowExecutor<S> {
             let encoded_partition_key = this.encode_partition_key(&partition_key)?;
 
             // Get the partition.
-            Self::ensure_partition_in_cache(
+            let mut partition = Self::ensure_partition_in_cache(
                 this,
                 &mut vars.partitions,
                 &encoded_partition_key,
                 &partition_key,
             )
             .await?;
-            let partition: &mut Partition =
-                &mut vars.partitions.get_mut(&encoded_partition_key).unwrap();
+            let partition: &mut Partition = &mut partition;
 
             // Materialize input to state table.
             this.state_table.insert(input_row);

@@ -1026,6 +1026,8 @@ impl CatalogController {
         })
     }
 
+    /// Return the state tables of the fragment that writes each sink. The committed epoch of these
+    /// tables tells which pending epochs of the sink are dirty.
     pub async fn fetch_sink_with_state_table_ids(
         &self,
         sink_ids: HashSet<SinkId>,
@@ -1038,7 +1040,11 @@ impl CatalogController {
             .filter(
                 fragment::Column::JobId
                     .is_in(sink_ids)
-                    .and(FragmentTypeMask::intersects(FragmentTypeFlag::Sink)),
+                    // The writer of an Iceberg pk-index sink does not have the `Sink` flag.
+                    .and(FragmentTypeMask::intersects_any([
+                        FragmentTypeFlag::Sink,
+                        FragmentTypeFlag::IcebergWithPkIndexWriter,
+                    ])),
             );
 
         let rows: Vec<(JobId, TableIdArray)> = query.into_tuple().all(&inner.db).await?;

@@ -717,12 +717,12 @@ async fn recovery(
                 });
             }
             SinkState::Aborted => {
-                // V3 doesn't produce Aborted rows; tolerate them defensively and drop them so they don't
-                // accumulate across restarts.
-                tracing::warn!(
+                // Recovery aborted this epoch because Hummock did not commit it. Drop the row so
+                // that such rows don't accumulate across restarts.
+                tracing::info!(
                     sink_id = %sink_id,
                     epoch,
-                    "unexpected Aborted state in pk-index sink recovery; cleaning up",
+                    "cleaning up an aborted epoch in pk-index sink recovery",
                 );
                 aborted_epochs.push(epoch);
             }
@@ -735,7 +735,7 @@ async fn recovery(
         tracing::warn!(
             error = %e.as_report(),
             sink_id = %sink_id,
-            "failed to clean unexpected Aborted rows during pk-index sink recovery",
+            "failed to clean Aborted rows during pk-index sink recovery",
         );
     }
     Ok((prev_committed_epoch, pending))

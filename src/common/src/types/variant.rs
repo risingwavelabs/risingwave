@@ -928,7 +928,7 @@ enum PathToken {
 
 fn parse_path(path: &str) -> anyhow::Result<Vec<PathToken>> {
     let original_path = path;
-    let path = path.strip_prefix('$').unwrap_or(path);
+    let path = path.trim_prefix('$');
     let mut chars = path.chars().peekable();
     let mut tokens = vec![];
     while let Some(ch) = chars.next() {
