@@ -46,7 +46,6 @@ use risingwave_pb::id::IcebergCompactionTaskId;
 use risingwave_pb::stream_plan::iceberg_pk_index_compaction_context::{Phase, ResolverTaskInput};
 use risingwave_pb::stream_service::PbIcebergPkIndexSinkRole;
 use risingwave_rpc_client::MetaClient;
-use rw_futures_util::generator::TryGenerator;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -189,7 +188,7 @@ impl CompactionResolverExecutor {
 
     /// Yields the survivor rows, and returns the metadata of the delete files written for the
     /// conflict rows, if any.
-    #[try_stream(ok = Message, error = SinkError, ret = Option<SinkMetadata>)]
+    #[try_stream(ok = DataChunk, error = SinkError, ret = Option<SinkMetadata>)]
     async fn resolve(&self, task_input: &ResolverTaskInput, expected_snapshot: Option<i64>) {
         let table = load_table_at_least(&self.iceberg_config, expected_snapshot)
             .instrument_await("compaction_resolver_load_table")
@@ -267,7 +266,7 @@ impl CompactionResolverExecutor {
     /// CPU-bound, so scanning them inside the actor would rebuild the whole pk index on a single
     /// core, and scanning a file sequentially would pay the object store latency once per row
     /// group.
-    #[try_stream(ok = Message, error = SinkError, ret = OutputScanResult)]
+    #[try_stream(ok = DataChunk, error = SinkError, ret = OutputScanResult)]
     async fn scan_output_files(
         &self,
         file_io: &FileIO,
@@ -346,7 +345,7 @@ impl CompactionResolverExecutor {
                 .execute(chunk)
                 .await?;
             survivor_rows += chunk.cardinality();
-            yield Message::Chunk(chunk.into());
+            yield chunk;
         }
 
         let mut conflicts: HashMap<String, DeleteVector> = HashMap::new();
@@ -386,7 +385,8 @@ impl CompactionResolverExecutor {
 
         let conflict_delete_metadata = yield_from!(
             self.resolve(&task_input, expected_snapshot)
-                .map_error(|e| (e, self.sink_id))
+                .map_ok(|chunk| Message::Chunk(chunk.into()))
+                .map_err(|e| (e, self.sink_id))
         );
 
         let Some(barrier) = self.barrier_receiver.recv().await else {

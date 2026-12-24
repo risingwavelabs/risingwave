@@ -21,7 +21,6 @@ use std::rc::Rc;
 
 use futures::executor::block_on;
 use futures::stream::{self, Stream, StreamExt, TryStreamExt};
-use rw_futures_util::generator::TryGenerator;
 use rw_futures_util::try_stream;
 
 #[derive(Debug, PartialEq)]
@@ -210,6 +209,62 @@ fn test_send() {
 }
 
 #[test]
+fn test_return_scope() {
+    #[try_stream(ok = u32, error = InnerError, ret = u32)]
+    async fn inner(n: u32) {
+        #[expect(clippy::needless_return)]
+        let double = |x: u32| {
+            return x * 2;
+        };
+        let add_one = async {
+            if n > 1 {
+                return n + 1;
+            }
+            n
+        };
+        let n = add_one.await;
+        for i in 0.. {
+            if i == n {
+                return Ok(double(i));
+            }
+            yield i;
+        }
+        Err(InnerError)
+    }
+
+    #[try_stream(ok = u32, error = InnerError)]
+    async fn outer() {
+        yield yield_from!(inner(1));
+        yield yield_from!(inner(2));
+    }
+
+    assert_eq!(collect(outer()), [0, 2, 0, 1, 2, 6].map(Ok));
+}
+
+#[test]
+#[should_panic = "from within another macro"]
+fn test_return_from_macro() {
+    macro_rules! finish {
+        () => {
+            return Ok(())
+        };
+    }
+
+    #[try_stream(ok = u32, error = InnerError, ret = ())]
+    async fn inner() {
+        yield 1;
+        finish!();
+    }
+
+    #[try_stream(ok = u32, error = InnerError)]
+    async fn outer() {
+        yield_from!(inner());
+    }
+
+    collect(outer());
+}
+
+#[test]
 fn test_return_value_in_array() {
     #[try_stream(ok = u32, error = InnerError, ret = u32)]
     async fn inner() {
@@ -233,7 +288,99 @@ fn test_return_value_in_array() {
 }
 
 #[test]
-fn test_map_error() {
+fn test_nested_yield_from() {
+    #[try_stream(ok = u32, error = InnerError, ret = u32)]
+    async fn add_one(x: u32) {
+        yield x;
+        Ok(x + 1)
+    }
+
+    #[try_stream(ok = u32, error = InnerError)]
+    async fn outer() {
+        yield yield_from!(add_one(yield_from!(add_one(1)))).max(10);
+    }
+
+    assert_eq!(collect(outer()), [Ok(1), Ok(2), Ok(10)]);
+}
+
+#[test]
+fn test_unreachable_end() {
+    macro_rules! fail {
+        () => {
+            return Err(InnerError)
+        };
+    }
+
+    /// Returns the first item that is not less than `min`.
+    #[try_stream(ok = T, error = InnerError, ret = T)]
+    async fn skip_until<T>(items: impl Iterator<Item = T>, (min, _): (T, ()))
+    where
+        T: PartialOrd,
+    {
+        for item in items {
+            if item >= min {
+                return Ok(item);
+            }
+            yield item;
+        }
+        fail!();
+    }
+
+    #[try_stream(ok = u32, error = InnerError)]
+    async fn outer() {
+        yield yield_from!(skip_until(1..5, (3, ()))) * 10;
+        yield yield_from!(skip_until(1..3, (3, ()))) * 10;
+    }
+
+    assert_eq!(
+        collect(outer()),
+        [Ok(1), Ok(2), Ok(30), Ok(1), Ok(2), Err(InnerError)]
+    );
+}
+
+#[test]
+fn test_ref_argument() {
+    #[try_stream(ok = String, error = InnerError, ret = u32)]
+    async fn inner(ref s: String, ref mut n: u32) {
+        yield s.clone();
+        *n += 1;
+        yield format!("{s}{n}");
+        Ok(*n)
+    }
+
+    #[try_stream(ok = String, error = InnerError)]
+    async fn outer() {
+        let n = yield_from!(inner("a".to_owned(), 1));
+        yield n.to_string();
+    }
+
+    assert_eq!(collect(outer()), ["a", "a2", "2"].map(|x| Ok(x.to_owned())));
+}
+
+#[test]
+fn test_map_ok() {
+    #[try_stream(ok = u32, error = InnerError, ret = u32)]
+    async fn inner() {
+        yield 1;
+        yield 2;
+        Ok(3)
+    }
+
+    #[try_stream(ok = String, error = InnerError)]
+    async fn outer() {
+        // The return value is not mapped.
+        let ret: u32 = yield_from!(inner().map_ok(|x| x.to_string()));
+        yield format!("return {ret}");
+    }
+
+    assert_eq!(
+        collect(outer()),
+        ["1", "2", "return 3"].map(|x| Ok(x.to_owned()))
+    );
+}
+
+#[test]
+fn test_map_err() {
     #[try_stream(ok = u32, error = InnerError, ret = u32)]
     async fn inner(fail: bool) {
         yield 1;
@@ -246,8 +393,8 @@ fn test_map_error() {
     #[try_stream(ok = u32, error = String)]
     async fn outer() {
         let context = "context".to_owned();
-        yield yield_from!(inner(false).map_error(|e| format!("{context}: {e:?}")));
-        let _ = yield_from!(inner(true).map_error(|e| format!("{context}: {e:?}")));
+        yield yield_from!(inner(false).map_err(|e| format!("{context}: {e:?}")));
+        let _ = yield_from!(inner(true).map_err(|e| format!("{context}: {e:?}")));
     }
 
     assert_eq!(

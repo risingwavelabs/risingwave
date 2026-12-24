@@ -18,8 +18,8 @@ use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
 use syn::visit_mut::{self, VisitMut};
 use syn::{
-    Block, Expr, ExprMacro, Item, ItemFn, Macro, Result, ReturnType, Stmt, StmtMacro, Token, Type,
-    parse_quote, parse_quote_spanned,
+    Block, Expr, ExprBreak, ExprMacro, FnArg, Item, ItemFn, Lifetime, Macro, Pat, PatIdent,
+    PatType, Result, ReturnType, Stmt, StmtMacro, Token, Type, parse_quote, parse_quote_spanned,
 };
 
 /// A drop-in replacement for `futures_async_stream::try_stream` with support for delegating to
@@ -37,10 +37,13 @@ use syn::{
 /// # `ret`
 ///
 /// A function with a `ret = <type>` argument returns a value of that type when it finishes. It
-/// creates a `TryGenerator` instead of a `Stream`, so it can only be consumed by `yield_from!`.
+/// creates a `Generator` instead of a `Stream`, so it can only be consumed by `yield_from!`.
 ///
-/// Such a function must end with an explicit `Ok(<value>)`. Without `ret`, the final `Ok(())` is
-/// added automatically.
+/// Such a function must not reach its end without a value: it ends with an explicit `Ok(<value>)`,
+/// unless the end is unreachable. Without `ret`, the final `Ok(())` is added automatically.
+///
+/// `return Ok(..)` cannot come from another macro, neither from its arguments nor from its
+/// expansion. `return Err(..)` can, for example from `bail!`.
 ///
 /// ```ignore
 /// #[try_stream(ok = Message, error = StreamExecutorError)]
@@ -108,7 +111,11 @@ fn expand_yield_from(input: TokenStream) -> Result<TokenStream> {
     );
     if let Some(TokenTree::Group(body)) = body {
         let mut block: Block = syn::parse2(body.to_token_stream())?;
-        YieldFrom { in_generator: true }.visit_block_mut(&mut block);
+        YieldFrom {
+            in_generator: true,
+            depth: 0,
+        }
+        .visit_block_mut(&mut block);
         *body = syn::parse2(block.into_token_stream())?;
     }
     Ok(tokens.into_iter().collect())
@@ -119,6 +126,8 @@ fn expand_yield_from(input: TokenStream) -> Result<TokenStream> {
 struct YieldFrom {
     /// Whether the current scope is the generator itself, instead of a closure or an async block.
     in_generator: bool,
+    /// The number of `yield_from!` around the current expression.
+    depth: usize,
 }
 
 impl VisitMut for YieldFrom {
@@ -151,7 +160,13 @@ impl VisitMut for YieldFrom {
                     Expr::Closure(_) => false,
                     _ => self.in_generator,
                 };
-                visit_mut::visit_expr_mut(&mut Self { in_generator }, expr);
+                visit_mut::visit_expr_mut(
+                    &mut Self {
+                        in_generator,
+                        ..*self
+                    },
+                    expr,
+                );
             }
         }
     }
@@ -171,16 +186,23 @@ impl YieldFrom {
             Ok(generator) => generator,
             Err(e) => return Expr::Verbatim(e.into_compile_error()),
         };
-        self.visit_expr_mut(&mut generator);
+        Self {
+            depth: self.depth + 1,
+            ..*self
+        }
+        .visit_expr_mut(&mut generator);
 
-        parse_quote_spanned! {hygienic(mac.path.span())=>
-            'generator: {
+        let span = hygienic(mac.path.span());
+        // The compiler warns if nested labels have the same name.
+        let label = Lifetime::new(&format!("'generator{}", self.depth), span);
+        parse_quote_spanned! {span=>
+            #label: {
                 #[for_await]
-                for step in ::rw_futures_util::generator::Steps(#generator) {
+                for step in ::rw_futures_util::generator::Steps::new(#generator) {
                     match step {
                         ::rw_futures_util::generator::Step::Yield(item) => yield item,
                         ::rw_futures_util::generator::Step::Return(result) => {
-                            break 'generator result?
+                            break #label result?
                         }
                     }
                 }
@@ -246,9 +268,8 @@ impl Parse for GeneratorArgs {
     }
 }
 
-/// Expands a function with `ret` to a coroutine whose return type is `Result<ret, error>`.
-///
-/// `futures_async_stream` only supports coroutines that return `Result<(), error>`.
+/// Expands a function with `ret` to one that returns a `Generator`, a stream that yields a
+/// `Step::Yield` for each item and finally a `Step::Return`.
 fn expand_generator(args: TokenStream, input: TokenStream) -> Result<TokenStream> {
     let GeneratorArgs { ok, error, ret } = syn::parse2(args)?;
     let ItemFn {
@@ -268,29 +289,46 @@ fn expand_generator(args: TokenStream, input: TokenStream) -> Result<TokenStream
         ));
     }
     sig.output = parse_quote! {
-        -> impl ::rw_futures_util::generator::TryGenerator<Ok = #ok, Error = #error, Return = #ret>
+        -> ::rw_futures_util::generator::Generator<
+            impl ::rw_futures_util::generator::Stream<
+                Item = ::std::result::Result<
+                    ::rw_futures_util::generator::Step<#ok, #ret>,
+                    #error,
+                >,
+            >,
+        >
     };
 
-    CoroutineBody.visit_block_mut(&mut block);
-    let cx = context_ident();
-    // Ensure that the closure below is a coroutine even if it never suspends.
-    block.stmts.insert(
-        0,
-        parse_quote! {
-            if false {
-                #cx = yield ::std::task::Poll::Pending;
-            }
-        },
-    );
+    // A `ref` argument borrows from the generator, so it can only be bound in the body.
+    for (i, arg) in sig.inputs.iter_mut().enumerate() {
+        if let FnArg::Typed(PatType { pat, .. }) = arg
+            && let Pat::Ident(PatIdent {
+                by_ref: Some(_),
+                mutability,
+                ident,
+                ..
+            }) = &**pat
+        {
+            let arg = Ident::new(&format!("arg{i}"), hygienic(ident.span()));
+            let owned = parse_quote!(#mutability #arg);
+            block.stmts.insert(0, parse_quote!(let #pat = #arg;));
+            **pat = owned;
+        }
+    }
+
+    GeneratorBody.visit_block_mut(&mut block);
+    let body = body_label(block.brace_token.span.join());
+    // The variable must not be visible in the user code.
+    let result = Ident::new("result", Span::mixed_site());
     Ok(quote! {
         #(#attrs)*
         #vis #sig {
-            ::rw_futures_util::generator::from_coroutine(
-                #[coroutine]
-                static move |mut #cx: ::rw_futures_util::generator::ResumeContext|
-                    -> ::std::result::Result<#ret, #error>
-                #block
-            )
+            ::rw_futures_util::generator::Generator::new(::futures_async_stream::try_stream_block! {
+                let #result: ::std::result::Result<#ret, #error> = #body: #block;
+                // The body may never finish, for example if it is an infinite loop.
+                #[allow(unreachable_code)]
+                { yield ::rw_futures_util::generator::Step::Return(#result?); }
+            })
         }
     })
 }
@@ -301,36 +339,19 @@ fn hygienic(span: Span) -> Span {
     Span::mixed_site().located_at(span)
 }
 
-fn context_ident() -> Ident {
-    Ident::new("cx", Span::mixed_site())
+fn body_label(span: Span) -> Lifetime {
+    Lifetime::new("'body", hygienic(span))
 }
 
-/// Desugars `yield`, `.await` and `#[for_await]` in the same way as `futures_async_stream`.
-struct CoroutineBody;
+/// Rewrites the body of a function with `ret`:
+///
+/// - `yield <item>` to `yield Step::Yield(<item>)`
+/// - `return <result>` to `break 'body <result>`
+struct GeneratorBody;
 
-impl CoroutineBody {
-    /// Drives `poll`, an expression of type `Poll<_>` that may use `cx`, to completion.
-    fn poll_loop(span: Span, poll: TokenStream) -> TokenStream {
-        let cx = context_ident();
-        quote_spanned! {span=>
-            loop {
-                // SAFETY: `cx` comes from the latest resumption and is not held across the `yield`.
-                let poll = {
-                    let cx = unsafe { #cx.get() };
-                    #poll
-                };
-                match poll {
-                    ::std::task::Poll::Ready(output) => break output,
-                    ::std::task::Poll::Pending => #cx = yield ::std::task::Poll::Pending,
-                }
-            }
-        }
-    }
-}
-
-impl VisitMut for CoroutineBody {
+impl VisitMut for GeneratorBody {
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
-        // These have their own `.await` and `yield` scope.
+        // These have their own `yield` and `return` scope.
         if matches!(expr, Expr::Async(_) | Expr::Closure(_)) {
             return;
         }
@@ -338,56 +359,18 @@ impl VisitMut for CoroutineBody {
 
         match expr {
             Expr::Yield(e) => {
-                let cx = context_ident();
-                let item = match &e.expr {
-                    Some(item) => item.to_token_stream(),
-                    None => quote!(()),
-                };
-                *expr = parse_quote_spanned! {hygienic(e.yield_token.span)=>
-                    #cx = yield ::std::task::Poll::Ready(#item)
-                };
+                let item = e.expr.take().unwrap_or_else(|| parse_quote!(()));
+                e.expr = Some(parse_quote_spanned! {hygienic(e.yield_token.span)=>
+                    ::rw_futures_util::generator::Step::Yield(#item)
+                });
             }
-            Expr::Await(e) => {
-                let span = hygienic(e.await_token.span);
-                let base = &e.base;
-                let output = Self::poll_loop(
-                    span,
-                    quote_spanned!(span=> ::std::future::Future::poll(future.as_mut(), cx)),
-                );
-                *expr = parse_quote_spanned! {span=>
-                    match ::std::future::IntoFuture::into_future(#base) {
-                        future => {
-                            let mut future = ::std::pin::pin!(future);
-                            #output
-                        }
-                    }
-                };
-            }
-            Expr::ForLoop(e) => {
-                let Some(i) = e.attrs.iter().position(|a| a.path().is_ident("for_await")) else {
-                    return;
-                };
-                e.attrs.remove(i);
-                let span = hygienic(e.for_token.span);
-                let (attrs, label, pat, stream) = (&e.attrs, &e.label, &e.pat, &e.expr);
-                let stmts = &e.body.stmts;
-                let next = Self::poll_loop(
-                    span,
-                    quote_spanned! {span=>
-                        ::rw_futures_util::generator::Stream::poll_next(stream.as_mut(), cx)
-                    },
-                );
-                *expr = parse_quote_spanned! {span=>
-                    {
-                        let stream = #stream;
-                        let mut stream = ::std::pin::pin!(stream);
-                        #(#attrs)*
-                        #label while let ::std::option::Option::Some(item) = #next {
-                            let #pat = item;
-                            #(#stmts)*
-                        }
-                    }
-                };
+            Expr::Return(e) => {
+                *expr = Expr::Break(ExprBreak {
+                    attrs: std::mem::take(&mut e.attrs),
+                    break_token: Token![break](hygienic(e.return_token.span)),
+                    label: Some(body_label(e.return_token.span)),
+                    expr: e.expr.take(),
+                });
             }
             _ => {}
         }

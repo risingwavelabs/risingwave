@@ -15340,6 +15340,7 @@ version = "0.0.0"
 dependencies = [
  "futures",
  "futures-async-stream",
+ "pin-project",
  "pin-project-lite",
  "rw_futures_util_macro",
  "tokio",

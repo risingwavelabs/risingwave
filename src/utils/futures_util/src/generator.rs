@@ -14,169 +14,124 @@
 
 //! Runtime support for [`try_stream`](crate::try_stream).
 
-use std::ops::{Coroutine, CoroutineState};
 use std::pin::Pin;
-use std::ptr::NonNull;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 #[doc(hidden)]
 pub use futures::Stream;
+use futures::stream::{MapErr, TryStreamExt};
+use pin_project::pin_project;
 
-/// The outcome of driving a [`TryGenerator`] to its next suspension point.
-///
-/// This has the same shape as [`CoroutineState`], so converting between them is free.
+/// A step of a [`Generator`].
 pub enum Step<T, R> {
+    /// An item. More steps follow.
     Yield(T),
+    /// The return value. This is the last step.
     Return(R),
 }
 
 /// A fallible asynchronous generator that yields items and finally returns a value or an error.
 ///
-/// Every fallible [`Stream`] is a generator that returns `()`. `#[try_stream(.., ret = R)]` creates
-/// generators that return `R`. Use `yield_from!` in a `#[try_stream]` body to delegate to one.
-pub trait TryGenerator {
-    type Ok;
-    type Error;
-    type Return;
-
-    /// Must not be called again after it returns [`Step::Return`].
-    #[expect(clippy::type_complexity)]
-    fn poll_step(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Step<Self::Ok, Result<Self::Return, Self::Error>>>;
-
-    /// Maps the error of this generator. This is `TryStreamExt::map_err` for generators, under
-    /// another name because every fallible stream is also a generator.
-    fn map_error<E, F>(self, f: F) -> MapError<Self, F>
-    where
-        Self: Sized,
-        F: FnMut(Self::Error) -> E,
-    {
-        MapError { generator: self, f }
-    }
+/// It is created by `#[try_stream(.., ret = <type>)]` and consumed by `yield_from!` in the body of
+/// another `#[try_stream]`. It is not a [`Stream`] on purpose, because the return value would be easy
+/// to miss.
+#[must_use = "generators do nothing unless consumed by `yield_from!`"]
+#[pin_project]
+pub struct Generator<S> {
+    #[pin]
+    steps: S,
 }
 
-pin_project_lite::pin_project! {
-    /// See [`TryGenerator::map_error`].
-    pub struct MapError<G, F> {
-        #[pin]
-        generator: G,
-        f: F,
-    }
-}
-
-impl<G, E, F> TryGenerator for MapError<G, F>
+impl<S, T, R, E> Generator<S>
 where
-    G: TryGenerator,
-    F: FnMut(G::Error) -> E,
+    S: Stream<Item = Result<Step<T, R>, E>>,
 {
-    type Error = E;
-    type Ok = G::Ok;
-    type Return = G::Return;
+    /// Used by the expansion of `#[try_stream(.., ret = <type>)]`. The last item of `steps` must be
+    /// either [`Step::Return`] or an error.
+    #[doc(hidden)]
+    pub fn new(steps: S) -> Self {
+        Self { steps }
+    }
 
-    #[inline]
-    fn poll_step(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Step<Self::Ok, Result<Self::Return, Self::Error>>> {
-        let this = self.project();
-        this.generator.poll_step(cx).map(|step| match step {
-            Step::Yield(item) => Step::Yield(item),
-            Step::Return(result) => Step::Return(result.map_err(this.f)),
-        })
+    /// Maps the items of this generator, like [`TryStreamExt::map_ok`] for streams.
+    pub fn map_ok<T2, F>(self, mut f: F) -> Generator<impl Stream<Item = Result<Step<T2, R>, E>>>
+    where
+        F: FnMut(T) -> T2,
+    {
+        Generator {
+            steps: self.steps.map_ok(move |step| match step {
+                Step::Yield(item) => Step::Yield(f(item)),
+                Step::Return(value) => Step::Return(value),
+            }),
+        }
+    }
+
+    /// Maps the error of this generator, like [`TryStreamExt::map_err`] for streams.
+    pub fn map_err<E2, F>(self, f: F) -> Generator<MapErr<S, F>>
+    where
+        F: FnMut(E) -> E2,
+    {
+        Generator {
+            steps: self.steps.map_err(f),
+        }
     }
 }
 
-impl<S, T, E> TryGenerator for S
+/// Used by the expansion of `yield_from!`. Adapts a [`Generator`], or a fallible stream as a
+/// generator that returns `()`, to a stream of steps that never ends by itself.
+///
+/// The error is a part of [`Step::Return`] instead of wrapping the step, as this makes the
+/// forwarding of items faster.
+#[doc(hidden)]
+#[pin_project]
+pub struct Steps<G> {
+    #[pin]
+    generator: G,
+}
+
+impl<G> Steps<G> {
+    pub fn new(generator: G) -> Self
+    where
+        // Report an unsupported argument of `yield_from!` at the argument.
+        Self: Stream,
+    {
+        Self { generator }
+    }
+}
+
+impl<S, T, E> Stream for Steps<S>
 where
     S: Stream<Item = Result<T, E>>,
 {
-    type Error = E;
-    type Ok = T;
-    type Return = ();
-
-    #[inline]
-    fn poll_step(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Step<Self::Ok, Result<Self::Return, Self::Error>>> {
-        self.poll_next(cx).map(|item| match item {
-            Some(Ok(item)) => Step::Yield(item),
-            Some(Err(e)) => Step::Return(Err(e)),
-            None => Step::Return(Ok(())),
-        })
-    }
-}
-
-/// Used by the expansion of `yield_from!`. Exposes the steps of a generator as a stream, so that
-/// `#[for_await]` polls the generator directly. The stream never ends by itself.
-#[doc(hidden)]
-#[repr(transparent)]
-pub struct Steps<G>(pub G);
-
-impl<G: TryGenerator> Stream for Steps<G> {
-    type Item = Step<G::Ok, Result<G::Return, G::Error>>;
+    type Item = Step<T, Result<(), E>>;
 
     #[inline]
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // SAFETY: Structural pinning of the only field.
-        let generator = unsafe { self.map_unchecked_mut(|this| &mut this.0) };
-        generator.poll_step(cx).map(Some)
+        let step = match ready!(self.project().generator.poll_next(cx)) {
+            Some(Ok(item)) => Step::Yield(item),
+            Some(Err(e)) => Step::Return(Err(e)),
+            None => Step::Return(Ok(())),
+        };
+        Poll::Ready(Some(step))
     }
 }
 
-/// The task context passed to a coroutine on each resumption, with its lifetimes erased.
-#[doc(hidden)]
-#[derive(Clone, Copy)]
-pub struct ResumeContext(NonNull<Context<'static>>);
-
-// SAFETY: The pointer is only dereferenced while the `poll_step` call that created it is running.
-unsafe impl Send for ResumeContext {}
-// SAFETY: Same as above.
-unsafe impl Sync for ResumeContext {}
-
-impl ResumeContext {
-    /// # Safety
-    ///
-    /// Must be called on the value of the latest resumption, and the result must not be held across
-    /// a `yield`.
-    #[inline]
-    pub unsafe fn get<'a, 'b>(self) -> &'a mut Context<'b> {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { &mut *self.0.as_ptr().cast() }
-    }
-}
-
-/// Used by the expansion of `#[try_stream(.., ret = R)]`.
-#[doc(hidden)]
-pub fn from_coroutine<G, T, R, E>(coroutine: G) -> impl TryGenerator<Ok = T, Error = E, Return = R>
+impl<S, T, R, E> Stream for Steps<Generator<S>>
 where
-    G: Coroutine<ResumeContext, Yield = Poll<T>, Return = Result<R, E>>,
+    S: Stream<Item = Result<Step<T, R>, E>>,
 {
-    CoroutineGenerator(coroutine)
-}
-
-struct CoroutineGenerator<G>(G);
-
-impl<G, T, R, E> TryGenerator for CoroutineGenerator<G>
-where
-    G: Coroutine<ResumeContext, Yield = Poll<T>, Return = Result<R, E>>,
-{
-    type Error = E;
-    type Ok = T;
-    type Return = R;
+    type Item = Step<T, Result<R, E>>;
 
     #[inline]
-    fn poll_step(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Step<Self::Ok, Result<Self::Return, Self::Error>>> {
-        // SAFETY: Structural pinning of the only field.
-        let coroutine = unsafe { self.map_unchecked_mut(|this| &mut this.0) };
-        match coroutine.resume(ResumeContext(NonNull::from(cx).cast())) {
-            CoroutineState::Yielded(item) => item.map(Step::Yield),
-            CoroutineState::Complete(result) => Poll::Ready(Step::Return(result)),
-        }
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let steps = self.project().generator.project().steps;
+        let step = match ready!(steps.poll_next(cx)) {
+            Some(Ok(Step::Yield(item))) => Step::Yield(item),
+            Some(Ok(Step::Return(value))) => Step::Return(Ok(value)),
+            Some(Err(e)) => Step::Return(Err(e)),
+            // `#[try_stream]` cannot rewrite a `return` that comes from another macro.
+            None => panic!("a generator must not use `return Ok(())` from within another macro"),
+        };
+        Poll::Ready(Some(step))
     }
 }
