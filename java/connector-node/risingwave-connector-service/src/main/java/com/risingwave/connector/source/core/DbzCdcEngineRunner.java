@@ -123,6 +123,7 @@ public class DbzCdcEngineRunner {
                         r -> new Thread(r, "rw-dbz-engine-runner-" + sourceId)) {
                     @Override
                     protected void terminated() {
+                        DbzCdcEngineRunner.this.running.set(false);
                         DbzCdcEngineRunner.this.termination.complete(null);
                     }
                 };
@@ -151,7 +152,14 @@ public class DbzCdcEngineRunner {
         }
 
         try {
-            this.executor.execute(this.engine);
+            this.executor.execute(
+                    () -> {
+                        try {
+                            this.engine.run();
+                        } finally {
+                            this.executor.shutdown();
+                        }
+                    });
         } catch (RuntimeException | Error e) {
             this.running.set(false);
             this.abortStartup(e);
