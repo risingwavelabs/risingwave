@@ -307,12 +307,9 @@ impl CompactionResolverExecutor {
                 .map(|path| plan_output_file_splits(file_io, path, data_file_locator)),
         )
         .buffered(OUTPUT_FILE_OPEN_CONCURRENCY)
-        .try_collect::<Vec<_>>()
+        .try_concat()
         .instrument_await("compaction_resolver_plan_output_scan")
-        .await?
-        .into_iter()
-        .flatten()
-        .collect();
+        .await?;
         tracing::info!(
             sink_id = %self.sink_id,
             output_files = output_data_file_paths.len(),
@@ -479,35 +476,36 @@ async fn collect_delete_diff_pks(
         "compaction resolver collecting delete diff"
     );
 
-    let pks: Vec<Vec<OwnedRow>> = futures::stream::iter(changed.into_iter().map(
-        |(input_path, delete_r, delete_n)| async move {
-            let (positions_n, positions_r) = futures::future::try_join(
-                read_position_deletes_from_file(file_io, delete_n),
-                async {
-                    match delete_r {
-                        Some(delete_r) => read_position_deletes_from_file(file_io, delete_r)
-                            .await
-                            .map(Some),
-                        None => Ok(None),
-                    }
-                },
-            )
-            .await
-            .map_err(SinkError::Iceberg)?;
-            let mut diff = positions_n;
-            if let Some(positions_r) = &positions_r {
-                diff -= positions_r;
-            }
-            if diff.is_empty() {
-                return Ok(Vec::new());
-            }
-            scan_input_pks_at_positions(file_io, input_path, pk_field_ids, &diff).await
-        },
-    ))
+    futures::stream::iter(
+        changed
+            .into_iter()
+            .map(|(input_path, delete_r, delete_n)| async move {
+                let (mut diff, positions_r) = futures::future::try_join(
+                    read_position_deletes_from_file(file_io, delete_n),
+                    async {
+                        match delete_r {
+                            Some(delete_r) => {
+                                read_position_deletes_from_file(file_io, delete_r).await
+                            }
+                            None => Ok(DeleteVector::default()),
+                        }
+                    },
+                )
+                .await
+                .map_err(SinkError::Iceberg)?;
+                diff -= &positions_r;
+                if diff.is_empty() {
+                    return Ok(Vec::new());
+                }
+                scan_input_pks_at_positions(file_io, input_path, pk_field_ids, &diff).await
+            }),
+    )
     .buffer_unordered(DELETE_DIFF_CONCURRENCY)
-    .try_collect()
-    .await?;
-    Ok(pks.into_iter().flatten().map(CompactionPk).collect())
+    .try_fold(HashSet::new(), |mut pks, file_pks| async move {
+        pks.extend(file_pks.into_iter().map(CompactionPk));
+        Ok(pks)
+    })
+    .await
 }
 
 /// Returns `(input path, delete file at R, delete file at N)` for every input data file whose live
@@ -637,7 +635,7 @@ async fn scan_input_pks_at_positions(
     pk_field_ids: &[i32],
     want_positions: &DeleteVector,
 ) -> Result<Vec<OwnedRow>, SinkError> {
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(want_positions.len() as usize);
     let input_file = file_io.new_input(path)?;
     let metadata = input_file.metadata().await?;
     let reader = input_file.reader().await?;
