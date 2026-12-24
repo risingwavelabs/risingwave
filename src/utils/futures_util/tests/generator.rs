@@ -193,6 +193,29 @@ fn test_send() {
 }
 
 #[test]
+fn test_return_value_in_array() {
+    #[try_stream(ok = u32, error = InnerError, ret = u32)]
+    async fn inner() {
+        yield 1;
+        Ok(2)
+    }
+
+    #[try_stream(ok = u32, error = InnerError, ret = [u32; 2])]
+    async fn repeat() {
+        Ok([yield_from!(inner()); 2])
+    }
+
+    #[try_stream(ok = u32, error = InnerError)]
+    async fn outer() {
+        for i in yield_from!(repeat()) {
+            yield i;
+        }
+    }
+
+    assert_eq!(collect(outer()), [Ok(1), Ok(2), Ok(2)]);
+}
+
+#[test]
 fn test_map_error() {
     #[try_stream(ok = u32, error = InnerError, ret = u32)]
     async fn inner(fail: bool) {

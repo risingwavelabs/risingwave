@@ -61,7 +61,7 @@ pub fn try_stream(
     input: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
     let args = TokenStream::from(args);
-    let input = expand_yield_from(input.into());
+    let input = expand_yield_from(input.into(), false);
     if has_ret(&args) {
         expand_generator(args, input).unwrap_or_else(|e| e.into_compile_error())
     } else {
@@ -93,19 +93,23 @@ fn is_punct(token: &TokenTree, ch: char) -> bool {
 /// Recursively expands each `yield_from!(<generator>)` in `input`.
 ///
 /// This works on tokens instead of the syntax tree, so that all other tokens are passed through to
-/// `futures_async_stream` as they are.
-fn expand_yield_from(input: TokenStream) -> TokenStream {
+/// `futures_async_stream` as they are. `in_braces` is whether `input` is the content of `{ .. }`,
+/// which may contain statements.
+fn expand_yield_from(input: TokenStream, in_braces: bool) -> TokenStream {
     let mut output = TokenStream::new();
     let mut tokens = input.into_iter().peekable();
-    // Whether the next token may start a statement.
-    let mut at_stmt_start = true;
+    // Whether the next token may start a statement, or follows the attributes of one.
+    let mut at_stmt_start = in_braces;
 
     while let Some(token) = tokens.next() {
-        let is_stmt_start = std::mem::replace(
-            &mut at_stmt_start,
-            is_punct(&token, ';')
-                || matches!(&token, TokenTree::Group(group) if group.delimiter() == Delimiter::Brace),
-        );
+        let is_stmt_start = at_stmt_start;
+        at_stmt_start = in_braces
+            && match &token {
+                TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => true,
+                // `#[attribute]`
+                TokenTree::Group(group) if group.delimiter() == Delimiter::Bracket => is_stmt_start,
+                token => is_punct(token, ';') || (is_stmt_start && is_punct(token, '#')),
+            };
         match token {
             TokenTree::Ident(ident) if ident == "yield_from" => {
                 let Some(bang) = tokens.next_if(|t| is_punct(t, '!')) else {
@@ -115,7 +119,7 @@ fn expand_yield_from(input: TokenStream) -> TokenStream {
                 match tokens.next_if(|t| matches!(t, TokenTree::Group(_))) {
                     Some(TokenTree::Group(generator)) => {
                         let mut expanded =
-                            yield_from(ident.span(), expand_yield_from(generator.stream()));
+                            yield_from(ident.span(), expand_yield_from(generator.stream(), false));
                         if is_stmt_start && tokens.peek().is_some_and(|t| is_punct(t, ';')) {
                             expanded = warn_if_discarded(ident.span(), expanded);
                         }
@@ -125,7 +129,11 @@ fn expand_yield_from(input: TokenStream) -> TokenStream {
                 }
             }
             TokenTree::Group(group) => {
-                let mut expanded = Group::new(group.delimiter(), expand_yield_from(group.stream()));
+                let in_braces = group.delimiter() == Delimiter::Brace;
+                let mut expanded = Group::new(
+                    group.delimiter(),
+                    expand_yield_from(group.stream(), in_braces),
+                );
                 expanded.set_span(group.span());
                 output.extend([TokenTree::Group(expanded)]);
             }
@@ -235,6 +243,15 @@ fn expand_generator(args: TokenStream, input: TokenStream) -> Result<TokenStream
 
     CoroutineBody.visit_block_mut(&mut block);
     let cx = context_ident();
+    // Ensure that the closure below is a coroutine even if it never suspends.
+    block.stmts.insert(
+        0,
+        parse_quote! {
+            if false {
+                #cx = yield ::std::task::Poll::Pending;
+            }
+        },
+    );
     Ok(quote! {
         #(#attrs)*
         #vis #sig {
@@ -242,13 +259,7 @@ fn expand_generator(args: TokenStream, input: TokenStream) -> Result<TokenStream
                 #[coroutine]
                 static move |mut #cx: ::rw_futures_util::generator::ResumeContext|
                     -> ::std::result::Result<#ret, #error>
-                {
-                    // Ensure that this closure is a coroutine even if it never suspends.
-                    if false {
-                        #cx = yield ::std::task::Poll::Pending;
-                    }
-                    #block
-                }
+                #block
             )
         }
     })
@@ -363,31 +374,21 @@ mod tests {
 
     #[test]
     fn test_warn_if_discarded() {
-        let warns = |input| {
-            expand_yield_from(input)
+        let warns = |input: &str| {
+            expand_yield_from(input.parse().unwrap(), false)
                 .to_string()
                 .contains("unused_results")
         };
 
-        assert!(warns(quote!({
-            yield_from!(a);
-        })));
-        assert!(warns(quote!({
-            b;
-            yield_from!(a);
-        })));
-        assert!(warns(quote!({
-            if b {}
-            yield_from!(a);
-        })));
+        assert!(warns("{ yield_from!(a); }"));
+        assert!(warns("{ b; yield_from!(a); }"));
+        assert!(warns("{ if b {} yield_from!(a); }"));
+        assert!(warns("{ #[b] #[c] yield_from!(a); }"));
 
-        assert!(!warns(quote!({ yield_from!(a) })));
-        assert!(!warns(quote!({
-            let _ = yield_from!(a);
-        })));
-        assert!(!warns(quote!({
-            return yield_from!(a);
-        })));
-        assert!(!warns(quote!({ while yield_from!(a) {} })));
+        assert!(!warns("{ yield_from!(a) }"));
+        assert!(!warns("{ let _ = yield_from!(a); }"));
+        assert!(!warns("{ return yield_from!(a); }"));
+        assert!(!warns("{ while yield_from!(a) {} }"));
+        assert!(!warns("{ [yield_from!(a); 2] }"));
     }
 }
