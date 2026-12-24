@@ -31,11 +31,14 @@ mod tests {
     use risingwave_pb::stream_plan::{PbStreamNode, StreamScanNode, StreamScanType};
     use tokio::sync::{mpsc, oneshot};
 
-    use crate::barrier::Command;
+    use crate::barrier::{Command, ReplaceStreamJobPlan};
     use crate::controller::catalog::*;
     use crate::manager::{LocalNotification, MetaOpts, WorkerKey};
-    use crate::model::{Fragment, FragmentDownstreamRelation};
+    use crate::model::{
+        Fragment, FragmentDownstreamRelation, StreamJobFragments, StreamJobFragmentsToCreate,
+    };
     use crate::serving::ServingVnodeMapping;
+    use crate::stream::ReplaceJobSplitPlan;
 
     const TEST_DATABASE_ID: DatabaseId = DatabaseId::new(1);
     const TEST_SCHEMA_ID: SchemaId = SchemaId::new(2);
@@ -3338,6 +3341,118 @@ mod tests {
                 .one(&mgr.inner.read().await.db)
                 .await?
                 .is_none()
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_finish_replace_streaming_job() -> MetaResult<()> {
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let old_fragment_id = FragmentId::new(1);
+        let new_fragment_id = FragmentId::new(2);
+
+        let inner = mgr.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let job_id = CatalogController::create_object(
+            &txn,
+            ObjectType::Table,
+            TEST_OWNER_ID,
+            Some(TEST_SCHEMA_ID.as_object_id()),
+        )
+        .await?
+        .oid
+        .as_job_id();
+        let table_id = job_id.as_mv_table_id();
+        insert_test_table(
+            &txn,
+            table_id,
+            "mv_to_replace",
+            TableType::MaterializedView,
+            None,
+            "CREATE MATERIALIZED VIEW mv_to_replace AS SELECT 1",
+        )
+        .await?;
+        insert_test_streaming_job_model(&txn, job_id, None).await?;
+        insert_test_fragment(&txn, old_fragment_id, job_id, TableIdArray::default()).await?;
+        txn.commit().await?;
+        drop(inner);
+
+        let mut table = mgr
+            .get_table_by_ids(vec![table_id], false)
+            .await?
+            .pop()
+            .unwrap();
+        table.definition = "CREATE MATERIALIZED VIEW mv_to_replace AS SELECT 2".to_owned();
+        table.fragment_id = new_fragment_id;
+        let streaming_job = crate::manager::StreamingJob::MaterializedView(table);
+        let streaming_job_model = mgr
+            .create_job_catalog_for_replace(&streaming_job, None, None, None)
+            .await?;
+        let tmp_id = streaming_job_model.job_id;
+        let new_fragments = StreamJobFragmentsToCreate {
+            inner: StreamJobFragments::for_test(
+                tmp_id,
+                BTreeMap::from([(
+                    new_fragment_id,
+                    Fragment {
+                        fragment_id: new_fragment_id,
+                        distribution_type: PbFragmentDistributionType::Hash,
+                        maybe_vnode_count: Some(1),
+                        ..Default::default()
+                    },
+                )]),
+            ),
+            downstreams: Default::default(),
+        };
+        mgr.prepare_stream_job_fragments(&new_fragments, &streaming_job, true, None)
+            .await?;
+        // Until the job is replaced, recovery cleans up the temporary job.
+        assert_eq!(
+            mgr.get_streaming_job_status(tmp_id).await?,
+            JobStatus::Initial
+        );
+
+        mgr.finish_replace_streaming_job(
+            &ReplaceStreamJobPlan {
+                old_fragments: StreamJobFragments::for_test(job_id, Default::default()),
+                new_fragments,
+                database_resource_group: "default".to_owned(),
+                replace_upstream: Default::default(),
+                upstream_fragment_downstreams: Default::default(),
+                split_plan: ReplaceJobSplitPlan::Discovered(Default::default()),
+                streaming_job,
+                streaming_job_model,
+                tmp_id,
+                updated_sink_catalogs: vec![],
+                drop_table_connector_ctx: None,
+                auto_refresh_schema_sinks: None,
+            },
+            &Default::default(),
+        )
+        .await?;
+
+        // The DDL aborts the replacement if a later step of completing the barrier fails, and then
+        // recovery runs. Both must keep the new job.
+        mgr.try_abort_replacing_streaming_job(tmp_id, None).await?;
+        let cleaned = mgr
+            .clean_dirty_creating_jobs(Some(TEST_DATABASE_ID))
+            .await?;
+        assert!(cleaned.streaming_job_ids.is_empty());
+
+        let db = &mgr.inner.read().await.db;
+        let fragments = fragment::Entity::find().all(db).await?;
+        assert_eq!(fragments.len(), 1);
+        assert_eq!(fragments[0].fragment_id, new_fragment_id);
+        assert_eq!(fragments[0].job_id, job_id);
+        assert!(Object::find_by_id(tmp_id).one(db).await?.is_none());
+        assert_eq!(
+            Table::find_by_id(table_id)
+                .one(db)
+                .await?
+                .unwrap()
+                .definition,
+            "CREATE MATERIALIZED VIEW mv_to_replace AS SELECT 2"
         );
 
         Ok(())

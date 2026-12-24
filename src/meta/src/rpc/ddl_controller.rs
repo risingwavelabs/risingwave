@@ -75,7 +75,6 @@ use crate::barrier::{BarrierManagerRef, Command, build_sink_schema_change};
 use crate::controller::catalog::{
     CrossDbSubscriptionInfo, DropTableConnectorContext, ReleaseContext,
 };
-use crate::controller::streaming_job::{FinishAutoRefreshSchemaSinkContext, SinkIntoTableContext};
 use crate::controller::utils::build_select_node_list;
 use crate::error::{MetaErrorInner, bail_invalid_parameter};
 use crate::manager::iceberg_pk_index_sink::IcebergPkIndexSinkManager;
@@ -1790,10 +1789,7 @@ impl DdlController {
         });
 
         tracing::debug!(id = %job_id, "building replace streaming job");
-        let mut updated_sink_catalogs = vec![];
-
-        let mut drop_table_connector_ctx = None;
-        let result: MetaResult<_> = try {
+        let result: MetaResult<()> = try {
             let (mut ctx, mut stream_job_fragments) = self
                 .build_replace_job(
                     ctx,
@@ -1804,19 +1800,6 @@ impl DdlController {
                     streaming_job_model,
                 )
                 .await?;
-            drop_table_connector_ctx = ctx.drop_table_connector_ctx.clone();
-            let auto_refresh_schema_sink_finish_ctx =
-                ctx.auto_refresh_schema_sinks.as_ref().map(|sinks| {
-                    sinks
-                        .iter()
-                        .map(|sink| FinishAutoRefreshSchemaSinkContext {
-                            tmp_sink_id: sink.tmp_sink_id,
-                            original_sink_id: sink.original_sink.id,
-                            columns: sink.new_schema.clone(),
-                            new_log_store_table: sink.new_log_store_table.clone(),
-                        })
-                        .collect()
-                });
 
             // Handle table that has incoming sinks.
             if let StreamingJob::Table(_, table, ..) = &streaming_job {
@@ -1835,12 +1818,10 @@ impl DdlController {
                         .or_default()
                         .push(upstream_info.new_sink_downstream.clone());
                     if upstream_info.sink_original_target_columns.is_empty() {
-                        updated_sink_catalogs.push(upstream_info.sink_id);
+                        ctx.updated_sink_catalogs.push(upstream_info.sink_id);
                     }
                 }
             }
-
-            let replace_upstream = ctx.replace_upstream.clone();
 
             if let Some(sinks) = &ctx.auto_refresh_schema_sinks {
                 let empty_downstreams = FragmentDownstreamRelation::default();
@@ -1867,34 +1848,14 @@ impl DdlController {
             self.stream_manager
                 .replace_stream_job(stream_job_fragments, ctx)
                 .await?;
-            (replace_upstream, auto_refresh_schema_sink_finish_ctx)
         };
 
         match result {
-            Ok((replace_upstream, auto_refresh_schema_sink_finish_ctx)) => {
-                let version = self
-                    .metadata_manager
-                    .catalog_controller
-                    .finish_replace_streaming_job(
-                        tmp_id,
-                        streaming_job,
-                        replace_upstream,
-                        SinkIntoTableContext {
-                            updated_sink_catalogs,
-                        },
-                        drop_table_connector_ctx.as_ref(),
-                        auto_refresh_schema_sink_finish_ctx,
-                    )
-                    .await?;
-                if let Some(drop_table_connector_ctx) = &drop_table_connector_ctx {
-                    self.source_manager
-                        .apply_source_change(SourceChange::DropSource {
-                            dropped_source_ids: vec![drop_table_connector_ctx.to_remove_source_id],
-                        })
-                        .await;
-                }
-                Ok(version)
-            }
+            Ok(()) => Ok(self
+                .metadata_manager
+                .catalog_controller
+                .current_notification_version()
+                .await),
             Err(err) => {
                 tracing::error!(id = %job_id, error = ?err.as_report(), "failed to replace job");
                 let _ = self.metadata_manager
@@ -2339,6 +2300,7 @@ impl DdlController {
             streaming_job: stream_job.clone(),
             database_resource_group: resource_group,
             tmp_id: tmp_job_id,
+            updated_sink_catalogs: vec![],
             drop_table_connector_ctx,
             auto_refresh_schema_sinks,
             streaming_job_model,
