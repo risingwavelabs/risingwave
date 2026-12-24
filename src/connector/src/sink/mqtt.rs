@@ -257,6 +257,7 @@ impl MqttSinkWriter {
                         &format_desc.options,
                         config.topic.as_deref().unwrap_or(name),
                         None,
+                        None,
                     )
                     .await
                     .map_err(|e| SinkError::Config(anyhow!(e)))?;

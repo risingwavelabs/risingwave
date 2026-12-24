@@ -24,8 +24,12 @@ use async_nats::jetstream::consumer::DeliverPolicy;
 use async_nats::jetstream::{self};
 use aws_sdk_kinesis::Client as KinesisClient;
 use aws_sdk_kinesis::config::{AsyncSleep, SharedAsyncSleep, Sleep};
+use base64::prelude::*;
 use moka::future::Cache as MokaCache;
 use moka::ops::compute::Op;
+use opendal::Operator;
+use opendal::layers::{LoggingLayer, RetryLayer};
+use opendal::services::Gcs;
 use phf::{Set, phf_set};
 use pulsar::authentication::oauth2::{OAuth2Authentication, OAuth2Params};
 use pulsar::{Authentication, OperationRetryOptions, Pulsar, TokioExecutor};
@@ -193,6 +197,61 @@ impl AwsAuthProps {
         }
 
         Ok(Box::pin(config_loader.load()).await)
+    }
+}
+
+/// A flatten config map for GCS auth, with the same keys as the GCS file source and sink.
+#[derive(Deserialize, Debug, Clone, WithOptions, PartialEq)]
+pub struct GcsAuthProps {
+    /// The base64 encoded credential key. If not set, ADC will be used.
+    #[serde(rename = "gcs.credential")]
+    pub credential: Option<String>,
+    /// The service account to fetch a token for from the VM metadata server.
+    #[serde(rename = "gcs.service_account")]
+    pub service_account: Option<String>,
+}
+
+impl EnforceSecret for GcsAuthProps {
+    const ENFORCE_SECRET_PROPERTIES: Set<&'static str> = phf_set! {
+        "gcs.credential",
+        "gcs.service_account",
+    };
+}
+
+impl GcsAuthProps {
+    pub fn build_operator(&self, bucket: &str) -> ConnectorResult<Operator> {
+        self.build_operator_inner(bucket, env_var_is_true(DISABLE_DEFAULT_CREDENTIAL))
+    }
+
+    fn build_operator_inner(
+        &self,
+        bucket: &str,
+        disable_default_credential: bool,
+    ) -> ConnectorResult<Operator> {
+        if disable_default_credential && self.credential.is_none() {
+            bail!("`gcs.credential` must be provided when `{DISABLE_DEFAULT_CREDENTIAL}` is set");
+        }
+
+        let mut builder = Gcs::default().bucket(bucket);
+        if let Some(credential) = &self.credential {
+            // opendal drops a credential it cannot decode and falls back to ADC.
+            let decoded = BASE64_STANDARD
+                .decode(credential)
+                .context("`gcs.credential` is not valid base64")?;
+            String::from_utf8(decoded).context("`gcs.credential` is not valid UTF-8")?;
+            builder = builder.credential(credential);
+        }
+        if let Some(service_account) = &self.service_account {
+            builder = builder.service_account(service_account);
+        }
+        if disable_default_credential {
+            builder = builder.disable_config_load().disable_vm_metadata();
+        }
+
+        let operator = Operator::new(builder)?
+            .layer(LoggingLayer::default())
+            .layer(RetryLayer::default());
+        Ok(operator)
     }
 }
 
@@ -1404,6 +1463,8 @@ where
 
 #[cfg(all(test, not(madsim)))]
 mod tests {
+    use thiserror_ext::AsReport;
+
     use super::*;
     use crate::connector_common::KafkaConnection;
     use crate::sink::kafka::KafkaConfig;
@@ -1606,5 +1667,64 @@ mod tests {
             map.get("sasl.oauthbearer.extensions").unwrap(),
             "logicalCluster=lkc-abc,identityPoolId=pool-xyz"
         );
+    }
+
+    fn gcs_auth_props(options: &[(&str, &str)]) -> GcsAuthProps {
+        let options: BTreeMap<String, String> = options
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        serde_json::from_value(serde_json::to_value(options).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_gcs_auth_props_from_format_encode_options() {
+        let props = gcs_auth_props(&[
+            ("schema.location", "gs://bucket/schema.pb"),
+            ("message", "test.Message"),
+            ("gcs.credential", "e30="),
+            ("gcs.service_account", "sa@project.iam.gserviceaccount.com"),
+        ]);
+        assert_eq!(props.credential.as_deref(), Some("e30="));
+        assert_eq!(
+            props.service_account.as_deref(),
+            Some("sa@project.iam.gserviceaccount.com")
+        );
+
+        let props = gcs_auth_props(&[("schema.location", "gs://bucket/schema.pb")]);
+        assert_eq!(props.credential, None);
+        assert_eq!(props.service_account, None);
+    }
+
+    #[test]
+    fn test_gcs_auth_props_rejects_undecodable_credential() {
+        let props = gcs_auth_props(&[("gcs.credential", "not base64!")]);
+        let err = props.build_operator_inner("bucket", false).unwrap_err();
+        assert!(
+            err.to_report_string().contains("not valid base64"),
+            "{err:?}"
+        );
+
+        let props = gcs_auth_props(&[("gcs.credential", &BASE64_STANDARD.encode([0xff, 0xfe]))]);
+        let err = props.build_operator_inner("bucket", false).unwrap_err();
+        assert!(
+            err.to_report_string().contains("not valid UTF-8"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_gcs_auth_props_disable_default_credential() {
+        let props = gcs_auth_props(&[]);
+        props.build_operator_inner("bucket", false).unwrap();
+        let err = props.build_operator_inner("bucket", true).unwrap_err();
+        assert!(
+            err.to_report_string()
+                .contains("`gcs.credential` must be provided"),
+            "{err:?}"
+        );
+
+        let props = gcs_auth_props(&[("gcs.credential", &BASE64_STANDARD.encode("{}"))]);
+        props.build_operator_inner("bucket", true).unwrap();
     }
 }

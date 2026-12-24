@@ -27,6 +27,7 @@ pub async fn extract_protobuf_table_schema(
     try_consume_pulsar_schema_config_from_options(format_encode_options);
     try_consume_string_from_options(format_encode_options, PROTOBUF_MESSAGES_AS_JSONB);
     consume_aws_config_from_options(format_encode_options);
+    consume_gcs_config_from_options(format_encode_options);
 
     let conf = ProtobufParserConfig::new(parser_config.encoding_config).await?;
 

@@ -117,7 +117,7 @@ pub async fn fetch_json_schema_and_map_to_columns(
         JsonSchema::parse_str(&schema.content)?
     } else {
         let url = url.first().unwrap();
-        let bytes = bytes_from_url(url, None).await?;
+        let bytes = bytes_from_url(url, None, None).await?;
         JsonSchema::parse_bytes(&bytes)?
     };
     json_schema

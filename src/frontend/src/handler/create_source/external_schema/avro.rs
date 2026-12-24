@@ -25,6 +25,7 @@ pub async fn extract_avro_table_schema(
     try_consume_schema_registry_config_from_options(format_encode_options);
     try_consume_pulsar_schema_config_from_options(format_encode_options);
     consume_aws_config_from_options(format_encode_options);
+    consume_gcs_config_from_options(format_encode_options);
 
     let vec_column_desc = if is_debezium {
         let conf = DebeziumAvroParserConfig::new(parser_config.encoding_config).await?;

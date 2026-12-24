@@ -235,10 +235,12 @@ impl AvroParserConfig {
             SchemaLocation::File {
                 url: schema_location,
                 aws_auth_props,
+                gcs_auth_props,
             } => {
                 let url = handle_sr_list(schema_location.as_str())?;
                 let url = url.first().unwrap();
-                let schema_content = bytes_from_url(url, aws_auth_props.as_ref()).await?;
+                let schema_content =
+                    bytes_from_url(url, aws_auth_props.as_ref(), gcs_auth_props.as_ref()).await?;
                 let schema = Schema::parse_reader(&mut schema_content.as_slice())
                     .context("failed to parse avro schema")?;
                 Ok(Self {
@@ -303,7 +305,7 @@ mod test {
         let url = Url::parse(&schema_location).unwrap();
         let aws_auth_config: AwsAuthProps =
             serde_json::from_str(r#"region":"ap-southeast-1"#).unwrap();
-        let schema_content = bytes_from_url(&url, Some(&aws_auth_config)).await;
+        let schema_content = bytes_from_url(&url, Some(&aws_auth_config), None).await;
         assert!(schema_content.is_ok());
         let schema = Schema::parse_reader(&mut schema_content.unwrap().as_slice());
         assert!(schema.is_ok());
@@ -313,7 +315,7 @@ mod test {
     #[tokio::test]
     async fn test_load_schema_from_local() {
         let schema_location = Url::from_file_path(test_data_path("complex-schema.avsc")).unwrap();
-        let schema_content = bytes_from_url(&schema_location, None).await;
+        let schema_content = bytes_from_url(&schema_location, None, None).await;
         assert!(schema_content.is_ok());
         let schema = Schema::parse_reader(&mut schema_content.unwrap().as_slice());
         assert!(schema.is_ok());
@@ -326,7 +328,7 @@ mod test {
         let schema_location =
             "https://mingchao-schemas.s3.ap-southeast-1.amazonaws.com/complex-schema.avsc";
         let url = Url::parse(schema_location).unwrap();
-        let schema_content = bytes_from_url(&url, None).await;
+        let schema_content = bytes_from_url(&url, None, None).await;
         assert!(schema_content.is_ok());
         let schema = Schema::parse_reader(&mut schema_content.unwrap().as_slice());
         assert!(schema.is_ok());

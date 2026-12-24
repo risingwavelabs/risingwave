@@ -180,6 +180,7 @@ fn make_parser(rt: &Runtime) -> ByteStreamSourceParserImpl {
                 env!("CARGO_MANIFEST_DIR")
             ),
             aws_auth_props: None,
+            gcs_auth_props: None,
         },
         message_name: "all_types.AllTypes".to_owned(),
         key_message_name: None,
