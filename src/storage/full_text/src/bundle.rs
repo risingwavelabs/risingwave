@@ -20,7 +20,7 @@
 //! | file 0 | file 1 | ... | file table | footer |
 //!
 //! file table: num_files: u32, then per file: name_len: u16, name, offset: u64, len: u64
-//! footer:     table_offset: u64, version: u32, magic: u32, checksum: u64
+//! footer:     table_offset: u64, magic: u32, checksum: u64
 //! ```
 //!
 //! Tantivy files (`<segment uuid>.<extension>`) are stored unchanged, including their footers.
@@ -41,7 +41,7 @@ use tantivy::index::{SegmentComponent, SegmentId, SegmentMeta};
 use tantivy::{Directory, IndexMeta};
 use xxhash_rust::xxh64;
 
-use crate::{FULL_TEXT_FORMAT_VERSION, FullTextError, FullTextResult, full_text_error};
+use crate::{FullTextError, FullTextResult, full_text_error};
 
 const BUNDLE_MAGIC: u32 = 0x5257_4642; // "RWFB"
 struct BundleFooter {
@@ -49,12 +49,11 @@ struct BundleFooter {
 }
 
 impl BundleFooter {
-    const ENCODED_LEN: usize = 8 + 4 + 4 + 8;
+    const ENCODED_LEN: usize = 8 + 4 + 8;
 
     /// `hash` covers the file data before `trailer`, which starts at the file table.
     fn append_to(self, trailer: &mut BytesMut, mut hash: xxh64::Xxh64) {
         trailer.put_u64_le(self.table_offset);
-        trailer.put_u32_le(FULL_TEXT_FORMAT_VERSION);
         trailer.put_u32_le(BUNDLE_MAGIC);
         hash.update(trailer);
         trailer.put_u64_le(hash.digest());
@@ -69,16 +68,12 @@ impl BundleFooter {
         }
         let mut footer = &bundle[len - Self::ENCODED_LEN..];
         let table_offset = footer.get_u64_le();
-        let version = footer.get_u32_le();
         let magic = footer.get_u32_le();
         if magic != BUNDLE_MAGIC {
             return Err(FullTextError::MagicMismatch {
                 expected: BUNDLE_MAGIC,
                 found: magic,
             });
-        }
-        if version != FULL_TEXT_FORMAT_VERSION {
-            return Err(FullTextError::InvalidFormatVersion(version));
         }
         let expected_checksum = footer.get_u64_le();
         let checksum = xxh64::xxh64(&bundle[..len - 8], 0);
@@ -247,29 +242,28 @@ pub fn collect_segment_files(
     Ok(files)
 }
 
+const SEGMENT_META_LEN: usize = size_of::<u32>() + 32;
+
 /// What is needed to open a segment besides its bundle.
 pub struct DecodedSegmentMeta {
     pub segment_id: SegmentId,
     pub max_doc: u32,
 }
 
-/// Layout: `version: u32, max_doc: u32, segment uuid as a 32-char hex string`.
+/// Layout: `max_doc: u32, segment uuid as a 32-char hex string`.
 pub fn encode_segment_meta(segment_id: SegmentId, max_doc: u32) -> Bytes {
     let uuid = segment_id.uuid_string();
-    let mut buf = BytesMut::with_capacity(8 + uuid.len());
-    buf.put_u32_le(FULL_TEXT_FORMAT_VERSION);
+    let mut buf = BytesMut::with_capacity(SEGMENT_META_LEN);
     buf.put_u32_le(max_doc);
     buf.put_slice(uuid.as_bytes());
     buf.freeze()
 }
 
 pub fn decode_segment_meta(mut data: &[u8]) -> FullTextResult<DecodedSegmentMeta> {
-    if data.len() < 8 {
-        return Err(FullTextError::decode("full-text segment meta too short"));
-    }
-    let version = data.get_u32_le();
-    if version != FULL_TEXT_FORMAT_VERSION {
-        return Err(FullTextError::InvalidFormatVersion(version));
+    if data.len() != SEGMENT_META_LEN {
+        return Err(FullTextError::decode(
+            "invalid full-text segment meta length",
+        ));
     }
     let max_doc = data.get_u32_le();
     let segment_id = std::str::from_utf8(data)

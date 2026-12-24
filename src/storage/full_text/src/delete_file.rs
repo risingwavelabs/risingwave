@@ -15,7 +15,7 @@
 //! Delete file layout (all integers little-endian):
 //!
 //! ```text
-//! magic: u32, version: u32, epoch: u64, num_keys: u32,
+//! magic: u32, epoch: u64, num_keys: u32,
 //! then per key: key_len: u32, key,
 //! checksum: u64 (xxhash64 of every byte before it)
 //! ```
@@ -23,7 +23,7 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use xxhash_rust::xxh64;
 
-use crate::{FULL_TEXT_FORMAT_VERSION, FullTextError, FullTextResult};
+use crate::{FullTextError, FullTextResult};
 
 const DELETE_FILE_MAGIC: u32 = 0x5257_4644; // "RWFD"
 const DELETE_BLOCK_SIZE: usize = 256 << 10;
@@ -34,11 +34,10 @@ struct DeleteFileHeader {
 }
 
 impl DeleteFileHeader {
-    const ENCODED_LEN: usize = 4 + 4 + 8 + 4;
+    const ENCODED_LEN: usize = 4 + 8 + 4;
 
     fn encode_into(&self, buf: &mut impl BufMut) {
         buf.put_u32_le(DELETE_FILE_MAGIC);
-        buf.put_u32_le(FULL_TEXT_FORMAT_VERSION);
         buf.put_u64_le(self.epoch);
         buf.put_u32_le(self.num_keys);
     }
@@ -53,10 +52,6 @@ impl DeleteFileHeader {
                 expected: DELETE_FILE_MAGIC,
                 found: magic,
             });
-        }
-        let version = buf.get_u32_le();
-        if version != FULL_TEXT_FORMAT_VERSION {
-            return Err(FullTextError::InvalidFormatVersion(version));
         }
         Ok(Self {
             epoch: buf.get_u64_le(),

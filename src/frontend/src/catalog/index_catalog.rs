@@ -100,7 +100,7 @@ impl VectorIndex {
 pub struct FullTextIndex {
     pub index_table: Arc<TableCatalog>,
     /// The indexed expression, referring to the columns of the primary table. A query can use the
-    /// index only if its `keyword_match` document is exactly this expression.
+    /// index only if the predicate's document is exactly this expression.
     pub indexed_expr: ExprImpl,
     /// Columns of the primary table stored in the index table columns `1..`, i.e. the stream key
     /// of the primary table.

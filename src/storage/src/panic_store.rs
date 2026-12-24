@@ -184,7 +184,7 @@ impl StateStoreReadVector for PanicStateStore {
 impl StateStoreReadFullText for PanicStateStore {
     async fn full_text_search(
         &self,
-        _tokens: Vec<String>,
+        _clauses: Vec<crate::store::FullTextClause>,
         _limit: Option<usize>,
     ) -> StorageResult<Vec<Bytes>> {
         panic!()

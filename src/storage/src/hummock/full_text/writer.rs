@@ -563,10 +563,12 @@ mod tests {
     use std::sync::Arc;
 
     use risingwave_common::fulltext::{
-        Analyzer, analyze_query, document_matches, tokenize_document,
+        Analyzer, analyze_phrase, analyze_query, document_matches, document_phrase_matches,
+        tokenize_document,
     };
     use risingwave_common::types::ScalarImpl;
     use risingwave_common::util::epoch::test_epoch;
+    use risingwave_full_text::FullTextClause;
     use risingwave_pb::catalog::PbFullTextIndexInfo;
 
     use super::*;
@@ -583,9 +585,14 @@ mod tests {
         index: &FullTextIndex,
         token: &str,
     ) -> Vec<Bytes> {
-        search(store, index, vec![token.to_owned()], None)
-            .await
-            .unwrap()
+        search(
+            store,
+            index,
+            vec![FullTextClause::All(vec![token.to_owned()])],
+            None,
+        )
+        .await
+        .unwrap()
     }
 
     #[cfg(not(madsim))]
@@ -632,7 +639,7 @@ mod tests {
     #[tokio::test]
     async fn test_simple_analyzer_index_matches_scan() {
         let analyzer = Analyzer::Simple;
-        let cases: &[(&str, &[u8], &[u8])] = &[
+        let keyword_cases: &[(&str, &[u8], &[u8])] = &[
             ("HTTPServer", &[0], &[0]),
             ("http server", &[0, 1], &[0, 1]),
             ("STRASSE", &[0, 1], &[0, 1]),
@@ -641,6 +648,16 @@ mod tests {
             ("据库 超时", &[0, 1], &[0, 1]),
             ("京タ", &[2], &[2]),
             ("数库", &[], &[]),
+        ];
+        let phrase_cases: &[(&str, &[u8], &[u8])] = &[
+            ("HTTPServer straße", &[0], &[0]),
+            ("server STRASSE", &[0, 1], &[0, 1]),
+            ("http server", &[1], &[1]),
+            ("数据库连接", &[0], &[]),
+            ("数据库 连接", &[0, 1], &[0, 1]),
+            // A break in the query does not require one in the document.
+            ("数据 库", &[0, 1], &[0, 1]),
+            ("数据超时", &[], &[]),
         ];
         let store = mock_sstable_store().await;
         let ids: ObjectIndexFileIdManagerRef = Arc::new(TestFileIds::default());
@@ -672,8 +689,6 @@ mod tests {
         ] {
             let mut index = FullTextIndex::new(&PbFullTextIndexInfo {
                 analyzer: analyzer.name().into(),
-                analyzer_version: analyzer.version(),
-                is_jsonb,
             });
             let mut writer = FullTextIndexWriter::new(
                 table_id.into(),
@@ -693,26 +708,38 @@ mod tests {
             }
             writer.flush().await.unwrap();
             index.apply_add(&writer.seal_current_epoch(test_epoch(2)).unwrap());
-            for &(query, text_ids, jsonb_ids) in cases {
+            let cases = (keyword_cases.iter().map(|case| (case, false)))
+                .chain(phrase_cases.iter().map(|case| (case, true)));
+            for (&(query, text_ids, jsonb_ids), phrase) in cases {
                 let expected = if is_jsonb { jsonb_ids } else { text_ids };
-                let tokens = analyze_query(analyzer, query);
+                let clause = if phrase {
+                    FullTextClause::Phrase(analyze_phrase(analyzer, query))
+                } else {
+                    FullTextClause::All(analyze_query(analyzer, query))
+                };
                 let scanned = documents
                     .iter()
                     .enumerate()
                     .filter(|(_, doc)| {
-                        document_matches(analyzer, doc.as_scalar_ref_impl(), &tokens)
+                        let doc = doc.as_scalar_ref_impl();
+                        match &clause {
+                            FullTextClause::All(tokens) => document_matches(analyzer, doc, tokens),
+                            FullTextClause::Phrase(tokens) => {
+                                document_phrase_matches(analyzer, doc, tokens)
+                            }
+                        }
                     })
                     .map(|(id, _)| u8::try_from(id).unwrap())
                     .collect::<Vec<_>>();
-                let mut indexed = search(&store, &index, tokens, None)
+                let mut indexed = search(&store, &index, vec![clause], None)
                     .await
                     .unwrap()
                     .into_iter()
                     .map(|key| key[0])
                     .collect::<Vec<_>>();
                 indexed.sort_unstable();
-                assert_eq!(scanned, expected, "{query}");
-                assert_eq!(indexed, expected, "{query}");
+                assert_eq!(scanned, expected, "{query} phrase={phrase}");
+                assert_eq!(indexed, expected, "{query} phrase={phrase}");
             }
         }
     }
@@ -730,13 +757,13 @@ mod tests {
         let kept = Bytes::from_static(b"keep");
         for key in [&replaced, &removed, &kept] {
             writer
-                .insert_document(key.clone(), &mut |emit| emit("old"))
+                .insert_document(key.clone(), &mut |emit| emit(0, "old"))
                 .unwrap();
         }
         writer.flush().await.unwrap();
         writer.delete_document(replaced.clone()).unwrap();
         writer
-            .insert_document(replaced.clone(), &mut |emit| emit("new"))
+            .insert_document(replaced.clone(), &mut |emit| emit(0, "new"))
             .unwrap();
         writer.flush().await.unwrap();
         writer.delete_document(removed).unwrap();
@@ -808,7 +835,7 @@ mod tests {
             4096,
         );
         writer
-            .insert_document(Bytes::from_static(b"small"), &mut |emit| emit("term"))
+            .insert_document(Bytes::from_static(b"small"), &mut |emit| emit(0, "term"))
             .unwrap();
         ObjectIndexWriterImpl::try_flush(&mut writer).await.unwrap();
         // The buffer stays open across epochs while it is small.
@@ -819,7 +846,7 @@ mod tests {
             for j in 0..1000u32 {
                 let key = Bytes::from(format!("{i}-{j:04}"));
                 writer
-                    .insert_document(key, &mut |emit| emit(&format!("token{j}")))
+                    .insert_document(key, &mut |emit| emit(0, &format!("token{j}")))
                     .unwrap();
             }
             ObjectIndexWriterImpl::try_flush(&mut writer).await.unwrap();
@@ -868,7 +895,7 @@ mod tests {
             );
             // Fail before uploading the segment, or after its upload but before the delete file.
             writer
-                .insert_document(Bytes::from_static(b"new"), &mut |emit| emit("term"))
+                .insert_document(Bytes::from_static(b"new"), &mut |emit| emit(0, "term"))
                 .unwrap();
             writer.delete_document(Bytes::from_static(b"old")).unwrap();
             assert!(writer.flush().await.is_err());

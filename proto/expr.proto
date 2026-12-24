@@ -345,6 +345,7 @@ message ExprNode {
 
     // Full-text search functions
     KEYWORD_MATCH = 770;
+    PHRASE_MATCH = 771;
 
     // Internal function for schema change
     COMPOSITE_CAST = 800;

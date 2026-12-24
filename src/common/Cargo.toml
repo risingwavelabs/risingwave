@@ -124,7 +124,7 @@ uuid = { version = "1", features = ["v4"] }
 
 # Full-text analyzer: these dependencies determine persisted index terms. When bumping any
 # of them or the generated case-folding data, check index compatibility. If tokenization
-# changes, bump analyzer_version (Analyzer::version) and rebuild affected indexes.
+# changes, affected indexes must be rebuilt.
 unicode-normalization = "=0.1.25"
 unicode-properties = { version = "=0.1.4", default-features = false, features = ["general-category"] }
 unicode-script = "=0.5.8"

@@ -16,18 +16,19 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use itertools::Itertools;
-use risingwave_common::fulltext::{Analyzer, DEFAULT_ANALYZER, analyze_query};
+use risingwave_common::fulltext::{Analyzer, DEFAULT_ANALYZER, analyze_phrase, analyze_query};
 use risingwave_common::id::TableId;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_pb::plan_common::JoinType;
+use risingwave_storage::store::FullTextClause;
 
 use crate::catalog::index_catalog::FullTextIndex;
 use crate::error::Result;
-use crate::expr::ExprType;
+use crate::expr::{ExprImpl, ExprType, to_disjunctions};
 use crate::optimizer::plan_node::generic::GenericPlanRef;
 use crate::optimizer::plan_node::{
-    BatchFilter, BatchFullTextSearch, BatchPlanRef, BatchProject, EqJoinPredicate, LogicalJoin,
-    LogicalPlanRef, LogicalScan, ToBatch, generic,
+    BatchFilter, BatchFullTextSearch, BatchHashAgg, BatchPlanRef, BatchProject, BatchUnion,
+    EqJoinPredicate, LogicalJoin, LogicalPlanRef, LogicalScan, ToBatch, generic,
 };
 use crate::optimizer::plan_visitor::{
     DefaultBehavior, DefaultValue, LogicalPlanVisitor, PlanVisitor,
@@ -36,33 +37,70 @@ use crate::optimizer::rule::IndexSelectionRule;
 use crate::scheduler::ReadSnapshot;
 use crate::utils::Condition;
 
-/// Uses a full-text index for a batch scan whose predicate has a top-level conjunct
-/// `keyword_match(<indexed expression>, <constant query> [, <constant analyzer>])`.
-///
-/// ```text
-/// LogicalScan { table: t, predicate: keyword_match(doc, 'q') AND other_cond }
-/// ```
-/// becomes
-/// ```text
-/// BatchProject (only if the scan requires more columns than it outputs)
-/// └─BatchFilter { predicate: other_cond } (only if there is any)
-///   └─BatchLookupJoin { table: t, predicate: stream key = primary key of t }
-///     └─BatchFullTextSearch { index: idx, tokens: [q] }
-/// ```
-///
-/// The index returns exactly the keys of rows matching `keyword_match` as of the query epoch, and
-/// the lookup join reads the primary table at the same epoch, so `keyword_match` is not evaluated
-/// again.
+/// Uses full-text indexes for a top-level conjunct that is either one indexed predicate or an
+/// OR of indexed predicates. The index returns exact keys at the same epoch as the row lookup,
+/// so the whole conjunct can be removed. A mixed indexed/unindexed disjunction must stay intact.
 pub struct FullTextSearchRule;
 
 struct ResolvedSearch<'a> {
-    index: &'a Arc<FullTextIndex>,
-    /// Position of the `keyword_match` conjunct answered by the index in the scan predicate.
     conjunct_idx: usize,
-    query: String,
-    tokens: Vec<String>,
-    /// Positions of the primary table's primary key columns in the index key columns.
-    pk_idx_in_key: Vec<usize>,
+    indexes: Vec<ResolvedIndex<'a>>,
+}
+
+struct ResolvedIndex<'a> {
+    index: &'a Arc<FullTextIndex>,
+    queries: Vec<(String, FullTextClause)>,
+}
+
+fn may_use_full_text(expr: &ExprImpl) -> bool {
+    expr.as_function_call()
+        .is_some_and(|call| match call.func_type() {
+            ExprType::KeywordMatch | ExprType::PhraseMatch | ExprType::Like => true,
+            ExprType::Or => call.inputs().iter().all(may_use_full_text),
+            _ => false,
+        })
+}
+
+/// Translates a SQL predicate into an exact condition on the indexed document.
+fn analyze_predicate(expr: &ExprImpl) -> Option<(&ExprImpl, Analyzer, String, FullTextClause)> {
+    let call = expr.as_function_call()?;
+    let (doc, query, analyzer) = match call.inputs() {
+        [doc, query] => (doc, query, None),
+        [doc, query, analyzer] => (doc, query, Some(analyzer)),
+        _ => return None,
+    };
+    let query = query.try_fold_const_varchar()?;
+    let (analyzer, clause) = match call.func_type() {
+        ExprType::KeywordMatch | ExprType::PhraseMatch => {
+            let analyzer = match analyzer {
+                None => Analyzer::from_name(DEFAULT_ANALYZER),
+                Some(analyzer) => analyzer
+                    .try_fold_const_varchar()
+                    .and_then(|name| Analyzer::from_name(&name)),
+            }?;
+            let clause = if call.func_type() == ExprType::PhraseMatch {
+                FullTextClause::Phrase(analyze_phrase(analyzer, &query))
+            } else {
+                FullTextClause::All(analyze_query(analyzer, &query))
+            };
+            (analyzer, clause)
+        }
+        ExprType::Like if analyzer.is_none() => {
+            let needle = query.strip_prefix('%')?.strip_suffix('%')?;
+            if needle.contains(['%', '_', '\\']) {
+                return None;
+            }
+            // Consecutive overlapping trigrams imply the whole literal occurs verbatim.
+            // The input expression already applies LOWER if the query calls for it.
+            let analyzer = Analyzer::Trigram;
+            (
+                analyzer,
+                FullTextClause::Phrase(analyze_phrase(analyzer, needle)),
+            )
+        }
+        _ => return None,
+    };
+    (!clause.tokens().is_empty()).then_some((doc, analyzer, query, clause))
 }
 
 #[derive(Default)]
@@ -84,10 +122,7 @@ impl LogicalPlanVisitor for SearchSnapshotTables {
         if scan.as_of().is_none() {
             self.tables.insert(scan.table().id);
             self.has_candidate |= !scan.full_text_indexes().is_empty()
-                && scan.predicate().conjunctions.iter().any(|expr| {
-                    expr.as_function_call()
-                        .is_some_and(|call| call.func_type() == ExprType::KeywordMatch)
-                });
+                && scan.predicate().conjunctions.iter().any(may_use_full_text);
         }
     }
 }
@@ -143,65 +178,42 @@ impl FullTextSearchRule {
             return None;
         };
         let committed_tables = snapshot.version().state_table_info.info();
-        for (conjunct_idx, conjunct) in scan.predicate().conjunctions.iter().enumerate() {
-            let Some(call) = conjunct.as_function_call() else {
-                continue;
-            };
-            if call.func_type() != ExprType::KeywordMatch {
+        'conjunct: for (conjunct_idx, conjunct) in scan.predicate().conjunctions.iter().enumerate()
+        {
+            if !may_use_full_text(conjunct) {
                 continue;
             }
-            let (doc, query, analyzer) = match call.inputs() {
-                [doc, query] => (doc, query, None),
-                [doc, query, analyzer] => (doc, query, Some(analyzer)),
-                _ => continue,
-            };
-            let Some(query) = query.try_fold_const_varchar() else {
-                continue;
-            };
-            let analyzer = match analyzer {
-                None => Analyzer::from_name(DEFAULT_ANALYZER),
-                Some(analyzer) => analyzer
-                    .try_fold_const_varchar()
-                    .and_then(|name| Analyzer::from_name(&name)),
-            };
-            // An unknown analyzer is reported by `keyword_match` at runtime.
-            let Some(analyzer) = analyzer else {
-                continue;
-            };
-            let tokens = analyze_query(analyzer, &query);
-            // Queries without tokens cannot match. Leave them to scalar evaluation.
-            if tokens.is_empty() {
-                continue;
-            }
-            for index in scan.full_text_indexes() {
-                // The predicate of the scan refers to the columns of the table, as does the
-                // indexed expression.
-                if &index.indexed_expr != doc
-                    || committed_tables
-                        .get(&index.index_table.id)
-                        .is_none_or(|info| info.committed_epoch != read_epoch)
-                {
-                    continue;
-                }
-                if index.info.analyzer != analyzer.name()
-                    || index.info.analyzer_version != analyzer.version()
-                {
-                    continue;
-                }
-                let Some(pk_idx_in_key) = index.primary_key_idx_in_key_columns(scan.table()) else {
-                    continue;
+            let mut indexes: Vec<ResolvedIndex<'_>> = Vec::new();
+            for expr in to_disjunctions(conjunct.clone()) {
+                let Some((doc, analyzer, query, clause)) = analyze_predicate(&expr) else {
+                    continue 'conjunct;
                 };
-                if pk_idx_in_key.is_empty() {
-                    continue;
+                let Some(index) = scan.full_text_indexes().iter().find(|index| {
+                    &index.indexed_expr == doc
+                        && index.info.analyzer == analyzer.name()
+                        && committed_tables
+                            .get(&index.index_table.id)
+                            .is_some_and(|info| info.committed_epoch == read_epoch)
+                        && index
+                            .primary_key_idx_in_key_columns(scan.table())
+                            .is_some_and(|positions| !positions.is_empty())
+                }) else {
+                    continue 'conjunct;
+                };
+                if let Some(resolved) = indexes.iter_mut().find(|resolved| resolved.index == index)
+                {
+                    resolved.queries.push((query, clause));
+                } else {
+                    indexes.push(ResolvedIndex {
+                        index,
+                        queries: vec![(query, clause)],
+                    });
                 }
-                return Some(ResolvedSearch {
-                    index,
-                    conjunct_idx,
-                    query,
-                    tokens,
-                    pk_idx_in_key,
-                });
             }
+            return Some(ResolvedSearch {
+                conjunct_idx,
+                indexes,
+            });
         }
         None
     }
@@ -218,14 +230,35 @@ impl FullTextSearchRule {
         let ctx = scan.ctx();
         let table = scan.table();
 
-        let search: BatchPlanRef = BatchFullTextSearch::new(
-            ctx.clone(),
-            resolved.index,
-            table.id,
-            resolved.query,
-            resolved.tokens,
-        )
-        .into();
+        let pk_idx_in_key = resolved.indexes[0]
+            .index
+            .primary_key_idx_in_key_columns(table)
+            .expect("resolved full-text index must include the primary key");
+        // Every full-text index on this table encodes the same stream key in the same order.
+        let mut searches: Vec<BatchPlanRef> = resolved
+            .indexes
+            .into_iter()
+            .map(|resolved| {
+                BatchFullTextSearch::new(ctx.clone(), resolved.index, table.id, resolved.queries)
+                    .into()
+            })
+            .collect_vec();
+        let search: BatchPlanRef = if searches.len() == 1 {
+            searches.pop().unwrap()
+        } else {
+            let key_len = searches[0].schema().len();
+            let union = BatchUnion::new(generic::Union {
+                all: true,
+                inputs: searches,
+                source_col: None,
+            })
+            .into();
+            BatchHashAgg::new(
+                generic::Agg::new(vec![], (0..key_len).collect(), union)
+                    .with_enable_two_phase(false),
+            )
+            .into()
+        };
         let key_len = search.schema().len();
 
         // The predicate is rewritten to refer to the required columns of the scan.
@@ -262,8 +295,7 @@ impl FullTextSearchRule {
         let lookup_batch_scan = lookup_scan.to_batch()?;
 
         let on_condition = Condition {
-            conjunctions: resolved
-                .pk_idx_in_key
+            conjunctions: pk_idx_in_key
                 .iter()
                 .zip_eq_fast(pk_idx_in_lookup)
                 .map(|(key_idx, lookup_idx)| {
@@ -311,6 +343,71 @@ mod tests {
     use risingwave_pb::hummock::StateTableInfoDelta;
 
     use crate::test_utils::{LocalFrontend, get_explain_output};
+
+    #[tokio::test]
+    async fn test_full_text_index_plans_phrase_or_and_literal_like() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        for sql in [
+            "CREATE TABLE docs (id INT PRIMARY KEY, body VARCHAR, output VARCHAR)",
+            "CREATE INDEX docs_fts ON docs USING fulltext (body)",
+            "CREATE INDEX body_trigrams ON docs USING fulltext ((lower(body))) WITH (analyzer = 'trigram')",
+        ] {
+            frontend.run_sql(sql).await.unwrap();
+        }
+
+        let cases = [
+            ("phrase_match(body, 'go go now')", 1, false),
+            (
+                "phrase_match(body, 'go go') OR keyword_match(body, 'now')",
+                1,
+                false,
+            ),
+            (
+                "phrase_match(body, 'go') OR phrase_match(output, 'now')",
+                0,
+                false,
+            ),
+            ("phrase_match(body, 'go') OR id > 10", 0, false),
+            ("phrase_match(body, output)", 0, false),
+            ("lower(body) LIKE '%ploy%'", 1, false),
+            ("body LIKE '%ploy%'", 0, false),
+            ("lower(body) LIKE '%lo%'", 0, false),
+            ("lower(body) LIKE '%pl_y%'", 0, false),
+            ("lower(body) LIKE '%pl%oy%'", 0, false),
+            ("lower(body) LIKE '%ploy%' ESCAPE '!'", 0, false),
+            (
+                "lower(body) LIKE '%ploy%' OR lower(output) LIKE '%ploy%'",
+                0,
+                false,
+            ),
+        ];
+        for (filter, searches, union) in cases {
+            let plan = frontend
+                .get_explain_output(&format!("EXPLAIN SELECT id FROM docs WHERE {filter}"))
+                .await;
+            assert_eq!(
+                plan.matches("BatchFullTextSearch").count(),
+                searches,
+                "{plan}"
+            );
+            assert_eq!(plan.contains("BatchUnion"), union, "{plan}");
+        }
+
+        frontend
+            .run_sql("CREATE INDEX output_trigrams ON docs USING fulltext ((lower(output))) WITH (analyzer = 'trigram')")
+            .await
+            .unwrap();
+        let plan = frontend
+            .get_explain_output(
+                "EXPLAIN SELECT id FROM docs WHERE lower(body) LIKE '%ploy%' OR lower(output) LIKE '%ploy%'",
+            )
+            .await;
+        assert_eq!(plan.matches("BatchFullTextSearch").count(), 2, "{plan}");
+        assert!(
+            plan.contains("BatchUnion") && plan.contains("BatchHashAgg"),
+            "{plan}"
+        );
+    }
 
     #[tokio::test]
     async fn test_full_text_index_requires_current_pinned_snapshot() {

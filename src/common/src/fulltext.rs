@@ -12,15 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Text analysis shared by the `keyword_match` function and full-text indexes.
+//! Text analysis shared by SQL predicates and full-text indexes.
 //!
-//! The behavior of an analyzer is part of the on-disk index format: an index built with one
-//! analyzer version can only be searched with exactly the same tokenization. Any behavior change
-//! must therefore bump [`Analyzer::version`].
+//! The behavior of an analyzer is part of the on-disk index format: an index can only be
+//! searched with exactly the same tokenization.
 //!
-//! The MVP ships only the default analyzer. For future SQL versioning, an omitted analyzer
-//! should keep its established default semantics across upgrades; an explicit name should
-//! pin a version (for example, `simple@1`), not resolve to the latest version. Persist the
+//! The MVP ships only unversioned built-in analyzers. For future SQL versioning, an omitted
+//! analyzer should keep its established default semantics across upgrades; an explicit name
+//! should pin a version (for example, `simple@1`), not resolve to the latest version. Persist the
 //! resolved name and version with the index and use that pair for writes and recovery.
 //! A query may use the index only when its analyzer matches that pair. Otherwise, evaluate
 //! the predicate without the index using the requested analyzer. An unsupported version
@@ -55,13 +54,16 @@ pub enum Analyzer {
     /// Unicode word boundaries with identifier splitting and CJK bigrams. Uses NFKC and
     /// full, locale-independent case folding from a fixed Unicode version.
     Simple,
+    /// Emits one overlapping, case-sensitive trigram per Unicode character, without normalization.
+    Trigram,
 }
 
 impl Analyzer {
-    /// Exact, case-sensitive name lookup ("simple"). Returns None for unknown names.
+    /// Exact, case-sensitive name lookup. Returns None for unknown names.
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "simple" => Some(Self::Simple),
+            "trigram" => Some(Self::Trigram),
             _ => None,
         }
     }
@@ -69,34 +71,40 @@ impl Analyzer {
     pub fn name(self) -> &'static str {
         match self {
             Self::Simple => "simple",
+            Self::Trigram => "trigram",
         }
     }
 
-    /// Version of the analyzer behavior. Bump when the document or query terms change.
-    pub fn version(self) -> u32 {
-        match self {
-            Self::Simple => 1,
-        }
-    }
-
-    /// Calls `f` with each query term before sorting or deduplication.
-    pub fn tokenize(self, text: &str, mut f: impl FnMut(&str)) {
-        let _ = self.try_tokenize(text, Mode::Query, &mut |term| {
-            f(term);
-            ControlFlow::Continue(())
-        });
-    }
-
+    /// Calls `f` with the position and text of each term, until it returns `Break`. Positions
+    /// count up from `position` without gaps, which is left at the next free one.
     fn try_tokenize(
         self,
         text: &str,
         mode: Mode,
-        f: &mut impl FnMut(&str) -> ControlFlow<()>,
+        position: &mut usize,
+        f: &mut impl FnMut(usize, &str) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         match self {
-            Self::Simple => simple::tokenize(text, mode, f),
+            Self::Simple => simple::tokenize(text, mode, position, f),
+            Self::Trigram => {
+                for gram in fixed_ngrams::<3>(text) {
+                    f(*position, gram)?;
+                    *position += 1;
+                }
+                ControlFlow::Continue(())
+            }
         }
     }
+}
+
+/// Yields overlapping slices of exactly `N` Unicode scalar values without normalizing the text.
+fn fixed_ngrams<const N: usize>(text: &str) -> impl Iterator<Item = &str> {
+    const { assert!(N > 0) };
+    let mut ends = text.char_indices().skip(N - 1);
+    text.char_indices().map_while(move |(start, _)| {
+        let (end, last) = ends.next()?;
+        Some(&text[start..end + last.len_utf8()])
+    })
 }
 
 /// Calls `f` with every string value inside a JSONB value (nested objects and arrays, depth-first,
@@ -119,11 +127,18 @@ fn try_for_each_jsonb_string(
     ControlFlow::Continue(())
 }
 
-/// Tokenizes a document datum. Supports `ScalarRefImpl::Utf8` and `ScalarRefImpl::Jsonb` (all
-/// string values). Panics on other types.
-pub fn tokenize_document(analyzer: Analyzer, doc: ScalarRefImpl<'_>, mut f: impl FnMut(&str)) {
-    let _ = try_tokenize_document(analyzer, doc, &mut |token| {
-        f(token);
+/// Calls `f` with the position and text of each token of a document datum. Supports
+/// `ScalarRefImpl::Utf8` and `ScalarRefImpl::Jsonb` (all string values). Panics on other types.
+///
+/// Positions start at 0 and increase without gaps. Tokens at the same position are alternatives
+/// for a phrase, e.g. an identifier and its parts.
+pub fn tokenize_document(
+    analyzer: Analyzer,
+    doc: ScalarRefImpl<'_>,
+    mut f: impl FnMut(usize, &str),
+) {
+    let _ = try_tokenize_document(analyzer, doc, &mut |position, token| {
+        f(position, token);
         ControlFlow::Continue(())
     });
 }
@@ -131,13 +146,13 @@ pub fn tokenize_document(analyzer: Analyzer, doc: ScalarRefImpl<'_>, mut f: impl
 fn try_tokenize_document(
     analyzer: Analyzer,
     doc: ScalarRefImpl<'_>,
-    f: &mut impl FnMut(&str) -> ControlFlow<()>,
+    f: &mut impl FnMut(usize, &str) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
+    let mut position = 0;
+    let mut tokenize = |text: &str| analyzer.try_tokenize(text, Mode::Document, &mut position, f);
     match doc {
-        ScalarRefImpl::Utf8(text) => analyzer.try_tokenize(text, Mode::Document, f),
-        ScalarRefImpl::Jsonb(jsonb) => {
-            try_for_each_jsonb_string(jsonb, &mut |s| analyzer.try_tokenize(s, Mode::Document, f))
-        }
+        ScalarRefImpl::Utf8(text) => tokenize(text),
+        ScalarRefImpl::Jsonb(jsonb) => try_for_each_jsonb_string(jsonb, &mut tokenize),
         other => panic!(
             "full-text document must be varchar or jsonb, got {}",
             other.get_ident()
@@ -152,10 +167,23 @@ pub fn document_key_serde(key_types: Vec<DataType>) -> OrderedRowSerde {
     OrderedRowSerde::new(key_types, order_types)
 }
 
+fn collect_tokens(analyzer: Analyzer, query: &str, mode: Mode) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let _ = analyzer.try_tokenize(query, mode, &mut 0, &mut |_, token| {
+        tokens.push(token.to_owned());
+        ControlFlow::Continue(())
+    });
+    tokens
+}
+
+/// Analyzes a phrase into one token per position, preserving order and repetitions.
+pub fn analyze_phrase(analyzer: Analyzer, query: &str) -> Vec<String> {
+    collect_tokens(analyzer, query, Mode::Phrase)
+}
+
 /// Analyzes a keyword query into sorted, de-duplicated tokens. May return an empty Vec.
 pub fn analyze_query(analyzer: Analyzer, query: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    analyzer.tokenize(query, |token| tokens.push(token.to_owned()));
+    let mut tokens = collect_tokens(analyzer, query, Mode::Query);
     tokens.sort_unstable();
     tokens.dedup();
     tokens
@@ -177,7 +205,7 @@ pub fn document_matches(
     }
     let mut found = vec![false; query_tokens.len()];
     let mut remaining = query_tokens.len();
-    let _ = try_tokenize_document(analyzer, doc, &mut |token| {
+    let _ = try_tokenize_document(analyzer, doc, &mut |_, token| {
         if let Ok(idx) = query_tokens.binary_search_by(|t| t.as_str().cmp(token))
             && !found[idx]
         {
@@ -192,6 +220,42 @@ pub fn document_matches(
     remaining == 0
 }
 
+/// Whether the analyzed document contains the whole phrase, i.e. the tokens returned by
+/// `analyze_phrase`, at consecutive positions. For JSONB the token stream is the same flattened
+/// string-value stream as for keyword matching.
+pub fn document_phrase_matches(
+    analyzer: Analyzer,
+    doc: ScalarRefImpl<'_>,
+    tokens: &[String],
+) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    // `matched[i]` tells whether the first `i + 1` tokens match, ending at the position.
+    let mut matched = vec![false; tokens.len()];
+    let mut matched_before = vec![false; tokens.len()];
+    let mut current_position = 0;
+    try_tokenize_document(analyzer, doc, &mut |position, token| {
+        if position != current_position {
+            debug_assert_eq!(position, current_position + 1);
+            current_position = position;
+            std::mem::swap(&mut matched, &mut matched_before);
+            matched.fill(false);
+        }
+        for i in 0..tokens.len() {
+            if (i == 0 || matched_before[i - 1]) && tokens[i] == token {
+                matched[i] = true;
+            }
+        }
+        if matched[tokens.len() - 1] {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
@@ -201,7 +265,7 @@ mod tests {
 
     fn tokens(text: &str) -> Vec<String> {
         let mut out = Vec::new();
-        tokenize_document(Analyzer::Simple, ScalarRefImpl::Utf8(text), |token| {
+        tokenize_document(Analyzer::Simple, ScalarRefImpl::Utf8(text), |_, token| {
             out.push(token.to_owned());
         });
         out
@@ -223,7 +287,7 @@ mod tests {
         tokenize_document(
             Analyzer::Simple,
             ScalarRefImpl::Jsonb(value.as_scalar_ref()),
-            |t| out.push(t.to_owned()),
+            |_, t| out.push(t.to_owned()),
         );
         out
     }
@@ -244,7 +308,43 @@ mod tests {
         assert_eq!(Analyzer::from_name("english"), None);
         assert_eq!(Analyzer::from_name(""), None);
         assert_eq!(Analyzer::Simple.name(), "simple");
-        assert_eq!(Analyzer::Simple.version(), 1);
+        assert_eq!(Analyzer::from_name("trigram"), Some(Analyzer::Trigram));
+        assert_eq!(Analyzer::Trigram.name(), "trigram");
+        assert_eq!(Analyzer::from_name("ngram"), None);
+        assert_eq!(Analyzer::from_name("edge_ngram"), None);
+    }
+
+    #[test]
+    fn test_fixed_ngrams() {
+        let text = "Aé中🙂";
+        assert_eq!(
+            fixed_ngrams::<1>(text).collect::<Vec<_>>(),
+            ["A", "é", "中", "🙂"]
+        );
+        assert_eq!(
+            fixed_ngrams::<2>(text).collect::<Vec<_>>(),
+            ["Aé", "é中", "中🙂"]
+        );
+        assert_eq!(fixed_ngrams::<4>(text).collect::<Vec<_>>(), [text]);
+        assert!(fixed_ngrams::<4>("Aé中").next().is_none());
+        assert!(fixed_ngrams::<1>("").next().is_none());
+    }
+
+    #[test]
+    fn test_trigram_preset() {
+        let analyzer = Analyzer::Trigram;
+        assert_eq!(
+            analyze_phrase(analyzer, "Ａe\u{301}🙂"),
+            ["Ａe\u{301}", "e\u{301}🙂"]
+        );
+        assert_eq!(analyze_phrase(analyzer, "aaaa"), ["aaa", "aaa"]);
+        assert!(analyze_phrase(analyzer, "é🙂").is_empty());
+
+        let result = analyzer.try_tokenize("abcd", Mode::Document, &mut 0, &mut |_, gram| {
+            assert_eq!(gram, "abc");
+            ControlFlow::Break(())
+        });
+        assert!(result.is_break());
     }
 
     #[test]
@@ -429,6 +529,75 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn test_phrase_positions() {
+        let mut positions = Vec::new();
+        tokenize_document(
+            Analyzer::Simple,
+            ScalarRefImpl::Utf8("a HTTPServer, 数据库v2"),
+            |position, token| positions.push((position, token.to_owned())),
+        );
+        let positions: Vec<_> = positions.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        assert_eq!(
+            positions,
+            [
+                (0, "a"),
+                (1, "httpserver"),
+                (1, "http"),
+                (1, "server"),
+                (2, "数"),
+                (2, "数据"),
+                (3, "据"),
+                (3, "据库"),
+                (4, "库"),
+                (5, "v2"),
+            ]
+        );
+        // A keyword query needs fewer terms than a phrase, which needs one per position.
+        assert_eq!(analyze_query(Analyzer::Simple, "数据库"), ["据库", "数据"]);
+        assert_eq!(
+            analyze_phrase(Analyzer::Simple, "数据库v2"),
+            ["数据", "据库", "库", "v2"]
+        );
+    }
+
+    #[test]
+    fn test_document_phrase_matches() {
+        let matches = |doc: ScalarRefImpl<'_>, phrase: &str| {
+            let tokens = analyze_phrase(Analyzer::Simple, phrase);
+            document_phrase_matches(Analyzer::Simple, doc, &tokens)
+        };
+        for (doc, phrase, expected) in [
+            ("a a a b", "a a b", true),
+            ("a a c b", "a a b", false),
+            ("b a", "a b", false),
+            // Either form of an identifier takes one position.
+            ("GET HTTPServer error", "get httpserver error", true),
+            ("GET HTTPServer error", "get server error", true),
+            ("GET HTTPServer error", "get error", false),
+            ("snake_case error", "case error", true),
+            ("连接数据库超时 503", "数据库", true),
+            ("连接数据库超时 503", "数据库超时 503", true),
+            ("连接数据库超时 503", "库", true),
+            ("连接数据库超时 503", "连接 数据库", true),
+            ("连接数据库超时 503", "数据超时", false),
+            ("连接数据库超时 503", "数据库 503", false),
+            ("数据 库", "数据库", false),
+            ("a", ",", false),
+        ] {
+            assert_eq!(
+                matches(ScalarRefImpl::Utf8(doc), phrase),
+                expected,
+                "{doc:?} {phrase:?}"
+            );
+        }
+
+        let value = JsonbVal::from_str(r#"{"a": "retry budget", "b": ["is", 1, "low"]}"#).unwrap();
+        let doc = ScalarRefImpl::Jsonb(value.as_scalar_ref());
+        assert!(matches(doc, "budget is low"));
+        assert!(!matches(doc, "retry is low"));
     }
 
     #[test]

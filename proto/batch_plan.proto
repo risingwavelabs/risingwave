@@ -463,8 +463,13 @@ message VectorIndexNearestNode {
 message FullTextSearchNode {
   // The table id of the full-text index to search.
   uint32 table_id = 1;
-  // Analyzed query tokens. A document matches when it contains all of them.
-  repeated string tokens = 2;
+  message Clause {
+    repeated string tokens = 1;
+    // Require consecutive positions in token order instead of just membership.
+    bool phrase = 2;
+  }
+  // A document matches if any clause matches.
+  repeated Clause clauses = 2;
   // Data types of the base relation's stream key, in the order they are encoded in the index.
   repeated data.DataType key_types = 3;
   common.BatchQueryEpoch query_epoch = 4;
