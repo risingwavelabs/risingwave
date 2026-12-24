@@ -12,18 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![feature(coroutine_trait)]
+
 use std::future::Future;
 
 use futures::stream::TryStream;
 use futures::{Stream, TryFuture};
 
 mod buffered_with_fence;
+pub mod generator;
 mod misc;
 mod pausable;
 
 use buffered_with_fence::{Fenced, MaybeFence, TryBufferedWithFence};
 pub use misc::*;
 pub use pausable::{Pausable, Valve};
+pub use rw_futures_util_macro::try_stream;
 
 /// Create a pausable stream, which can be paused or resumed by a valve.
 pub fn pausable<St>(stream: St) -> (Pausable<St>, Valve)

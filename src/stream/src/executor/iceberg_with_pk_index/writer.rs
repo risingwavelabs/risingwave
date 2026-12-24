@@ -117,7 +117,6 @@ where
     data_file_locator: Option<PkIndexDataFileLocator>,
     /// Buffer for accumulating delete position messages before the next barrier flush.
     delete_position_buffer: Option<DataChunkBuilder>,
-    mode: WriterInputMode,
     chunk_size: usize,
     /// Maximum number of PK index lookups in flight at the same time.
     lookup_concurrency: usize,
@@ -156,7 +155,6 @@ where
             writer,
             data_file_locator,
             delete_position_buffer: None,
-            mode: WriterInputMode::Normal,
             chunk_size,
             lookup_concurrency: lookup_concurrency.max(1),
             max_batch_rows: max_batch_rows.max(1),
@@ -208,7 +206,7 @@ where
     //
     // `pk_index_state_table` and `delete_position_buffer` live until the next barrier, so a later
     // batch in the same checkpoint observes earlier writes/deletes via the state table.
-    #[try_stream(ok = DataChunk, error = StreamExecutorError)]
+    #[try_stream(ok = Message, error = StreamExecutorError)]
     async fn process_chunks(&mut self, chunks: Vec<StreamChunk>) {
         let Some(first) = chunks.first() else {
             return Ok(());
@@ -270,7 +268,7 @@ where
                 && let Some(chunk) =
                     self.delete_index_row(index_row, &mut delete_position_buffer)?
             {
-                yield chunk;
+                yield Message::Chunk(chunk.into());
             }
             if let Some(new_row) = new_row {
                 let overflow = insert_chunk.append_one_row(new_row);
@@ -452,48 +450,39 @@ where
         yield Message::Barrier(barrier);
         self.pk_index_state_table.init_epoch(first_epoch).await?;
 
+        let mut mode = WriterInputMode::Normal;
         loop {
-            let mode = std::mem::replace(&mut self.mode, WriterInputMode::Normal);
-            match mode {
+            mode = match mode {
                 WriterInputMode::Normal => {
-                    let mut completed = false;
-                    #[for_await]
-                    for msg in self.execute_normal(&mut input, &mut resolver_input, &mut completed)
-                    {
-                        yield msg?;
-                    }
-                    if completed {
-                        break;
+                    match yield_from!(self.execute_normal(&mut input, &mut resolver_input)) {
+                        Some(next) => next,
+                        None => break,
                     }
                 }
                 WriterInputMode::ResolvingRight {
                     task_id,
                     begin_epoch,
-                } => {
-                    #[for_await]
-                    for msg in
-                        self.execute_resolving_right(&mut resolver_input, task_id, begin_epoch)
-                    {
-                        yield msg?;
-                    }
-                }
+                } => yield_from!(self.execute_resolving_right(
+                    &mut resolver_input,
+                    task_id,
+                    begin_epoch
+                )),
                 WriterInputMode::AligningReplacementInput { task_id, barrier } => {
-                    #[for_await]
-                    for msg in self.execute_aligning_replacement_input(&mut input, task_id, barrier)
-                    {
-                        yield msg?;
-                    }
+                    yield_from!(
+                        self.execute_aligning_replacement_input(&mut input, task_id, barrier)
+                    );
+                    WriterInputMode::Normal
                 }
             }
         }
     }
 
-    #[try_stream(ok = Message, error = StreamExecutorError)]
-    async fn execute_normal<'a>(
-        &'a mut self,
-        input: &'a mut BoxedMessageStream,
-        resolver_input: &'a mut BoxedMessageStream,
-        completed: &'a mut bool,
+    /// Returns the next input mode, or `None` if the input has ended.
+    #[try_stream(ok = Message, error = StreamExecutorError, ret = Option<WriterInputMode>)]
+    async fn execute_normal(
+        &mut self,
+        input: &mut BoxedMessageStream,
+        resolver_input: &mut BoxedMessageStream,
     ) {
         // The next input item that has been polled while batching but not yet handled.
         // `Some(None)` means the input has ended.
@@ -526,10 +515,7 @@ where
                             None => break,
                         }
                     }
-                    #[for_await]
-                    for chunk in self.process_chunks(chunks) {
-                        yield Message::Chunk(chunk?.into());
-                    }
+                    yield_from!(self.process_chunks(chunks));
                 }
                 Message::Watermark(watermark) => {
                     yield Message::Watermark(watermark);
@@ -546,29 +532,26 @@ where
                     self.validate_aligned_barriers(&barrier, &remap_barrier)?;
                     let begin = self.compaction_begin(&barrier)?;
                     let epoch = barrier.epoch;
-                    #[for_await]
-                    for msg in self.checkpoint_barrier(barrier) {
-                        yield msg?;
-                    }
+                    yield_from!(self.checkpoint_barrier(barrier));
 
                     if let Some(task_id) = begin {
-                        self.mode = WriterInputMode::ResolvingRight {
+                        return Ok(Some(WriterInputMode::ResolvingRight {
                             task_id,
                             begin_epoch: epoch,
-                        };
-                        return Ok(());
+                        }));
                     }
                 }
             }
         }
 
-        *completed = true;
+        Ok(None)
     }
 
-    #[try_stream(ok = Message, error = StreamExecutorError)]
-    async fn execute_resolving_right<'a>(
-        &'a mut self,
-        resolver_input: &'a mut BoxedMessageStream,
+    /// Returns the next input mode.
+    #[try_stream(ok = Message, error = StreamExecutorError, ret = WriterInputMode)]
+    async fn execute_resolving_right(
+        &mut self,
+        resolver_input: &mut BoxedMessageStream,
         task_id: IcebergCompactionTaskId,
         begin_epoch: EpochPair,
     ) {
@@ -590,8 +573,7 @@ where
                         Phase::End,
                         begin_epoch.curr,
                     )?;
-                    self.mode = WriterInputMode::AligningReplacementInput { task_id, barrier };
-                    return Ok(());
+                    return Ok(WriterInputMode::AligningReplacementInput { task_id, barrier });
                 }
             }
         }
@@ -625,11 +607,7 @@ where
                 ),
                 Message::Barrier(barrier) => {
                     self.validate_aligned_barriers(&barrier, &expected)?;
-                    #[for_await]
-                    for msg in self.checkpoint_barrier(barrier) {
-                        yield msg?;
-                    }
-                    self.mode = WriterInputMode::Normal;
+                    yield_from!(self.checkpoint_barrier(barrier));
                     return Ok(());
                 }
             }

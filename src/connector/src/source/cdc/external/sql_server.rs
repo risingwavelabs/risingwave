@@ -17,13 +17,13 @@ use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, anyhow};
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt, pin_mut, stream};
-use futures_async_stream::try_stream;
+use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use risingwave_common::bail;
 use risingwave_common::catalog::{ColumnDesc, ColumnId, Field, Schema};
 use risingwave_common::row::OwnedRow;
 use risingwave_common::types::ScalarImpl;
+use rw_futures_util::try_stream;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
 use tiberius::{Config, Query, QueryItem};
@@ -582,13 +582,7 @@ impl SqlServerExternalTableReader {
                 .map_err(ConnectorError::from)
         });
 
-        pin_mut!(row_stream);
-
-        #[for_await]
-        for row in row_stream {
-            let row = row?;
-            yield row;
-        }
+        yield_from!(row_stream);
     }
 
     pub fn get_normalized_table_name(table_name: &SchemaTableName) -> String {

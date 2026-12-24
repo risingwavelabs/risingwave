@@ -46,6 +46,7 @@ use risingwave_pb::id::IcebergCompactionTaskId;
 use risingwave_pb::stream_plan::iceberg_pk_index_compaction_context::{Phase, ResolverTaskInput};
 use risingwave_pb::stream_service::PbIcebergPkIndexSinkRole;
 use risingwave_rpc_client::MetaClient;
+use rw_futures_util::generator::TryGenerator;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -186,13 +187,10 @@ impl CompactionResolverExecutor {
         types
     }
 
-    #[try_stream(ok = DataChunk, error = SinkError)]
-    async fn resolve<'a>(
-        &'a self,
-        task_input: &'a ResolverTaskInput,
-        expected_snapshot: Option<i64>,
-        conflict_delete_metadata: &'a mut Option<SinkMetadata>,
-    ) {
+    /// Yields the survivor rows, and returns the metadata of the delete files written for the
+    /// conflict rows, if any.
+    #[try_stream(ok = Message, error = SinkError, ret = Option<SinkMetadata>)]
+    async fn resolve(&self, task_input: &ResolverTaskInput, expected_snapshot: Option<i64>) {
         let table = load_table_at_least(&self.iceberg_config, expected_snapshot)
             .instrument_await("compaction_resolver_load_table")
             .await?;
@@ -242,20 +240,15 @@ impl CompactionResolverExecutor {
             None
         };
         let scan_started = Instant::now();
-        let mut survivor_rows = 0;
-        let mut conflicts: HashMap<String, DeleteVector> = HashMap::new();
-        #[for_await]
-        for chunk in self.scan_output_files(
+        let OutputScanResult {
+            survivor_rows,
+            conflicts,
+        } = yield_from!(self.scan_output_files(
             file_io,
             data_file_locator.as_ref(),
             &task_input.output_data_file_paths,
             Arc::new(delete_diff_pk_set),
-            &mut conflicts,
-        ) {
-            let chunk = chunk?;
-            survivor_rows += chunk.cardinality();
-            yield chunk;
-        }
+        ));
         tracing::info!(
             sink_id = %self.sink_id,
             output_files = task_input.output_data_file_paths.len(),
@@ -265,24 +258,22 @@ impl CompactionResolverExecutor {
             "compaction resolver scanned output files"
         );
 
-        *conflict_delete_metadata =
-            write_conflict_delete_files(&self.iceberg_config, &table, conflicts)
-                .instrument_await("compaction_resolver_write_conflict_deletes")
-                .await?;
+        write_conflict_delete_files(&self.iceberg_config, &table, conflicts)
+            .instrument_await("compaction_resolver_write_conflict_deletes")
+            .await
     }
 
     /// Scans the output data files on spawned tasks, one per row group. Decoding them is
     /// CPU-bound, so scanning them inside the actor would rebuild the whole pk index on a single
     /// core, and scanning a file sequentially would pay the object store latency once per row
     /// group.
-    #[try_stream(ok = DataChunk, error = SinkError)]
-    async fn scan_output_files<'a>(
-        &'a self,
-        file_io: &'a FileIO,
-        data_file_locator: Option<&'a PkIndexDataFileLocator>,
-        output_data_file_paths: &'a [String],
+    #[try_stream(ok = Message, error = SinkError, ret = OutputScanResult)]
+    async fn scan_output_files(
+        &self,
+        file_io: &FileIO,
+        data_file_locator: Option<&PkIndexDataFileLocator>,
+        output_data_file_paths: &[String],
         delete_diff_pk_set: Arc<HashSet<CompactionPk>>,
-        conflicts: &'a mut HashMap<String, DeleteVector>,
     ) {
         let splits: Vec<OutputScanSplit> = futures::stream::iter(
             output_data_file_paths
@@ -335,6 +326,7 @@ impl CompactionResolverExecutor {
 
         let output_data_types = self.output_data_types();
         let mut output_projection = None;
+        let mut survivor_rows = 0;
         while let Some(chunk) = chunk_rx
             .recv()
             .instrument_await("compaction_resolver_scan_output_files")
@@ -348,13 +340,16 @@ impl CompactionResolverExecutor {
                     self.pk_data_types.len(),
                 )?);
             }
-            yield output_projection
+            let chunk = output_projection
                 .as_ref()
                 .expect("initialized from the first output chunk")
                 .execute(chunk)
                 .await?;
+            survivor_rows += chunk.cardinality();
+            yield Message::Chunk(chunk.into());
         }
 
+        let mut conflicts: HashMap<String, DeleteVector> = HashMap::new();
         for (path, task) in split_paths.iter().zip_eq_fast(tasks.0.iter_mut()) {
             let split_conflicts = task
                 .await
@@ -364,6 +359,10 @@ impl CompactionResolverExecutor {
                 *conflicts.entry(path.to_string()).or_default() |= delete_vector;
             }
         }
+        Ok(OutputScanResult {
+            survivor_rows,
+            conflicts,
+        })
     }
 
     #[try_stream(ok = Message, error = StreamExecutorError)]
@@ -385,16 +384,10 @@ impl CompactionResolverExecutor {
             .instrument_await("compaction_resolver_wait_sink_commit")
             .await?;
 
-        let mut conflict_delete_metadata = None;
-        #[for_await]
-        for chunk in self.resolve(
-            &task_input,
-            expected_snapshot,
-            &mut conflict_delete_metadata,
-        ) {
-            let chunk = chunk.map_err(|e| (e, self.sink_id))?;
-            yield Message::Chunk(chunk.into());
-        }
+        let conflict_delete_metadata = yield_from!(
+            self.resolve(&task_input, expected_snapshot)
+                .map_error(|e| (e, self.sink_id))
+        );
 
         let Some(barrier) = self.barrier_receiver.recv().await else {
             return Err(StreamExecutorError::channel_closed(
@@ -422,6 +415,13 @@ impl Execute for CompactionResolverExecutor {
     fn execute(self: Box<Self>) -> BoxedMessageStream {
         self.execute_inner().boxed()
     }
+}
+
+/// The result of scanning the output data files of a compaction task.
+struct OutputScanResult {
+    survivor_rows: usize,
+    /// The positions of the conflict rows in each output data file.
+    conflicts: HashMap<String, DeleteVector>,
 }
 
 /// Aborts the spawned tasks when dropped, e.g. when the resolver stream fails or is dropped early.

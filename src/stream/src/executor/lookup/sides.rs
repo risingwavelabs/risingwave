@@ -17,8 +17,7 @@ use std::pin::pin;
 use anyhow::Context;
 use either::Either;
 use futures::future::select;
-use futures::{StreamExt, future};
-use futures_async_stream::try_stream;
+use futures::{StreamExt, TryStreamExt, future};
 use risingwave_common::array::StreamChunk;
 use risingwave_common::bail;
 use risingwave_common::catalog::ColumnDesc;
@@ -26,6 +25,7 @@ use risingwave_common::types::DataType;
 use risingwave_common::util::sort_util::ColumnOrder;
 use risingwave_storage::StateStore;
 use risingwave_storage::row_serde::value_serde::ValueRowSerde;
+use rw_futures_util::try_stream;
 
 use crate::common::table::state_table::ReplicatedStateTable;
 use crate::executor::error::StreamExecutorError;
@@ -182,16 +182,10 @@ pub async fn align_barrier(mut left: BoxedMessageStream, mut right: BoxedMessage
 
         match side_status {
             SideStatus::LeftBarrier => {
-                #[for_await]
-                for item in poll_until_barrier(right.by_ref(), side_barrier) {
-                    yield Either::Right(item?);
-                }
+                yield_from!(poll_until_barrier(right.by_ref(), side_barrier).map_ok(Either::Right));
             }
             SideStatus::RightBarrier => {
-                #[for_await]
-                for item in poll_until_barrier(left.by_ref(), side_barrier) {
-                    yield Either::Left(item?);
-                }
+                yield_from!(poll_until_barrier(left.by_ref(), side_barrier).map_ok(Either::Left));
             }
         }
     }

@@ -1040,22 +1040,8 @@ impl<K: HashKey, S: StateStore, const T: JoinTypePrimitive, E: JoinEncoding>
             }
 
             match op {
-                Op::Insert | Op::UpdateInsert =>
-                {
-                    #[for_await]
-                    for chunk in match_rows!(Insert) {
-                        let chunk = chunk?;
-                        yield chunk;
-                    }
-                }
-                Op::Delete | Op::UpdateDelete =>
-                {
-                    #[for_await]
-                    for chunk in match_rows!(Delete) {
-                        let chunk = chunk?;
-                        yield chunk;
-                    }
-                }
+                Op::Insert | Op::UpdateInsert => yield_from!(match_rows!(Insert)),
+                Op::Delete | Op::UpdateDelete => yield_from!(match_rows!(Delete)),
             };
 
             join_matched_join_keys.observe(total_matches as _);

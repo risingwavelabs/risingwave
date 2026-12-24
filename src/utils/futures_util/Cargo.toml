@@ -7,8 +7,10 @@ repository = { workspace = true }
 [dependencies]
 futures = "0.3"
 pin-project-lite = { workspace = true }
+rw_futures_util_macro = { workspace = true }
 
 [dev-dependencies]
+futures-async-stream = { workspace = true }
 tokio = { version = "1.44", features = ["full"] }
 
 [lints]

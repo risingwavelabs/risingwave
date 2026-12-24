@@ -67,7 +67,6 @@ use anyhow::anyhow;
 use futures::future::{BoxFuture, Either, select};
 use futures::stream::StreamFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
-use futures_async_stream::try_stream;
 use risingwave_common::array::StreamChunk;
 use risingwave_common::bitmap::Bitmap;
 use risingwave_common::catalog::{TableId, TableOption};
@@ -81,7 +80,7 @@ use risingwave_storage::store::timeout_auto_rebuild::TimeoutAutoRebuildIter;
 use risingwave_storage::store::{
     LocalStateStore, NewLocalOptions, OpConsistencyLevel, StateStoreRead,
 };
-use rw_futures_util::drop_either_future;
+use rw_futures_util::{drop_either_future, try_stream};
 use tokio::time::{Duration, Instant, Sleep, sleep_until};
 use tokio_stream::adapters::Peekable;
 
@@ -775,10 +774,7 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
                 self.logstore_context.metrics.clone(),
                 initial_write_epoch,
             );
-            #[for_await]
-            for message in aligned_stream {
-                yield message?;
-            }
+            yield_from!(aligned_stream);
             return Ok(());
         }
 
