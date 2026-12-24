@@ -14,7 +14,7 @@ steps:
     allow_dependency_failure: true
 
   # Notifies on test failure for certain tests.
-  # You may update `notify.py` to add tests and people to notify.
+  # You may update `notify.py` to add tests to notify.
   # This should be the LAST part of this file.
   - label: "trigger failed test notification"
     if: build.source == "schedule"
