@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use proc_macro2::{Delimiter, Group, Ident, Span, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Ident, Span, TokenStream, TokenTree};
 use quote::{ToTokens, quote, quote_spanned};
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
 use syn::visit_mut::{self, VisitMut};
-use syn::{Expr, Item, ItemFn, Result, ReturnType, Token, Type, parse_quote, parse_quote_spanned};
+use syn::{
+    Block, Expr, ExprMacro, Item, ItemFn, Macro, Result, ReturnType, Stmt, StmtMacro, Token, Type,
+    parse_quote, parse_quote_spanned,
+};
 
 /// A drop-in replacement for `futures_async_stream::try_stream` with support for delegating to
 /// another generator, similar to `yield from` in Python.
@@ -54,23 +57,29 @@ use syn::{Expr, Item, ItemFn, Result, ReturnType, Token, Type, parse_quote, pars
 /// ```
 ///
 /// `yield_from!` is not a standalone macro. It has to be expanded here, because `yield` and
-/// `.await` in a coroutine rely on a task context that is hidden from other macros by hygiene.
+/// `.await` in a coroutine rely on a task context that is hidden from other macros by hygiene. Like
+/// them, it cannot be used in the arguments of another macro.
 #[proc_macro_attribute]
 pub fn try_stream(
     args: proc_macro::TokenStream,
     input: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
     let args = TokenStream::from(args);
-    let input = expand_yield_from(input.into(), false);
+    expand(args, input.into())
+        .unwrap_or_else(|e| e.into_compile_error())
+        .into()
+}
+
+fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStream> {
+    let input = expand_yield_from(input)?;
     if has_ret(&args) {
-        expand_generator(args, input).unwrap_or_else(|e| e.into_compile_error())
+        expand_generator(args, input)
     } else {
-        quote! {
+        Ok(quote! {
             #[::futures_async_stream::try_stream(#args)]
             #input
-        }
+        })
     }
-    .into()
 }
 
 /// Whether there is a `ret = ..` argument.
@@ -90,78 +99,99 @@ fn is_punct(token: &TokenTree, ch: char) -> bool {
     matches!(token, TokenTree::Punct(punct) if punct.as_char() == ch)
 }
 
-/// Recursively expands each `yield_from!(<generator>)` in `input`.
-///
-/// This works on tokens instead of the syntax tree, so that all other tokens are passed through to
-/// `futures_async_stream` as they are. `in_braces` is whether `input` is the content of `{ .. }`,
-/// which may contain statements.
-fn expand_yield_from(input: TokenStream, in_braces: bool) -> TokenStream {
-    let mut output = TokenStream::new();
-    let mut tokens = input.into_iter().peekable();
-    // Whether the next token may start a statement, or follows the attributes of one.
-    let mut at_stmt_start = in_braces;
+/// Expands each `yield_from!(<generator>)` in the body of a function or an async block.
+fn expand_yield_from(input: TokenStream) -> Result<TokenStream> {
+    let mut tokens: Vec<_> = input.into_iter().collect();
+    // The body is the last `{ .. }`. Everything else is passed through as it is.
+    let body = tokens.iter_mut().rfind(
+        |token| matches!(token, TokenTree::Group(group) if group.delimiter() == Delimiter::Brace),
+    );
+    if let Some(TokenTree::Group(body)) = body {
+        let mut block: Block = syn::parse2(body.to_token_stream())?;
+        YieldFrom { in_generator: true }.visit_block_mut(&mut block);
+        *body = syn::parse2(block.into_token_stream())?;
+    }
+    Ok(tokens.into_iter().collect())
+}
 
-    while let Some(token) = tokens.next() {
-        let is_stmt_start = at_stmt_start;
-        at_stmt_start = in_braces
-            && match &token {
-                TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => true,
-                // `#[attribute]`
-                TokenTree::Group(group) if group.delimiter() == Delimiter::Bracket => is_stmt_start,
-                token => is_punct(token, ';') || (is_stmt_start && is_punct(token, '#')),
-            };
-        match token {
-            TokenTree::Ident(ident) if ident == "yield_from" => {
-                let Some(bang) = tokens.next_if(|t| is_punct(t, '!')) else {
-                    output.extend([TokenTree::Ident(ident)]);
-                    continue;
-                };
-                match tokens.next_if(|t| matches!(t, TokenTree::Group(_))) {
-                    Some(TokenTree::Group(generator)) => {
-                        let mut expanded =
-                            yield_from(ident.span(), expand_yield_from(generator.stream(), false));
-                        if is_stmt_start && tokens.peek().is_some_and(|t| is_punct(t, ';')) {
-                            expanded = warn_if_discarded(ident.span(), expanded);
-                        }
-                        output.extend(expanded);
-                    }
-                    _ => output.extend([TokenTree::Ident(ident), bang]),
+/// Expands `yield_from!` wherever `yield` is allowed. Any other one is left as it is, so that the
+/// compiler reports an unknown macro.
+struct YieldFrom {
+    /// Whether the current scope is the generator itself, instead of a closure or an async block.
+    in_generator: bool,
+}
+
+impl VisitMut for YieldFrom {
+    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+        match stmt {
+            Stmt::Macro(StmtMacro {
+                attrs,
+                mac,
+                semi_token,
+            }) if self.should_expand(mac) => {
+                let mut expr = self.expand(mac);
+                if semi_token.is_some() {
+                    expr = warn_if_discarded(mac.path.span(), expr);
                 }
+                *stmt = parse_quote!(#(#attrs)* #expr #semi_token);
             }
-            TokenTree::Group(group) => {
-                let in_braces = group.delimiter() == Delimiter::Brace;
-                let mut expanded = Group::new(
-                    group.delimiter(),
-                    expand_yield_from(group.stream(), in_braces),
-                );
-                expanded.set_span(group.span());
-                output.extend([TokenTree::Group(expanded)]);
-            }
-            token => output.extend([token]),
+            _ => visit_mut::visit_stmt_mut(self, stmt),
         }
     }
 
-    output
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        match expr {
+            Expr::Macro(ExprMacro { attrs, mac }) if self.should_expand(mac) => {
+                let expanded = self.expand(mac);
+                *expr = parse_quote!(#(#attrs)* #expanded);
+            }
+            _ => {
+                let in_generator = match expr {
+                    Expr::Async(e) => e.attrs.iter().any(|a| a.path().is_ident("try_stream")),
+                    Expr::Closure(_) => false,
+                    _ => self.in_generator,
+                };
+                visit_mut::visit_expr_mut(&mut Self { in_generator }, expr);
+            }
+        }
+    }
+
+    fn visit_item_mut(&mut self, _: &mut Item) {
+        // Do not recurse into nested items.
+    }
 }
 
-fn yield_from(span: Span, generator: TokenStream) -> TokenStream {
-    let span = hygienic(span);
-    quote_spanned! {span=>
-        'generator: {
-            #[for_await]
-            for step in ::rw_futures_util::generator::Steps(#generator) {
-                match step {
-                    ::rw_futures_util::generator::Step::Yield(item) => yield item,
-                    ::rw_futures_util::generator::Step::Return(result) => break 'generator result?,
+impl YieldFrom {
+    fn should_expand(&self, mac: &Macro) -> bool {
+        self.in_generator && mac.path.is_ident("yield_from")
+    }
+
+    fn expand(&mut self, mac: &Macro) -> Expr {
+        let mut generator: Expr = match mac.parse_body() {
+            Ok(generator) => generator,
+            Err(e) => return Expr::Verbatim(e.into_compile_error()),
+        };
+        self.visit_expr_mut(&mut generator);
+
+        parse_quote_spanned! {hygienic(mac.path.span())=>
+            'generator: {
+                #[for_await]
+                for step in ::rw_futures_util::generator::Steps(#generator) {
+                    match step {
+                        ::rw_futures_util::generator::Step::Yield(item) => yield item,
+                        ::rw_futures_util::generator::Step::Return(result) => {
+                            break 'generator result?
+                        }
+                    }
                 }
+                ::std::unreachable!()
             }
-            ::std::unreachable!()
         }
     }
 }
 
 /// Expands `yield_from!(..);`, which discards the return value, to report it unless it is `()`.
-fn warn_if_discarded(span: Span, yield_from: TokenStream) -> TokenStream {
+fn warn_if_discarded(span: Span, yield_from: Expr) -> Expr {
     // Unlike `#[must_use]`, `unused_results` ignores `()`. The statement needs the span of the user
     // code, because lints are not reported in the expansion of external macros.
     let ret = Ident::new("ret", hygienic(span));
@@ -169,7 +199,7 @@ fn warn_if_discarded(span: Span, yield_from: TokenStream) -> TokenStream {
         #[warn(unused_results)]
         ::std::convert::identity(#ret);
     };
-    quote_spanned! {hygienic(span)=>
+    parse_quote_spanned! {hygienic(span)=>
         {
             let #ret = #yield_from;
             #discard
@@ -374,21 +404,20 @@ mod tests {
 
     #[test]
     fn test_warn_if_discarded() {
-        let warns = |input: &str| {
-            expand_yield_from(input.parse().unwrap(), false)
-                .to_string()
-                .contains("unused_results")
+        let warns = |body: &str| {
+            let input = format!("async fn f() {{ {body} }}").parse().unwrap();
+            let output = expand_yield_from(input).unwrap().to_string();
+            output.contains("unused_results")
         };
 
-        assert!(warns("{ yield_from!(a); }"));
-        assert!(warns("{ b; yield_from!(a); }"));
-        assert!(warns("{ if b {} yield_from!(a); }"));
-        assert!(warns("{ #[b] #[c] yield_from!(a); }"));
+        assert!(warns("yield_from!(a);"));
+        assert!(warns("if b {} yield_from!(a);"));
+        assert!(warns("#[b] yield_from!(a);"));
 
-        assert!(!warns("{ yield_from!(a) }"));
-        assert!(!warns("{ let _ = yield_from!(a); }"));
-        assert!(!warns("{ return yield_from!(a); }"));
-        assert!(!warns("{ while yield_from!(a) {} }"));
-        assert!(!warns("{ [yield_from!(a); 2] }"));
+        assert!(!warns("yield_from!(a)"));
+        assert!(!warns("let _ = yield_from!(a);"));
+        assert!(!warns("while yield_from!(a) {}"));
+        assert!(!warns("[yield_from!(a); 2];"));
+        assert!(!warns("vec! { yield_from!(a); 2 };"));
     }
 }

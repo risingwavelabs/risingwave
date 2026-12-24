@@ -20,7 +20,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use futures::executor::block_on;
-use futures::stream::{self, Stream, StreamExt};
+use futures::stream::{self, Stream, StreamExt, TryStreamExt};
 use rw_futures_util::generator::TryGenerator;
 use rw_futures_util::try_stream;
 
@@ -171,6 +171,23 @@ fn test_async_block() {
     };
 
     assert_eq!(collect::<u32, OuterError>(stream), [Ok(1), Ok(2)]);
+}
+
+#[test]
+fn test_nested_async_block() {
+    #[try_stream(ok = u32, error = OuterError)]
+    async fn outer() {
+        let nested = || {
+            #[try_stream]
+            async move {
+                yield_from!(stream::iter([Ok::<_, OuterError>(1)]));
+                yield 2;
+            }
+        };
+        yield_from!(nested().map_err(|e: OuterError| e));
+    }
+
+    assert_eq!(collect(outer()), [Ok(1), Ok(2)]);
 }
 
 #[test]
