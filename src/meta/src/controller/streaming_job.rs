@@ -41,7 +41,7 @@ use risingwave_connector::sink::{CONNECTOR_TYPE_KEY, SinkError};
 use risingwave_connector::source::cdc::{CdcSourceDdlValidator, CdcSourceType};
 use risingwave_connector::source::ingest_mode::IngestMode;
 use risingwave_connector::source::{
-    ConnectorProperties, UPSTREAM_SOURCE_KEY, pb_connection_type_to_connection_type,
+    ConnectorProperties, SplitImpl, UPSTREAM_SOURCE_KEY, pb_connection_type_to_connection_type,
 };
 use risingwave_connector::{
     WithOptionsSecResolved, WithPropertiesExt, dispatch_cdc_source_type, match_sink_name_str,
@@ -80,11 +80,10 @@ use sea_orm::{
 use thiserror_ext::AsReport;
 
 use super::rename::IndexItemRewriter;
-use crate::barrier::Command;
+use crate::barrier::{Command, ReplaceStreamJobPlan};
 use crate::controller::ObjectModel;
 use crate::controller::catalog::{
-    CatalogController, CrossDbSubscriptionInfo, DropTableConnectorContext, load_object_models,
-    resolve_cross_db_subscriptions,
+    CatalogController, CrossDbSubscriptionInfo, load_object_models, resolve_cross_db_subscriptions,
 };
 use crate::controller::fragment::FragmentTypeMaskExt;
 use crate::controller::utils::{
@@ -96,7 +95,7 @@ use crate::controller::utils::{
     list_object_dependencies_by_object_id, list_user_info_by_ids, upsert_user_privileges,
 };
 use crate::error::MetaErrorInner;
-use crate::manager::{NotificationVersion, StreamingJob, StreamingJobType};
+use crate::manager::{StreamingJob, StreamingJobType};
 use crate::model::{
     FragmentDownstreamRelation, FragmentReplaceUpstream, StreamContext, StreamJobFragments,
     StreamJobFragmentsToCreate,
@@ -1503,17 +1502,8 @@ impl CatalogController {
             .await?;
 
         if let Some(split_assignment) = split_assignment {
-            let fragment_splits = split_assignment
-                .iter()
-                .map(|(fragment_id, splits)| {
-                    (
-                        *fragment_id as _,
-                        splits.values().flatten().cloned().collect_vec(),
-                    )
-                })
-                .collect();
-
-            self.update_fragment_splits(&txn, &fragment_splits).await?;
+            self.update_fragment_splits(&txn, &to_fragment_splits(split_assignment))
+                .await?;
         }
 
         if let Some(old_sink_id) = replace_sink {
@@ -2061,29 +2051,23 @@ impl CatalogController {
         Ok((notification_op, objects, updated_user_info, dependencies))
     }
 
+    /// Replace the plan and the catalog of a job with the ones of its temporary job. This is a part
+    /// of completing the barrier that replaces the actors, and recovery waits for a completing
+    /// barrier, so recovery sees either the old job, whose temporary job is still `Initial` and gets
+    /// cleaned up, or the new job.
     pub async fn finish_replace_streaming_job(
         &self,
-        tmp_id: JobId,
-        streaming_job: StreamingJob,
-        replace_upstream: FragmentReplaceUpstream,
-        sink_into_table_context: SinkIntoTableContext,
-        drop_table_connector_ctx: Option<&DropTableConnectorContext>,
-        auto_refresh_schema_sinks: Option<Vec<FinishAutoRefreshSchemaSinkContext>>,
-    ) -> MetaResult<NotificationVersion> {
+        replace_plan: &ReplaceStreamJobPlan,
+        split_assignment: &SplitAssignment,
+    ) -> MetaResult<()> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
 
-        let (objects, delete_notification_objs, old_fragment_ids, new_fragment_ids) =
-            Self::finish_replace_streaming_job_inner(
-                tmp_id,
-                replace_upstream,
-                sink_into_table_context,
-                &txn,
-                streaming_job,
-                drop_table_connector_ctx,
-                auto_refresh_schema_sinks,
-            )
+        insert_fragment_relations(&txn, &replace_plan.upstream_fragment_downstreams).await?;
+        self.update_fragment_splits(&txn, &to_fragment_splits(split_assignment))
             .await?;
+        let (objects, delete_notification_objs, old_fragment_ids, new_fragment_ids) =
+            Self::finish_replace_streaming_job_inner(&txn, replace_plan).await?;
 
         txn.commit().await?;
 
@@ -2112,12 +2096,9 @@ impl CatalogController {
                 build_object_group_for_delete(to_drop_objects),
             );
         }
-        let version = notifications
-            .publish()
-            .await
-            .expect("the replacement notification batch contains the updated object");
+        let _version = notifications.publish().await;
 
-        Ok(version)
+        Ok(())
     }
 
     fn update_iceberg_source_columns(
@@ -2176,22 +2157,25 @@ impl CatalogController {
         (new_columns, new_row_id_index)
     }
 
-    pub async fn finish_replace_streaming_job_inner(
-        tmp_id: JobId,
-        replace_upstream: FragmentReplaceUpstream,
-        SinkIntoTableContext {
-            updated_sink_catalogs,
-        }: SinkIntoTableContext,
+    async fn finish_replace_streaming_job_inner(
         txn: &DatabaseTransaction,
-        streaming_job: StreamingJob,
-        drop_table_connector_ctx: Option<&DropTableConnectorContext>,
-        auto_refresh_schema_sinks: Option<Vec<FinishAutoRefreshSchemaSinkContext>>,
+        replace_plan: &ReplaceStreamJobPlan,
     ) -> MetaResult<(
         Vec<PbObject>,
         Option<(Vec<PbUserInfo>, Vec<PartialObject>)>,
         Vec<FragmentId>,
         Vec<FragmentId>,
     )> {
+        let ReplaceStreamJobPlan {
+            tmp_id,
+            streaming_job,
+            replace_upstream,
+            updated_sink_catalogs,
+            drop_table_connector_ctx,
+            auto_refresh_schema_sinks,
+            ..
+        } = replace_plan;
+        let tmp_id = *tmp_id;
         let original_job_id = streaming_job.id();
         let job_type = streaming_job.job_type();
 
@@ -2297,7 +2281,7 @@ impl CatalogController {
                 // For sinks created in earlier versions, we need to set the original_target_columns.
                 for sink_id in updated_sink_catalogs {
                     Sink::update(sink::ActiveModel {
-                        sink_id: Set(sink_id as _),
+                        sink_id: Set(*sink_id),
                         original_target_columns: Set(Some(original_column_catalogs.clone())),
                         ..Default::default()
                     })
@@ -2305,7 +2289,7 @@ impl CatalogController {
                     .await?;
                 }
                 // Update the table catalog with the new one. (column catalog is also updated here)
-                let mut table = table::ActiveModel::from(table);
+                let mut table = table::ActiveModel::from(table.clone());
                 if let Some(drop_table_connector_ctx) = drop_table_connector_ctx
                     && drop_table_connector_ctx.to_change_streaming_job_id == original_job_id
                 {
@@ -2317,12 +2301,12 @@ impl CatalogController {
             }
             StreamingJob::Source(source) => {
                 // Update the source catalog with the new one.
-                let source = source::ActiveModel::from(source);
+                let source = source::ActiveModel::from(source.clone());
                 Source::update(source).exec(txn).await?;
             }
             StreamingJob::MaterializedView(table) => {
                 // Update the table catalog with the new one.
-                let table = table::ActiveModel::from(table);
+                let table = table::ActiveModel::from(table.clone());
                 Table::update(table).exec(txn).await?;
             }
             _ => unreachable!(
@@ -2335,7 +2319,7 @@ impl CatalogController {
             txn: &DatabaseTransaction,
             tmp_id: JobId,
             original_job_id: JobId,
-            replace_upstream: FragmentReplaceUpstream,
+            replace_upstream: &FragmentReplaceUpstream,
         ) -> MetaResult<()> {
             // 0. update internal tables
             // Fields including `fragment_id` were placeholder values before.
@@ -2378,15 +2362,14 @@ impl CatalogController {
             // 2. update merges.
             // update downstream fragment's Merge node, and upstream_fragment_id
             for (fragment_id, fragment_replace_map) in replace_upstream {
-                let (fragment_id, mut stream_node) =
-                    Fragment::find_by_id(fragment_id as FragmentId)
-                        .select_only()
-                        .columns([fragment::Column::FragmentId, fragment::Column::StreamNode])
-                        .into_tuple::<(FragmentId, StreamNode)>()
-                        .one(txn)
-                        .await?
-                        .map(|(id, node)| (id, node.to_protobuf()))
-                        .ok_or_else(|| MetaError::catalog_id_not_found("fragment", fragment_id))?;
+                let (fragment_id, mut stream_node) = Fragment::find_by_id(*fragment_id)
+                    .select_only()
+                    .columns([fragment::Column::FragmentId, fragment::Column::StreamNode])
+                    .into_tuple::<(FragmentId, StreamNode)>()
+                    .one(txn)
+                    .await?
+                    .map(|(id, node)| (id, node.to_protobuf()))
+                    .ok_or_else(|| MetaError::catalog_id_not_found("fragment", *fragment_id))?;
 
                 visit_stream_node_mut(&mut stream_node, |body| {
                     if let PbNodeBody::Merge(m) = body
@@ -2496,15 +2479,16 @@ impl CatalogController {
         }
 
         if let Some(sinks) = auto_refresh_schema_sinks {
-            for finish_sink_context in sinks {
+            for sink_ctx in sinks {
+                let original_sink_id = sink_ctx.original_sink.id;
                 finish_fragments(
                     txn,
-                    finish_sink_context.tmp_sink_id.as_job_id(),
-                    finish_sink_context.original_sink_id.as_job_id(),
-                    Default::default(),
+                    sink_ctx.tmp_sink_id.as_job_id(),
+                    original_sink_id.as_job_id(),
+                    &Default::default(),
                 )
                 .await?;
-                let (mut sink, sink_obj) = Sink::find_by_id(finish_sink_context.original_sink_id)
+                let (mut sink, sink_obj) = Sink::find_by_id(original_sink_id)
                     .find_also_related(Object)
                     .one(txn)
                     .await?
@@ -2513,9 +2497,9 @@ impl CatalogController {
                     streaming_job::Entity::find_by_id(sink.sink_id.as_job_id())
                         .one(txn)
                         .await?;
-                let columns = ColumnCatalogArray::from(finish_sink_context.columns);
+                let columns = ColumnCatalogArray::from(sink_ctx.new_schema.clone());
                 Sink::update(sink::ActiveModel {
-                    sink_id: Set(finish_sink_context.original_sink_id),
+                    sink_id: Set(original_sink_id),
                     columns: Set(columns.clone()),
                     ..Default::default()
                 })
@@ -2527,7 +2511,7 @@ impl CatalogController {
                         ObjectModel(sink, sink_obj.unwrap(), sink_streaming_job.clone()).into(),
                     )),
                 });
-                if let Some(new_log_store_table) = finish_sink_context.new_log_store_table {
+                if let Some(new_log_store_table) = &sink_ctx.new_log_store_table {
                     let log_store_table_id = new_log_store_table.id;
                     let new_log_store_table_columns: ColumnCatalogArray =
                         new_log_store_table.columns.clone().into();
@@ -4224,17 +4208,16 @@ async fn update_sink_fragment_props(
     Ok(())
 }
 
-pub struct SinkIntoTableContext {
-    /// For alter table (e.g., add column), this is the list of existing sink ids
-    /// otherwise empty.
-    pub updated_sink_catalogs: Vec<SinkId>,
-}
-
-pub struct FinishAutoRefreshSchemaSinkContext {
-    pub tmp_sink_id: SinkId,
-    pub original_sink_id: SinkId,
-    pub columns: Vec<PbColumnCatalog>,
-    pub new_log_store_table: Option<Box<PbTable>>,
+fn to_fragment_splits(split_assignment: &SplitAssignment) -> HashMap<FragmentId, Vec<SplitImpl>> {
+    split_assignment
+        .iter()
+        .map(|(fragment_id, splits)| {
+            (
+                *fragment_id as _,
+                splits.values().flatten().cloned().collect_vec(),
+            )
+        })
+        .collect()
 }
 
 async fn update_connector_props_fragments<F>(
