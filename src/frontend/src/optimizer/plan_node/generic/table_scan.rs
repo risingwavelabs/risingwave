@@ -26,7 +26,7 @@ use risingwave_sqlparser::ast::AsOf;
 use super::GenericPlanNode;
 use crate::TableCatalog;
 use crate::catalog::ColumnId;
-use crate::catalog::index_catalog::{TableIndex, VectorIndex};
+use crate::catalog::index_catalog::{FullTextIndex, TableIndex, VectorIndex};
 use crate::expr::{Expr, ExprImpl, ExprRewriter, ExprVisitor, FunctionCall, InputRef};
 use crate::optimizer::optimizer_context::OptimizerContextRef;
 use crate::optimizer::property::{FunctionalDependencySet, Order, WatermarkColumns};
@@ -50,6 +50,7 @@ pub struct TableScan {
     /// Descriptors of all indexes on this table
     pub table_indexes: Vec<Arc<TableIndex>>,
     pub vector_indexes: Vec<Arc<VectorIndex>>,
+    pub full_text_indexes: Vec<Arc<FullTextIndex>>,
     /// Table column indices used as the stream key of this scan operator.
     /// `None` means no known key; `Some(vec![])` means at most one row.
     table_scan_stream_key: Option<Vec<usize>>,
@@ -289,6 +290,7 @@ impl TableScan {
             index_table_catalog,
             vec![],
             vec![],
+            vec![],
             self.ctx.clone(),
             new_predicate,
             self.as_of.clone(),
@@ -304,13 +306,14 @@ impl TableScan {
         table_catalog: Arc<TableCatalog>,
         table_indexes: Vec<Arc<TableIndex>>,
         vector_indexes: Vec<Arc<VectorIndex>>,
+        full_text_indexes: Vec<Arc<FullTextIndex>>,
         ctx: OptimizerContextRef,
         predicate: Condition,
         as_of: Option<AsOf>,
     ) -> Self {
         // Internal catalogs do not declare a logical row key: an empty catalog key
-        // or the distribution columns alone must not imply uniqueness. Vector
-        // indexes likewise do not expose rows through an ordinary streaming scan.
+        // or the distribution columns alone must not imply uniqueness. Vector and
+        // full-text indexes likewise do not expose rows through an ordinary streaming scan.
         let table_scan_stream_key = table_catalog
             .supports_streaming_scan()
             .then(|| table_catalog.stream_key());
@@ -319,6 +322,7 @@ impl TableScan {
             table_catalog,
             table_indexes,
             vector_indexes,
+            full_text_indexes,
             ctx,
             predicate,
             as_of,
@@ -335,6 +339,7 @@ impl TableScan {
         table_catalog: Arc<TableCatalog>,
         table_indexes: Vec<Arc<TableIndex>>,
         vector_indexes: Vec<Arc<VectorIndex>>,
+        full_text_indexes: Vec<Arc<FullTextIndex>>,
         ctx: OptimizerContextRef,
         predicate: Condition, // refers to column indexes of the table
         as_of: Option<AsOf>,
@@ -362,6 +367,7 @@ impl TableScan {
             table_catalog,
             table_indexes,
             vector_indexes,
+            full_text_indexes,
             table_scan_stream_key,
             predicate,
             as_of,
@@ -487,12 +493,14 @@ mod tests {
             (TableType::Table, vec![0], Some(vec![0])),
             (TableType::Index, vec![0], Some(vec![0])),
             (TableType::VectorIndex, vec![0], None),
+            (TableType::FullTextIndex, vec![0], None),
         ] {
             table.table_type = table_type;
             table.distribution_key = distribution_key;
             let scan = TableScan::new_for_batch(
                 vec![0, 1],
                 Arc::new(table.clone()),
+                vec![],
                 vec![],
                 vec![],
                 OptimizerContext::mock(),

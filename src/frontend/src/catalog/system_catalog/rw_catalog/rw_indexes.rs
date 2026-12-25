@@ -55,6 +55,7 @@ fn read_rw_indexes(reader: &SysCatalogReaderImpl) -> Result<Vec<RwIndex>> {
                 let (index_table, index_columns_len) = match &index.index_type {
                     IndexType::Table(index) => (&index.index_table, index.index_columns_len),
                     IndexType::Vector(index) => (&index.index_table, 1),
+                    IndexType::FullText(index) => (&index.index_table, 1),
                 };
                 RwIndex {
                     id: index.id,
@@ -77,6 +78,7 @@ fn read_rw_indexes(reader: &SysCatalogReaderImpl) -> Result<Vec<RwIndex>> {
                         .index_item
                         .iter()
                         .skip(index_columns_len as usize)
+                        .filter(|_| !matches!(index.index_type, IndexType::FullText(_)))
                         .map(|index| {
                             let ind = if let Some(input_ref) = index.as_input_ref() {
                                 input_ref.index() + 1
