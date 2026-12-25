@@ -145,6 +145,9 @@ psql -c "
         100;
 "
 
+# TODO: Once CI uses PostgreSQL 17 or later, check `pg_column_toast_chunk_id(col) IS NOT NULL`
+# on the source to verify that each large array is stored out of line.
+
 # Wait for data synchronization
 
 # Step 6: Verify initial TOAST data synchronization
