@@ -166,6 +166,8 @@ pub struct StorageOpts {
 
     pub mem_table_spill_threshold: usize,
 
+    pub full_text_spill_threshold: usize,
+
     pub compactor_concurrent_uploading_sst_count: Option<usize>,
 
     pub compactor_max_overlap_sst_count: usize,
@@ -331,6 +333,7 @@ impl From<(&RwConfig, &SystemParamsReader, &StorageMemoryConfig)> for StorageOpt
             enable_fast_compaction: c.storage.enable_fast_compaction,
             check_compaction_result: c.storage.check_compaction_result,
             mem_table_spill_threshold: c.storage.mem_table_spill_threshold,
+            full_text_spill_threshold: c.storage.full_text_spill_threshold,
             object_store_config: c.storage.object_store.clone(),
             compactor_fast_max_compact_delete_ratio: c
                 .storage

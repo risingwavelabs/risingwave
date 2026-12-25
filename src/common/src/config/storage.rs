@@ -197,6 +197,11 @@ pub struct StorageConfig {
     #[serde(default = "default::storage::mem_table_spill_threshold")]
     pub mem_table_spill_threshold: usize,
 
+    /// The spill threshold for the in-memory buffer of a full-text index writer, excluding the
+    /// memory that the buffer preallocates. Zero disables spilling.
+    #[serde(default = "default::storage::full_text_spill_threshold")]
+    pub full_text_spill_threshold: usize,
+
     /// The concurrent uploading number of `SSTables` of builder
     #[serde(default = "default::storage::compactor_concurrent_uploading_sst_count")]
     pub compactor_concurrent_uploading_sst_count: Option<usize>,
@@ -1175,6 +1180,10 @@ pub mod default {
 
         pub fn mem_table_spill_threshold() -> usize {
             4 << 20
+        }
+
+        pub fn full_text_spill_threshold() -> usize {
+            32 << 20
         }
 
         pub fn compactor_fast_max_compact_delete_ratio() -> u32 {

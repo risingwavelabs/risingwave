@@ -18,6 +18,7 @@ use std::sync::Arc;
 use fail::fail_point;
 use itertools::Itertools;
 use risingwave_common::catalog::TableId;
+use risingwave_hummock_sdk::full_text_index::FullTextIndexDelta;
 use risingwave_hummock_sdk::vector_index::VectorIndexDelta;
 use risingwave_hummock_sdk::version::HummockVersion;
 use risingwave_hummock_sdk::{
@@ -213,6 +214,7 @@ impl HummockManager {
         tables_to_commit: &HashMap<TableId, u64>,
         sstables: &[LocalSstableInfo],
         vector_index_delta: &HashMap<TableId, VectorIndexDelta>,
+        full_text_index_delta: &HashMap<TableId, FullTextIndexDelta>,
         sst_to_context: &HashMap<HummockSstableObjectId, HummockContextId>,
         current_version: &HummockVersion,
     ) -> Result<()> {
@@ -257,15 +259,18 @@ impl HummockManager {
             }
         }
 
+        let new_index_objects = vector_index_delta
+            .values()
+            .flat_map(|delta| delta.newly_added_objects())
+            .chain(
+                full_text_index_delta
+                    .values()
+                    .flat_map(|delta| delta.newly_added_objects()),
+            );
         let new_objects = sstables
             .iter()
             .map(|s| (s.sst_info.object_id.as_raw(), s.created_at))
-            .chain(
-                vector_index_delta
-                    .values()
-                    .flat_map(|delta| delta.newly_added_objects())
-                    .map(|object| (object.object_id.as_raw(), object.created_at)),
-            )
+            .chain(new_index_objects.map(|object| (object.object_id.as_raw(), object.created_at)))
             .collect_vec();
         self.check_objects_not_gced(&new_objects).await?;
 
@@ -510,6 +515,9 @@ fn trigger_safepoint_stat(metrics: &MetaMetrics, safepoints: &[HummockVersionId]
 
 #[cfg(test)]
 mod tests {
+    use risingwave_hummock_sdk::full_text_index::{
+        FullTextDeleteFileInfo, FullTextDeletionVectorInfo, FullTextIndexAdd, FullTextSegmentInfo,
+    };
     use risingwave_hummock_sdk::vector_index::{
         HnswFlatIndexAdd, HnswGraphFileInfo, VectorFileInfo, VectorIndexAdd, VectorStoreInfoDelta,
     };
@@ -580,6 +588,7 @@ mod tests {
                     &[],
                     &HashMap::from([(1.into(), VectorIndexDelta::Adds(vec![add]))]),
                     &HashMap::new(),
+                    &HashMap::new(),
                     &hummock_manager.get_current_version().await,
                 )
                 .await
@@ -598,6 +607,80 @@ mod tests {
             check((1, now), (gced_object_id, now)).await,
         ] {
             let error = result.unwrap_err();
+            assert!(matches!(error, Error::ObjectGced(id) if id == gced_object_id));
+        }
+    }
+    #[tokio::test]
+    async fn test_commit_epoch_rejects_gced_full_text_index_objects() {
+        let (env, hummock_manager, ..) = setup_compute_env(80).await;
+        let now = hummock_manager.now().await.unwrap();
+        let expired = now - env.opts.min_sst_retention_time_sec - 1;
+        let gced_object_id = 10;
+        hummock_gc_history::ActiveModel {
+            object_id: Set(gced_object_id.into()),
+            mark_delete_at: Set(Default::default()),
+        }
+        .insert(&env.meta_store_ref().conn)
+        .await
+        .unwrap();
+
+        // `(object_id, created_at)` of a segment, its deletion vector, a deletion vector of an
+        // existing segment, and a delete file.
+        let check = async |[segment, segment_dv, updated_dv, delete_file]: [(u64, u64); 4]| {
+            let deletion_vector =
+                |(object_id, created_at): (u64, u64)| FullTextDeletionVectorInfo {
+                    object_id: object_id.into(),
+                    file_size: 1,
+                    num_deleted: 1,
+                    created_at,
+                };
+            let add = FullTextIndexAdd {
+                added_segments: vec![FullTextSegmentInfo {
+                    object_id: segment.0.into(),
+                    file_size: 1,
+                    segment_meta: Default::default(),
+                    num_docs: 2,
+                    epoch: 1,
+                    min_key: Default::default(),
+                    max_key: Default::default(),
+                    deletion_vector: Some(deletion_vector(segment_dv)),
+                    created_at: segment.1,
+                }],
+                deletion_vector_updates: vec![(5.into(), deletion_vector(updated_dv))],
+                added_delete_files: vec![FullTextDeleteFileInfo {
+                    object_id: delete_file.0.into(),
+                    file_size: 1,
+                    epoch: 1,
+                    num_keys: 1,
+                    min_key: Default::default(),
+                    max_key: Default::default(),
+                    created_at: delete_file.1,
+                }],
+                ..Default::default()
+            };
+            hummock_manager
+                .commit_epoch_sanity_check(
+                    &HashMap::new(),
+                    &[],
+                    &HashMap::new(),
+                    &HashMap::from([(1.into(), FullTextIndexDelta::Adds(vec![add]))]),
+                    &HashMap::new(),
+                    &hummock_manager.get_current_version().await,
+                )
+                .await
+        };
+
+        let objects = [(1, now), (2, now), (3, now), (4, now)];
+        check(objects).await.unwrap();
+        for i in 0..objects.len() {
+            let mut expired_objects = objects;
+            expired_objects[i].1 = expired;
+            let error = check(expired_objects).await.unwrap_err().to_report_string();
+            assert!(error.contains("below watermark"), "{error}");
+
+            let mut gced_objects = objects;
+            gced_objects[i].0 = gced_object_id;
+            let error = check(gced_objects).await.unwrap_err();
             assert!(matches!(error, Error::ObjectGced(id) if id == gced_object_id));
         }
     }
