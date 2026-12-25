@@ -32,7 +32,6 @@ use risingwave_pb::catalog::table::{
 use risingwave_pb::catalog::{
     PbCreateType, PbStreamJobStatus, PbTable, PbVectorIndexInfo, PbWebhookSourceInfo,
 };
-use risingwave_pb::common::PbColumnOrder;
 use risingwave_pb::plan_common::DefaultColumnDesc;
 use risingwave_pb::plan_common::column_desc::GeneratedOrDefaultColumn;
 use risingwave_sqlparser::ast;
@@ -786,11 +785,6 @@ impl TableCatalog {
             .iter()
             .map(|col| self.columns[col.column_index].column_desc.column_id)
             .collect()
-    }
-
-    pub fn arrange_key_orders_protobuf(&self) -> Vec<PbColumnOrder> {
-        // Set materialize key as arrange key + pk
-        self.pk.iter().map(|x| x.to_protobuf()).collect()
     }
 }
 

@@ -69,7 +69,7 @@
     select * from a join b on a.a1 = b.b1 ;
   stream_plan: |-
     StreamMaterialize { columns: [a1, a2, b1, b2], stream_key: [a1], pk_columns: [a1], pk_conflict: NoCheck }
-    └─StreamExchange { dist: HashShard(a.a1) }
+    └─StreamExchange [no_shuffle] { dist: HashShard(a.a1) }
       └─StreamSyncLogStore
         └─StreamDeltaJoin { type: Inner, predicate: a.a1 = b.b1, output: all }
           ├─StreamTableScan { table: a, columns: [a.a1, a.a2], stream_scan_type: ArrangementBackfill, stream_key: [a.a1], pk: [a1], dist: UpstreamHashShard(a.a1) }
@@ -92,3 +92,172 @@
         │ └─StreamTableScan { table: i_a1, columns: [i_a1.a1, i_a1.a2, i_a1.a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [i_a1.a1, i_a1.a._row_id], pk: [a1, a._row_id], dist: UpstreamHashShard(i_a1.a1) }
         └─StreamExchange { dist: HashShard(c.x) }
           └─StreamTableScan { table: c, columns: [c.x, c.v, c.id], stream_scan_type: ArrangementBackfill, stream_key: [c.id], pk: [id], dist: UpstreamHashShard(c.id) }
+- name: the join key of a delta join can be any column
+  sql: |
+    set rw_streaming_enable_delta_join = true;
+    set streaming_use_snapshot_backfill = false;
+    create table a (a1 int, a2 int primary key, a3 int);
+    create table b (b1 int, b2 int, b3 int primary key);
+    create index i_b2 on b(b2);
+    select a.a1, b.b1, b.b3 from a join b on a.a2 = b.b2;
+  stream_plan: |-
+    StreamMaterialize { columns: [a1, b1, b3, a.a2(hidden), i_b2.b2(hidden)], stream_key: [a.a2, b3], pk_columns: [a.a2, b3], pk_conflict: NoCheck }
+    └─StreamExchange { dist: HashShard(i_b2.b3, a.a2) }
+      └─StreamDeltaJoin { type: Inner, predicate: a.a2 = i_b2.b2, output: [a.a1, i_b2.b1, i_b2.b3, a.a2, i_b2.b2] }
+        ├─StreamTableScan { table: a, columns: [a.a1, a.a2], stream_scan_type: ArrangementBackfill, stream_key: [a.a2], pk: [a2], dist: UpstreamHashShard(a.a2) }
+        └─StreamTableScan { table: i_b2, columns: [i_b2.b1, i_b2.b2, i_b2.b3], stream_scan_type: UpstreamOnly, stream_key: [i_b2.b2, i_b2.b3], pk: [b2, b3], dist: UpstreamHashShard(i_b2.b2) }
+- name: each column of the join key is compared with one column in a delta join
+  sql: |
+    set rw_streaming_enable_delta_join = true;
+    set streaming_use_snapshot_backfill = false;
+    create table a (a1 int, a2 int, primary key (a1, a2));
+    create table b (b1 int, b2 int, primary key (b1, b1));
+    select a1, a2, b2 from a join b on a.a1 = b.b1 and a.a2 = b.b1;
+  stream_plan: |-
+    StreamMaterialize { columns: [a1, a2, b2, b.b1(hidden)], stream_key: [a1, a2], pk_columns: [a1, a2], pk_conflict: NoCheck }
+    └─StreamExchange { dist: HashShard(a.a1, a.a2) }
+      └─StreamHashJoin { type: Inner, predicate: a.a1 = b.b1 AND a.a2 = b.b1, output: [a.a1, a.a2, b.b2, b.b1] }
+        ├─StreamExchange { dist: HashShard(a.a1, a.a2) }
+        │ └─StreamTableScan { table: a, columns: [a.a1, a.a2], stream_scan_type: ArrangementBackfill, stream_key: [a.a1, a.a2], pk: [a1, a2], dist: UpstreamHashShard(a.a1, a.a2) }
+        └─StreamExchange { dist: HashShard(b.b1, b.b1) }
+          └─StreamTableScan { table: b, columns: [b.b1, b.b2], stream_scan_type: ArrangementBackfill, stream_key: [b.b1, b.b1], pk: [b1, b1], dist: UpstreamHashShard(b.b1, b.b1) }
+- name: delta join does not look up a row id, which can be null
+  sql: |
+    set rw_streaming_enable_delta_join = true;
+    set streaming_use_snapshot_backfill = false;
+    create table a (a1 int);
+    create table b (b1 int);
+    select a1, b1 from a join b on a._row_id = b._row_id;
+  stream_plan: |-
+    StreamMaterialize { columns: [a1, b1, a._row_id(hidden), b._row_id(hidden)], stream_key: [a._row_id], pk_columns: [a._row_id], pk_conflict: NoCheck }
+    └─StreamExchange { dist: HashShard(a._row_id) }
+      └─StreamHashJoin { type: Inner, predicate: a._row_id = b._row_id, output: [a.a1, b.b1, a._row_id, b._row_id] }
+        ├─StreamExchange { dist: HashShard(a._row_id) }
+        │ └─StreamTableScan { table: a, columns: [a.a1, a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [a._row_id], pk: [_row_id], dist: UpstreamHashShard(a._row_id) }
+        └─StreamExchange { dist: HashShard(b._row_id) }
+          └─StreamTableScan { table: b, columns: [b.b1, b._row_id], stream_scan_type: ArrangementBackfill, stream_key: [b._row_id], pk: [_row_id], dist: UpstreamHashShard(b._row_id) }
+- name: operators by the join key need no exchange after a shared delta join, which is created once
+  sql: |
+    set rw_streaming_enable_delta_join = true;
+    set streaming_use_snapshot_backfill = false;
+    create table a (a1 int, a2 int);
+    create index i_a1 on a(a1);
+    create table b (b1 int, b2 int);
+    create index i_b1 on b(b1);
+    select a1, a2, b2, count(*) over (partition by a1) from a join b on a.a1 = b.b1;
+  stream_dist_plan: |+
+    Fragment 0
+    StreamMaterialize { columns: [a1, a2, b2, count, i_a1.a._row_id(hidden), i_b1.b._row_id(hidden), i_a1.a1(hidden)], stream_key: [a1, i_a1.a._row_id, i_b1.b._row_id], pk_columns: [a1, i_a1.a._row_id, i_b1.b._row_id], pk_conflict: NoCheck }
+    └── StreamExchange Hash([0, 4, 5]) from 1
+
+    Fragment 1
+    StreamHashJoin { type: Inner, predicate: i_a1.a1 IS NOT DISTINCT FROM i_a1.a1, output: [i_a1.a1, i_a1.a2, i_b1.b2, count, i_a1.a._row_id, i_b1.b._row_id, i_a1.a1] }
+    ├── tables: [ HashJoinLeft: 0, HashJoinDegreeLeft: 1, HashJoinRight: 2, HashJoinDegreeRight: 3 ]
+    ├── StreamExchange NoShuffle from 2
+    └── StreamHashAgg { group_key: [i_a1.a1], aggs: [count] } { tables: [ HashAggState: 6 ] }
+        └── StreamExchange NoShuffle from 7
+
+    Fragment 2
+    Union
+    ├── StreamExchange Hash([0]) from 5
+    └── StreamExchange Hash([0]) from 6
+
+    Fragment 3
+    StreamTableScan { table: i_a1, columns: [i_a1.a1, i_a1.a2, i_a1.a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [i_a1.a1, i_a1.a._row_id], pk: [a1, a._row_id], dist: UpstreamHashShard(i_a1.a1) }
+    ├── tables: [ StreamScan: 4 ]
+    ├── Upstream
+    └── BatchPlanNode
+
+    Fragment 4
+    StreamTableScan { table: i_b1, columns: [i_b1.b1, i_b1.b2, i_b1.b._row_id], stream_scan_type: UpstreamOnly, stream_key: [i_b1.b1, i_b1.b._row_id], pk: [b1, b._row_id], dist: UpstreamHashShard(i_b1.b1) } { tables: [ StreamScan: 5 ] }
+    ├── Upstream
+    └── BatchPlanNode
+
+    Fragment 5
+    Lookup
+    ├── StreamExchange Hash([0]) from 4
+    └── StreamExchange NoShuffle from 3
+
+    Fragment 6
+    Lookup
+    ├── StreamExchange Hash([0]) from 3
+    └── StreamExchange NoShuffle from 4
+
+    Fragment 7
+    StreamNoOp
+    └── StreamExchange NoShuffle from 2
+
+    Table 0
+    ├── columns: [ i_a1_a1, i_a1_a2, i_b1_b2, i_a1_a__row_id, i_b1_b1, i_b1_b__row_id, _rw_timestamp, _rw_vnode ]
+    ├── primary key: [ $0 ASC, $3 ASC, $5 ASC ]
+    ├── value indices: [ 0, 1, 2, 3, 4, 5 ]
+    ├── distribution key: [ 0 ]
+    └── read pk prefix len hint: 1
+
+    Table 1 { columns: [ i_a1_a1, i_a1_a__row_id, i_b1_b__row_id, _degree, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC, $1 ASC, $2 ASC ], value indices: [ 3 ], distribution key: [ 0 ], read pk prefix len hint: 1 }
+
+    Table 2 { columns: [ i_a1_a1, count, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 0, 1 ], distribution key: [ 0 ], read pk prefix len hint: 1 }
+
+    Table 3 { columns: [ i_a1_a1, _degree, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1 ], distribution key: [ 0 ], read pk prefix len hint: 1 }
+
+    Table 4 { columns: [ vnode, a1, a__row_id, backfill_finished, row_count, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
+
+    Table 5 { columns: [ vnode, b1, b__row_id, backfill_finished, row_count, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1, 2, 3, 4 ], distribution key: [ 0 ], read pk prefix len hint: 1, vnode column idx: 0 }
+
+    Table 6 { columns: [ i_a1_a1, count, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 1 ], distribution key: [ 0 ], read pk prefix len hint: 1 }
+
+    Table 4294967294
+    ├── columns: [ a1, a2, b2, count, i_a1.a._row_id, i_b1.b._row_id, i_a1.a1, _rw_timestamp, _rw_vnode ]
+    ├── primary key: [ $0 ASC, $4 ASC, $5 ASC ]
+    ├── value indices: [ 0, 1, 2, 3, 4, 5, 6 ]
+    ├── distribution key: [ 0, 4, 5 ]
+    └── read pk prefix len hint: 3
+
+- name: delta join does not look up a table whose rows expire by a watermark
+  sql: |
+    set rw_streaming_enable_delta_join = true;
+    set streaming_use_snapshot_backfill = false;
+    create table a (a1 int primary key, ts int, watermark for ts as ts - 10 with ttl);
+    create table b (b1 int primary key, b2 int);
+    select * from a join b on a.a1 = b.b1;
+  stream_plan: |-
+    StreamMaterialize { columns: [a1, ts, b1, b2], stream_key: [a1, ts], pk_columns: [a1, ts], pk_conflict: NoCheck }
+    └─StreamExchange { dist: HashShard(a.a1, a.ts) }
+      └─StreamHashJoin { type: Inner, predicate: a.a1 = b.b1, output: all }
+        ├─StreamExchange { dist: HashShard(a.a1) }
+        │ └─StreamTableScan { table: a, columns: [a.a1, a.ts], stream_scan_type: ArrangementBackfill, stream_key: [a.a1, a.ts], pk: [a1], dist: UpstreamHashShard(a.a1) }
+        └─StreamExchange { dist: HashShard(b.b1) }
+          └─StreamTableScan { table: b, columns: [b.b1, b.b2], stream_scan_type: ArrangementBackfill, stream_key: [b.b1], pk: [b1], dist: UpstreamHashShard(b.b1) }
+- name: delta join does not look up a table whose rows expire by time
+  sql: |
+    set rw_streaming_enable_delta_join = true;
+    set streaming_use_snapshot_backfill = false;
+    create table a (a1 int, a2 int) append only with (retention_seconds = 3600);
+    create index i_a1 on a(a1);
+    create table b (b1 int primary key, b2 int);
+    select * from a join b on a.a1 = b.b1;
+  stream_plan: |-
+    StreamMaterialize { columns: [a1, a2, b1, b2, i_a1.a._row_id(hidden)], stream_key: [a1, i_a1.a._row_id], pk_columns: [a1, i_a1.a._row_id], pk_conflict: NoCheck }
+    └─StreamExchange { dist: HashShard(i_a1.a1, i_a1.a._row_id) }
+      └─StreamHashJoin { type: Inner, predicate: i_a1.a1 = b.b1, output: [i_a1.a1, i_a1.a2, b.b1, b.b2, i_a1.a._row_id] }
+        ├─StreamExchange { dist: HashShard(i_a1.a1) }
+        │ └─StreamTableScan { table: i_a1, columns: [i_a1.a1, i_a1.a2, i_a1.a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [i_a1.a1, i_a1.a._row_id], pk: [a1, a._row_id], dist: UpstreamHashShard(i_a1.a1) }
+        └─StreamExchange { dist: HashShard(b.b1) }
+          └─StreamTableScan { table: b, columns: [b.b1, b.b2], stream_scan_type: ArrangementBackfill, stream_key: [b.b1], pk: [b1], dist: UpstreamHashShard(b.b1) }
+- name: a join that provides watermarks is no delta join
+  sql: |
+    set rw_streaming_enable_delta_join = true;
+    set streaming_use_snapshot_backfill = false;
+    create table a (ts timestamp, a2 int, watermark for ts as ts - interval '5 seconds') append only;
+    create index i_a on a(ts);
+    create table b (ts timestamp, b2 int, watermark for ts as ts - interval '5 seconds') append only;
+    create index i_b on b(ts);
+    select a.ts, a2, b2 from a join b on a.ts = b.ts;
+  eowc_stream_plan: |-
+    StreamMaterialize { columns: [ts, a2, b2, i_a.a._row_id(hidden), i_b.ts(hidden), i_b.b._row_id(hidden)], stream_key: [ts, i_a.a._row_id, i_b.b._row_id], pk_columns: [ts, i_a.a._row_id, i_b.b._row_id], pk_conflict: NoCheck, watermark_columns: [ts] }
+    └─StreamEowcSort { sort_column: i_a.ts }
+      └─StreamHashJoin [window, append_only] { type: Inner, predicate: i_a.ts = i_b.ts, conditions_to_clean_state_in_join_key: [(i_a.ts = i_b.ts)], output_watermarks: [[i_a.ts], [i_b.ts]], output: [i_a.ts, i_a.a2, i_b.b2, i_a.a._row_id, i_b.ts, i_b.b._row_id] }
+        ├─StreamExchange { dist: HashShard(i_a.ts) }
+        │ └─StreamTableScan { table: i_a, columns: [i_a.ts, i_a.a2, i_a.a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [i_a.ts, i_a.a._row_id], pk: [ts, a._row_id], dist: UpstreamHashShard(i_a.ts) }
+        └─StreamExchange { dist: HashShard(i_b.ts) }
+          └─StreamTableScan { table: i_b, columns: [i_b.ts, i_b.b2, i_b.b._row_id], stream_scan_type: ArrangementBackfill, stream_key: [i_b.ts, i_b.b._row_id], pk: [ts, b._row_id], dist: UpstreamHashShard(i_b.ts) }

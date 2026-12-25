@@ -34,6 +34,10 @@ impl LookupCache {
         self.data.get(key)
     }
 
+    pub fn contains(&self, key: &OwnedRow) -> bool {
+        self.data.contains(key)
+    }
+
     /// Update a key after lookup cache misses.
     pub fn batch_update(&mut self, key: OwnedRow, value: EstimatedVec<OwnedRow>) {
         self.data.put(key, LookupEntryState::from_vec(value));
