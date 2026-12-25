@@ -2277,7 +2277,7 @@ mod tests {
             database_id: TEST_DATABASE_ID,
             name: name.into(),
             owner: TEST_OWNER_ID,
-            definition: format!("CREATE SOURCE {name} WITH (connector = 'mysql-cdc')"),
+            definition: format!("CREATE SOURCE {name} WITH (connector = 'postgres-cdc')"),
             info: Some(StreamSourceInfo {
                 cdc_source_job: true,
                 ..Default::default()
@@ -2287,11 +2287,14 @@ mod tests {
     }
 
     /// Create orders and return a plan for adding qty against its original definition.
-    async fn cdc_replacement_plan(mgr: &CatalogController) -> MetaResult<(SourceId, PbTable)> {
+    async fn cdc_replacement_plan(
+        mgr: &CatalogController,
+        external_name: &str,
+    ) -> MetaResult<(SourceId, PbTable)> {
         use risingwave_common::catalog::{ColumnCatalog, ColumnDesc, ColumnId};
         use risingwave_common::types::DataType;
         use risingwave_pb::catalog::PbHandleConflictBehavior;
-        use risingwave_pb::catalog::table::TableVersion;
+        use risingwave_pb::catalog::table::{CdcTableType, TableVersion};
 
         let (source_id, _) = mgr.create_source(shared_cdc_source("src"), None).await?;
         let txn = mgr.inner.read().await.db.begin().await?;
@@ -2316,8 +2319,9 @@ mod tests {
             fragment_id: FragmentId::placeholder(),
             name: "orders".into(),
             columns: vec![column("id", 1)],
-            definition:
-                "CREATE TABLE orders (id INT PRIMARY KEY) FROM public.src TABLE 'db.orders'".into(),
+            definition: format!(
+                "CREATE TABLE orders (id INT PRIMARY KEY) FROM public.src TABLE '{external_name}'"
+            ),
             table_type: PbTableType::Table as _,
             handle_pk_conflict_behavior: PbHandleConflictBehavior::Overwrite as _,
             version: Some(TableVersion {
@@ -2325,7 +2329,8 @@ mod tests {
                 next_column_id: 2,
             }),
             maybe_vnode_count: Some(1),
-            cdc_table_id: Some(build_cdc_table_id(source_id, "db.orders")),
+            cdc_table_id: Some(build_cdc_table_id(source_id, external_name)),
+            cdc_table_type: Some(CdcTableType::Postgres as _),
             ..Default::default()
         };
         table::ActiveModel::from(plan.clone()).insert(&txn).await?;
@@ -2344,10 +2349,33 @@ mod tests {
             next_column_id: 3,
         });
         plan.columns.push(column("qty", 2));
-        plan.definition =
-            "CREATE TABLE orders (id INT PRIMARY KEY, qty INT) FROM public.src TABLE 'db.orders'"
-                .into();
+        plan.definition = format!(
+            "CREATE TABLE orders (id INT PRIMARY KEY, qty INT) FROM public.src TABLE '{external_name}'"
+        );
         Ok((source_id, plan))
+    }
+
+    #[tokio::test]
+    async fn test_cdc_replacement_accepts_legacy_quoted_postgres_id() -> MetaResult<()> {
+        use risingwave_pb::ddl_service::TableJobType;
+
+        use crate::manager::StreamingJob;
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        // Older catalogs used the TABLE clause verbatim. New plans use the Debezium name.
+        let (source_id, mut plan) =
+            cdc_replacement_plan(&mgr, r#""Sales.DB"."Order""Items""#).await?;
+        plan.cdc_table_id = Some(build_cdc_table_id(source_id, "Sales.DB.other"));
+        let job = StreamingJob::Table(None, plan.clone(), TableJobType::SharedCdcSource);
+        mgr.create_job_catalog_for_replace(&job, None, None, None)
+            .await
+            .expect_err("a replacement must not switch upstream tables");
+
+        plan.cdc_table_id = Some(build_cdc_table_id(source_id, r#"Sales.DB.Order"Items"#));
+        let job = StreamingJob::Table(None, plan, TableJobType::SharedCdcSource);
+        mgr.create_job_catalog_for_replace(&job, None, None, None)
+            .await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -2357,7 +2385,7 @@ mod tests {
         use crate::manager::StreamingJob;
 
         let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
-        let (source_id, mut plan) = cdc_replacement_plan(&mgr).await?;
+        let (source_id, mut plan) = cdc_replacement_plan(&mgr, "db.orders").await?;
         let (other_id, _) = mgr.create_source(shared_cdc_source("other"), None).await?;
         mgr.alter_swap_rename(
             ObjectType::Source,
@@ -2405,7 +2433,7 @@ mod tests {
         use crate::manager::StreamingJob;
 
         let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
-        let (source_id, plan) = cdc_replacement_plan(&mgr).await?;
+        let (source_id, plan) = cdc_replacement_plan(&mgr, "db.orders").await?;
         let table_id = plan.id;
         let expected_columns = plan.columns.clone();
 

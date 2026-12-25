@@ -17,9 +17,11 @@ use std::collections::HashSet;
 use risingwave_common::bail_not_implemented;
 use risingwave_common::catalog::TableVersionId;
 use risingwave_common::id::{ConnectionId, DatabaseId, JobId, SchemaId, SecretId, TableId, UserId};
+use risingwave_connector::source::cdc::{CdcSourceExternalTableIdentifier, Postgres};
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::prelude::{SourceModel, TableModel};
 use risingwave_meta_model::{TableVersion, source, table};
+use risingwave_pb::catalog::table::CdcTableType;
 use risingwave_pb::catalog::{CreateType, Index, PbSource, Sink, Table};
 use risingwave_pb::ddl_service::TableJobType;
 use sea_orm::entity::prelude::*;
@@ -286,7 +288,7 @@ impl StreamingJob {
                     .await?
                     .ok_or_else(|| MetaError::catalog_id_not_found(self.job_type_str(), id))?;
                 // A source name can be reused by a different source without a version bump.
-                if table.cdc_table_id != cdc_table_id {
+                if !matches_cdc_table_id(cdc_table_id.as_deref(), table) {
                     return Err(MetaError::permission_denied(
                         "replacement would change the CDC table ID",
                     ));
@@ -330,4 +332,21 @@ impl StreamingJob {
     pub fn is_sink_into_table(&self) -> bool {
         matches!(self, Self::Sink(sink, _) if sink.target_table.is_some())
     }
+}
+
+fn matches_cdc_table_id(stored: Option<&str>, planned: &Table) -> bool {
+    if stored == planned.cdc_table_id.as_deref() {
+        return true;
+    }
+
+    // Before #27752, Postgres IDs could retain quoting from the TABLE clause.
+    // Only unquote the stored name. The planned ID already uses the Debezium name.
+    if planned.cdc_table_type() == CdcTableType::Postgres
+        && let Some((source_id, name)) = stored.and_then(|id| id.split_once('.'))
+        && let Some(parts) = Postgres::split_quoted_identifier(name)
+        && let [schema, table] = parts.as_slice()
+    {
+        return planned.cdc_table_id.as_deref() == Some(&format!("{source_id}.{schema}.{table}"));
+    }
+    false
 }
