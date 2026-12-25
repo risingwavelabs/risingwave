@@ -2251,6 +2251,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cdc_replacement_preserves_table_rename() -> MetaResult<()> {
+        use risingwave_common::catalog::{ColumnCatalog, ColumnDesc, ColumnId};
+        use risingwave_common::types::DataType;
+        use risingwave_pb::catalog::PbHandleConflictBehavior;
+        use risingwave_pb::catalog::table::TableVersion;
+        use risingwave_pb::ddl_service::TableJobType;
+
+        use crate::controller::streaming_job::SinkIntoTableContext;
+        use crate::manager::StreamingJob;
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let txn = mgr.inner.read().await.db.begin().await?;
+        let table_id = CatalogController::create_object(
+            &txn,
+            ObjectType::Table,
+            TEST_OWNER_ID,
+            Some(TEST_SCHEMA_ID.as_object_id()),
+        )
+        .await?
+        .oid
+        .as_table_id();
+        let column = |name: &str, id| {
+            ColumnCatalog::visible(ColumnDesc::named(name, ColumnId::new(id), DataType::Int32))
+                .to_protobuf()
+        };
+        let mut plan = PbTable {
+            id: table_id,
+            owner: TEST_OWNER_ID,
+            database_id: TEST_DATABASE_ID,
+            schema_id: TEST_SCHEMA_ID,
+            fragment_id: FragmentId::placeholder(),
+            name: "orders".into(),
+            columns: vec![column("id", 1)],
+            definition: "CREATE TABLE orders (id INT PRIMARY KEY) FROM src TABLE 'db.orders'"
+                .into(),
+            table_type: PbTableType::Table as _,
+            handle_pk_conflict_behavior: PbHandleConflictBehavior::Overwrite as _,
+            version: Some(TableVersion {
+                version: 0,
+                next_column_id: 2,
+            }),
+            maybe_vnode_count: Some(1),
+            cdc_table_id: Some("1.db.orders".into()),
+            ..Default::default()
+        };
+        table::ActiveModel::from(plan.clone()).insert(&txn).await?;
+        insert_test_streaming_job_model(&txn, table_id.as_job_id(), None).await?;
+        txn.commit().await?;
+
+        // A lagging frontend sees the correct schema version but still uses the old name.
+        mgr.alter_name(ObjectType::Table, table_id, "new_orders")
+            .await?;
+        assert_eq!(mgr.get_table_by_id(table_id).await?.version, plan.version);
+        plan.version = Some(TableVersion {
+            version: 1,
+            next_column_id: 3,
+        });
+        plan.columns.push(column("qty", 2));
+        plan.definition =
+            "CREATE TABLE orders (id INT PRIMARY KEY, qty INT) FROM src TABLE 'db.orders'".into();
+        let job = StreamingJob::Table(None, plan, TableJobType::SharedCdcSource);
+        let tmp = mgr
+            .create_job_catalog_for_replace(&job, None, None, None)
+            .await?;
+        mgr.finish_replace_streaming_job(
+            tmp.job_id,
+            job,
+            Default::default(),
+            SinkIntoTableContext {
+                updated_sink_catalogs: vec![],
+            },
+            None,
+            None,
+        )
+        .await?;
+
+        let table = mgr.get_table_by_id(table_id).await?;
+        assert_eq!(table.name, "new_orders");
+        assert_eq!(table.columns, vec![column("id", 1), column("qty", 2)]);
+        assert_eq!(
+            table.definition,
+            "CREATE TABLE new_orders (id INT PRIMARY KEY, qty INT) FROM src TABLE 'db.orders'"
+        );
+        assert_eq!(table.version.unwrap().version, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_alter_relation_rename() -> MetaResult<()> {
         let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
         let pb_source = PbSource {

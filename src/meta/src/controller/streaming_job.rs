@@ -55,7 +55,7 @@ use risingwave_meta_model::*;
 use risingwave_pb::catalog::table::PbEngine;
 use risingwave_pb::catalog::{PbConnection, PbCreateType, PbTable};
 use risingwave_pb::common::ThrottleType;
-use risingwave_pb::ddl_service::streaming_job_resource_type;
+use risingwave_pb::ddl_service::{TableJobType, streaming_job_resource_type};
 use risingwave_pb::meta::alter_connector_props_request::AlterIcebergTableIds;
 use risingwave_pb::meta::list_rate_limits_response::RateLimitInfo;
 use risingwave_pb::meta::object::PbObjectInfo;
@@ -79,7 +79,7 @@ use sea_orm::{
 };
 use thiserror_ext::AsReport;
 
-use super::rename::IndexItemRewriter;
+use super::rename::{IndexItemRewriter, alter_relation_rename};
 use crate::barrier::Command;
 use crate::controller::ObjectModel;
 use crate::controller::catalog::{
@@ -91,7 +91,7 @@ use crate::controller::utils::{
     PartialObject, build_object_group_for_delete, check_if_belongs_to_iceberg_table,
     check_relation_name_duplicate, check_sink_into_table_cycle, ensure_job_not_canceled,
     ensure_object_id, ensure_user_id, fetch_target_fragments, format_with_option_secret_resolved,
-    get_belong_objects, get_belong_objects_by_ids, get_referring_objects, get_table_columns,
+    get_belong_objects, get_belong_objects_by_ids, get_referring_objects,
     grant_default_privileges_automatically, insert_fragment_relations,
     list_object_dependencies_by_object_id, list_user_info_by_ids, upsert_user_privileges,
 };
@@ -2216,9 +2216,20 @@ impl CatalogController {
 
         // Update catalog
         match streaming_job {
-            StreamingJob::Table(_, table, _table_job_type) => {
-                let original_column_catalogs =
-                    get_table_columns(txn, original_job_id.as_mv_table_id()).await?;
+            StreamingJob::Table(_, mut table, table_job_type) => {
+                let (current_name, original_column_catalogs) = Table::find_by_id(table.id)
+                    .select_only()
+                    .columns([table::Column::Name, table::Column::Columns])
+                    .into_tuple::<(String, ColumnCatalogArray)>()
+                    .one(txn)
+                    .await?
+                    .ok_or_else(|| MetaError::catalog_id_not_found("table", table.id))?;
+                // RENAME does not advance the schema version. Preserve the name in this
+                // transaction while applying the column changes from the CDC plan.
+                if table_job_type == TableJobType::SharedCdcSource && table.name != current_name {
+                    table.definition = alter_relation_rename(&table.definition, &current_name)?;
+                    table.name = current_name;
+                }
                 let schema_changed = original_column_catalogs.to_protobuf() != table.columns;
                 let is_iceberg = table
                     .engine
