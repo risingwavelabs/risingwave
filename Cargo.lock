@@ -16446,9 +16446,8 @@ dependencies = [
 
 [[package]]
 name = "sqllogictest"
-version = "0.29.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d03b2262a244037b0b510edbd25a8e6c9fb8d73ee0237fc6cc95a54c16f94a82"
+version = "0.29.2"
+source = "git+https://github.com/risinglightdb/sqllogictest-rs.git?rev=fb3fd6607dce5e22d47f6be61805114b2d3a7a0f#fb3fd6607dce5e22d47f6be61805114b2d3a7a0f"
 dependencies = [
  "async-trait",
  "educe",

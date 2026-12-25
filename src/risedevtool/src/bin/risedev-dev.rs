@@ -194,8 +194,11 @@ fn task_main(
                 ServiceConfig::MetaNode(c) => {
                     let mut service = MetaNodeService::new(c.clone())?;
                     service.execute(&mut ctx)?;
+                    // The meta node runs all metadata migrations before it listens, which can outlast the
+                    // default timeout on a slow disk.
                     let mut task =
-                        risedev::TcpReadyCheckTask::new(c.address.clone(), c.port, c.user_managed)?;
+                        risedev::TcpReadyCheckTask::new(c.address.clone(), c.port, c.user_managed)?
+                            .with_timeout(Duration::from_secs(120));
                     task.execute(&mut ctx)?;
                     ctx.pb.set_message(format!(
                         "api grpc://{}:{}/, dashboard http://{}:{}/",

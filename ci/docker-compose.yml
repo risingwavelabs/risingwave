@@ -996,7 +996,7 @@ services:
       - "636:636"
     volumes:
       - ./ldap-test/ldif:/workspace/ldif
-      - ./ldap-test/certs:/container/service/slapd/assets/certs
+      - ./ldap-test/certs:/workspace/certs
       - ./ldap-test/setup-ldap-certs.sh:/workspace/setup-ldap-certs.sh
     entrypoint:
       - /bin/bash
@@ -1007,6 +1007,9 @@ services:
         echo "=== Generating certificates ==="
         export CERT_DIR=/container/service/slapd/assets/certs
         bash /workspace/setup-ldap-certs.sh
+        # OpenLDAP changes the owner of the files in CERT_DIR. Don't mount that directory from the checkout,
+        # otherwise the agent can't clean the checkout for the next job.
+        cp "$$CERT_DIR"/{ca.crt,client.crt,client.key} /workspace/certs/
 
         echo "=== Importing LDIF files ==="
         mkdir -p /container/service/slapd/assets/config/bootstrap/ldif/custom

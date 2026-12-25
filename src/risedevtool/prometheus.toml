@@ -26,7 +26,7 @@ if [ -d "${PREFIX_BIN}/prometheus" ]; then
 fi
 echo "Prometheus not found, download ${PROMETHEUS_RELEASE}"
 curl -fL -o "${PROMETHEUS_DOWNLOAD_PATH}" "${PROMETHEUS_DOWNLOAD_TAR_GZ}"
-tar -xf "${PROMETHEUS_DOWNLOAD_PATH}" -C "${PREFIX_TMP}"
+tar -xf "${PROMETHEUS_DOWNLOAD_PATH}" -C "${PREFIX_TMP}" --no-same-owner
 mv "${PREFIX_TMP}/${PROMETHEUS_RELEASE}" "${PREFIX_BIN}/prometheus"
 rm ${PROMETHEUS_DOWNLOAD_PATH}
 '''

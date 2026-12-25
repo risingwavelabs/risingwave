@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 
 use super::{ExecuteContext, Task};
@@ -23,6 +25,7 @@ pub struct TcpReadyCheckTask {
     advertise_address: String,
     port: u16,
     user_managed: bool,
+    timeout: Duration,
 }
 
 impl TcpReadyCheckTask {
@@ -31,7 +34,13 @@ impl TcpReadyCheckTask {
             advertise_address,
             port,
             user_managed,
+            timeout: Duration::from_secs(30),
         })
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 }
 
@@ -51,7 +60,7 @@ impl Task for TcpReadyCheckTask {
             })?;
         } else {
             ctx.pb.set_message("waiting for online...");
-            ctx.wait_tcp(&address)
+            ctx.wait_tcp(&address, self.timeout)
                 .with_context(|| format!("failed to wait for service `{id}` to be online"))?;
         }
 
