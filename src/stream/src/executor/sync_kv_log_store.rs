@@ -16,6 +16,12 @@
 //! It's meant to buffer a large number of records emitted from upstream,
 //! to avoid overwhelming the downstream executor.
 //!
+//! `ALTER FRAGMENT ... SET SYNC_LOG_STORE_READ_RATE_LIMIT` limits visible rows
+//! per second per actor across replay, spilled chunks, and in-memory chunks.
+//! Chunks stay intact, so an update costs two rows and a large chunk can wait
+//! for more than one second. Unaligned barriers can pass a waiting read.
+//! Aligned mode preserves input order, including during replay.
+//!
 //! The synced kv log store polls two futures:
 //!
 //! 1. Upstream: upstream message source
@@ -74,7 +80,9 @@ use risingwave_common::catalog::{TableId, TableOption};
 use risingwave_common::must_match;
 use risingwave_common::util::epoch::EpochPair;
 use risingwave_common_estimate_size::EstimateSize;
+use risingwave_common_rate_limit::RateLimiter;
 use risingwave_connector::sink::log_store::{ChunkId, LogStoreResult};
+use risingwave_pb::common::ThrottleType;
 use risingwave_pb::id::FragmentId;
 use risingwave_storage::StateStore;
 use risingwave_storage::store::timeout_auto_rebuild::TimeoutAutoRebuildIter;
@@ -350,6 +358,39 @@ pub mod metrics {
 pub(crate) type ReadFlushedChunkFuture =
     BoxFuture<'static, LogStoreResult<(ChunkId, StreamChunk, Epoch)>>;
 
+/// Shared by all three read paths. Wait before removing buffered data or advancing
+/// truncation progress, so checkpoints cannot discard a chunk awaiting quota.
+pub(crate) struct SyncLogStoreReadLimiter {
+    fragment_id: FragmentId,
+    inner: RateLimiter,
+}
+
+impl SyncLogStoreReadLimiter {
+    fn validate(rate: Option<u32>) -> StreamExecutorResult<()> {
+        if rate == Some(0) {
+            return Err(anyhow!("sync log store read rate limit must be greater than 0").into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_barrier(&self, barrier: &Barrier) -> StreamExecutorResult<()> {
+        if let Some(Mutation::Throttle(entries)) = barrier.mutation.as_deref()
+            && let Some(config) = entries.get(&self.fragment_id)
+            && config.throttle_type() == ThrottleType::SyncLogStoreRead
+        {
+            Self::validate(config.rate_limit)?;
+            self.inner.update(config.rate_limit.into());
+        }
+        Ok(())
+    }
+
+    async fn wait(&self, rows: usize) {
+        if rows != 0 {
+            self.inner.wait(rows as u64).await;
+        }
+    }
+}
+
 pub struct SyncKvLogStoreContext<S: StateStore> {
     pub table_id: TableId,
     pub fragment_id: FragmentId,
@@ -360,6 +401,22 @@ pub struct SyncKvLogStoreContext<S: StateStore> {
     pub chunk_size: usize,
     pub pause_duration_ms: Duration,
     pub aligned: bool,
+    pub read_rate_limit: Option<u32>,
+}
+
+impl<S: StateStore> SyncKvLogStoreContext<S> {
+    pub(crate) fn read_limiter(
+        &self,
+        first_barrier: &Barrier,
+    ) -> StreamExecutorResult<SyncLogStoreReadLimiter> {
+        SyncLogStoreReadLimiter::validate(self.read_rate_limit)?;
+        let limiter = SyncLogStoreReadLimiter {
+            fragment_id: self.fragment_id,
+            inner: RateLimiter::new(self.read_rate_limit.into()),
+        };
+        limiter.apply_barrier(first_barrier)?;
+        Ok(limiter)
+    }
 }
 
 pub struct SyncedKvLogStoreExecutor<S: StateStore> {
@@ -382,6 +439,7 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
         upstream: Executor,
         pause_duration_ms: Duration,
         aligned: bool,
+        read_rate_limit: Option<u32>,
     ) -> Self {
         let logstore_context = SyncKvLogStoreContext {
             table_id,
@@ -393,6 +451,7 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
             chunk_size,
             pause_duration_ms,
             aligned,
+            read_rate_limit,
         };
         Self {
             actor_context,
@@ -599,6 +658,7 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
         mut initial_write_state: LocalLogStoreWriteState<S>,
         metrics: SyncedKvLogStoreMetrics,
         initial_write_epoch: EpochPair,
+        read_limiter: SyncLogStoreReadLimiter,
     ) {
         tracing::info!("aligned mode");
         // We want to realign the buffer and the stream.
@@ -621,6 +681,7 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
                     continue;
                 }
                 KvLogStoreItem::StreamChunk { chunk, .. } => {
+                    read_limiter.wait(chunk.cardinality()).await;
                     yield Message::Chunk(chunk);
                 }
             }
@@ -632,6 +693,7 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
         for message in input {
             match message? {
                 Message::Barrier(barrier) => {
+                    read_limiter.apply_barrier(&barrier)?;
                     let is_checkpoint = barrier.is_checkpoint();
                     let mut progress = LogStoreVnodeProgress::None;
                     progress.apply_aligned(read_state.vnodes().clone(), barrier.epoch.prev, None);
@@ -647,6 +709,7 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
                     }
                 }
                 Message::Chunk(chunk) => {
+                    read_limiter.wait(chunk.cardinality()).await;
                     yield Message::Chunk(chunk);
                 }
                 Message::Watermark(watermark) => {
@@ -757,6 +820,7 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
 
         // init first epoch + local state store
         let first_barrier = expect_first_barrier(&mut input).await?;
+        let read_limiter = self.logstore_context.read_limiter(&first_barrier)?;
         let first_write_epoch = first_barrier.epoch;
         yield Message::Barrier(first_barrier.clone());
 
@@ -774,6 +838,7 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
                 initial_write_state,
                 self.logstore_context.metrics.clone(),
                 initial_write_epoch,
+                read_limiter,
             );
             #[for_await]
             for message in aligned_stream {
@@ -822,6 +887,7 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
                                 &read_state,
                                 &mut buffer,
                                 &self.logstore_context.metrics,
+                                &read_limiter,
                             )
                             .await
                     }
@@ -851,6 +917,7 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
                                     clean_state = false;
                                     self.logstore_context.metrics.unclean_state.inc();
                                 } else {
+                                    read_limiter.apply_barrier(&barrier)?;
                                     Self::apply_pause_resume_mutation(&barrier, &mut pause_stream);
                                     let write_state_post_write_barrier = Self::write_barrier(
                                         self.actor_context.id,
@@ -967,10 +1034,17 @@ impl<S: StateStoreRead> ReadFuture<S> {
         read_state: &LogStoreReadState<S>,
         buffer: &mut SyncedLogStoreBuffer,
         metrics: &SyncedKvLogStoreMetrics,
+        read_limiter: &SyncLogStoreReadLimiter,
     ) -> StreamExecutorResult<Message> {
         match self {
             ReadFuture::ReadingPersistedStream(stream) => {
-                while let Some((epoch, item)) = stream.try_next().await? {
+                // A write or barrier can cancel this future at any await. Keep the
+                // item in the stream until it can be emitted and its progress recorded.
+                while let Some(item) = stream.peek().await {
+                    if let Ok((_, KvLogStoreItem::StreamChunk { chunk, .. })) = item {
+                        read_limiter.wait(chunk.cardinality()).await;
+                    }
+                    let (epoch, item) = stream.try_next().await?.expect("just peeked");
                     match item {
                         KvLogStoreItem::Barrier { vnodes, .. } => {
                             tracing::trace!(epoch, "read logstore barrier");
@@ -998,9 +1072,13 @@ impl<S: StateStoreRead> ReadFuture<S> {
             }
             ReadFuture::ReadingFlushedChunk { .. } => {}
             ReadFuture::Idle => loop {
-                let Some((item_epoch, item)) = buffer.pop_front() else {
+                let Some((_, item)) = buffer.buffer.front() else {
                     return pending().await;
                 };
+                // A checkpoint must still see and flush an in-memory chunk while
+                // we wait. For a spill, reserve quota once before starting the I/O.
+                read_limiter.wait(item.row_count()).await;
+                let (item_epoch, item) = buffer.pop_front().expect("just peeked");
                 match item {
                     SyncedLogStoreBufferItem::LogStore(LogStoreBufferItem::StreamChunk {
                         chunk,
@@ -1150,6 +1228,21 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
 enum SyncedLogStoreBufferItem {
     LogStore(LogStoreBufferItem),
     Watermark(Watermark),
+}
+
+impl SyncedLogStoreBufferItem {
+    fn row_count(&self) -> usize {
+        match self {
+            Self::LogStore(LogStoreBufferItem::StreamChunk { chunk, .. }) => chunk.cardinality(),
+            // Sequence IDs are assigned to visible rows and both bounds are inclusive.
+            Self::LogStore(LogStoreBufferItem::Flushed {
+                start_seq_id,
+                end_seq_id,
+                ..
+            }) => (end_seq_id - start_seq_id + 1) as usize,
+            Self::LogStore(LogStoreBufferItem::Barrier { .. }) | Self::Watermark(_) => 0,
+        }
+    }
 }
 
 pub(crate) struct SyncedLogStoreBuffer {
@@ -1325,24 +1418,12 @@ impl SyncedLogStoreBuffer {
         let mut row_count = 0;
         let mut memory_bytes = 0;
         for (_, item) in &self.buffer {
-            match item {
-                SyncedLogStoreBufferItem::LogStore(LogStoreBufferItem::StreamChunk {
-                    chunk,
-                    ..
-                }) => {
-                    row_count += chunk.cardinality();
-                }
-                SyncedLogStoreBufferItem::LogStore(LogStoreBufferItem::Flushed {
-                    start_seq_id,
-                    end_seq_id,
-                    ..
-                }) => {
-                    row_count += (end_seq_id - start_seq_id) as usize;
-                }
-                SyncedLogStoreBufferItem::LogStore(LogStoreBufferItem::Barrier { .. }) => {
-                    epoch_count += 1;
-                }
-                SyncedLogStoreBufferItem::Watermark(_) => {}
+            row_count += item.row_count();
+            if matches!(
+                item,
+                SyncedLogStoreBufferItem::LogStore(LogStoreBufferItem::Barrier { .. })
+            ) {
+                epoch_count += 1;
             }
             memory_bytes += item.estimated_size();
         }
@@ -1369,7 +1450,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use itertools::Itertools;
     use pretty_assertions::assert_eq;
     use risingwave_common::catalog::Field;
     use risingwave_common::hash::VirtualNode;
@@ -1384,7 +1464,158 @@ mod tests {
         check_stream_chunk_eq, gen_test_log_store_table, test_payload_schema,
     };
     use crate::executor::sync_kv_log_store::metrics::SyncedKvLogStoreMetrics;
-    use crate::executor::test_utils::MockSource;
+    use crate::executor::test_utils::{MessageSender, MockSource, StreamExecutorTestExt};
+
+    fn throttle(
+        epoch: u64,
+        fragment_id: u32,
+        kind: ThrottleType,
+        rate_limit: Option<u32>,
+    ) -> Barrier {
+        let config = risingwave_pb::stream_plan::throttle_mutation::ThrottleConfig {
+            rate_limit,
+            throttle_type: kind.into(),
+        };
+        Barrier::new_test_barrier(test_epoch(epoch))
+            .with_mutation(Mutation::Throttle([(fragment_id.into(), config)].into()))
+    }
+
+    fn test_reader(
+        store: MemoryStateStore,
+        buffer_size: usize,
+        aligned: bool,
+        rate: Option<u32>,
+    ) -> (MessageSender, BoxedMessageStream) {
+        let pk = &KV_LOG_STORE_V2_INFO;
+        let table = gen_test_log_store_table(pk);
+        let schema = Schema {
+            fields: test_payload_schema(pk)
+                .into_iter()
+                .map(|c| Field::new(c.name, c.data_type))
+                .collect(),
+        };
+        let (tx, source) = MockSource::channel();
+        let executor = SyncedKvLogStoreExecutor::new(
+            ActorContext::for_test(123),
+            table.id,
+            SyncedKvLogStoreMetrics::for_test(),
+            LogStoreRowSerde::new(
+                &table,
+                Arc::new(Bitmap::ones(VirtualNode::COUNT_FOR_TEST)),
+                pk,
+            ),
+            store,
+            buffer_size,
+            256,
+            source.into_executor(schema, vec![0]),
+            Duration::from_millis(256),
+            aligned,
+            rate,
+        );
+        (tx, executor.boxed().execute())
+    }
+
+    #[tokio::test]
+    async fn test_sync_log_store_read_limit_recovery() {
+        use ThrottleType::SyncLogStoreRead;
+        use tokio::time::timeout;
+
+        for buffer_size in [0, 1024] {
+            let store = MemoryStateStore::new();
+            let (mut tx, mut output) = test_reader(store.clone(), buffer_size, false, None);
+            let chunk = StreamChunk::from_pretty("I T\n U- 1 10\n U+ 1 20\n + 2 30\n + 3 40 D");
+            tx.push_barrier(test_epoch(1), false);
+            output.expect_barrier().await;
+            tx.send_barrier(throttle(2, 0, SyncLogStoreRead, Some(1)));
+            output.expect_barrier().await;
+            tx.push_chunk(chunk.clone());
+            output.next_unwrap_pending();
+
+            // A checkpoint cancels the wait and must persist the pending chunk
+            // without advancing the truncation offset, even if it was spilled.
+            tx.push_barrier(test_epoch(3), false);
+            timeout(Duration::from_secs(1), output.expect_barrier())
+                .await
+                .unwrap();
+            output.next_unwrap_pending();
+            drop(output);
+
+            let (mut tx, mut output) = test_reader(store, buffer_size, false, Some(1));
+            tx.push_barrier(test_epoch(3), false);
+            output.expect_barrier().await;
+            output.next_unwrap_pending();
+            for barrier in [
+                throttle(4, 1, SyncLogStoreRead, None),
+                throttle(5, 0, ThrottleType::Backfill, None),
+            ] {
+                tx.send_barrier(barrier);
+                timeout(Duration::from_secs(1), output.expect_barrier())
+                    .await
+                    .unwrap();
+                output.next_unwrap_pending();
+            }
+            tx.send_barrier(throttle(6, 0, SyncLogStoreRead, None));
+            output.expect_barrier().await;
+            let replay = timeout(Duration::from_secs(1), output.expect_chunk())
+                .await
+                .unwrap();
+            assert_stream_chunk_eq!(replay, chunk);
+            output.next_unwrap_pending();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sync_log_store_read_quota() {
+        // Two visible update rows in memory, followed by a spilled row. A single
+        // quota must cover both. The invisible insert consumes no sequence ID.
+        let (mut tx, mut output) = test_reader(MemoryStateStore::new(), 2, false, Some(10));
+        let update = StreamChunk::from_pretty("I T\n U- 1 10\n U+ 1 20\n + 2 30 D");
+        let insert = StreamChunk::from_pretty("I T\n + 3 40");
+        tx.push_barrier(test_epoch(1), false);
+        tx.push_chunk(update.clone());
+        tx.push_int64_watermark(0, 7);
+        tx.push_chunk(insert.clone());
+        let start = Instant::now();
+        output.expect_barrier().await;
+        let actual = output.expect_chunk().await;
+        assert_stream_chunk_eq!(actual, update);
+        assert!(start.elapsed() >= Duration::from_millis(190));
+        assert_eq!(
+            output.expect_watermark().await,
+            Watermark::new(0, DataType::Int64, 7_i64.into())
+        );
+        let actual = output.expect_chunk().await;
+        assert_stream_chunk_eq!(actual, insert);
+        assert!(start.elapsed() >= Duration::from_millis(290));
+    }
+
+    #[tokio::test]
+    async fn test_sync_log_store_aligned_read_limit() {
+        let store = MemoryStateStore::new();
+        let (mut tx, mut output) = test_reader(store.clone(), 1024, false, Some(1));
+        let chunk = StreamChunk::from_pretty("I T\n + 1 10\n + 2 20");
+        tx.push_barrier(test_epoch(1), false);
+        tx.push_chunk(chunk.clone());
+        tx.push_barrier(test_epoch(2), false);
+        output.expect_barrier().await;
+        output.expect_barrier().await;
+        output.next_unwrap_pending();
+        drop(output);
+
+        let (mut tx, mut output) = test_reader(store, 1024, true, Some(1));
+        // The first barrier overrides the plan before the ordered replay starts.
+        tx.send_barrier(throttle(2, 0, ThrottleType::SyncLogStoreRead, Some(10)));
+        tx.push_chunk(chunk.clone());
+        let start = Instant::now();
+        output.expect_barrier().await;
+        for i in 1..=2 {
+            let actual = tokio::time::timeout(Duration::from_secs(1), output.expect_chunk())
+                .await
+                .unwrap();
+            assert_stream_chunk_eq!(actual, chunk);
+            assert!(start.elapsed() >= Duration::from_millis(200 * i - 10));
+        }
+    }
 
     fn init_logger() {
         let _ = tracing_subscriber::fmt()
@@ -1398,34 +1629,7 @@ mod tests {
     async fn test_read_write_buffer() {
         init_logger();
 
-        let pk_info = &KV_LOG_STORE_V2_INFO;
-        let column_descs = test_payload_schema(pk_info);
-        let fields = column_descs
-            .into_iter()
-            .map(|desc| Field::new(desc.name.clone(), desc.data_type))
-            .collect_vec();
-        let schema = Schema { fields };
-        let stream_key = vec![0];
-        let (mut tx, source) = MockSource::channel();
-        let source = source.into_executor(schema.clone(), stream_key.clone());
-
-        let vnodes = Arc::new(Bitmap::ones(VirtualNode::COUNT_FOR_TEST));
-
-        let table = gen_test_log_store_table(pk_info);
-
-        let log_store_executor = SyncedKvLogStoreExecutor::new(
-            ActorContext::for_test(123),
-            table.id,
-            SyncedKvLogStoreMetrics::for_test(),
-            LogStoreRowSerde::new(&table, vnodes, pk_info),
-            MemoryStateStore::new(),
-            10,
-            256,
-            source,
-            Duration::from_millis(256),
-            false,
-        )
-        .boxed();
+        let (mut tx, mut stream) = test_reader(MemoryStateStore::new(), 10, false, None);
 
         // Init
         tx.push_barrier(test_epoch(1), false);
@@ -1451,8 +1655,6 @@ mod tests {
         tx.push_chunk(chunk_1.clone());
         tx.push_int64_watermark(0, 7);
         tx.push_chunk(chunk_2.clone());
-
-        let mut stream = log_store_executor.execute();
 
         match stream.next().await {
             Some(Ok(Message::Barrier(barrier))) => {
@@ -1501,34 +1703,7 @@ mod tests {
     async fn test_barrier_persisted_read() {
         init_logger();
 
-        let pk_info = &KV_LOG_STORE_V2_INFO;
-        let column_descs = test_payload_schema(pk_info);
-        let fields = column_descs
-            .into_iter()
-            .map(|desc| Field::new(desc.name.clone(), desc.data_type))
-            .collect_vec();
-        let schema = Schema { fields };
-        let stream_key = vec![0];
-        let (mut tx, source) = MockSource::channel();
-        let source = source.into_executor(schema.clone(), stream_key.clone());
-
-        let vnodes = Arc::new(Bitmap::ones(VirtualNode::COUNT_FOR_TEST));
-
-        let table = gen_test_log_store_table(pk_info);
-
-        let log_store_executor = SyncedKvLogStoreExecutor::new(
-            ActorContext::for_test(123),
-            table.id,
-            SyncedKvLogStoreMetrics::for_test(),
-            LogStoreRowSerde::new(&table, vnodes, pk_info),
-            MemoryStateStore::new(),
-            10,
-            256,
-            source,
-            Duration::from_millis(256),
-            false,
-        )
-        .boxed();
+        let (mut tx, mut stream) = test_reader(MemoryStateStore::new(), 10, false, None);
 
         // Init
         tx.push_barrier(test_epoch(1), false);
@@ -1556,8 +1731,6 @@ mod tests {
         tx.push_chunk(chunk_2.clone());
 
         tx.push_barrier(test_epoch(2), false);
-
-        let mut stream = log_store_executor.execute();
 
         match stream.next().await {
             Some(Ok(Message::Barrier(barrier))) => {
@@ -1601,34 +1774,7 @@ mod tests {
     async fn test_max_chunk_persisted_read() {
         init_logger();
 
-        let pk_info = &KV_LOG_STORE_V2_INFO;
-        let column_descs = test_payload_schema(pk_info);
-        let fields = column_descs
-            .into_iter()
-            .map(|desc| Field::new(desc.name.clone(), desc.data_type))
-            .collect_vec();
-        let schema = Schema { fields };
-        let stream_key = vec![0];
-        let (mut tx, source) = MockSource::channel();
-        let source = source.into_executor(schema.clone(), stream_key.clone());
-
-        let vnodes = Arc::new(Bitmap::ones(VirtualNode::COUNT_FOR_TEST));
-
-        let table = gen_test_log_store_table(pk_info);
-
-        let log_store_executor = SyncedKvLogStoreExecutor::new(
-            ActorContext::for_test(123),
-            table.id,
-            SyncedKvLogStoreMetrics::for_test(),
-            LogStoreRowSerde::new(&table, vnodes, pk_info),
-            MemoryStateStore::new(),
-            0,
-            256,
-            source,
-            Duration::from_millis(256),
-            false,
-        )
-        .boxed();
+        let (mut tx, mut stream) = test_reader(MemoryStateStore::new(), 0, false, None);
 
         // Init
         tx.push_barrier(test_epoch(1), false);
@@ -1662,8 +1808,6 @@ mod tests {
         tx.push_chunk(chunk_3.clone());
 
         tx.push_barrier(test_epoch(2), false);
-
-        let mut stream = log_store_executor.execute();
 
         for i in 1..=2 {
             match stream.next().await {

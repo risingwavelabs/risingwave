@@ -1,0 +1,108 @@
+# RECOVER restarts all streaming jobs, so this test runs in the serial recovery suite.
+control substitution on
+
+statement ok
+SET streaming_enable_unaligned_join = true;
+
+statement ok
+SET streaming_parallelism = 1;
+
+statement ok
+CREATE TABLE sync_rate_left (id int PRIMARY KEY, v int);
+
+statement ok
+CREATE TABLE sync_rate_right (id int PRIMARY KEY);
+
+statement ok
+CREATE MATERIALIZED VIEW sync_rate_mv AS
+SELECT l.id, l.v FROM sync_rate_left l JOIN sync_rate_right r ON l.id = r.id;
+
+let log_fragment
+SELECT f.fragment_id FROM rw_fragments f JOIN rw_streaming_jobs j ON f.table_id = j.id
+WHERE j.name = 'sync_rate_mv' AND f.flags @> ARRAY['SYNC_LOG_STORE'];
+
+query I
+SELECT count(*) FROM rw_rate_limit
+WHERE fragment_id = ${log_fragment} AND node_name = 'SYNC_LOG_STORE_READ';
+----
+0
+
+statement ok
+ALTER FRAGMENT ${log_fragment} SET SYNC_LOG_STORE_READ_RATE_LIMIT = 10;
+
+statement ok
+ALTER FRAGMENT ${log_fragment} SET SYNC_LOG_STORE_READ_RATE_LIMIT = 1;
+
+statement error sync log store read rate limit must be greater than 0
+ALTER FRAGMENT ${log_fragment} SET SYNC_LOG_STORE_READ_RATE_LIMIT = 0;
+
+query I
+SELECT rate_limit FROM rw_rate_limit
+WHERE fragment_id = ${log_fragment} AND node_name = 'SYNC_LOG_STORE_READ';
+----
+1
+
+statement ok
+INSERT INTO sync_rate_left SELECT x, x FROM generate_series(1, 100) AS t(x);
+
+statement ok
+INSERT INTO sync_rate_right SELECT x FROM generate_series(1, 100) AS t(x);
+
+statement ok
+FLUSH;
+
+statement ok
+RECOVER;
+
+statement ok
+WAIT;
+
+query I
+SELECT rate_limit FROM rw_rate_limit
+WHERE fragment_id = ${log_fragment} AND node_name = 'SYNC_LOG_STORE_READ';
+----
+1
+
+statement ok
+ALTER MATERIALIZED VIEW sync_rate_mv SET PARALLELISM = 2;
+
+query I
+SELECT rate_limit FROM rw_rate_limit
+WHERE fragment_id = ${log_fragment} AND node_name = 'SYNC_LOG_STORE_READ';
+----
+1
+
+statement ok
+UPDATE sync_rate_left SET v = v + 1;
+
+statement ok
+ALTER FRAGMENT ${log_fragment} SET SYNC_LOG_STORE_READ_RATE_LIMIT = DEFAULT;
+
+query I
+SELECT count(*) FROM rw_rate_limit
+WHERE fragment_id = ${log_fragment} AND node_name = 'SYNC_LOG_STORE_READ';
+----
+0
+
+statement ok
+FLUSH;
+
+query II retry 30 backoff 1s
+SELECT count(*), sum(v) FROM sync_rate_mv;
+----
+100 5150
+
+statement ok
+DROP MATERIALIZED VIEW sync_rate_mv;
+
+statement ok
+DROP TABLE sync_rate_left;
+
+statement ok
+DROP TABLE sync_rate_right;
+
+statement ok
+SET streaming_enable_unaligned_join = DEFAULT;
+
+statement ok
+SET streaming_parallelism = DEFAULT;
