@@ -29,9 +29,14 @@ alter table t drop column if exists v1;
 statement error not yet implemented
 alter table t drop column v cascade;
 
-# Add column
 statement ok
-alter table t add column r real;
+alter table t add column if not exists r real;
+
+statement ok
+alter table t add column if not exists r real;
+
+statement ok
+alter table t add column if not exists r int default 0;
 
 statement ok
 create materialized view mv2 as select * from t;

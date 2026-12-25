@@ -1582,7 +1582,11 @@ fn parse_alter_table() {
     match one_statement_parses_to(add_column, "ALTER TABLE tab ADD COLUMN foo TEXT") {
         Statement::AlterTable {
             name,
-            operation: AlterTableOperation::AddColumn { column_def },
+            operation:
+                AlterTableOperation::AddColumn {
+                    column_def,
+                    if_not_exists: false,
+                },
         } => {
             assert_eq!("tab", name.to_string());
             assert_eq!("foo", column_def.name.to_string());
@@ -1590,6 +1594,11 @@ fn parse_alter_table() {
         }
         _ => unreachable!(),
     };
+
+    one_statement_parses_to(
+        "ALTER TABLE tab ADD IF NOT EXISTS foo TEXT",
+        "ALTER TABLE tab ADD COLUMN IF NOT EXISTS foo TEXT",
+    );
 
     let rename_table = "ALTER TABLE tab RENAME TO new_tab";
     match verified_stmt(rename_table) {
