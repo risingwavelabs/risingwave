@@ -255,6 +255,8 @@ message VectorFileInfo {
   uint64 start_vector_id = 3;
   uint32 vector_count = 4;
   uint64 meta_offset = 5;
+  // Unix timestamp in seconds, used to reject commits of objects that full GC may have deleted.
+  uint64 created_at = 6;
 }
 
 message FlatIndex {
@@ -289,6 +291,8 @@ message HnswGraph {
 message HnswGraphFileInfo {
   uint64 object_id = 1;
   uint64 file_size = 2;
+  // See `VectorFileInfo.created_at`.
+  uint64 created_at = 3;
 }
 
 message HnswFlatIndex {

@@ -27,7 +27,7 @@ use risingwave_pb::hummock::{
     PbVectorFileInfo, PbVectorIndex, PbVectorIndexDelta, vector_index_delta,
 };
 
-use crate::{HummockHnswGraphFileId, HummockObjectId, HummockVectorFileId};
+use crate::{HummockHnswGraphFileId, HummockObjectId, HummockVectorFileId, NewObjectInfo};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VectorFileInfo {
@@ -36,6 +36,8 @@ pub struct VectorFileInfo {
     pub start_vector_id: usize,
     pub vector_count: usize,
     pub meta_offset: usize,
+    /// Unix timestamp in seconds. See [`NewObjectInfo::created_at`].
+    pub created_at: u64,
 }
 
 impl From<PbVectorFileInfo> for VectorFileInfo {
@@ -46,6 +48,7 @@ impl From<PbVectorFileInfo> for VectorFileInfo {
             start_vector_id: pb.start_vector_id.try_into().unwrap(),
             vector_count: pb.vector_count.try_into().unwrap(),
             meta_offset: pb.meta_offset.try_into().unwrap(),
+            created_at: pb.created_at,
         }
     }
 }
@@ -58,6 +61,7 @@ impl From<VectorFileInfo> for PbVectorFileInfo {
             start_vector_id: info.start_vector_id.try_into().unwrap(),
             vector_count: info.vector_count.try_into().unwrap(),
             meta_offset: info.meta_offset.try_into().unwrap(),
+            created_at: info.created_at,
         }
     }
 }
@@ -164,6 +168,8 @@ impl From<FlatIndex> for PbFlatIndex {
 pub struct HnswGraphFileInfo {
     pub object_id: HummockHnswGraphFileId,
     pub file_size: u64,
+    /// Unix timestamp in seconds. See [`NewObjectInfo::created_at`].
+    pub created_at: u64,
 }
 
 impl From<PbHnswGraphFileInfo> for HnswGraphFileInfo {
@@ -171,6 +177,7 @@ impl From<PbHnswGraphFileInfo> for HnswGraphFileInfo {
         Self {
             object_id: pb.object_id,
             file_size: pb.file_size,
+            created_at: pb.created_at,
         }
     }
 }
@@ -180,6 +187,7 @@ impl From<HnswGraphFileInfo> for PbHnswGraphFileInfo {
         Self {
             object_id: info.object_id,
             file_size: info.file_size,
+            created_at: info.created_at,
         }
     }
 }
@@ -404,6 +412,36 @@ pub enum VectorIndexAdd {
     HnswFlat(HnswFlatIndexAdd),
 }
 
+impl VectorIndexAdd {
+    pub fn new_objects(&self) -> impl Iterator<Item = NewObjectInfo> + '_ {
+        // DO NOT REMOVE THIS LINE
+        // This is to ensure that when adding new variant to `HummockObjectId`,
+        // the compiler will warn us if we forget to handle it here.
+        match HummockObjectId::Sstable(0.into()) {
+            HummockObjectId::Sstable(_) => {}
+            HummockObjectId::VectorFile(_) => {}
+            HummockObjectId::HnswGraphFile(_) => {}
+        };
+        let (vector_store_delta, graph_file) = match self {
+            VectorIndexAdd::Flat(add) => (&add.vector_store_info_delta, None),
+            VectorIndexAdd::HnswFlat(add) => (&add.vector_store_info_delta, Some(&add.graph_file)),
+        };
+        vector_store_delta
+            .added_vector_files
+            .iter()
+            .map(|file| NewObjectInfo {
+                object_id: HummockObjectId::VectorFile(file.object_id),
+                file_size: file.file_size,
+                created_at: file.created_at,
+            })
+            .chain(graph_file.map(|file| NewObjectInfo {
+                object_id: HummockObjectId::HnswGraphFile(file.object_id),
+                file_size: file.file_size,
+                created_at: file.created_at,
+            }))
+    }
+}
+
 impl From<PbVectorIndexAdd> for VectorIndexAdd {
     fn from(add: PbVectorIndexAdd) -> Self {
         match add.add.unwrap() {
@@ -444,35 +482,10 @@ impl From<PbVectorIndexDelta> for VectorIndexDelta {
 }
 
 impl VectorIndexDelta {
-    pub fn newly_added_objects(&self) -> impl Iterator<Item = (HummockObjectId, u64)> + '_ {
-        // DO NOT REMOVE THIS LINE
-        // This is to ensure that when adding new variant to `HummockObjectId`,
-        // the compiler will warn us if we forget to handle it here.
-        match HummockObjectId::Sstable(0.into()) {
-            HummockObjectId::Sstable(_) => {}
-            HummockObjectId::VectorFile(_) => {}
-            HummockObjectId::HnswGraphFile(_) => {}
-        };
+    pub fn newly_added_objects(&self) -> impl Iterator<Item = NewObjectInfo> + '_ {
         match self {
             VectorIndexDelta::Init(_) => None,
-            VectorIndexDelta::Adds(adds) => Some(adds.iter().flat_map(|add| {
-                let vector_store_delta = match add {
-                    VectorIndexAdd::Flat(add) => &add.vector_store_info_delta,
-                    VectorIndexAdd::HnswFlat(add) => &add.vector_store_info_delta,
-                };
-                let added_graph_file = match add {
-                    VectorIndexAdd::Flat(_) => None,
-                    VectorIndexAdd::HnswFlat(add) => Some((
-                        HummockObjectId::HnswGraphFile(add.graph_file.object_id),
-                        add.graph_file.file_size,
-                    )),
-                };
-                vector_store_delta
-                    .added_vector_files
-                    .iter()
-                    .map(|file| (HummockObjectId::VectorFile(file.object_id), file.file_size))
-                    .chain(added_graph_file)
-            })),
+            VectorIndexDelta::Adds(adds) => Some(adds.iter().flat_map(VectorIndexAdd::new_objects)),
         }
         .into_iter()
         .flatten()

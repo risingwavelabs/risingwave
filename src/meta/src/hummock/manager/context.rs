@@ -18,10 +18,11 @@ use std::sync::Arc;
 use fail::fail_point;
 use itertools::Itertools;
 use risingwave_common::catalog::TableId;
+use risingwave_hummock_sdk::vector_index::VectorIndexDelta;
 use risingwave_hummock_sdk::version::HummockVersion;
 use risingwave_hummock_sdk::{
-    HummockContextId, HummockSstableObjectId, HummockVersionId, INVALID_VERSION_ID,
-    LocalSstableInfo,
+    HummockContextId, HummockRawObjectId, HummockSstableObjectId, HummockVersionId,
+    INVALID_VERSION_ID, LocalSstableInfo,
 };
 use risingwave_meta_model::hummock_gc_history;
 use risingwave_pb::hummock::{HummockPinnedVersion, ValidationTask};
@@ -211,6 +212,7 @@ impl HummockManager {
         &self,
         tables_to_commit: &HashMap<TableId, u64>,
         sstables: &[LocalSstableInfo],
+        vector_index_delta: &HashMap<TableId, VectorIndexDelta>,
         sst_to_context: &HashMap<HummockSstableObjectId, HummockContextId>,
         current_version: &HummockVersion,
     ) -> Result<()> {
@@ -255,22 +257,17 @@ impl HummockManager {
             }
         }
 
-        // HummockManager::now requires a write to the meta store. Thus, it should be avoided whenever feasible.
-        if !sstables.is_empty() {
-            // Sanity check to ensure SSTs to commit have not been full GCed yet.
-            let now = self.now().await?;
-            check_sst_retention(
-                now,
-                self.env.opts.min_sst_retention_time_sec,
-                sstables
-                    .iter()
-                    .map(|s| (s.sst_info.object_id, s.created_at)),
-            )?;
-            if self.env.opts.gc_history_retention_time_sec != 0 {
-                let ids = sstables.iter().map(|s| s.sst_info.object_id).collect_vec();
-                check_gc_history(&self.meta_store_ref().conn, ids).await?;
-            }
-        }
+        let new_objects = sstables
+            .iter()
+            .map(|s| (s.sst_info.object_id.as_raw(), s.created_at))
+            .chain(
+                vector_index_delta
+                    .values()
+                    .flat_map(|delta| delta.newly_added_objects())
+                    .map(|object| (object.object_id.as_raw(), object.created_at)),
+            )
+            .collect_vec();
+        self.check_objects_not_gced(&new_objects).await?;
 
         async {
             if !self.env.opts.enable_committed_sst_sanity_check {
@@ -318,33 +315,42 @@ impl HummockManager {
         &self,
         object_timestamps: &HashMap<HummockSstableObjectId, u64>,
     ) -> Result<()> {
+        let objects = object_timestamps
+            .iter()
+            .map(|(object_id, created_at)| (object_id.as_raw(), *created_at))
+            .collect_vec();
+        self.check_objects_not_gced(&objects).await
+    }
+
+    /// Ensures that full GC has not deleted any of the uploaded objects, given as
+    /// `(object_id, created_at)`, before they are added to a version.
+    ///
+    /// The caller must hold the versioning lock, which synchronizes this check with the final
+    /// deletion decision of GC in `finalize_objects_to_delete`.
+    async fn check_objects_not_gced(&self, objects: &[(HummockRawObjectId, u64)]) -> Result<()> {
         // HummockManager::now requires a write to the meta store. Thus, it should be avoided whenever feasible.
-        if object_timestamps.is_empty() {
+        if objects.is_empty() {
             return Ok(());
         }
         let now = self.now().await?;
-        check_sst_retention(
-            now,
-            self.env.opts.min_sst_retention_time_sec,
-            object_timestamps.iter().map(|(k, v)| (*k, *v)),
-        )?;
+        check_object_retention(now, self.env.opts.min_sst_retention_time_sec, objects)?;
         if self.env.opts.gc_history_retention_time_sec != 0 {
-            let ids = object_timestamps.keys().copied().collect_vec();
+            let ids = objects.iter().map(|(object_id, _)| *object_id);
             check_gc_history(&self.meta_store_ref().conn, ids).await?;
         }
         Ok(())
     }
 }
 
-fn check_sst_retention(
+fn check_object_retention(
     now: u64,
     retention_sec: u64,
-    sst_infos: impl Iterator<Item = (HummockSstableObjectId, u64)>,
+    objects: &[(HummockRawObjectId, u64)],
 ) -> Result<()> {
-    let sst_retention_watermark = now.saturating_sub(retention_sec);
-    for (object_id, created_at) in sst_infos {
-        if created_at < sst_retention_watermark {
-            return Err(anyhow::anyhow!("object {object_id} is rejected from being committed since it's below watermark: object timestamp {created_at}, meta node timestamp {now}, retention_sec {retention_sec}, watermark {sst_retention_watermark}").into());
+    let retention_watermark = now.saturating_sub(retention_sec);
+    for (object_id, created_at) in objects {
+        if *created_at < retention_watermark {
+            return Err(anyhow::anyhow!("object {object_id} is rejected from being committed since it's below watermark: object timestamp {created_at}, meta node timestamp {now}, retention_sec {retention_sec}, watermark {retention_watermark}").into());
         }
     }
     Ok(())
@@ -352,9 +358,13 @@ fn check_sst_retention(
 
 async fn check_gc_history(
     db: &DatabaseConnection,
-    object_ids: impl IntoIterator<Item = HummockSstableObjectId>,
+    object_ids: impl IntoIterator<Item = HummockRawObjectId>,
 ) -> Result<()> {
-    let object_ids = object_ids.into_iter().collect_vec();
+    // All object types share one ID space. The GC history stores raw IDs in an SST ID column.
+    let object_ids = object_ids
+        .into_iter()
+        .map(|id| HummockSstableObjectId::new(id.as_raw_id()))
+        .collect_vec();
     let mut expired_object_ids = Vec::new();
     for object_ids in object_ids.chunks(GC_HISTORY_QUERY_BATCH_SIZE) {
         expired_object_ids.extend(
@@ -369,9 +379,9 @@ async fn check_gc_history(
     }
     tracing::error!(
         ?expired_object_ids,
-        "new SSTs are rejected because they have already been GCed"
+        "new objects are rejected because they have already been GCed"
     );
-    Err(Error::InvalidSst(expired_object_ids[0].object_id))
+    Err(Error::ObjectGced(expired_object_ids[0].object_id.as_raw()))
 }
 
 // pin and unpin method
@@ -500,8 +510,12 @@ fn trigger_safepoint_stat(metrics: &MetaMetrics, safepoints: &[HummockVersionId]
 
 #[cfg(test)]
 mod tests {
+    use risingwave_hummock_sdk::vector_index::{
+        HnswFlatIndexAdd, HnswGraphFileInfo, VectorFileInfo, VectorIndexAdd, VectorStoreInfoDelta,
+    };
     use sea_orm::ActiveModelTrait;
     use sea_orm::ActiveValue::Set;
+    use thiserror_ext::AsReport;
 
     use super::*;
     use crate::hummock::test_utils::setup_compute_env;
@@ -510,11 +524,11 @@ mod tests {
     async fn test_check_gc_history_in_batches() {
         let (env, ..) = setup_compute_env(80).await;
         let object_ids = (1..=GC_HISTORY_QUERY_BATCH_SIZE as u64 + 1)
-            .map(Into::into)
+            .map(HummockRawObjectId::new)
             .collect_vec();
         let expired_object_id = *object_ids.last().unwrap();
         hummock_gc_history::ActiveModel {
-            object_id: Set(expired_object_id),
+            object_id: Set(expired_object_id.as_raw_id().into()),
             mark_delete_at: Set(Default::default()),
         }
         .insert(&env.meta_store_ref().conn)
@@ -524,6 +538,67 @@ mod tests {
         let error = check_gc_history(&env.meta_store_ref().conn, object_ids)
             .await
             .unwrap_err();
-        assert!(matches!(error, Error::InvalidSst(id) if id == expired_object_id));
+        assert!(matches!(error, Error::ObjectGced(id) if id == expired_object_id));
+    }
+
+    #[tokio::test]
+    async fn test_commit_epoch_rejects_gced_vector_index_objects() {
+        let (env, hummock_manager, ..) = setup_compute_env(80).await;
+        let now = hummock_manager.now().await.unwrap();
+        let expired = now - env.opts.min_sst_retention_time_sec - 1;
+        let gced_object_id = 3;
+        hummock_gc_history::ActiveModel {
+            object_id: Set(gced_object_id.into()),
+            mark_delete_at: Set(Default::default()),
+        }
+        .insert(&env.meta_store_ref().conn)
+        .await
+        .unwrap();
+
+        let check = async |vector_file: (u64, u64), graph_file: (u64, u64)| {
+            let add = VectorIndexAdd::HnswFlat(HnswFlatIndexAdd {
+                vector_store_info_delta: VectorStoreInfoDelta {
+                    next_vector_id: 1,
+                    added_vector_files: vec![VectorFileInfo {
+                        object_id: vector_file.0.into(),
+                        file_size: 1,
+                        start_vector_id: 0,
+                        vector_count: 1,
+                        meta_offset: 0,
+                        created_at: vector_file.1,
+                    }],
+                },
+                graph_file: HnswGraphFileInfo {
+                    object_id: graph_file.0.into(),
+                    file_size: 1,
+                    created_at: graph_file.1,
+                },
+            });
+            hummock_manager
+                .commit_epoch_sanity_check(
+                    &HashMap::new(),
+                    &[],
+                    &HashMap::from([(1.into(), VectorIndexDelta::Adds(vec![add]))]),
+                    &HashMap::new(),
+                    &hummock_manager.get_current_version().await,
+                )
+                .await
+        };
+
+        check((1, now), (2, now)).await.unwrap();
+        for result in [
+            check((1, expired), (2, now)).await,
+            check((1, now), (2, expired)).await,
+        ] {
+            let error = result.unwrap_err().to_report_string();
+            assert!(error.contains("below watermark"), "{error}");
+        }
+        for result in [
+            check((gced_object_id, now), (2, now)).await,
+            check((1, now), (gced_object_id, now)).await,
+        ] {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::ObjectGced(id) if id == gced_object_id));
+        }
     }
 }

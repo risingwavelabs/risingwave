@@ -608,7 +608,7 @@ where
                     .flat_map(|vector_index_delta| {
                         vector_index_delta
                             .newly_added_objects()
-                            .map(|(object_id, _)| object_id)
+                            .map(|object| object.object_id)
                     }),
             )
             .collect()

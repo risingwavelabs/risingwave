@@ -212,7 +212,32 @@ pub struct SyncResult {
     pub table_watermarks: HashMap<TableId, TableWatermarks>,
     /// Sstable that holds the uncommitted old value
     pub old_value_ssts: Vec<LocalSstableInfo>,
-    pub vector_index_adds: HashMap<TableId, Vec<VectorIndexAdd>>,
+    /// Changes of the indexes whose data lives in their own objects instead of SSTs.
+    pub object_index_adds: HashMap<TableId, Vec<ObjectIndexAdd>>,
+}
+
+/// Changes that the writer of an object-backed index commits in one epoch.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ObjectIndexAdd {
+    Vector(VectorIndexAdd),
+}
+
+impl ObjectIndexAdd {
+    pub fn new_objects(&self) -> impl Iterator<Item = NewObjectInfo> + '_ {
+        match self {
+            ObjectIndexAdd::Vector(add) => add.new_objects(),
+        }
+    }
+}
+
+/// An object that is uploaded by a writer and not yet committed to a version.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NewObjectInfo {
+    pub object_id: HummockObjectId,
+    pub file_size: u64,
+    /// Unix timestamp in seconds, taken by the writer before the object becomes visible in object
+    /// store. Meta uses it to reject commits of objects that full GC may have deleted.
+    pub created_at: u64,
 }
 
 #[derive(Debug, Clone)]
