@@ -79,7 +79,7 @@ use sea_orm::{
 };
 use thiserror_ext::AsReport;
 
-use super::rename::{IndexItemRewriter, alter_relation_rename};
+use super::rename::{IndexItemRewriter, preserve_cdc_table_names};
 use crate::barrier::Command;
 use crate::controller::ObjectModel;
 use crate::controller::catalog::{
@@ -91,7 +91,7 @@ use crate::controller::utils::{
     PartialObject, build_object_group_for_delete, check_if_belongs_to_iceberg_table,
     check_relation_name_duplicate, check_sink_into_table_cycle, ensure_job_not_canceled,
     ensure_object_id, ensure_user_id, fetch_target_fragments, format_with_option_secret_resolved,
-    get_belong_objects, get_belong_objects_by_ids, get_referring_objects,
+    get_belong_objects, get_belong_objects_by_ids, get_referring_objects, get_table_columns,
     grant_default_privileges_automatically, insert_fragment_relations,
     list_object_dependencies_by_object_id, list_user_info_by_ids, upsert_user_privileges,
 };
@@ -2217,19 +2217,26 @@ impl CatalogController {
         // Update catalog
         match streaming_job {
             StreamingJob::Table(_, mut table, table_job_type) => {
-                let (current_name, original_column_catalogs) = Table::find_by_id(table.id)
-                    .select_only()
-                    .columns([table::Column::Name, table::Column::Columns])
-                    .into_tuple::<(String, ColumnCatalogArray)>()
-                    .one(txn)
-                    .await?
-                    .ok_or_else(|| MetaError::catalog_id_not_found("table", table.id))?;
-                // RENAME does not advance the schema version. Preserve the name in this
-                // transaction while applying the column changes from the CDC plan.
-                if table_job_type == TableJobType::SharedCdcSource && table.name != current_name {
-                    table.definition = alter_relation_rename(&table.definition, &current_name)?;
+                let original_column_catalogs = if table_job_type == TableJobType::SharedCdcSource {
+                    // Neither table nor source renames advance the table's schema version.
+                    // Read both names in the transaction that commits the replacement.
+                    let (current_name, definition, columns) = Table::find_by_id(table.id)
+                        .select_only()
+                        .columns([
+                            table::Column::Name,
+                            table::Column::Definition,
+                            table::Column::Columns,
+                        ])
+                        .into_tuple::<(String, String, ColumnCatalogArray)>()
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| MetaError::catalog_id_not_found("table", table.id))?;
+                    preserve_cdc_table_names(&definition, &mut table.definition)?;
                     table.name = current_name;
-                }
+                    columns
+                } else {
+                    get_table_columns(txn, table.id).await?
+                };
                 let schema_changed = original_column_catalogs.to_protobuf() != table.columns;
                 let is_iceberg = table
                     .engine

@@ -2252,16 +2252,46 @@ mod tests {
 
     #[tokio::test]
     async fn test_cdc_replacement_preserves_table_rename() -> MetaResult<()> {
+        Box::pin(check_cdc_replacement_after_rename("new_orders", "src")).await
+    }
+
+    #[tokio::test]
+    async fn test_cdc_replacement_preserves_source_rename() -> MetaResult<()> {
+        Box::pin(check_cdc_replacement_after_rename("orders", "New Source")).await
+    }
+
+    async fn check_cdc_replacement_after_rename(
+        table_name: &str,
+        source_name: &str,
+    ) -> MetaResult<()> {
         use risingwave_common::catalog::{ColumnCatalog, ColumnDesc, ColumnId};
         use risingwave_common::types::DataType;
         use risingwave_pb::catalog::PbHandleConflictBehavior;
         use risingwave_pb::catalog::table::TableVersion;
         use risingwave_pb::ddl_service::TableJobType;
+        use risingwave_sqlparser::ast::Ident;
 
         use crate::controller::streaming_job::SinkIntoTableContext;
         use crate::manager::StreamingJob;
 
         let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let (source_id, _) = mgr
+            .create_source(
+                PbSource {
+                    schema_id: TEST_SCHEMA_ID,
+                    database_id: TEST_DATABASE_ID,
+                    name: "src".into(),
+                    owner: TEST_OWNER_ID,
+                    definition: "CREATE SOURCE src WITH (connector = 'mysql-cdc')".into(),
+                    info: Some(StreamSourceInfo {
+                        cdc_source_job: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
         let txn = mgr.inner.read().await.db.begin().await?;
         let table_id = CatalogController::create_object(
             &txn,
@@ -2284,8 +2314,8 @@ mod tests {
             fragment_id: FragmentId::placeholder(),
             name: "orders".into(),
             columns: vec![column("id", 1)],
-            definition: "CREATE TABLE orders (id INT PRIMARY KEY) FROM src TABLE 'db.orders'"
-                .into(),
+            definition:
+                "CREATE TABLE orders (id INT PRIMARY KEY) FROM public.src TABLE 'db.orders'".into(),
             table_type: PbTableType::Table as _,
             handle_pk_conflict_behavior: PbHandleConflictBehavior::Overwrite as _,
             version: Some(TableVersion {
@@ -2293,24 +2323,46 @@ mod tests {
                 next_column_id: 2,
             }),
             maybe_vnode_count: Some(1),
-            cdc_table_id: Some("1.db.orders".into()),
+            cdc_table_id: Some(build_cdc_table_id(source_id, "db.orders")),
             ..Default::default()
         };
         table::ActiveModel::from(plan.clone()).insert(&txn).await?;
         insert_test_streaming_job_model(&txn, table_id.as_job_id(), None).await?;
+        ObjectDependency::insert(object_dependency::ActiveModel {
+            oid: Set(source_id.as_object_id()),
+            used_by: Set(table_id.as_object_id()),
+            ..Default::default()
+        })
+        .exec(&txn)
+        .await?;
         txn.commit().await?;
 
         // A lagging frontend sees the correct schema version but still uses the old name.
-        mgr.alter_name(ObjectType::Table, table_id, "new_orders")
-            .await?;
-        assert_eq!(mgr.get_table_by_id(table_id).await?.version, plan.version);
+        if table_name != "orders" {
+            mgr.alter_name(ObjectType::Table, table_id, table_name)
+                .await?;
+        }
+        if source_name != "src" {
+            mgr.alter_name(ObjectType::Source, source_id, source_name)
+                .await?;
+        }
+        let current = mgr.get_table_by_id(table_id).await?;
+        assert_eq!(current.version, plan.version);
+        let source_name = Ident::from_real_value(source_name);
+        assert_eq!(
+            current.definition,
+            format!(
+                "CREATE TABLE {table_name} (id INT PRIMARY KEY) FROM public.{source_name} TABLE 'db.orders'"
+            )
+        );
         plan.version = Some(TableVersion {
             version: 1,
             next_column_id: 3,
         });
         plan.columns.push(column("qty", 2));
         plan.definition =
-            "CREATE TABLE orders (id INT PRIMARY KEY, qty INT) FROM src TABLE 'db.orders'".into();
+            "CREATE TABLE orders (id INT PRIMARY KEY, qty INT) FROM public.src TABLE 'db.orders'"
+                .into();
         let job = StreamingJob::Table(None, plan, TableJobType::SharedCdcSource);
         let tmp = mgr
             .create_job_catalog_for_replace(&job, None, None, None)
@@ -2328,11 +2380,13 @@ mod tests {
         .await?;
 
         let table = mgr.get_table_by_id(table_id).await?;
-        assert_eq!(table.name, "new_orders");
+        assert_eq!(table.name, table_name);
         assert_eq!(table.columns, vec![column("id", 1), column("qty", 2)]);
         assert_eq!(
             table.definition,
-            "CREATE TABLE new_orders (id INT PRIMARY KEY, qty INT) FROM src TABLE 'db.orders'"
+            format!(
+                "CREATE TABLE {table_name} (id INT PRIMARY KEY, qty INT) FROM public.{source_name} TABLE 'db.orders'"
+            )
         );
         assert_eq!(table.version.unwrap().version, 1);
         Ok(())
