@@ -42,4 +42,5 @@ third-party = [
     { name = "console" },
     { name = "similar" },
     { name = "deltalake" },
+    { name = "proptest" },
 ]
