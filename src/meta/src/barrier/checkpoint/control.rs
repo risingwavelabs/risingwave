@@ -851,6 +851,29 @@ impl DatabaseCheckpointControl {
         &self.term_id
     }
 
+    /// Capture the old actor placement before discarding this database. Even a DROP
+    /// queued after reset starts must wait for these workers before releasing state.
+    pub(in crate::barrier) fn reset_partial_graphs(
+        &self,
+        manager: &mut PartialGraphManager,
+    ) -> HashSet<PartialGraphId> {
+        let mut resetting = HashSet::from([self.partial_graph_id]);
+        let mut graphs = vec![(
+            self.partial_graph_id,
+            InflightFragmentInfo::workers(self.database_info.fragment_infos()).collect(),
+        )];
+        for (&job_id, job) in &self.independent_checkpoint_job_controls {
+            let id = to_partial_graph_id(self.database_id, Some(job_id));
+            resetting.insert(id);
+            // An existing reset already owns its workers and DROP notifications.
+            if job.running().is_some() {
+                graphs.push((id, job.actor_workers()));
+            }
+        }
+        manager.reset_partial_graphs(graphs);
+        resetting
+    }
+
     pub(crate) fn is_valid_after_worker_err(&self, worker_id: WorkerId) -> bool {
         !self.database_info.contains_worker(worker_id as _)
             && self

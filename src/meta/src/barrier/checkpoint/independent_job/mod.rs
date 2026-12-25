@@ -586,6 +586,15 @@ impl IndependentCheckpointJobControl {
         }
     }
 
+    pub(crate) fn actor_workers(&self) -> HashSet<WorkerId> {
+        if let Some(IndependentCheckpointJob::IcebergV3(job)) = self.running() {
+            return job.actor_workers();
+        }
+        self.fragment_infos()
+            .map(|fragments| InflightFragmentInfo::workers(fragments.values()).collect())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn ack_completed(
         &mut self,
         partial_graph_manager: &mut PartialGraphManager,
@@ -676,15 +685,11 @@ impl IndependentCheckpointJobControl {
                     .collect();
                 // Resetting must keep owning the pins after the concrete job is replaced.
                 let pinned_upstream_tables = job.pinned_upstream_tables().clone();
-                let required_workers = self
-                    .fragment_infos()
-                    .map(|fragments| InflightFragmentInfo::workers(fragments.values()).collect())
-                    .unwrap_or_default();
-                partial_graph_manager.drop_independent_graph(
-                    partial_graph_id,
-                    required_workers,
-                    notifier,
-                );
+                partial_graph_manager
+                    .reset_partial_graphs([(partial_graph_id, self.actor_workers())]);
+                if let Some(notifier) = notifier {
+                    partial_graph_manager.join_independent_drop(partial_graph_id, notifier);
+                }
                 *self = Self::Resetting {
                     partial_graph_id,
                     pinned_upstream_tables,

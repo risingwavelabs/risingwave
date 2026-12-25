@@ -432,7 +432,7 @@ impl IcebergV3JobCheckpointControl {
                 create_info,
             },
         ) {
-            graph_adder.failed();
+            graph_adder.failed(iceberg_job.node_actors.keys().copied());
             entry.insert(IndependentCheckpointJobControl::resetting(
                 partial_graph_id,
                 iceberg_job.control.info.snapshot_backfill_upstream_tables,
@@ -697,6 +697,17 @@ impl IcebergV3JobCheckpointControl {
 
     pub(crate) fn fragment_infos(&self) -> &HashMap<FragmentId, InflightFragmentInfo> {
         &self.fragment_infos
+    }
+
+    pub(super) fn actor_workers(&self) -> HashSet<WorkerId> {
+        let mut workers: HashSet<_> = self.node_actors.keys().copied().collect();
+        // The resolver is outside the normal input graph and runs only during compaction.
+        if matches!(self.status, IcebergV3JobStatus::Compacting { .. }) {
+            workers.extend(InflightFragmentInfo::workers([&self
+                .resolver
+                .fragment_info]));
+        }
+        workers
     }
 
     pub(crate) fn resolver_fragment_info(&self) -> &InflightFragmentInfo {

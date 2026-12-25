@@ -219,7 +219,7 @@ impl CreatingStreamingJobControl {
                 create_info,
             },
         ) {
-            graph_adder.failed();
+            graph_adder.failed(job.node_actors.keys().copied());
             entry.insert(IndependentCheckpointJobControl::resetting(
                 partial_graph_id,
                 job.control.info.snapshot_backfill_upstream_tables,

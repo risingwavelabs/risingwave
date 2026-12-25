@@ -45,8 +45,7 @@ use crate::barrier::context::recovery::{RenderedDatabaseRuntimeInfo, render_runt
 use crate::barrier::context::{GlobalBarrierWorkerContext, GlobalBarrierWorkerContextImpl};
 use crate::barrier::info::InflightDatabaseInfo;
 use crate::barrier::rpc::{
-    DatabaseInitialBarrierCollector, database_partial_graphs, from_partial_graph_id,
-    merge_node_rpc_errors,
+    DatabaseInitialBarrierCollector, from_partial_graph_id, merge_node_rpc_errors,
 };
 use crate::barrier::schedule::{MarkReadyOptions, PeriodicBarriers};
 use crate::barrier::{
@@ -1406,8 +1405,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                 !collector.is_valid_after_worker_err(worker_id) || affected_databases.contains(database_id)
                             }) {
                                 warn!(%failed_database_id, %worker_id, "database failed to recovery in global recovery due to worker node err");
-                                let resetting_partial_graphs: HashSet<_> = collector.all_partial_graphs().collect();
-                                partial_graph_manager.reset_partial_graphs(resetting_partial_graphs.iter().copied());
+                                let resetting_partial_graphs = collector.database.reset_partial_graphs(&mut partial_graph_manager);
                                 assert!(failed_databases.insert(failed_database_id, resetting_partial_graphs).is_none());
                             }
                         }
@@ -1433,13 +1431,11 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                     let (database_id, _) = from_partial_graph_id(partial_graph_id);
                                     if let Some(collector) = collecting_databases.remove(&database_id) {
                                         warn!(%database_id, %worker_id, "database reset during global recovery");
-                                        let resetting_partial_graphs: HashSet<_> = collector.all_partial_graphs().collect();
-                                        partial_graph_manager.reset_partial_graphs(resetting_partial_graphs.iter().copied());
+                                        let resetting_partial_graphs = collector.database.reset_partial_graphs(&mut partial_graph_manager);
                                         assert!(failed_databases.insert(database_id, resetting_partial_graphs).is_none());
                                     } else if let Some(database) = collected_databases.remove(&database_id) {
                                         warn!(%database_id, %worker_id, "database initialized but later reset during global recovery");
-                                        let resetting_partial_graphs: HashSet<_> = database_partial_graphs(database_id, database.independent_checkpoint_job_controls.keys().copied()).collect();
-                                        partial_graph_manager.reset_partial_graphs(resetting_partial_graphs.iter().copied());
+                                        let resetting_partial_graphs = database.reset_partial_graphs(&mut partial_graph_manager);
                                         assert!(failed_databases.insert(database_id, resetting_partial_graphs).is_none());
                                     } else {
                                         assert!(failed_databases.contains_key(&database_id));

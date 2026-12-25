@@ -154,16 +154,6 @@ pub(super) fn build_locality_fragment_state_table_mapping(
     mapping
 }
 
-pub(super) fn database_partial_graphs<'a>(
-    database_id: DatabaseId,
-    creating_jobs: impl Iterator<Item = JobId> + Sized + 'a,
-) -> impl Iterator<Item = PartialGraphId> + 'a {
-    creating_jobs
-        .map(Some)
-        .chain([None])
-        .map(move |creating_job_id| to_partial_graph_id(database_id, creating_job_id))
-}
-
 struct ControlStreamNode {
     worker_id: WorkerId,
     host: HostAddress,
@@ -455,6 +445,18 @@ impl ControlStreamManager {
         {
             for (&worker_id, (node, worker_state)) in &mut this.workers {
                 let control_stream = match worker_state {
+                    // Heartbeat expiry can precede transport failure. Retire the stream
+                    // through the normal error path so no late replies reach a reused graph.
+                    WorkerNodeState::Connected { removed: true, .. } => {
+                        this.workers.remove(&worker_id);
+                        return Poll::Ready((
+                            worker_id,
+                            WorkerNodeEvent::Response(Err(anyhow!(
+                                "worker node {worker_id} was removed"
+                            )
+                            .into())),
+                        ));
+                    }
                     WorkerNodeState::Connected { control_stream, .. } => control_stream,
                     WorkerNodeState::Reconnecting(_) if !poll_reconnect => {
                         continue;
@@ -525,11 +527,7 @@ impl ControlStreamManager {
                                 Ok(resp) => Ok(resp),
                                 Err((shutdown, err)) => {
                                     warn!(worker_id = %node.id, host = ?node.host, err = %err.as_report(), "get error from response stream");
-                                    let WorkerNodeState::Connected { removed, .. } = worker_state
-                                    else {
-                                        unreachable!("checked connected")
-                                    };
-                                    if *removed || shutdown {
+                                    if shutdown {
                                         this.workers.remove(&worker_id);
                                     } else {
                                         *worker_state = WorkerNodeState::Reconnecting(
@@ -606,16 +604,6 @@ impl DatabaseInitialBarrierCollector {
 
     pub(super) fn partial_graph_initialized(&mut self, partial_graph_id: PartialGraphId) {
         assert!(self.initializing_partial_graphs.remove(&partial_graph_id));
-    }
-
-    pub(super) fn all_partial_graphs(&self) -> impl Iterator<Item = PartialGraphId> + '_ {
-        database_partial_graphs(
-            self.database_id,
-            self.database
-                .independent_checkpoint_job_controls
-                .keys()
-                .copied(),
-        )
     }
 
     pub(super) fn finish(self) -> DatabaseCheckpointControl {
