@@ -24,38 +24,14 @@ use tantivy::fastfield::{AliveBitSet, write_alive_bitset};
 use tantivy::{BitSet, Index};
 use xxhash_rust::xxh64::xxh64;
 
-use crate::{FULL_TEXT_FORMAT_VERSION, FullTextError, FullTextResult, full_text_error};
+use crate::{FullTextError, FullTextResult, full_text_error};
 
 // The first word of a dense vector is max_doc, which is always below i32::MAX.
 const SPARSE_MAGIC: u32 = 0xf257_4442;
 const MIN_DENSE_BYTES_FOR_COMPRESSION: usize = 4096;
 
-struct SparseHeader {
-    max_doc: u32,
-}
-
-impl SparseHeader {
-    const ENCODED_LEN: usize = 12;
-
-    fn encode_into(self, buf: &mut impl BufMut) {
-        buf.put_u32_le(SPARSE_MAGIC);
-        buf.put_u32_le(FULL_TEXT_FORMAT_VERSION);
-        buf.put_u32_le(self.max_doc);
-    }
-
-    fn decode(mut buf: &[u8]) -> FullTextResult<Self> {
-        if buf.len() < Self::ENCODED_LEN || buf.get_u32_le() != SPARSE_MAGIC {
-            return Err(corrupted());
-        }
-        let version = buf.get_u32_le();
-        if version != FULL_TEXT_FORMAT_VERSION {
-            return Err(FullTextError::InvalidFormatVersion(version));
-        }
-        Ok(Self {
-            max_doc: buf.get_u32_le(),
-        })
-    }
-}
+// Sparse header: magic and max_doc, both little-endian u32.
+const SPARSE_HEADER_LEN: usize = 8;
 
 fn corrupted() -> FullTextError {
     FullTextError::decode("corrupted full-text deletion vector")
@@ -88,10 +64,11 @@ pub fn encode_deletion_vector(alive: &BitSet) -> FullTextResult<Bytes> {
                 missing &= missing - 1;
             }
         }
-        let size = SparseHeader::ENCODED_LEN + deleted.serialized_size() + 8;
+        let size = SPARSE_HEADER_LEN + deleted.serialized_size() + 8;
         if size <= dense_bytes / 2 {
             let mut buf = Vec::with_capacity(size);
-            SparseHeader { max_doc }.encode_into(&mut buf);
+            buf.put_u32_le(SPARSE_MAGIC);
+            buf.put_u32_le(max_doc);
             deleted.serialize_into(&mut buf).map_err(full_text_error)?;
             let checksum = xxh64(&buf, 0);
             buf.put_u64_le(checksum);
@@ -106,14 +83,14 @@ pub fn materialize_deletion_vector(data: Bytes, max_doc: u32) -> FullTextResult<
     if !data.starts_with(&SPARSE_MAGIC.to_le_bytes()) {
         return Ok(data);
     }
-    if data.len() < SparseHeader::ENCODED_LEN + 8 {
+    if data.len() < SPARSE_HEADER_LEN + 8 {
         return Err(corrupted());
     }
     let (body, mut checksum) = data.split_at(data.len() - 8);
-    if SparseHeader::decode(body)?.max_doc != max_doc || xxh64(body, 0) != checksum.get_u64_le() {
+    let mut payload = &body[4..];
+    if payload.get_u32_le() != max_doc || xxh64(body, 0) != checksum.get_u64_le() {
         return Err(corrupted());
     }
-    let mut payload = &body[SparseHeader::ENCODED_LEN..];
     let deleted = RoaringBitmap::deserialize_from(&mut payload).map_err(|_| corrupted())?;
     if !payload.is_empty() || deleted.max().is_none_or(|doc| doc >= max_doc) {
         return Err(corrupted());
@@ -176,7 +153,10 @@ mod tests {
         }
         let native = encode_tantivy_delete_file(&alive).unwrap();
         let sparse = encode_deletion_vector(&alive).unwrap();
-        assert!(sparse.starts_with(&SPARSE_MAGIC.to_le_bytes()));
+        assert_eq!(
+            &sparse[..SPARSE_HEADER_LEN],
+            &[0x42, 0x44, 0x57, 0xf2, 1, 0, 1, 0]
+        );
         assert!(sparse.len() < native.len() / 2);
         assert_eq!(
             materialize_deletion_vector(sparse.clone(), max_doc).unwrap(),
@@ -185,7 +165,7 @@ mod tests {
         assert!(materialize_deletion_vector(sparse.clone(), max_doc - 1).is_err());
         assert!(materialize_deletion_vector(sparse.slice(..4), max_doc).is_err());
         let mut corrupted = sparse.to_vec();
-        corrupted[SparseHeader::ENCODED_LEN] ^= 1;
+        corrupted[SPARSE_HEADER_LEN] ^= 1;
         assert!(materialize_deletion_vector(Bytes::from(corrupted), max_doc).is_err());
     }
 

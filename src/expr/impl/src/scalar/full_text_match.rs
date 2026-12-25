@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Full-text keyword matching.
+//! Full-text keyword and phrase matching.
 
 use risingwave_common::fulltext::{self, Analyzer, DEFAULT_ANALYZER};
 use risingwave_common::types::{JsonbRef, ScalarRefImpl};
@@ -20,38 +20,64 @@ use risingwave_expr::{ExprError, Result, function};
 
 /// A prebuilt query, with validation errors deferred until a non-NULL row uses it.
 #[derive(Debug)]
-enum KeywordMatchQuery {
+enum AnalyzedMatchQuery {
     Valid {
         analyzer: Analyzer,
-        /// Sorted and de-duplicated, never empty.
         tokens: Vec<String>,
+        phrase: bool,
     },
     UnknownAnalyzer(String),
     EmptyQuery,
 }
 
-impl KeywordMatchQuery {
-    fn new(query: &str, name: &str) -> Self {
+impl AnalyzedMatchQuery {
+    fn build(query: &str, name: &str, phrase: bool) -> Self {
         let Some(analyzer) = Analyzer::from_name(name) else {
             return Self::UnknownAnalyzer(name.to_owned());
         };
-        let tokens = fulltext::analyze_query(analyzer, query);
+        let tokens = if phrase {
+            fulltext::analyze_phrase(analyzer, query)
+        } else {
+            fulltext::analyze_query(analyzer, query)
+        };
         if tokens.is_empty() {
             Self::EmptyQuery
         } else {
-            Self::Valid { analyzer, tokens }
+            Self::Valid {
+                analyzer,
+                tokens,
+                phrase,
+            }
         }
+    }
+
+    fn new(query: &str, name: &str) -> Self {
+        Self::build(query, name, false)
     }
 
     fn with_default_analyzer(query: &str) -> Self {
         Self::new(query, DEFAULT_ANALYZER)
     }
 
+    fn phrase(query: &str, name: &str) -> Self {
+        Self::build(query, name, true)
+    }
+
+    fn phrase_with_default_analyzer(query: &str) -> Self {
+        Self::phrase(query, DEFAULT_ANALYZER)
+    }
+
     fn matches(&self, doc: ScalarRefImpl<'_>) -> Result<bool> {
         match self {
-            Self::Valid { analyzer, tokens } => {
-                Ok(fulltext::document_matches(*analyzer, doc, tokens))
-            }
+            Self::Valid {
+                analyzer,
+                tokens,
+                phrase,
+            } => Ok(if *phrase {
+                fulltext::document_phrase_matches(*analyzer, doc, tokens)
+            } else {
+                fulltext::document_matches(*analyzer, doc, tokens)
+            }),
             Self::UnknownAnalyzer(name) => Err(ExprError::InvalidParam {
                 name: "analyzer",
                 reason: format!("unknown full-text analyzer \"{name}\"").into(),
@@ -83,25 +109,52 @@ impl KeywordMatchQuery {
 /// ```
 #[function(
     "keyword_match(varchar, varchar) -> boolean",
-    prebuild = "KeywordMatchQuery::with_default_analyzer($1)"
+    prebuild = "AnalyzedMatchQuery::with_default_analyzer($1)"
 )]
 #[function(
     "keyword_match(varchar, varchar, varchar) -> boolean",
-    prebuild = "KeywordMatchQuery::new($1, $2)"
+    prebuild = "AnalyzedMatchQuery::new($1, $2)"
 )]
-fn keyword_match_varchar(doc: &str, query: &KeywordMatchQuery) -> Result<bool> {
+fn keyword_match_varchar(doc: &str, query: &AnalyzedMatchQuery) -> Result<bool> {
     query.matches(ScalarRefImpl::Utf8(doc))
 }
 
 #[function(
     "keyword_match(jsonb, varchar) -> boolean",
-    prebuild = "KeywordMatchQuery::with_default_analyzer($1)"
+    prebuild = "AnalyzedMatchQuery::with_default_analyzer($1)"
 )]
 #[function(
     "keyword_match(jsonb, varchar, varchar) -> boolean",
-    prebuild = "KeywordMatchQuery::new($1, $2)"
+    prebuild = "AnalyzedMatchQuery::new($1, $2)"
 )]
-fn keyword_match_jsonb(doc: JsonbRef<'_>, query: &KeywordMatchQuery) -> Result<bool> {
+fn keyword_match_jsonb(doc: JsonbRef<'_>, query: &AnalyzedMatchQuery) -> Result<bool> {
+    query.matches(ScalarRefImpl::Jsonb(doc))
+}
+
+/// Returns true if the analyzed query occurs in order at consecutive token positions.
+/// A query that produces no tokens matches nothing. JSONB uses the same token stream as
+/// `keyword_match`: recursively visited string values, excluding object keys.
+#[function(
+    "phrase_match(varchar, varchar) -> boolean",
+    prebuild = "AnalyzedMatchQuery::phrase_with_default_analyzer($1)"
+)]
+#[function(
+    "phrase_match(varchar, varchar, varchar) -> boolean",
+    prebuild = "AnalyzedMatchQuery::phrase($1, $2)"
+)]
+fn phrase_match_varchar(doc: &str, query: &AnalyzedMatchQuery) -> Result<bool> {
+    query.matches(ScalarRefImpl::Utf8(doc))
+}
+
+#[function(
+    "phrase_match(jsonb, varchar) -> boolean",
+    prebuild = "AnalyzedMatchQuery::phrase_with_default_analyzer($1)"
+)]
+#[function(
+    "phrase_match(jsonb, varchar, varchar) -> boolean",
+    prebuild = "AnalyzedMatchQuery::phrase($1, $2)"
+)]
+fn phrase_match_jsonb(doc: JsonbRef<'_>, query: &AnalyzedMatchQuery) -> Result<bool> {
     query.matches(ScalarRefImpl::Jsonb(doc))
 }
 

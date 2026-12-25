@@ -23,7 +23,7 @@ use risingwave_common::util::chunk_coalesce::DataChunkBuilder;
 use risingwave_common::util::row_serde::OrderedRowSerde;
 use risingwave_pb::batch_plan::plan_node::NodeBody;
 use risingwave_pb::common::{BatchQueryEpoch, batch_query_epoch};
-use risingwave_storage::store::{NewReadSnapshotOptions, StateStoreReadFullText};
+use risingwave_storage::store::{FullTextClause, NewReadSnapshotOptions, StateStoreReadFullText};
 use risingwave_storage::{StateStore, dispatch_state_store};
 
 use super::{BoxedDataChunkStream, BoxedExecutor, BoxedExecutorBuilder, Executor, ExecutorBuilder};
@@ -38,7 +38,7 @@ pub struct FullTextSearchExecutor<S: StateStore> {
 
     state_store: S,
     table_id: TableId,
-    tokens: Vec<String>,
+    clauses: Vec<FullTextClause>,
     query_epoch: BatchQueryEpoch,
     limit: Option<usize>,
     key_serde: OrderedRowSerde,
@@ -83,7 +83,17 @@ impl BoxedExecutorBuilder for FullTextSearchExecutorBuilder {
                 chunk_size: source.context().get_config().developer.chunk_size,
                 state_store,
                 table_id: node.table_id,
-                tokens: node.tokens.clone(),
+                clauses: node
+                    .clauses
+                    .iter()
+                    .map(|clause| {
+                        if clause.phrase {
+                            FullTextClause::Phrase(clause.tokens.clone())
+                        } else {
+                            FullTextClause::All(clause.tokens.clone())
+                        }
+                    })
+                    .collect(),
                 query_epoch,
                 limit: node.limit.map(|limit| limit as usize),
                 key_serde,
@@ -120,7 +130,7 @@ impl<S: StateStore> FullTextSearchExecutor<S> {
             )
             .await?;
         let keys = snapshot
-            .full_text_search(self.tokens.clone(), self.limit)
+            .full_text_search(self.clauses.clone(), self.limit)
             .await?;
 
         let mut builder = DataChunkBuilder::new(self.schema.data_types(), self.chunk_size);

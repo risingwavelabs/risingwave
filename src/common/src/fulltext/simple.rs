@@ -35,8 +35,12 @@ const _: () = {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
+    /// All terms of the text. Terms that start at the same word or CJK character share a position.
     Document,
+    /// The fewest terms that a matching document must contain.
     Query,
+    /// Exactly one term per document position.
+    Phrase,
 }
 
 /// Emits a locale-independent folded term, capped after folding and composition. The input
@@ -45,7 +49,7 @@ fn emit_folded(
     term: &str,
     folded: &mut String,
     composed: &mut String,
-    emit: &mut impl FnMut(&str) -> ControlFlow<()>,
+    emit: impl FnOnce(&str) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
     if term.is_ascii() {
         let term = &term[..term.len().min(MAX_TOKEN_BYTES)];
@@ -115,6 +119,16 @@ fn is_cjk(grapheme: &str) -> bool {
         .any(|script| extension.contains_script(script))
 }
 
+/// Whether to emit the last character of a CJK run alone, as no bigram starts there. A document
+/// already has it, and a keyword query only needs it if the run has no bigram at all.
+fn emits_last_cjk(mode: Mode, singleton: bool) -> bool {
+    match mode {
+        Mode::Document => false,
+        Mode::Query => singleton,
+        Mode::Phrase => true,
+    }
+}
+
 fn dot_between_letters(word: &str, offset: usize) -> bool {
     let mut left = word[..offset].chars().rev();
     let mut right = word[offset + 1..].chars();
@@ -129,7 +143,8 @@ fn dot_between_letters(word: &str, offset: usize) -> bool {
 fn emit_word(
     word: &str,
     mode: Mode,
-    emit: &mut impl FnMut(&str) -> ControlFlow<()>,
+    position: &mut usize,
+    emit: &mut impl FnMut(usize, &str) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
     let bytes = word.as_bytes();
     let identifier = bytes.iter().all(u8::is_ascii_alphanumeric);
@@ -146,10 +161,11 @@ fn emit_word(
         return ControlFlow::Continue(());
     }
 
-    emit(word)?;
+    emit(*position, word)?;
     if mode == Mode::Document && identifier {
         // Keep the whole word for case-insensitive lookup. The extra terms allow parts of
-        // identifiers to match prose queries without weakening a whole-identifier query.
+        // identifiers to match prose queries without weakening a whole-identifier query. They
+        // share its position, so that a phrase matches the words around either form.
         let mut start = 0;
         for i in 1..bytes.len() {
             if bytes[i].is_ascii_uppercase()
@@ -157,46 +173,55 @@ fn emit_word(
                     || (bytes[i - 1].is_ascii_uppercase()
                         && bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase)))
             {
-                emit(&word[start..i])?;
+                emit(*position, &word[start..i])?;
                 start = i;
             }
         }
         if start != 0 {
-            emit(&word[start..])?;
+            emit(*position, &word[start..])?;
         }
     }
+    *position += 1;
     ControlFlow::Continue(())
 }
 
 fn emit_words(
     text: &str,
     mode: Mode,
-    emit: &mut impl FnMut(&str) -> ControlFlow<()>,
+    position: &mut usize,
+    emit: &mut impl FnMut(usize, &str) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
     // Don't use unicode_words(): its word filter may delegate to the standard library.
     for word in text.split_word_bounds() {
         let mut start = 0;
         for (offset, delimiter) in word.match_indices(['_', '.']) {
             if delimiter == "_" || dot_between_letters(word, offset) {
-                emit_word(&word[start..offset], mode, emit)?;
+                emit_word(&word[start..offset], mode, position, emit)?;
                 start = offset + 1;
             }
         }
-        emit_word(&word[start..], mode, emit)?;
+        emit_word(&word[start..], mode, position, emit)?;
     }
     ControlFlow::Continue(())
 }
 
+/// Emits terms with their positions, which count up from `position` without gaps. Leaves
+/// `position` at the next free one.
 pub(super) fn tokenize(
     text: &str,
     mode: Mode,
-    emit: &mut impl FnMut(&str) -> ControlFlow<()>,
+    position: &mut usize,
+    emit: &mut impl FnMut(usize, &str) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
     let mut folded = String::new();
     let mut composed = String::new();
-    let mut emit = |term: &str| emit_folded(term, &mut folded, &mut composed, emit);
+    let mut emit = |position: usize, term: &str| {
+        emit_folded(term, &mut folded, &mut composed, |term| {
+            emit(position, term)
+        })
+    };
     if text.is_ascii() {
-        return emit_words(text, mode, &mut emit);
+        return emit_words(text, mode, position, &mut emit);
     }
 
     let normalized;
@@ -215,26 +240,27 @@ pub(super) fn tokenize(
         if is_cjk(grapheme) {
             let first = cjk.is_none();
             if let Some((prev, _)) = cjk.replace((offset, first)) {
-                emit(&text[prev..offset + grapheme.len()])?;
+                emit(*position - 1, &text[prev..offset + grapheme.len()])?;
             } else {
-                emit_words(&text[word_start..offset], mode, &mut emit)?;
+                emit_words(&text[word_start..offset], mode, position, &mut emit)?;
             }
             if mode == Mode::Document {
-                emit(grapheme)?;
+                emit(*position, grapheme)?;
             }
+            *position += 1;
         } else if let Some((prev, singleton)) = cjk.take() {
-            if mode == Mode::Query && singleton {
-                emit(&text[prev..offset])?;
+            if emits_last_cjk(mode, singleton) {
+                emit(*position - 1, &text[prev..offset])?;
             }
             word_start = offset;
         }
     }
     if let Some((prev, singleton)) = cjk {
-        if mode == Mode::Query && singleton {
-            emit(&text[prev..])?;
+        if emits_last_cjk(mode, singleton) {
+            emit(*position - 1, &text[prev..])?;
         }
     } else {
-        emit_words(&text[word_start..], mode, &mut emit)?;
+        emit_words(&text[word_start..], mode, position, &mut emit)?;
     }
     ControlFlow::Continue(())
 }

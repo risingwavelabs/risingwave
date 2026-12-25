@@ -87,8 +87,6 @@ impl FullTextTestEnv {
             base_epoch,
             PbFullTextIndexInfo {
                 analyzer: "simple".into(),
-                analyzer_version: 1,
-                is_jsonb: false,
             },
         )
         .await;
@@ -144,8 +142,8 @@ impl FullTextTestEnv {
         );
         self.writer_for_key(&key)
             .insert_document(key, &mut |emit| {
-                for token in &doc {
-                    emit(token);
+                for (position, token) in doc.iter().enumerate() {
+                    emit(position, token);
                 }
             })
             .unwrap();
@@ -258,7 +256,12 @@ impl FullTextTestEnv {
             .await
             .unwrap();
         snapshot
-            .full_text_search(query.iter().cloned().collect(), limit)
+            .full_text_search(
+                vec![risingwave_storage::store::FullTextClause::All(
+                    query.iter().cloned().collect(),
+                )],
+                limit,
+            )
             .await
             .unwrap()
     }

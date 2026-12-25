@@ -174,8 +174,6 @@ mod tests {
             base_epoch,
             PbFullTextIndexInfo {
                 analyzer: analyzer.name().into(),
-                analyzer_version: analyzer.version(),
-                is_jsonb: false,
             },
         )
         .await;
@@ -258,7 +256,12 @@ mod tests {
                 .await
                 .unwrap();
             let keys = snapshot
-                .full_text_search(vec!["error".to_owned()], None)
+                .full_text_search(
+                    vec![risingwave_storage::store::FullTextClause::All(vec![
+                        "error".to_owned(),
+                    ])],
+                    None,
+                )
                 .await
                 .unwrap();
             assert_eq!(keys.len(), 1);

@@ -484,10 +484,10 @@ pub mod verify {
     {
         fn full_text_search(
             &self,
-            tokens: Vec<String>,
+            clauses: Vec<crate::store::FullTextClause>,
             limit: Option<usize>,
         ) -> impl StorageFuture<'_, Vec<Bytes>> {
-            self.actual.full_text_search(tokens, limit)
+            self.actual.full_text_search(clauses, limit)
         }
     }
 
@@ -1500,7 +1500,7 @@ mod dyn_state_store {
     pub trait DynStateStoreReadFullText: StaticSendSync {
         async fn full_text_search(
             &self,
-            tokens: Vec<String>,
+            clauses: Vec<crate::store::FullTextClause>,
             limit: Option<usize>,
         ) -> StorageResult<Vec<Bytes>>;
     }
@@ -1509,10 +1509,10 @@ mod dyn_state_store {
     impl<S: StateStoreReadFullText> DynStateStoreReadFullText for S {
         async fn full_text_search(
             &self,
-            tokens: Vec<String>,
+            clauses: Vec<crate::store::FullTextClause>,
             limit: Option<usize>,
         ) -> StorageResult<Vec<Bytes>> {
-            StateStoreReadFullText::full_text_search(self, tokens, limit).await
+            StateStoreReadFullText::full_text_search(self, clauses, limit).await
         }
     }
 
@@ -1522,10 +1522,10 @@ mod dyn_state_store {
     {
         async fn full_text_search(
             &self,
-            tokens: Vec<String>,
+            clauses: Vec<crate::store::FullTextClause>,
             limit: Option<usize>,
         ) -> StorageResult<Vec<Bytes>> {
-            self.as_ref().full_text_search(tokens, limit).await
+            self.as_ref().full_text_search(clauses, limit).await
         }
     }
 

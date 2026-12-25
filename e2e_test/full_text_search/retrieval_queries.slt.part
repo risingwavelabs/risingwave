@@ -1,0 +1,62 @@
+query I
+select id from ft_retrieval
+where tenant = 'a' and phrase_match(coalesce(input, '') || ' ' || coalesce(output, ''), 'unable to open')
+order by id desc limit 1;
+----
+3
+
+query I rowsort
+select id from ft_retrieval
+where tenant = 'a' and (
+    phrase_match(coalesce(input, '') || ' ' || coalesce(output, ''), 'unable to open')
+    or phrase_match(coalesce(input, '') || ' ' || coalesce(output, ''), 'retry retry budget')
+    or keyword_match(coalesce(input, '') || ' ' || coalesce(output, ''), 'retry timeout')
+);
+----
+1
+3
+4
+
+query I rowsort
+select id from ft_retrieval
+where tenant = 'a' and (
+    lower(coalesce(input, '')) like '%deployment%' or lower(coalesce(output, '')) like '%deployment%'
+    or lower(coalesce(input, '')) like '%rollback%' or lower(coalesce(output, '')) like '%rollback%'
+    or lower(coalesce(output, '')) like '%transient%'
+);
+----
+11
+6
+7
+
+query I
+select id from ft_retrieval where lower(coalesce(output, '')) like '%É漢🙂%';
+----
+9
+
+query I
+select id from ft_retrieval where lower(coalesce(input, '')) like '%aaaa%';
+----
+12
+
+# Short patterns, wildcard patterns and ORs with an unindexed branch still use scalar predicates.
+query I rowsort
+select id from ft_retrieval
+where (lower(coalesce(input, '')) like '%🙂%' or lower(coalesce(output, '')) like '%open%')
+  and tenant = 'a';
+----
+1
+2
+9
+
+query I rowsort
+select id from ft_retrieval
+where lower(coalesce(input, '')) like '%deploy_ent%' or id = 10;
+----
+10
+7
+
+query TTT
+select phrase_match(null::varchar, 'a'), phrase_match('a', ''), phrase_match('a a a b', 'a a b');
+----
+NULL f t
