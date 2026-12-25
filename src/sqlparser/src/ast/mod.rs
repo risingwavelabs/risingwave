@@ -2140,12 +2140,10 @@ impl Statement {
                     temporary = if *temporary { "TEMPORARY " } else { "" },
                     name = name,
                 )?;
-                if !columns.is_empty() || !constraints.is_empty() {
-                    write!(
-                        f,
-                        " {}",
-                        fmt_create_items(columns, constraints, source_watermarks, *wildcard_idx)?
-                    )?;
+                let items =
+                    fmt_create_items(columns, constraints, source_watermarks, *wildcard_idx)?;
+                if !items.is_empty() {
+                    write!(f, " {}", items)?;
                 } else if query.is_none() {
                     // PostgreSQL allows `CREATE TABLE t ();`, but requires empty parens
                     write!(f, " ()")?;
