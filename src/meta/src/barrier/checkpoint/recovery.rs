@@ -29,8 +29,8 @@ use tokio::sync::oneshot::Sender;
 use tracing::{info, warn};
 
 use crate::barrier::DatabaseRuntimeInfoSnapshot;
-use crate::barrier::checkpoint::CheckpointControl;
 use crate::barrier::checkpoint::control::DatabaseCheckpointControlStatus;
+use crate::barrier::checkpoint::{CheckpointControl, IndependentCheckpointJobControl};
 use crate::barrier::complete_task::BarrierCompleteOutput;
 use crate::barrier::context::recovery::RenderedDatabaseRuntimeInfo;
 use crate::barrier::partial_graph::PartialGraphManager;
@@ -299,7 +299,11 @@ impl DatabaseStatusAction<'_, EnterReset> {
                     .drain()
                     .filter_map(|(job_id, job)| {
                         let partial_graph_id = to_partial_graph_id(self.database_id, Some(job_id));
-                        if job.reset() {
+                        if let IndependentCheckpointJobControl::Resetting { pending_drop, .. } = job
+                        {
+                            // Recovery takes over this reset. Keep DROP waiting for its actual responses.
+                            partial_graph_manager
+                                .defer_drop_until_reset(partial_graph_id, pending_drop);
                             resetting_partial_graphs.insert(partial_graph_id);
                             None
                         } else {
@@ -308,11 +312,6 @@ impl DatabaseStatusAction<'_, EnterReset> {
                     })
                     .chain([to_partial_graph_id(self.database_id, None)])
                     .collect();
-                resetting_partial_graphs
-                    .iter()
-                    .for_each(|partial_graph_id| {
-                        partial_graph_manager.assert_resetting(*partial_graph_id)
-                    });
                 partial_graph_manager
                     .reset_partial_graphs(new_reset_partial_graphs.iter().copied());
                 resetting_partial_graphs.extend(new_reset_partial_graphs);

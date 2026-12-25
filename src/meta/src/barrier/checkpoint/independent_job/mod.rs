@@ -28,6 +28,7 @@ use risingwave_pb::stream_plan::{
     AddMutation, PbSubscriptionUpstreamInfo, StartFragmentBackfillMutation,
 };
 use risingwave_pb::stream_service::barrier_complete_response::CreateMviewProgress;
+use risingwave_pb::stream_service::streaming_control_stream_response::ResetPartialGraphResponse;
 
 pub(crate) mod batch_refresh_job;
 pub(crate) mod creating_job;
@@ -47,7 +48,7 @@ use crate::barrier::command::{CreateStreamingJobCommandInfo, ThrottleConfigMap};
 use crate::barrier::context::CreateIndependentStreamingJobCommandInfo;
 use crate::barrier::info::BarrierInfo;
 use crate::barrier::partial_graph::{
-    CollectedBarrier, PartialGraphAdder, PartialGraphBarrierInfo, PartialGraphManager,
+    CollectedBarrier, PartialGraphAdder, PartialGraphBarrierInfo, PartialGraphManager, PendingDrop,
 };
 use crate::barrier::progress::CreateMviewProgressTracker;
 use crate::barrier::rpc::to_partial_graph_id;
@@ -56,7 +57,7 @@ use crate::barrier::{
 };
 use crate::controller::fragment::InflightFragmentInfo;
 use crate::model::StreamJobActorsToCreate;
-use crate::notification::{CollectionNotifier, NotifierStarter};
+use crate::notification::NotifierStarter;
 use crate::stream::ExtendedFragmentBackfillOrder;
 
 #[derive(Debug)]
@@ -378,7 +379,7 @@ pub(crate) enum IndependentCheckpointJobControl {
         /// acknowledgment, snapshot-backfill executors may still be stopping and reading logs.
         pinned_upstream_tables: HashSet<TableId>,
         subscriptions_to_drop: Vec<PbSubscriptionUpstreamInfo>,
-        notifiers: Vec<CollectionNotifier>,
+        pending_drop: PendingDrop,
     },
 }
 
@@ -453,7 +454,7 @@ impl IndependentCheckpointJobControl {
         Self::Resetting {
             pinned_upstream_tables,
             subscriptions_to_drop: vec![],
-            notifiers: vec![],
+            pending_drop: PendingDrop::default(),
         }
     }
 
@@ -622,16 +623,17 @@ impl IndependentCheckpointJobControl {
         Ok(())
     }
 
-    pub(crate) fn on_partial_graph_reset(self) -> Vec<PbSubscriptionUpstreamInfo> {
+    pub(crate) fn on_partial_graph_reset(
+        self,
+        reset_resps: &HashMap<WorkerId, ResetPartialGraphResponse>,
+    ) -> Vec<PbSubscriptionUpstreamInfo> {
         match self {
             Self::Resetting {
                 subscriptions_to_drop,
-                notifiers,
+                pending_drop,
                 ..
             } => {
-                for notifier in notifiers {
-                    notifier.notify_collected();
-                }
+                pending_drop.finish(reset_resps);
                 subscriptions_to_drop
             }
             Self::Running { .. } => {
@@ -653,8 +655,10 @@ impl IndependentCheckpointJobControl {
         partial_graph_manager: &mut PartialGraphManager,
     ) -> bool {
         match self {
-            Self::Resetting { notifiers, .. } => {
-                notifiers.extend(notifier.map(NotifierStarter::add_notify));
+            Self::Resetting { pending_drop, .. } => {
+                pending_drop
+                    .notifiers
+                    .extend(notifier.map(NotifierStarter::add_notify));
                 true
             }
             Self::Running { job, .. } if !job.can_drop_independently() => false,
@@ -674,33 +678,21 @@ impl IndependentCheckpointJobControl {
                     .collect();
                 // Resetting must keep owning the pins after the concrete job is replaced.
                 let pinned_upstream_tables = job.pinned_upstream_tables().clone();
-                partial_graph_manager.reset_partial_graphs([*partial_graph_id]);
+                let partial_graph_id = *partial_graph_id;
+                let required_workers = self
+                    .fragment_infos()
+                    .map(|fragments| InflightFragmentInfo::workers(fragments.values()).collect())
+                    .unwrap_or_default();
+                let pending_drop = partial_graph_manager.drop_independent_graph(
+                    partial_graph_id,
+                    required_workers,
+                    notifier,
+                );
                 *self = Self::Resetting {
                     pinned_upstream_tables,
                     subscriptions_to_drop,
-                    notifiers: notifier
-                        .map(NotifierStarter::add_notify)
-                        .into_iter()
-                        .collect(),
+                    pending_drop,
                 };
-                true
-            }
-        }
-    }
-
-    /// Reset during database recovery.
-    ///
-    /// Returns `true` if the partial graph was already resetting (from a prior drop),
-    /// meaning caller should not issue a new reset request.
-    pub(crate) fn reset(self) -> bool {
-        match self {
-            // Running jobs have no reset state to drain. Recovery will issue the partial-graph
-            // reset after rebuilding its reset plan.
-            Self::Running { .. } => false,
-            Self::Resetting { notifiers, .. } => {
-                for notifier in notifiers {
-                    notifier.notify_collected();
-                }
                 true
             }
         }
@@ -717,7 +709,7 @@ mod tests {
         let job = IndependentCheckpointJobControl::Resetting {
             pinned_upstream_tables: pinned_upstream_tables.clone(),
             subscriptions_to_drop: vec![],
-            notifiers: vec![],
+            pending_drop: PendingDrop::default(),
         };
 
         assert!(job.running().is_none());
@@ -725,7 +717,6 @@ mod tests {
         assert!(job.gen_fragment_backfill_progress().is_empty());
         assert_eq!(job.pinned_upstream_tables(), &pinned_upstream_tables);
         assert!(job.fragment_infos().is_none());
-        assert!(job.reset());
     }
 
     #[test]
@@ -737,10 +728,13 @@ mod tests {
         let job = IndependentCheckpointJobControl::Resetting {
             pinned_upstream_tables: HashSet::from([TableId::new(7)]),
             subscriptions_to_drop: subscriptions_to_drop.clone(),
-            notifiers: vec![],
+            pending_drop: PendingDrop::default(),
         };
 
-        assert_eq!(job.on_partial_graph_reset(), subscriptions_to_drop);
+        assert_eq!(
+            job.on_partial_graph_reset(&HashMap::new()),
+            subscriptions_to_drop
+        );
     }
 
     #[test]

@@ -19,7 +19,9 @@ use chrono::DateTime;
 use itertools::Itertools;
 use risingwave_common::catalog::DatabaseId;
 use risingwave_common::id::JobId;
+use risingwave_common::license::Feature;
 use risingwave_common::secret::LocalSecretManager;
+use risingwave_common::system_param::reader::SystemParamsRead;
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_mut;
 use risingwave_connector::source::SplitMetaData;
 use risingwave_meta::barrier::BarrierManagerRef;
@@ -45,6 +47,7 @@ use risingwave_pb::meta::table_fragments::fragment::PbFragmentDistributionType;
 use risingwave_pb::meta::*;
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::throttle_mutation::ThrottleConfig;
+use thiserror_ext::AsReport;
 use tonic::{Request, Response, Status};
 
 use crate::barrier::{BarrierScheduler, Command};
@@ -612,6 +615,17 @@ impl StreamManagerService for StreamServiceImpl {
         request: Request<RecoverRequest>,
     ) -> Result<Response<RecoverResponse>, Status> {
         let database_id = request.into_inner().database_id.map(DatabaseId::new);
+        if database_id.is_some() {
+            let params = self.env.system_params_reader().await;
+            if !params.per_database_isolation() {
+                return Err(Status::failed_precondition(
+                    "database-scoped RECOVER requires per_database_isolation to be enabled",
+                ));
+            }
+            Feature::DatabaseFailureIsolation
+                .check_available()
+                .map_err(|error| Status::permission_denied(error.to_report_string()))?;
+        }
         self.barrier_manager.adhoc_recovery(database_id).await?;
         Ok(Response::new(RecoverResponse {}))
     }

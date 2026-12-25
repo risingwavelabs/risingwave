@@ -601,7 +601,7 @@ impl CheckpointControl {
                         Some(independent_job) => {
                             database
                                 .pending_independent_job_subscriptions_to_drop
-                                .extend(independent_job.on_partial_graph_reset());
+                                .extend(independent_job.on_partial_graph_reset(&reset_resps));
                         }
                         None => {
                             if cfg!(debug_assertions) {
@@ -1532,11 +1532,7 @@ mod tests {
                     // DROP has started resetting the target, but its acknowledgment is pending.
                     database.independent_checkpoint_job_controls.insert(
                         sink_id.as_job_id(),
-                        IndependentCheckpointJobControl::Resetting {
-                            pinned_upstream_tables: HashSet::new(),
-                            subscriptions_to_drop: vec![],
-                            notifiers: vec![],
-                        },
+                        IndependentCheckpointJobControl::resetting(HashSet::new()),
                     );
                 }
                 let prev_epoch = database.state.in_flight_prev_epoch().value();
