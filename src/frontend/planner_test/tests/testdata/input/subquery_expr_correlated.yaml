@@ -766,3 +766,35 @@
   expected_outputs:
     - batch_plan
     - stream_plan
+- name: correlated full outer join keeps the unmatched rows of both sides
+  sql: |
+    create table t0(x int);
+    create table t1(a int);
+    create table t2(b int);
+    select x from t0 where x in (select b from t1 full join t2 on a = b and a = x);
+  expected_outputs:
+  - optimized_logical_plan_for_batch
+- name: correlated join condition when only the right side is correlated
+  sql: |
+    create table t0(x int, y int);
+    create table t1(a int);
+    create table t2(b int, d int);
+    select * from t0 where exists (select 1 from t1 join (select * from t2 where d = y) t2 on a = b where a + b = x);
+  expected_outputs:
+  - optimized_logical_plan_for_batch
+- name: correlated filter is not pushed to the nullable side of an outer join
+  sql: |
+    create table t0(x int, y int);
+    create table t1(a int, c int);
+    create table t2(b int, d int);
+    select x, (select count(*) from t1 full join t2 on a = b and c = y and d = y where a is null or a = x) from t0;
+  expected_outputs:
+  - optimized_logical_plan_for_batch
+- name: conditions on the outer columns are kept when the domain is eliminated
+  sql: |
+    create table t0(x int);
+    create table t1(a int);
+    create table t2(b int);
+    select * from t0 where exists (select 1 from t1 join t2 on a = b and a = x where x > 1);
+  expected_outputs:
+  - optimized_logical_plan_for_batch
