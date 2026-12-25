@@ -603,24 +603,24 @@ impl FrontendEnv {
         &*self.catalog_writer
     }
 
-    /// Wait for this table's schema, even if other catalog notifications arrive first.
+    /// Return the first observed snapshot at or above the requested table version.
+    /// A single notification can cover multiple changes, so the caller must check the version.
     pub(crate) async fn wait_table_version(
         &self,
         table_id: TableId,
         min_version: TableVersionId,
-    ) -> Result<()> {
+    ) -> Result<Arc<TableCatalog>> {
         let mut updates = self.catalog_updated_rx.clone();
         // Mark before checking so an update racing with the read still wakes us.
         updates.mark_unchanged();
         loop {
-            let version = self
+            if let Ok(table) = self
                 .catalog_reader
                 .read_guard()
                 .get_any_table_by_id(table_id)
-                .ok()
-                .and_then(|table| table.version_id());
-            if version.is_some_and(|v| v >= min_version) {
-                return Ok(());
+                && table.version_id().is_some_and(|v| v >= min_version)
+            {
+                return Ok(table.clone());
             }
             updates.changed().await.map_err(|e| anyhow!(e))?;
         }

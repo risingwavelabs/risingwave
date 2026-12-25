@@ -185,7 +185,7 @@ impl DdlServiceImpl {
                         database_id: table.database_id,
                         table_id: table.id,
                         cdc_table_change: None,
-                        min_table_version: None,
+                        expected_table_version: None,
                     };
                     let resp = client
                         .get_table_replace_plan(req)
@@ -2079,8 +2079,8 @@ fn cdc_table_replace_plan_request(
         database_id: table.database_id,
         table_id: table.id,
         cdc_table_change: Some(table_change),
-        // Plan against at least the schema used for validation, independently of other tables.
-        min_table_version: table.version.as_ref().map(|v| v.version),
+        // Plan against the exact table schema used for validation.
+        expected_table_version: table.version.as_ref().map(|v| v.version),
     }
 }
 
@@ -2223,7 +2223,7 @@ mod tests {
             };
             let request = cdc_table_replace_plan_request(&table, pb_table_change(vec![]));
             assert_eq!(request.table_id, table.id);
-            assert_eq!(request.min_table_version, Some(version));
+            assert_eq!(request.expected_table_version, Some(version));
         }
     }
 

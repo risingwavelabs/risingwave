@@ -21,7 +21,6 @@ use std::time::Duration;
 use itertools::Itertools;
 pub use monitor_service::MonitorServiceImpl;
 use pgwire::pg_server::{Session, SessionManager};
-use risingwave_common::id::TableId;
 use risingwave_pb::ddl_service::{ReplaceJobPlan, TableSchemaChange, replace_job_plan};
 use risingwave_pb::frontend_service::frontend_service_server::FrontendService;
 use risingwave_pb::frontend_service::{
@@ -33,6 +32,7 @@ use risingwave_pb::frontend_service::{
 use risingwave_sqlparser::ast::ObjectName;
 use tonic::{Request as RpcRequest, Response as RpcResponse, Status};
 
+use crate::TableCatalog;
 use crate::error::RwError;
 use crate::handler::create_source::SqlColumnStrategy;
 use crate::handler::kill_process::handle_kill_local;
@@ -162,39 +162,50 @@ async fn get_new_table_plan(
     session_mgr: &SessionManagerImpl,
     req: GetTableReplacePlanRequest,
 ) -> Result<ReplaceJobPlan, Status> {
-    // Bound only the observer wait, before opening a planning session.
-    if let Some(version) = req.min_table_version {
-        tokio::time::timeout(
+    // Plan from the same snapshot we checked. A newer schema needs fresh validation by Meta.
+    let table_catalog = if let Some(expected) = req.expected_table_version {
+        let table = tokio::time::timeout(
             CDC_TABLE_VERSION_WAIT_TIMEOUT,
-            session_mgr.env().wait_table_version(req.table_id, version),
+            session_mgr.env().wait_table_version(req.table_id, expected),
         )
         .await
         .map_err(|_| {
             Status::deadline_exceeded(format!(
-                "timed out waiting for table {} to reach schema version {version}",
+                "timed out waiting for table {} to reach schema version {expected}",
                 req.table_id
             ))
         })??;
-    }
+        if table.version_id() != Some(expected) {
+            return Err(Status::failed_precondition(format!(
+                "table {} advanced past validated schema version {expected}, revalidation required",
+                req.table_id
+            )));
+        }
+        table
+    } else {
+        session_mgr
+            .env()
+            .catalog_reader()
+            .read_guard()
+            .get_any_table_by_id(req.table_id)
+            .map_err(RwError::from)?
+            .clone()
+    };
 
     let session = session_mgr.create_dummy_session(req.database_id)?;
     let _guard = DropGuard::new((), |_| session_mgr.end_session(&session));
-    build_table_replace_plan(&session, req.table_id, req.cdc_table_change)
+    build_table_replace_plan(&session, table_catalog, req.cdc_table_change)
         .await
         .map_err(Into::into)
 }
 
 async fn build_table_replace_plan(
     session: &Arc<SessionImpl>,
-    table_id: TableId,
+    table_catalog: Arc<TableCatalog>,
     cdc_table_change: Option<TableSchemaChange>,
 ) -> Result<ReplaceJobPlan, RwError> {
-    tracing::info!("get_new_table_plan for table {}", table_id);
+    tracing::info!("get_new_table_plan for table {}", table_catalog.id);
 
-    let table_catalog = {
-        let reader = session.env().catalog_reader().read_guard();
-        reader.get_any_table_by_id(table_id)?.clone()
-    };
     let original_owner = table_catalog.owner;
 
     let schema_name = {
@@ -264,14 +275,14 @@ mod tests {
     }
 
     fn request(
-        table: &crate::TableCatalog,
-        min_table_version: Option<u64>,
+        table: &TableCatalog,
+        expected_table_version: Option<u64>,
         names: &[&str],
     ) -> GetTableReplacePlanRequest {
         GetTableReplacePlanRequest {
             database_id: table.database_id,
             table_id: table.id,
-            min_table_version,
+            expected_table_version,
             cdc_table_change: Some(TableSchemaChange {
                 columns: names
                     .iter()
@@ -411,13 +422,47 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn replacement_planning_rejects_a_schema_newer_than_meta_validated() {
+        let (_tx, rx) = watch::channel(1);
+        let frontend = SessionManagerImpl::mock(rx);
+        let database_id = 0.into();
+        let session = frontend.create_dummy_session(database_id).unwrap();
+        session
+            .clone()
+            .run_statement(
+                "create table t (id int primary key, a int, b int)".into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let table = session
+            .get_table_by_name("t", database_id, 1.into())
+            .unwrap();
+
+        // Meta validated DROP a. A concurrent DROP b makes the same event a mixed
+        // add/drop that would silently restore b if planned against the newer table.
+        let req = request(&table, table.version_id(), &["id", "b"]);
+        session
+            .clone()
+            .run_statement("alter table t drop column b".into(), vec![])
+            .await
+            .unwrap();
+        frontend.end_session(&session);
+
+        let err = Box::pin(get_new_table_plan(&frontend, req))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    }
+
     #[cfg(not(madsim))]
     #[tokio::test(start_paused = true)]
     async fn replacement_planning_times_out_if_observer_stalls() {
         let (_tx, rx) = watch::channel(1);
         let frontend = SessionManagerImpl::mock(rx);
         let request = GetTableReplacePlanRequest {
-            min_table_version: Some(0),
+            expected_table_version: Some(0),
             ..Default::default()
         };
         let err = tokio::time::timeout(
