@@ -195,6 +195,13 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
         unimplemented!()
     }
 
+    async fn finish_iceberg_pk_index_sink_schema_changes(
+        &self,
+        _sink_ids: Vec<SinkId>,
+    ) -> MetaResult<()> {
+        unimplemented!()
+    }
+
     fn advance_iceberg_pk_index_sink_committed_epochs(
         &self,
         _epochs: impl IntoIterator<Item = (PartialGraphId, u64)>,
@@ -359,6 +366,7 @@ async fn test_barrier_manager_worker_crash_no_early_commit() {
         ]),
         upstream_sink_recovery: HashMap::new(),
         fragment_relations: FragmentDownstreamRelation::default(),
+        pending_sink_schema_changes: HashMap::new(),
     };
 
     tx.send(BarrierWorkerRuntimeInfoSnapshot {
