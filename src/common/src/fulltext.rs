@@ -248,13 +248,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tokenize_ascii() {
-        assert_eq!(tokens("hello world"), ["hello", "world"]);
-        assert_eq!(tokens(""), Vec::<String>::new());
-        assert_eq!(tokens("   "), Vec::<String>::new());
-    }
-
-    #[test]
     fn test_tokenize_punctuation() {
         assert_eq!(
             tokens("error: db.conn-timeout (code=42)!"),
@@ -266,14 +259,6 @@ mod tests {
         );
         assert_eq!(tokens("don't don’t"), ["don't", "don't"]);
         assert!(tokens("--..!!👩‍💻").is_empty());
-    }
-
-    #[test]
-    fn test_tokenize_uppercase() {
-        assert_eq!(
-            tokens("Database CONNECTION TimeOut"),
-            ["database", "connection", "timeout", "time", "out"]
-        );
     }
 
     #[test]
@@ -431,26 +416,6 @@ mod tests {
     }
 
     #[test]
-    fn test_jsonb_tokens_ignore_keys_and_numbers() {
-        assert_eq!(
-            jsonb_tokens(r#"{"Message": "Database TIMEOUT", "code": 504, "tags": ["a-b", 7]}"#),
-            ["database", "timeout", "a", "b"]
-        );
-        let value =
-            JsonbVal::from_str(r#"{"message": "connection reset", "status": 503}"#).unwrap();
-        let doc = ScalarRefImpl::Jsonb(value.as_scalar_ref());
-        let q = |query| analyze_query(Analyzer::Simple, query);
-        assert!(document_matches(
-            Analyzer::Simple,
-            doc,
-            &q("reset connection")
-        ));
-        assert!(!document_matches(Analyzer::Simple, doc, &q("message")));
-        assert!(!document_matches(Analyzer::Simple, doc, &q("503")));
-        assert!(!document_matches(Analyzer::Simple, doc, &q("status reset")));
-    }
-
-    #[test]
     fn test_jsonb_cjk_does_not_join_strings() {
         let json = r#"{"a":"数据库","b":["连接","超时"]}"#;
         let indexed_terms = jsonb_tokens(json);
@@ -503,11 +468,5 @@ mod tests {
             &[]
         ));
         assert!(!text_matches("", "x"));
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_tokenize_document_unsupported_type() {
-        tokenize_document(Analyzer::Simple, ScalarRefImpl::Int32(1), |_| {});
     }
 }

@@ -143,3 +143,127 @@ impl<S: StateStore> FullTextIndexWriteExecutor<S> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use risingwave_common::array::StreamChunk;
+    use risingwave_common::catalog::{Field, Schema, TableOption};
+    use risingwave_common::test_prelude::StreamChunkTestExt;
+    use risingwave_common::types::DataType;
+    use risingwave_common::util::epoch::test_epoch;
+    use risingwave_hummock_sdk::HummockReadEpoch;
+    use risingwave_hummock_test::test_utils::prepare_hummock_test_env;
+    use risingwave_pb::catalog::PbFullTextIndexInfo;
+    use risingwave_storage::store::{NewReadSnapshotOptions, StateStoreReadFullText};
+
+    use super::*;
+    use crate::executor::test_utils::{MockSource, StreamExecutorTestExt};
+    use crate::executor::{ActorContext, Barrier};
+    use crate::row_nonnull;
+
+    #[tokio::test]
+    async fn test_full_text_index_skips_unchanged_updates_and_null_deletes() {
+        let env = prepare_hummock_test_env().await;
+        let table_id = TableId::new(1);
+        let analyzer = Analyzer::Simple;
+        let base_epoch = test_epoch(100);
+        env.register_full_text_index(
+            table_id,
+            base_epoch,
+            PbFullTextIndexInfo {
+                analyzer: analyzer.name().into(),
+                analyzer_version: analyzer.version(),
+                is_jsonb: false,
+            },
+        )
+        .await;
+
+        let schema = Schema {
+            fields: vec![
+                Field::unnamed(DataType::Varchar),
+                Field::unnamed(DataType::Int32),
+            ],
+        };
+        let (mut tx, source) = MockSource::channel();
+        let mut stream = FullTextIndexWriteExecutor::new(
+            source.into_executor(schema, vec![1]),
+            env.storage.clone(),
+            table_id,
+            analyzer,
+            ActorContext::for_test(1),
+            Bitmap::ones(1),
+        )
+        .await
+        .unwrap()
+        .boxed()
+        .execute();
+
+        env.storage
+            .start_epoch(test_epoch(101), HashSet::from([table_id]));
+        tx.send_barrier(Barrier::with_prev_epoch_for_test(
+            test_epoch(101),
+            base_epoch,
+        ));
+        stream.expect_barrier().await;
+
+        tx.push_chunk(StreamChunk::from_pretty("T i\n+ error 1\n+ . 2"));
+        stream.expect_chunk().await;
+        env.storage
+            .start_epoch(test_epoch(102), HashSet::from([table_id]));
+        tx.send_barrier(Barrier::with_prev_epoch_for_test(
+            test_epoch(102),
+            test_epoch(101),
+        ));
+        stream.expect_barrier().await;
+        env.commit_epoch(test_epoch(101)).await;
+
+        let original_version = env.manager.get_current_version().await;
+        let original_index = &original_version.full_text_indexes[&table_id];
+        assert_eq!(original_index.segments.len(), 1);
+        assert!(original_index.pending_delete_files.is_empty());
+
+        for (i, chunk) in [
+            // These are updates after projecting away the changed, non-indexed columns.
+            "T i\nU- error 1\nU+ error 1",
+            "T i\nU- error 1\nU+ error 1\nU- error 1\nU+ error 1",
+            "T i\n- . 2",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let epoch = test_epoch(102 + i as u64);
+            let next_epoch = test_epoch(103 + i as u64);
+            let chunk = StreamChunk::from_pretty(chunk);
+            tx.push_chunk(chunk.clone());
+            assert_eq!(stream.expect_chunk().await, chunk);
+            env.storage
+                .start_epoch(next_epoch, HashSet::from([table_id]));
+            tx.send_barrier(Barrier::with_prev_epoch_for_test(next_epoch, epoch));
+            stream.expect_barrier().await;
+            env.commit_epoch(epoch).await;
+
+            let version = env.manager.get_current_version().await;
+            assert_eq!(&version.full_text_indexes[&table_id], original_index);
+            let snapshot = env
+                .storage
+                .new_read_snapshot(
+                    HummockReadEpoch::Committed(epoch),
+                    NewReadSnapshotOptions {
+                        table_id,
+                        table_option: TableOption::default(),
+                    },
+                )
+                .await
+                .unwrap();
+            let keys = snapshot
+                .full_text_search(vec!["error".to_owned()], None)
+                .await
+                .unwrap();
+            assert_eq!(keys.len(), 1);
+            let key_serde = document_key_serde(vec![DataType::Int32]);
+            assert_eq!(key_serde.deserialize(&keys[0]).unwrap(), row_nonnull![1i32]);
+        }
+    }
+}
