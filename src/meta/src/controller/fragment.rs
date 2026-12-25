@@ -497,6 +497,41 @@ impl CatalogController {
         Ok(fragment_jobs.into_iter().collect())
     }
 
+    /// Return the fragments among `fragment_ids` that belong to Iceberg pk-index sink jobs. These
+    /// jobs run in their own partial graph instead of the database graph.
+    pub async fn iceberg_pk_index_sink_fragments(
+        &self,
+        fragment_ids: Vec<FragmentId>,
+    ) -> MetaResult<HashSet<FragmentId>> {
+        let inner = self.inner.read().await;
+        let fragment_jobs: Vec<(FragmentId, JobId)> = FragmentModel::find()
+            .select_only()
+            .columns([fragment::Column::FragmentId, fragment::Column::JobId])
+            .filter(fragment::Column::FragmentId.is_in(fragment_ids))
+            .into_tuple()
+            .all(&inner.db)
+            .await?;
+        let job_ids: HashSet<_> = fragment_jobs.iter().map(|(_, job_id)| *job_id).collect();
+        let pk_index_jobs: HashSet<JobId> = FragmentModel::find()
+            .select_only()
+            .columns([fragment::Column::JobId, fragment::Column::FragmentTypeMask])
+            .filter(fragment::Column::JobId.is_in(job_ids))
+            .into_tuple::<(JobId, i32)>()
+            .all(&inner.db)
+            .await?
+            .into_iter()
+            .filter(|(_, mask)| {
+                FragmentTypeMask::from(*mask).contains(FragmentTypeFlag::IcebergWithPkIndexWriter)
+            })
+            .map(|(job_id, _)| job_id)
+            .collect();
+        Ok(fragment_jobs
+            .into_iter()
+            .filter(|(_, job_id)| pk_index_jobs.contains(job_id))
+            .map(|(fragment_id, _)| fragment_id)
+            .collect())
+    }
+
     pub async fn get_fragment_job_id(
         &self,
         fragment_ids: Vec<FragmentId>,

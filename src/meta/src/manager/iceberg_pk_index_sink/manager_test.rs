@@ -498,3 +498,212 @@ async fn retirement_or_replacement_while_readiness_waits_cannot_publish_the_old_
         }
     }
 }
+
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_schema_change_is_checked_against_the_iceberg_table() {
+    use risingwave_common::catalog::Field;
+    use risingwave_common::types::DataType;
+    use risingwave_pb::stream_plan::sink_schema_change::Op;
+    use risingwave_pb::stream_plan::{PbSinkAddColumnsOp, PbSinkSchemaChange};
+
+    let (_, manager) = test_managers().await;
+    let sink_id = insert_sink(&manager, JobStatus::Created).await;
+    // The schema of the mock table of `initialized_coordinator`.
+    let original_schema = [
+        ("v1", DataType::Date),
+        ("v2", DataType::Timestamp),
+        ("v3", DataType::Timestamptz),
+        ("v4", DataType::Timestamptz),
+    ]
+    .into_iter()
+    .map(|(name, data_type)| Field::new(name, data_type).to_prost())
+    .collect();
+    let mut change = PbSinkSchemaChange {
+        original_schema,
+        op: Some(Op::AddColumns(PbSinkAddColumnsOp {
+            fields: vec![Field::new("v5", DataType::Int32).to_prost()],
+        })),
+    };
+
+    // The check needs a coordinator that has finished its initialization.
+    manager
+        .check_schema_change(sink_id, &change)
+        .await
+        .unwrap_err();
+    manager
+        .register_sink_with(sink_id, graph(sink_id), initialized_coordinator)
+        .await
+        .unwrap();
+    manager.check_schema_change(sink_id, &change).await.unwrap();
+    change.original_schema.pop();
+    manager
+        .check_schema_change(sink_id, &change)
+        .await
+        .unwrap_err();
+}
+
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_pending_schema_change_is_finished_atomically() {
+    use risingwave_meta_model::fragment::DistributionType;
+    use risingwave_meta_model::{
+        DispatcherType, FragmentId, I32Array, StreamNode, TableId, TableIdArray, fragment,
+        fragment_relation,
+    };
+    use risingwave_pb::stream_plan::stream_node::PbNodeBody;
+    use risingwave_pb::stream_plan::{PbDispatchOutputMapping, PbStreamNode};
+    use sea_orm::IntoActiveModel;
+
+    use crate::model::DownstreamFragmentRelation;
+    use crate::rpc::ddl_controller::DropMode;
+    use crate::stream::{PkIndexSinkFragmentRewrite, PkIndexSinkSchemaChange};
+
+    let (_, manager) = test_managers().await;
+    let catalog = &manager.inner.catalog_controller;
+    let table_id = TableId::new(7);
+    let (scan, writer) = (FragmentId::new(101), FragmentId::new(102));
+    let node = |identity: &str| PbStreamNode {
+        identity: identity.to_owned(),
+        node_body: Some(PbNodeBody::NoOp(Default::default())),
+        ..Default::default()
+    };
+    let new_change = |sink_id| PkIndexSinkSchemaChange {
+        sink_id,
+        rewrite: PkIndexSinkFragmentRewrite {
+            fragment_nodes: HashMap::from([(scan, node("new"))]),
+            scan_downstream: (
+                scan,
+                DownstreamFragmentRelation {
+                    downstream_fragment_id: writer,
+                    dispatcher_type: DispatcherType::Hash,
+                    dist_key_indices: vec![0],
+                    output_mapping: PbDispatchOutputMapping {
+                        indices: vec![0, 1],
+                        types: vec![],
+                    },
+                },
+            ),
+            sink: PbSink {
+                downstream_pk: vec![3],
+                ..Default::default()
+            },
+        },
+        schema_change: Default::default(),
+    };
+
+    let sink_id = insert_sink(&manager, JobStatus::Created).await;
+    let insert_pending = || async {
+        let inner = catalog.get_inner_write_guard().await;
+        let pending = new_change(sink_id).to_pending(100);
+        pending.into_active_model().insert(&inner.db).await.unwrap();
+    };
+    {
+        let inner = catalog.get_inner_write_guard().await;
+        sink::ActiveModel {
+            sink_id: Set(sink_id),
+            auto_refresh_schema_from_table: Set(Some(table_id)),
+            ..Default::default()
+        }
+        .update(&inner.db)
+        .await
+        .unwrap();
+        for fragment_id in [scan, writer] {
+            fragment::ActiveModel {
+                fragment_id: Set(fragment_id),
+                job_id: Set(sink_id.as_job_id()),
+                fragment_type_mask: Set(0),
+                distribution_type: Set(DistributionType::Hash),
+                stream_node: Set(StreamNode::from(&node("old"))),
+                state_table_ids: Set(TableIdArray::default()),
+                upstream_fragment_id: Set(I32Array::default()),
+                vnode_count: Set(1),
+                parallelism: Set(None),
+            }
+            .insert(&inner.db)
+            .await
+            .unwrap();
+        }
+        fragment_relation::ActiveModel {
+            source_fragment_id: Set(scan),
+            target_fragment_id: Set(writer),
+            dispatcher_type: Set(DispatcherType::Hash),
+            dist_key_indices: Set(vec![0].into()),
+            output_indices: Set(vec![0].into()),
+            output_type_mapping: Set(None),
+        }
+        .insert(&inner.db)
+        .await
+        .unwrap();
+    }
+    let identity = |fragment_id| async move {
+        let inner = catalog.get_inner_read_guard().await;
+        let fragment = fragment::Entity::find_by_id(fragment_id)
+            .one(&inner.db)
+            .await
+            .unwrap()
+            .unwrap();
+        fragment.stream_node.to_protobuf().identity
+    };
+    let downstream_pk = || async {
+        let sink = catalog.get_sink_by_id(sink_id).await.unwrap().unwrap();
+        sink.downstream_pk
+    };
+
+    // Nothing to wait for, and nothing to finish.
+    catalog
+        .wait_for_sink_schema_changes(table_id)
+        .await
+        .unwrap();
+    catalog
+        .finish_pending_sink_schema_change(sink_id)
+        .await
+        .unwrap();
+
+    // The sink keeps the old plan while the change is pending.
+    insert_pending().await;
+    let pending = catalog
+        .list_pending_sink_schema_changes(None)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    let restored = PkIndexSinkSchemaChange::from_pending(&pending[0]).unwrap();
+    assert_eq!(restored.to_pending(100), pending[0]);
+    assert_eq!(identity(scan).await, "old");
+    assert!(downstream_pk().await.is_empty());
+
+    // Finishing it replaces the plan and wakes the waiting DDL.
+    let mut wait = Box::pin(catalog.wait_for_sink_schema_changes(table_id));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut wait)
+            .await
+            .is_err()
+    );
+    catalog
+        .finish_pending_sink_schema_change(sink_id)
+        .await
+        .unwrap();
+    wait.await.unwrap();
+    assert_eq!(identity(scan).await, "new");
+    assert_eq!(identity(writer).await, "old");
+    assert_eq!(downstream_pk().await, [3]);
+    let relations = catalog
+        .get_fragment_downstream_relations(vec![scan])
+        .await
+        .unwrap();
+    assert_eq!(relations[&scan][0].output_mapping.indices, [0, 1]);
+
+    // Dropping the sink also deletes the change and wakes the DDL.
+    insert_pending().await;
+    let mut wait = Box::pin(catalog.wait_for_sink_schema_changes(table_id));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut wait)
+            .await
+            .is_err()
+    );
+    catalog
+        .drop_object(ObjectType::Sink, sink_id, DropMode::Restrict)
+        .await
+        .unwrap();
+    wait.await.unwrap();
+}

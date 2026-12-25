@@ -100,7 +100,10 @@ use crate::model::{
     FragmentDownstreamRelation, FragmentReplaceUpstream, StreamContext, StreamJobFragments,
     StreamJobFragmentsToCreate,
 };
-use crate::stream::SplitAssignment;
+use crate::stream::{
+    PkIndexSinkSchemaChange, SplitAssignment, copy_pk_index_sink_properties,
+    copy_stream_scan_rate_limit,
+};
 use crate::{MetaError, MetaResult};
 
 /// Result of [`CatalogController::try_abort_creating_streaming_job`].
@@ -2055,10 +2058,13 @@ impl CatalogController {
     /// of completing the barrier that replaces the actors, and recovery waits for a completing
     /// barrier, so recovery sees either the old job, whose temporary job is still `Initial` and gets
     /// cleaned up, or the new job.
+    ///
+    /// `barrier_prev_epoch` is the epoch closed by that barrier.
     pub async fn finish_replace_streaming_job(
         &self,
         replace_plan: &ReplaceStreamJobPlan,
         split_assignment: &SplitAssignment,
+        barrier_prev_epoch: u64,
     ) -> MetaResult<()> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
@@ -2068,6 +2074,15 @@ impl CatalogController {
             .await?;
         let (objects, delete_notification_objs, old_fragment_ids, new_fragment_ids) =
             Self::finish_replace_streaming_job_inner(&txn, replace_plan).await?;
+        for change in &replace_plan.pk_index_sink_schema_changes {
+            // The sink lags behind the table. Its catalog keeps the old plan until the sink has
+            // committed the last epoch of that plan, which the barrier closes.
+            change
+                .to_pending(barrier_prev_epoch)
+                .into_active_model()
+                .insert(&txn)
+                .await?;
+        }
 
         txn.commit().await?;
 
@@ -2099,6 +2114,104 @@ impl CatalogController {
         let _version = notifications.publish().await;
 
         Ok(())
+    }
+
+    /// Finish the pending schema change of an Iceberg pk-index sink that has committed the switch
+    /// epoch: replace its plan in the catalog and delete the pending row atomically. No-op if the
+    /// sink was dropped.
+    pub async fn finish_pending_sink_schema_change(&self, sink_id: SinkId) -> MetaResult<()> {
+        let inner = self.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let Some(pending) = pending_sink_schema_change::Entity::find_by_id(sink_id)
+            .one(&txn)
+            .await?
+        else {
+            return Ok(());
+        };
+        let change = PkIndexSinkSchemaChange::from_pending(&pending)?;
+        let sink = Self::replace_pk_index_sink_plan(&txn, &change).await?;
+        pending_sink_schema_change::Entity::delete_by_id(sink_id)
+            .exec(&txn)
+            .await?;
+        txn.commit().await?;
+
+        let _version = self
+            .notify_frontend(
+                NotificationOperation::Update,
+                NotificationInfo::ObjectGroup(PbObjectGroup {
+                    objects: vec![sink],
+                    dependencies: vec![],
+                }),
+            )
+            .await;
+        self.sink_schema_change_finished.notify_waiters();
+        Ok(())
+    }
+
+    /// Write the new plan of an Iceberg pk-index sink to the catalog: the sink, the rewritten
+    /// fragments, and the scan -> writer relation.
+    async fn replace_pk_index_sink_plan(
+        txn: &DatabaseTransaction,
+        change: &PkIndexSinkSchemaChange,
+    ) -> MetaResult<PbObject> {
+        let new_sink = &change.rewrite.sink;
+        Sink::update(sink::ActiveModel {
+            sink_id: Set(change.sink_id),
+            columns: Set(new_sink.columns.clone().into()),
+            plan_pk: Set(new_sink.plan_pk.clone().into()),
+            distribution_key: Set(new_sink.distribution_key.clone().into()),
+            downstream_pk: Set(new_sink.downstream_pk.clone().into()),
+            ..Default::default()
+        })
+        .exec(txn)
+        .await?;
+
+        let (scan_fragment_id, relation) = &change.rewrite.scan_downstream;
+        for (fragment_id, stream_node) in &change.rewrite.fragment_nodes {
+            // A rate limit or connector properties may have been changed since the rewrite was
+            // built. The catalog lock serializes them with this.
+            let current = Fragment::find_by_id(*fragment_id)
+                .one(txn)
+                .await?
+                .ok_or_else(|| MetaError::catalog_id_not_found("fragment", *fragment_id))?
+                .stream_node
+                .to_protobuf();
+            let mut stream_node = stream_node.clone();
+            copy_stream_scan_rate_limit(&current, &mut stream_node);
+            copy_pk_index_sink_properties(&current, &mut stream_node);
+            Fragment::update(fragment::ActiveModel {
+                fragment_id: Set(*fragment_id),
+                stream_node: Set(StreamNode::from(&stream_node)),
+                ..Default::default()
+            })
+            .exec(txn)
+            .await?;
+        }
+
+        FragmentRelation::update(fragment_relation::ActiveModel {
+            source_fragment_id: Set(*scan_fragment_id),
+            target_fragment_id: Set(relation.downstream_fragment_id),
+            dispatcher_type: Set(relation.dispatcher_type),
+            dist_key_indices: Set(relation.dist_key_indices.clone().into()),
+            output_indices: Set(relation.output_mapping.indices.clone().into()),
+            output_type_mapping: Set(Some(relation.output_mapping.types.clone().into())),
+        })
+        .exec(txn)
+        .await?;
+
+        let (sink, sink_obj) = Sink::find_by_id(change.sink_id)
+            .find_also_related(Object)
+            .one(txn)
+            .await?
+            .ok_or_else(|| MetaError::catalog_id_not_found("sink", change.sink_id))?;
+        let sink_streaming_job = streaming_job::Entity::find_by_id(sink.sink_id.as_job_id())
+            .one(txn)
+            .await?;
+        Ok(PbObject {
+            object_info: Some(PbObjectInfo::Sink(
+                ObjectModel(sink, sink_obj.unwrap(), sink_streaming_job).into(),
+            )),
+        })
     }
 
     fn update_iceberg_source_columns(
@@ -2170,6 +2283,7 @@ impl CatalogController {
             tmp_id,
             streaming_job,
             replace_upstream,
+            pk_index_sink_replace_upstream,
             updated_sink_catalogs,
             drop_table_connector_ctx,
             auto_refresh_schema_sinks,
@@ -2394,7 +2508,9 @@ impl CatalogController {
             Ok(())
         }
 
-        finish_fragments(txn, tmp_id, original_job_id, replace_upstream).await?;
+        let mut catalog_replace_upstream = replace_upstream.clone();
+        catalog_replace_upstream.extend(pk_index_sink_replace_upstream.clone());
+        finish_fragments(txn, tmp_id, original_job_id, &catalog_replace_upstream).await?;
 
         // 4. update catalogs and notify.
         let mut objects = vec![];

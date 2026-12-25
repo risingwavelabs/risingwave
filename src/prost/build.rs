@@ -734,6 +734,11 @@ for_all_wrapped_id_fields! (
             object_id: ObjectId,
             referenced_object_id: ObjectId,
         }
+        PkIndexSinkPlan {
+            fragment_nodes: FragmentId,
+            scan_fragment_id: FragmentId,
+            writer_fragment_id: FragmentId,
+        }
         RefreshRequest {
             table_id: TableId,
             associated_source_id: SourceId,

@@ -35,6 +35,7 @@ use risingwave_connector::sink::catalog::SinkId;
 use risingwave_connector::sink::iceberg::{ENABLE_PK_INDEX, IcebergConfig};
 use risingwave_connector::source::UPSTREAM_SOURCE_KEY;
 use risingwave_pb::catalog::PbSink;
+use risingwave_pb::stream_plan::PbSinkSchemaChange;
 use risingwave_pb::stream_service::barrier_complete_response::IcebergPkIndexSinkMetadata as PbIcebergPkIndexSinkMetadata;
 
 #[derive(educe::Educe)]
@@ -51,14 +52,17 @@ pub(crate) struct CompactionOverwrite {
 }
 
 /// Metadata collected for one sink/epoch before the Hummock checkpoint is committed.
-/// Ordinary reports and the optional compaction overwrite share one transport shape so the
-/// barrier path does not need separate metadata variants.
+/// Ordinary reports, the optional compaction overwrite and the optional schema change share one
+/// transport shape so the barrier path does not need separate metadata variants.
 #[derive(Debug)]
 pub(crate) struct IcebergPkIndexPreCommitMetadata {
     pub sink_id: SinkId,
     pub prev_epoch: u64,
     pub reports: Vec<PbIcebergPkIndexSinkMetadata>,
     pub compaction: Option<CompactionOverwrite>,
+    /// The schema change committed to the Iceberg table after the data of this epoch, which is
+    /// the last epoch the sink writes with its old plan.
+    pub schema_change: Option<PbSinkSchemaChange>,
 }
 
 impl From<PbIcebergPkIndexSinkMetadata> for IcebergPkIndexPreCommitMetadata {
@@ -68,6 +72,7 @@ impl From<PbIcebergPkIndexSinkMetadata> for IcebergPkIndexPreCommitMetadata {
             prev_epoch: report.prev_epoch,
             reports: vec![report],
             compaction: None,
+            schema_change: None,
         }
     }
 }
@@ -79,6 +84,7 @@ impl From<CompactionOverwrite> for IcebergPkIndexPreCommitMetadata {
             prev_epoch: overwrite.epoch,
             reports: vec![],
             compaction: Some(overwrite),
+            schema_change: None,
         }
     }
 }
@@ -93,6 +99,7 @@ pub(crate) fn group_pre_commit_metadata(
             prev_epoch,
             reports,
             compaction,
+            schema_change,
         } = metadata;
         let input = grouped
             .entry(sink_id)
@@ -101,6 +108,7 @@ pub(crate) fn group_pre_commit_metadata(
                 prev_epoch,
                 reports: Vec::new(),
                 compaction: None,
+                schema_change: None,
             });
         if input.prev_epoch != prev_epoch {
             anyhow::bail!(
@@ -116,6 +124,14 @@ pub(crate) fn group_pre_commit_metadata(
         {
             anyhow::bail!(
                 "iceberg v3 sink {} has multiple compaction overwrites in one barrier",
+                sink_id
+            );
+        }
+        if let Some(schema_change) = schema_change
+            && input.schema_change.replace(schema_change).is_some()
+        {
+            anyhow::bail!(
+                "iceberg v3 sink {} has multiple schema changes in one barrier",
                 sink_id
             );
         }
@@ -219,6 +235,29 @@ mod tests {
             group_pre_commit_metadata(vec![overwrite(7, 60).into(), overwrite(7, 60).into()])
                 .unwrap_err();
         assert!(error.to_string().contains("multiple compaction overwrites"));
+    }
+
+    #[test]
+    fn group_pre_commit_metadata_rejects_duplicate_schema_change() {
+        let schema_change = |sink_id: u32| IcebergPkIndexPreCommitMetadata {
+            sink_id: SinkId::new(sink_id),
+            prev_epoch: 60,
+            reports: vec![],
+            compaction: None,
+            schema_change: Some(PbSinkSchemaChange::default()),
+        };
+        let inputs = group_pre_commit_metadata(vec![
+            report(7, 60, PbIcebergPkIndexSinkRole::Writer).into(),
+            schema_change(7),
+        ])
+        .unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].reports.len(), 1);
+        assert!(inputs[0].schema_change.is_some());
+
+        let error =
+            group_pre_commit_metadata(vec![schema_change(7), schema_change(7)]).unwrap_err();
+        assert!(error.to_string().contains("multiple schema changes"));
     }
 
     #[test]

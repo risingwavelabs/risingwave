@@ -25,6 +25,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::iter;
 use std::mem::take;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use itertools::Itertools;
@@ -46,8 +47,9 @@ use risingwave_meta_model::{
     ConnectionId, CreateType, DatabaseId, FragmentId, I32Array, IndexId, JobStatus, ObjectId,
     Property, SchemaId, SecretId, SinkFormatDesc, SinkId, SourceId, StreamNode, StreamSourceInfo,
     StreamingParallelism, SubscriptionId, TableId, TableIdArray, UserId, ViewId, connection,
-    database, fragment, function, index, object, object_dependency, pending_sink_state, schema,
-    secret, sink, source, streaming_job, subscription, table, user_privilege, view,
+    database, fragment, function, index, object, object_dependency, pending_sink_schema_change,
+    pending_sink_state, schema, secret, sink, source, streaming_job, subscription, table,
+    user_privilege, view,
 };
 use risingwave_pb::catalog::connection::Info as ConnectionInfo;
 use risingwave_pb::catalog::subscription::SubscriptionState;
@@ -73,11 +75,11 @@ use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, Query, SimpleExpr};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
-    IntoActiveModel, JoinType, PaginatorTrait, QueryFilter, QuerySelect, RelationTrait,
+    IntoActiveModel, JoinType, PaginatorTrait, QueryFilter, QuerySelect, QueryTrait, RelationTrait,
     SelectColumns, TransactionTrait, Value,
 };
 use tokio::sync::oneshot::Sender;
-use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tokio::sync::{Notify, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tracing::info;
 
 pub(crate) use self::util::load_object_models;
@@ -121,6 +123,8 @@ const STREAMING_CACHE_REFILL_POLICY_CONFIG_PATH: &str = "streaming.developer.cac
 pub struct CatalogController {
     pub(crate) env: MetaSrvEnv,
     pub(crate) inner: RwLock<CatalogControllerInner>,
+    /// Notified after a pending schema change of a sink is finished.
+    pub(crate) sink_schema_change_finished: Notify,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -408,6 +412,7 @@ impl CatalogController {
                 creating_table_finish_notifier: HashMap::new(),
                 dropped_tables: HashMap::new(),
             }),
+            sink_schema_change_finished: Notify::new(),
         };
 
         catalog_controller.init().await?;
@@ -1085,6 +1090,56 @@ impl CatalogController {
         let result: Vec<SinkId> = query.into_tuple().all(&inner.db).await?;
 
         Ok(result.into_iter().collect())
+    }
+
+    /// The schema changes that Iceberg pk-index sinks have not reached yet.
+    pub async fn list_pending_sink_schema_changes(
+        &self,
+        database_id: Option<DatabaseId>,
+    ) -> MetaResult<Vec<pending_sink_schema_change::Model>> {
+        let inner = self.inner.read().await;
+        let mut query = pending_sink_schema_change::Entity::find();
+        if let Some(database_id) = database_id {
+            query = query
+                .join(
+                    JoinType::InnerJoin,
+                    pending_sink_schema_change::Relation::Object.def(),
+                )
+                .filter(object::Column::DatabaseId.eq(database_id));
+        }
+        Ok(query.all(&inner.db).await?)
+    }
+
+    /// Whether a sink following the schema of `table_id` has a pending schema change.
+    pub async fn has_pending_sink_schema_change(&self, table_id: TableId) -> MetaResult<bool> {
+        let inner = self.inner.read().await;
+        let count = Sink::find()
+            .filter(sink::Column::AutoRefreshSchemaFromTable.eq(table_id))
+            .filter(
+                sink::Column::SinkId.in_subquery(
+                    pending_sink_schema_change::Entity::find()
+                        .select_only()
+                        .column(pending_sink_schema_change::Column::SinkId)
+                        .into_query(),
+                ),
+            )
+            .count(&inner.db)
+            .await?;
+        Ok(count > 0)
+    }
+
+    /// Wait until no sink following the schema of `table_id` has a pending schema change. This
+    /// takes as long as the sinks lag behind the table.
+    pub async fn wait_for_sink_schema_changes(&self, table_id: TableId) -> MetaResult<()> {
+        loop {
+            // Created before the check, so that no notification after the check is missed.
+            let finished = self.sink_schema_change_finished.notified();
+            if !self.has_pending_sink_schema_change(table_id).await? {
+                return Ok(());
+            }
+            // Dropping or canceling a sink deletes the row without a notification.
+            let _ = tokio::time::timeout(Duration::from_secs(1), finished).await;
+        }
     }
 
     pub async fn count_pending_sink_epochs(&self, sink_id: SinkId) -> MetaResult<u64> {
