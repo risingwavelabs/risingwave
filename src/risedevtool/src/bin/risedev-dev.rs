@@ -35,7 +35,7 @@ use risedev::{
     MotoService, MqttService, MySqlService, NatsService, OpenSearchService, OracleService,
     PostgresService, PrometheusService, PubsubService, PulsarService, RISEDEV_NAME, RedisService,
     SchemaRegistryService, ServiceConfig, SqlServerService, SqliteConfig, StarrocksService, Task,
-    TaskGroup, TempoService, generate_risedev_env, preflight_check,
+    TaskGroup, TempoService, WebhdfsService, generate_risedev_env, preflight_check,
 };
 use sqlx::mysql::MySqlConnectOptions;
 use sqlx::postgres::PgConnectOptions;
@@ -102,6 +102,9 @@ fn task_main(
     for service in services {
         if let Some(port) = service.port() {
             ports.push((port, service.id().to_owned(), service.user_managed()));
+        }
+        if let ServiceConfig::Webhdfs(c) = service {
+            ports.push((c.datanode_port, c.id.clone(), c.user_managed));
         }
     }
 
@@ -302,6 +305,13 @@ fn task_main(
                     task.execute(&mut ctx)?;
                     ctx.pb
                         .set_message(format!("pulsar {}:{}", c.address, c.broker_port));
+                }
+                ServiceConfig::Webhdfs(c) => {
+                    WebhdfsService::new(c.clone())?.execute(&mut ctx)?;
+                    risedev::TcpReadyCheckTask::new(c.address.clone(), c.port, c.user_managed)?
+                        .execute(&mut ctx)?;
+                    ctx.pb
+                        .set_message(format!("webhdfs http://{}:{}", c.address, c.port));
                 }
                 ServiceConfig::Redis(c) => {
                     let mut service = RedisService::new(c.clone());
