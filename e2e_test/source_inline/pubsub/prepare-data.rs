@@ -23,13 +23,17 @@ tokio = { version = "0.2", package = "madsim-tokio", features = [
 pin-project-lite = { git = "https://github.com/taiki-e/pin-project-lite", rev = "cca1e8ae094ceff53e74abbfec8c9f2221ebd202" }
 ---
 
-use google_cloud_googleapis::pubsub::v1::PubsubMessage;
+use google_cloud_googleapis::pubsub::v1::{DeadLetterPolicy, PubsubMessage};
 use google_cloud_pubsub::client::{Client, ClientConfig};
 use google_cloud_pubsub::subscription::SubscriptionConfig;
 
 const TOPIC: &str = "test-topic";
 const OBSERVATION_TOPIC: &str = "test-observation-topic";
 const OBSERVATION_SUBSCRIPTION: &str = "test-observation-subscription";
+const METADATA_TOPIC: &str = "test-metadata-topic";
+const METADATA_DEAD_LETTER_TOPIC: &str = "test-metadata-dead-letter-topic";
+const METADATA_SUBSCRIPTION: &str = "test-metadata-subscription";
+const METADATA_PK_SUBSCRIPTION: &str = "test-metadata-pk-subscription";
 
 const SUBSCRIPTION_COUNT: usize = 50;
 
@@ -71,23 +75,46 @@ async fn main() -> anyhow::Result<()> {
                 .await?;
         }
 
-        let observation_topic = client.topic(OBSERVATION_TOPIC);
-        for subscription in observation_topic.subscriptions(None).await? {
-            subscription.delete(None).await?;
+        // `delivery_attempt` is only set for subscriptions with a dead-letter policy.
+        let dead_letter_policy = DeadLetterPolicy {
+            dead_letter_topic: client
+                .topic(METADATA_DEAD_LETTER_TOPIC)
+                .fully_qualified_name()
+                .to_owned(),
+            max_delivery_attempts: 100,
+        };
+        for (topic_name, subscriptions) in [
+            (OBSERVATION_TOPIC, vec![(OBSERVATION_SUBSCRIPTION, None)]),
+            (METADATA_DEAD_LETTER_TOPIC, vec![]),
+            (
+                METADATA_TOPIC,
+                vec![
+                    (METADATA_SUBSCRIPTION, Some(dead_letter_policy)),
+                    (METADATA_PK_SUBSCRIPTION, None),
+                ],
+            ),
+        ] {
+            let topic = client.topic(topic_name);
+            for subscription in topic.subscriptions(None).await? {
+                subscription.delete(None).await?;
+            }
+            let _ = topic.delete(None).await;
+            topic.create(Some(Default::default()), None).await?;
+            for (subscription_name, dead_letter_policy) in subscriptions {
+                client
+                    .create_subscription(
+                        subscription_name,
+                        topic_name,
+                        SubscriptionConfig {
+                            retain_acked_messages: false,
+                            dead_letter_policy,
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .await?;
+            }
         }
-        let _ = observation_topic.delete(None).await;
-        observation_topic.create(Some(Default::default()), None).await?;
-        client
-            .create_subscription(
-                OBSERVATION_SUBSCRIPTION,
-                OBSERVATION_TOPIC,
-                SubscriptionConfig {
-                    retain_acked_messages: false,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await?;
     } else if command == "publish" {
         let publisher = topic.new_publisher(Default::default());
         for i in 0..10 {
@@ -100,6 +127,40 @@ async fn main() -> anyhow::Result<()> {
                 .await;
             a.get().await?;
             println!("published {}", data);
+        }
+    } else if command == "publish-metadata" {
+        let publisher = client
+            .topic(METADATA_TOPIC)
+            .new_publisher(Default::default());
+        let attributes = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let messages = [
+            (
+                Some(1),
+                attributes(&[("source", "app"), ("lang", "en")]),
+                "order-1",
+            ),
+            (Some(2), attributes(&[]), ""),
+            (Some(3), attributes(&[("source", "")]), ""),
+            // A message without data is skipped, even if it has metadata.
+            (None, attributes(&[("source", "empty")]), "order-2"),
+        ];
+        // Each message contains the ID of the previous one, so that the test can check the IDs.
+        let mut prev_id = String::new();
+        for (v1, attributes, ordering_key) in messages {
+            let data = v1.map(|v1| format!("{{\"v1\":{v1},\"prev_id\":\"{prev_id}\"}}"));
+            let message = PubsubMessage {
+                data: data.unwrap_or_default().into_bytes(),
+                attributes,
+                ordering_key: ordering_key.to_owned(),
+                ..Default::default()
+            };
+            prev_id = publisher.publish(message).await.get().await?;
+            println!("published {prev_id}");
         }
     } else {
         panic!("unknown command {command}");

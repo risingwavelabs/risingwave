@@ -31,9 +31,8 @@ pub struct SourceColumnDesc {
     pub name: String,
     pub data_type: DataType,
     pub column_id: ColumnId,
-    /// `additional_column` and `column_type` are orthogonal
-    /// `additional_column` is used to indicate the column is from which part of the message
-    /// `column_type` is used to indicate the type of the column, only used in cdc scenario
+    /// `additional_column` is used to indicate the column is from which part of the message.
+    /// If it is set, `column_type` is always [`SourceColumnType::Normal`].
     pub additional_column: AdditionalColumn,
     // ------
     // Fields above are the same in `ColumnDesc`.
@@ -50,7 +49,7 @@ pub struct SourceColumnDesc {
 
 /// `SourceColumnType` is used to indicate the type of a column emitted by the Source.
 /// There are 4 types of columns:
-/// - `Normal`: a visible column
+/// - `Normal`: a column of the schema or an additional column
 /// - `RowId`: internal column to uniquely identify a row
 /// - `Meta`: internal column to store source related metadata
 /// - `Offset`: internal column to store upstream offset for a row, used in CDC source
@@ -154,7 +153,13 @@ impl From<&ColumnDesc> for SourceColumnDesc {
             _ => None,
         };
 
-        let column_type = SourceColumnType::from_name(name);
+        // Users can choose any name for an `INCLUDE` column, so only infer the type of other columns
+        // from the name.
+        let column_type = if additional_column.column_type.is_some() {
+            SourceColumnType::Normal
+        } else {
+            SourceColumnType::from_name(name)
+        };
         if column_type == SourceColumnType::RowId {
             debug_assert_eq!(name, ROW_ID_COLUMN_NAME);
             debug_assert_eq!(*column_id, ROW_ID_COLUMN_ID);
@@ -205,7 +210,11 @@ impl From<&SourceColumnDesc> for ColumnDesc {
 
 #[cfg(test)]
 mod tests {
+    use risingwave_common::catalog::ColumnCatalog;
+
     use super::*;
+    use crate::parser::additional_columns::build_additional_column_desc;
+    use crate::source::KAFKA_CONNECTOR;
 
     #[test]
     fn test_is_visible() {
@@ -215,5 +224,46 @@ mod tests {
         assert!(!c.is_visible());
         c.column_type = SourceColumnType::Meta;
         assert!(!c.is_visible());
+    }
+
+    #[test]
+    fn test_include_column_with_internal_name() {
+        for name in [
+            ROW_ID_COLUMN_NAME,
+            CDC_OFFSET_COLUMN_NAME,
+            CDC_TABLE_NAME_COLUMN_NAME,
+            KAFKA_TIMESTAMP_COLUMN_NAME,
+            "_rw_table_name_1",
+            "_rw_kafka_timestamp_1",
+        ] {
+            let desc = build_additional_column_desc(
+                ColumnId::new(1),
+                KAFKA_CONNECTOR,
+                "offset",
+                Some(name.to_owned()),
+                None,
+                None,
+                true,
+                false,
+            )
+            .unwrap();
+            let desc = SourceColumnDesc::from(&desc);
+            assert_eq!(desc.column_type, SourceColumnType::Normal, "{name}");
+            assert!(desc.is_visible(), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_internal_column_type() {
+        for (name, column_type) in [
+            (CDC_OFFSET_COLUMN_NAME, SourceColumnType::Offset),
+            (CDC_TABLE_NAME_COLUMN_NAME, SourceColumnType::Meta),
+            (KAFKA_TIMESTAMP_COLUMN_NAME, SourceColumnType::Meta),
+        ] {
+            let desc = ColumnDesc::named(name, ColumnId::new(1), DataType::Varchar);
+            assert_eq!(SourceColumnDesc::from(&desc).column_type, column_type);
+        }
+        let row_id = ColumnCatalog::row_id_column();
+        assert!(SourceColumnDesc::from(&row_id.column_desc).is_row_id());
     }
 }

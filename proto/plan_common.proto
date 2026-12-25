@@ -289,6 +289,10 @@ message AdditionalSubject {}
 
 message AdditionalColumnPulsarMessageIdData {}
 
+message AdditionalColumnMessageId {}
+
+message AdditionalColumnDeliveryAttempt {}
+
 message AdditionalColumn {
   oneof column_type {
     AdditionalColumnKey key = 1;
@@ -305,6 +309,8 @@ message AdditionalColumn {
     AdditionalColumnPayload payload = 12;
     AdditionalSubject subject = 13;
     AdditionalColumnPulsarMessageIdData pulsar_message_id_data = 14;
+    AdditionalColumnMessageId message_id = 15;
+    AdditionalColumnDeliveryAttempt delivery_attempt = 16;
   }
 }
 
