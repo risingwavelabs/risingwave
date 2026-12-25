@@ -18,11 +18,11 @@ use std::pin::Pin;
 use async_compression::tokio::bufread::GzipDecoder;
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
-use futures_async_stream::try_stream;
 use opendal::Operator;
 use prometheus::core::GenericCounter;
 use risingwave_common::array::StreamChunk;
 use risingwave_common::metrics::LabelGuardedMetric;
+use rw_futures_util::try_stream;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio_util::io::StreamReader;
 
@@ -148,10 +148,7 @@ impl<Src: OpendalSource> OpendalReader<Src> {
                 )));
             }
 
-            #[for_await]
-            for chunk in chunk_stream {
-                yield chunk?;
-            }
+            yield_from!(chunk_stream);
         }
     }
 

@@ -19,7 +19,6 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
-use futures_async_stream::try_stream;
 use itertools::{Either, Itertools};
 use prometheus::core::Atomic;
 use risingwave_common::array::{Array, BoolArray, DataChunk, RowRef};
@@ -35,6 +34,7 @@ use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common_estimate_size::EstimateSize;
 use risingwave_expr::expr::{BoxedExpression, build_from_prost};
 use risingwave_pb::batch_plan::plan_node::NodeBody;
+use rw_futures_util::try_stream;
 
 use super::{AsOfDesc, AsOfInequalityType, ChunkedData, JoinType, RowId};
 use crate::error::{BatchError, Result};
@@ -384,27 +384,21 @@ impl<K: HashKey> HashJoinExecutor<K> {
             ..
         } = *self;
         let mut partitions = vec![];
-        #[for_await]
-        for chunk in join
-            .join(
+        yield_from!(
+            join.join(
                 build_side_source.execute(),
                 probe_side_source,
                 None,
                 &mut partitions,
             )
             .await?
-        {
-            yield chunk?;
-        }
+        );
         while let Some(partition) = partitions.pop() {
             let (build, probe) = (join.read(&partition, BUILD), join.probe_input(&partition));
-            #[for_await]
-            for chunk in join
-                .join(build, probe, Some(&partition), &mut partitions)
-                .await?
-            {
-                yield chunk?;
-            }
+            yield_from!(
+                join.join(build, probe, Some(&partition), &mut partitions)
+                    .await?
+            );
         }
     }
 
@@ -1048,17 +1042,14 @@ impl<K: HashKey> PartitionedJoin<K> {
             self.shutdown_rx.clone(),
             self.asof_desc.clone(),
         );
-        #[for_await]
-        for chunk in HashJoinExecutor::<K>::probe_and_project(
+        yield_from!(HashJoinExecutor::<K>::probe_and_project(
             params,
             self.join_type,
             self.cond.as_deref(),
             &self.output_indices,
             self.output_data_types.clone(),
             block_matched,
-        ) {
-            yield chunk?;
-        }
+        ));
     }
 
     /// Splits the build rows that `build` holds, the rest of `build_stream` and `probe_stream`, the
@@ -1233,12 +1224,11 @@ impl<K: HashKey> PartitionedJoin<K> {
                     next: partition.dir.create_file(&self.mem_ctx)?,
                 });
             }
-            #[for_await]
-            for chunk in
-                self.join_in_memory(block, self.probe_input(partition), block_matched.as_mut())
-            {
-                yield chunk?;
-            }
+            yield_from!(self.join_in_memory(
+                block,
+                self.probe_input(partition),
+                block_matched.as_mut()
+            ));
             if let Some(block_matched) = block_matched {
                 matched_file = Some(block_matched.next.finish().await?);
             }

@@ -289,12 +289,7 @@ pub(super) async fn align_input<const YIELD_RIGHT_CHUNKS: bool>(left: Executor, 
                     break 'inner;
                 }
                 Some(Either::Right(Ok(Message::Barrier(b)))) => {
-                    #[for_await]
-                    for internal_message in
-                        internal_messages_until_barrier(left.by_ref(), b.clone())
-                    {
-                        yield internal_message?;
-                    }
+                    yield_from!(internal_messages_until_barrier(left.by_ref(), b.clone()));
                     yield InternalMessage::Barrier(right_chunks, b);
                     break 'inner;
                 }

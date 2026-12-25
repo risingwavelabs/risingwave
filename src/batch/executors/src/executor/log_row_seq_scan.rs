@@ -16,7 +16,6 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use futures::prelude::stream::StreamExt;
-use futures_async_stream::try_stream;
 use futures_util::pin_mut;
 use prometheus::Histogram;
 use risingwave_common::array::{DataChunk, Op};
@@ -32,6 +31,7 @@ use risingwave_pb::plan_common::StorageTableDesc;
 use risingwave_storage::table::batch_table::BatchTable;
 use risingwave_storage::table::collect_data_chunk;
 use risingwave_storage::{StateStore, dispatch_state_store};
+use rw_futures_util::try_stream;
 
 use super::{
     BoxedDataChunkStream, BoxedExecutor, BoxedExecutorBuilder, Executor, ExecutorBuilder, ScanRange,
@@ -214,11 +214,7 @@ impl<S: StateStore> LogRowSeqScanExecutor<S> {
             ordered,
             scan_range,
         );
-        #[for_await]
-        for chunk in stream {
-            let chunk = chunk?;
-            yield chunk;
-        }
+        yield_from!(stream);
     }
 
     #[try_stream(ok = DataChunk, error = BatchError)]

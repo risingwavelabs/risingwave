@@ -61,6 +61,7 @@ members = [
     "src/tests/state_cleaning_test",
     "src/utils/delta_btree_map",
     "src/utils/futures_util",
+    "src/utils/futures_util/macro",
     "src/utils/iter_util",
     "src/utils/openai_embedding_service",
     "src/utils/pgwire",
@@ -276,6 +277,7 @@ risingwave_telemetry_event = { path = "./src/common/telemetry_event" }
 risingwave_test_runner = { path = "./src/test_runner" }
 risingwave_variables = { path = "./src/utils/variables" }
 rw_futures_util = { path = "src/utils/futures_util" }
+rw_futures_util_macro = { path = "src/utils/futures_util/macro" }
 rw_iter_util = { path = "src/utils/iter_util" }
 rw_resource_util = { path = "src/utils/resource_util" }
 # Pin sea-orm & sqlx to a specific version as we are using a patched version of sqlx

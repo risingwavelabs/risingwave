@@ -19,13 +19,14 @@ use std::sync::LazyLock;
 use anyhow::Context;
 use futures::stream::BoxStream;
 use futures::{StreamExt, pin_mut};
-use futures_async_stream::{for_await, try_stream};
+use futures_async_stream::for_await;
 use itertools::Itertools;
 use risingwave_common::catalog::{Field, Schema};
 use risingwave_common::log::LogSuppressor;
 use risingwave_common::row::{OwnedRow, Row};
 use risingwave_common::types::{DataType, Datum, ScalarImpl, ToOwnedDatum};
 use risingwave_common::util::iter_util::ZipEqFast;
+use rw_futures_util::try_stream;
 use serde::{Deserialize, Serialize};
 use thiserror_ext::AsReport;
 use tokio_postgres::types::{PgLsn, Type as PgType};
@@ -256,12 +257,7 @@ impl ExternalTableReader for PostgresExternalTableReader {
             tracing::info!(?self.schema_table_name, ?self.rw_schema, ?self.pk_indices, ?split_column, "Get parallel cdc table snapshot uneven splits.");
             self.as_uneven_splits(options)
         };
-        pin_mut!(row_stream);
-        #[for_await]
-        for row in row_stream {
-            let row = row?;
-            yield row;
-        }
+        yield_from!(row_stream);
     }
 
     fn split_snapshot_read(
@@ -823,12 +819,7 @@ impl PostgresExternalTableReader {
                 .map_err(ConnectorError::from)
         });
 
-        pin_mut!(row_stream);
-        #[for_await]
-        for row in row_stream {
-            let row = row?;
-            yield row;
-        }
+        yield_from!(row_stream);
     }
 
     // row filter expression: (v1, v2, v3) > ($1, $2, $3)
@@ -1148,12 +1139,7 @@ impl PostgresExternalTableReader {
                 .map_err(ConnectorError::from)
         });
 
-        pin_mut!(row_stream);
-        #[for_await]
-        for row in row_stream {
-            let row = row?;
-            yield row;
-        }
+        yield_from!(row_stream);
     }
 
     #[try_stream(boxed, ok = CdcTableSnapshotSplit, error = ConnectorError)]

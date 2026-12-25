@@ -21,7 +21,6 @@ use std::time::Duration;
 use anyhow::anyhow;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
-use futures_async_stream::try_stream;
 use itertools::Itertools;
 use pgwire::pg_server::BoxedError;
 use risingwave_batch::error::BatchError;
@@ -42,6 +41,7 @@ use risingwave_pb::batch_plan::{
     TaskOutputId,
 };
 use risingwave_pb::common::WorkerNode;
+use rw_futures_util::try_stream;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::debug;
@@ -110,10 +110,7 @@ impl LocalQueryExecution {
         drop(plan_node);
         drop(self);
 
-        #[for_await]
-        for chunk in executor.execute() {
-            yield chunk?;
-        }
+        yield_from!(executor.execute());
     }
 
     fn run(self) -> BoxStream<'static, Result<DataChunk, RwError>> {

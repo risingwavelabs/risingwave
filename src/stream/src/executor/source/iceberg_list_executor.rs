@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use either::Either;
-use futures_async_stream::try_stream;
 use parking_lot::Mutex;
 use risingwave_common::array::Op;
 use risingwave_common::catalog::ColumnCatalog;
@@ -28,6 +27,7 @@ use risingwave_connector::source::iceberg::{
     PersistedFileScanTask,
 };
 use risingwave_connector::source::reader::desc::SourceDescBuilder;
+use rw_futures_util::try_stream;
 use thiserror_ext::AsReport;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -277,10 +277,7 @@ async fn incremental_scan_stream(
         match scan_planner.plan_incremental(last_snapshot).await? {
             IcebergIncrementalScan::EmptyTable | IcebergIncrementalScan::UpToDate { .. } => {}
             IcebergIncrementalScan::Planned(plan) => {
-                #[for_await]
-                for scan_task in plan.tasks {
-                    yield scan_task?;
-                }
+                yield_from!(plan.tasks);
 
                 last_snapshot = Some(plan.snapshot_id);
                 *last_snapshot_lock.lock() = last_snapshot;

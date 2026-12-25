@@ -816,10 +816,7 @@ where
         // TODO(kwannoel): We can provide an option between snapshot read in parallel vs serial.
         let vnode_row_iter = select_all(iterators);
 
-        #[for_await]
-        for vnode_and_row in vnode_row_iter {
-            yield Some(vnode_and_row?);
-        }
+        yield_from!(vnode_row_iter.map_ok(Some));
         yield None;
         return Ok(());
     }
