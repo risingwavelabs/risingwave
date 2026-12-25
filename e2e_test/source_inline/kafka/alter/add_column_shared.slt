@@ -45,6 +45,12 @@ select * from mv_before_alter;
 
 
 statement ok
+alter source s add column if not exists v3 varchar;
+
+statement ok
+alter source s add column if not exists v3 int;
+
+statement error column "v3" of source "s" already exists
 alter source s add column v3 varchar;
 
 # Demonstrate definition change.

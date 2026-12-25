@@ -3932,9 +3932,12 @@ impl Parser<'_> {
             }
         } else if self.parse_keyword(Keyword::ADD) {
             let _ = self.parse_keyword(Keyword::COLUMN);
-            let _if_not_exists = self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+            let if_not_exists = self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
             let column_def = self.parse_column_def()?;
-            AlterSourceOperation::AddColumn { column_def }
+            AlterSourceOperation::AddColumn {
+                column_def,
+                if_not_exists,
+            }
         } else if self.parse_keywords(&[Keyword::OWNER, Keyword::TO]) {
             let owner_name: Ident = self.parse_identifier()?;
             AlterSourceOperation::ChangeOwner {
