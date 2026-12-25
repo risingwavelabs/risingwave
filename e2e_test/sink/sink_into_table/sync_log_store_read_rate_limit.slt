@@ -1,0 +1,72 @@
+control substitution on
+
+statement ok
+set sink_decouple = true;
+
+statement ok
+set streaming_parallelism = 1;
+
+statement ok
+create table sync_throttle_source (a int, b int primary key);
+
+statement ok
+create table sync_throttle_target (a int primary key, b int);
+
+statement ok
+create sink sync_throttle_sink into sync_throttle_target from sync_throttle_source;
+
+# The change of distribution key puts the scan and log store in separate
+# fragments. With no backfill in the log store fragment, RATE_LIMIT controls reads.
+let log_fragment
+select f.fragment_id from rw_fragments f join rw_streaming_jobs j on f.table_id = j.id
+where j.name = 'sync_throttle_sink' and f.flags @> array['SYNC_LOG_STORE'];
+
+statement ok
+alter fragment ${log_fragment} set rate_limit = 1;
+
+query TI
+select node_name, rate_limit from rw_rate_limit where fragment_id = ${log_fragment};
+----
+SYNC_LOG_STORE_READ 1
+
+# Put a single row in its own epoch so it can pass the limiter before the backlog.
+statement ok
+insert into sync_throttle_source values (1, 1);
+
+statement ok
+flush;
+
+statement ok
+insert into sync_throttle_source select x, x from generate_series(2, 100) as t(x);
+
+statement ok
+flush;
+
+# Verify both progress and throttling while the limit is still active.
+query I retry 20 backoff 1s
+select (count(*) between 1 and 99)::int from sync_throttle_target;
+----
+1
+
+statement ok
+alter fragment ${log_fragment} set rate_limit = default;
+
+query I retry 20 backoff 1s
+select count(*) from sync_throttle_target;
+----
+100
+
+statement ok
+drop sink sync_throttle_sink;
+
+statement ok
+drop table sync_throttle_target;
+
+statement ok
+drop table sync_throttle_source;
+
+statement ok
+set streaming_parallelism = default;
+
+statement ok
+set sink_decouple = default;

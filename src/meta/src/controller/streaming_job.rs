@@ -2845,7 +2845,7 @@ impl CatalogController {
     async fn mutate_fragment_by_fragment_id(
         &self,
         fragment_id: FragmentId,
-        mut fragment_mutation_fn: impl FnMut(FragmentTypeMask, &mut PbStreamNode) -> MetaResult<bool>,
+        fragment_mutation_fn: impl FnOnce(&mut FragmentTypeMask, &mut PbStreamNode) -> MetaResult<bool>,
         err_msg: &'static str,
     ) -> MetaResult<PbStreamNode> {
         let inner = self.inner.read().await;
@@ -2863,9 +2863,9 @@ impl CatalogController {
                 .await?
                 .ok_or_else(|| MetaError::catalog_id_not_found("fragment", fragment_id))?;
         let mut pb_stream_node = stream_node.to_protobuf();
-        let fragment_type_mask = FragmentTypeMask::from(fragment_type_mask);
+        let mut fragment_type_mask = FragmentTypeMask::from(fragment_type_mask);
 
-        if !fragment_mutation_fn(fragment_type_mask, &mut pb_stream_node)? {
+        if !fragment_mutation_fn(&mut fragment_type_mask, &mut pb_stream_node)? {
             return Err(MetaError::invalid_parameter(format!(
                 "fragment id {fragment_id}: {}",
                 err_msg
@@ -2874,6 +2874,7 @@ impl CatalogController {
 
         Fragment::update(fragment::ActiveModel {
             fragment_id: Set(fragment_id),
+            fragment_type_mask: Set(fragment_type_mask.into()),
             stream_node: Set(StreamNode::from(&pb_stream_node)),
             ..Default::default()
         })
@@ -3884,13 +3885,51 @@ impl CatalogController {
     pub async fn update_fragment_rate_limit_by_fragment_id(
         &self,
         fragment_id: FragmentId,
-        throttle_type: ThrottleType,
+        mut throttle_type: ThrottleType,
         rate_limit: Option<u32>,
-    ) -> MetaResult<PbStreamNode> {
-        let update_rate_limit = |fragment_type_mask: FragmentTypeMask,
+    ) -> MetaResult<(ThrottleType, PbStreamNode)> {
+        let update_rate_limit = |fragment_type_mask: &mut FragmentTypeMask,
                                  stream_node: &mut PbStreamNode| {
+            // Preserve the historical RATE_LIMIT alias for backfill, including on
+            // fragments that also have a sync log store.
+            if throttle_type == ThrottleType::FragmentDefault {
+                throttle_type = if fragment_type_mask
+                    .contains_any(FragmentTypeFlag::backfill_rate_limit_fragments())
+                {
+                    ThrottleType::Backfill
+                } else {
+                    ThrottleType::SyncLogStoreRead
+                };
+            }
             let mut found = Ok(false);
             match throttle_type {
+                ThrottleType::SyncLogStoreRead => {
+                    let mut count = 0;
+                    visit_stream_node_mut(stream_node, |node| {
+                        if let PbNodeBody::SyncLogStore(node) = node {
+                            count += 1;
+                            node.read_rate_limit = rate_limit;
+                        }
+                    });
+                    // Older plans can have several log stores in one actor. Each would
+                    // get its own quota. Allow DEFAULT to clear all of them.
+                    if count > 1 && rate_limit.is_some() {
+                        return Err(MetaError::invalid_parameter(format!(
+                            "cannot set a read rate limit on fragment {fragment_id} with multiple sync log stores"
+                        )));
+                    }
+                    if count > 0 {
+                        if rate_limit == Some(0) {
+                            return Err(MetaError::invalid_parameter(
+                                "sync log store read rate limit must be greater than 0",
+                            ));
+                        }
+                        // Plans created before the flag was introduced also support ALTER.
+                        fragment_type_mask.add(FragmentTypeFlag::SyncLogStore);
+                        found = Ok(true);
+                    }
+                }
+                ThrottleType::FragmentDefault => unreachable!(),
                 ThrottleType::Source => {
                     visit_stream_node_mut(stream_node, |node| {
                         if found.is_err() {
@@ -3959,12 +3998,14 @@ impl CatalogController {
             }
             found
         };
-        self.mutate_fragment_by_fragment_id(
-            fragment_id,
-            update_rate_limit,
-            "rate limit node not found",
-        )
-        .await
+        let node = self
+            .mutate_fragment_by_fragment_id(
+                fragment_id,
+                update_rate_limit,
+                "rate limit node not found",
+            )
+            .await?;
+        Ok((throttle_type, node))
     }
 
     /// Note: `FsFetch` created in old versions are not included.
@@ -3996,6 +4037,10 @@ impl CatalogController {
                 let mut node_name = None;
 
                 match node {
+                    PbNodeBody::SyncLogStore(node) => {
+                        rate_limit = node.read_rate_limit;
+                        node_name = Some("SYNC_LOG_STORE_READ");
+                    }
                     // source rate limit
                     PbNodeBody::Source(node) => {
                         if let Some(node_inner) = &node.source_inner {

@@ -4180,12 +4180,16 @@ impl Parser<'_> {
     }
 
     fn parse_alter_fragment_rate_limit(&mut self) -> ModalResult<AlterRateLimit> {
-        if self.parse_word("RATE_LIMIT") {
-            let rate_limit = self.parse_rate_limit_value()?;
-            return Ok(AlterRateLimit {
-                rate_limit_type: AlterRateLimitType::Backfill,
-                rate_limit,
-            });
+        for rate_limit_type in [
+            AlterRateLimitType::FragmentDefault,
+            AlterRateLimitType::SyncLogStoreRead,
+        ] {
+            if self.parse_word(rate_limit_type.as_str()) {
+                return Ok(AlterRateLimit {
+                    rate_limit_type,
+                    rate_limit: self.parse_rate_limit_value()?,
+                });
+            }
         }
         if let Some(rate_limit) = self.parse_alter_rate_limit()? {
             Ok(rate_limit)

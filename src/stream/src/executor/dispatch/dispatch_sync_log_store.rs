@@ -37,8 +37,8 @@ use crate::common::log_store_impl::kv_log_store::{
 };
 use crate::executor::prelude::*;
 use crate::executor::sync_kv_log_store::{
-    ReadFuture, SyncKvLogStoreContext, SyncedKvLogStoreExecutor, SyncedLogStoreBuffer, WriteFuture,
-    WriteFutureEvent,
+    ReadFuture, SyncKvLogStoreContext, SyncLogStoreReadLimiter, SyncedKvLogStoreExecutor,
+    SyncedLogStoreBuffer, WriteFuture, WriteFutureEvent,
 };
 use crate::executor::{MessageBatch, StreamConsumer, SyncedKvLogStoreMetrics};
 use crate::task::NewOutputRequest;
@@ -94,6 +94,7 @@ impl<S: StateStore> SyncLogStoreDispatchExecutor<S> {
             max_buffer_size,
             pause_duration_ms: Duration::from_millis(pause_duration_ms as _),
             aligned: sync.aligned,
+            read_rate_limit: sync.read_rate_limit,
             chunk_size,
             metrics: log_store_metrics,
         };
@@ -218,6 +219,7 @@ impl ConsumerFuture {
         read_state: &LogStoreReadState<S>,
         buffer: &mut SyncedLogStoreBuffer,
         metrics: &SyncedKvLogStoreMetrics,
+        read_limiter: &mut SyncLogStoreReadLimiter,
     ) -> StreamResult<ConsumerFutureEvent> {
         loop {
             match self.as_mut().project() {
@@ -227,7 +229,7 @@ impl ConsumerFuture {
                     }
 
                     let message = read_future
-                        .next_message(progress, read_state, buffer, metrics)
+                        .next_message(progress, read_state, buffer, metrics, read_limiter)
                         .await?;
                     if let Message::Chunk(chunk) = &message {
                         metrics.total_read_count.inc_by(chunk.cardinality() as _);
@@ -289,6 +291,7 @@ impl<S: StateStore> StreamConsumer for SyncLogStoreDispatchExecutor<S> {
             let mut input = self.input.execute();
 
             let first_barrier = expect_first_barrier(&mut input).await?;
+            let mut read_limiter = log_store_config.read_limiter(&first_barrier)?;
             let first_write_epoch = first_barrier.epoch;
 
             // Dispatch the first barrier before initializing the log store states
@@ -323,6 +326,7 @@ impl<S: StateStore> StreamConsumer for SyncLogStoreDispatchExecutor<S> {
                     initial_write_state,
                     log_store_config.metrics.clone(),
                     initial_write_epoch,
+                    read_limiter,
                 );
 
                 #[for_await]
@@ -381,6 +385,7 @@ impl<S: StateStore> StreamConsumer for SyncLogStoreDispatchExecutor<S> {
                                 &read_state,
                                 &mut buffer,
                                 &log_store_config.metrics,
+                                &mut read_limiter,
                             )
                             .await
                     };
@@ -431,6 +436,7 @@ impl<S: StateStore> StreamConsumer for SyncLogStoreDispatchExecutor<S> {
                                         clean_state = false;
                                         log_store_config.metrics.unclean_state.inc();
                                     } else {
+                                        read_limiter.apply_barrier(&barrier)?;
                                         SyncedKvLogStoreExecutor::<S>::apply_pause_resume_mutation(
                                             &barrier,
                                             &mut pause_stream,
@@ -544,7 +550,7 @@ mod tests {
             .try_init();
     }
 
-    async fn run_barrier_chunk_ordering_test(aligned: bool) {
+    async fn run_barrier_chunk_ordering_test(aligned: bool, read_rate_limit: Option<u32>) {
         init_logger();
 
         let actor_id = ActorId::new(ACTOR_ID);
@@ -556,7 +562,8 @@ mod tests {
             .unwrap();
 
         let barrier1 = Barrier::new_test_barrier(test_epoch(1));
-        let barrier2 = Barrier::new_test_barrier(test_epoch(2));
+        let last_epoch = if read_rate_limit.is_some() { 3 } else { 2 };
+        let barrier2 = Barrier::new_test_barrier(test_epoch(last_epoch));
         let chunk_1 = StreamChunk::from_pretty(
             "  I   T
             +  5  10
@@ -592,6 +599,7 @@ mod tests {
             max_buffer_size: 1024,
             pause_duration_ms: Duration::from_millis(10),
             aligned,
+            read_rate_limit,
             chunk_size: 1024,
             metrics: SyncedKvLogStoreMetrics::for_test(),
         };
@@ -645,6 +653,34 @@ mod tests {
         input_tx.push_chunk(chunk_1.clone());
         input_tx.push_int64_watermark(0, 7);
         input_tx.push_chunk(chunk_2.clone());
+        if read_rate_limit.is_some() {
+            // A quota wait must not occupy the dispatcher. The reset barrier
+            // overtakes the blocked data, which then drains in FIFO order.
+            assert!(
+                timeout(Duration::from_millis(50), down_rx.recv())
+                    .await
+                    .is_err()
+            );
+            let reset = stream_plan::throttle_mutation::ThrottleConfig {
+                rate_limit: None,
+                throttle_type: risingwave_pb::common::ThrottleType::SyncLogStoreRead.into(),
+            };
+            input_tx.send_barrier(
+                Barrier::new_test_barrier(test_epoch(2))
+                    .with_mutation(Mutation::Throttle([(0.into(), reset)].into())),
+            );
+            let msg = timeout(Duration::from_secs(1), down_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(msg.as_barrier_batch().unwrap()[0].epoch.curr, test_epoch(2));
+            let barrier = timeout(Duration::from_secs(1), barrier_out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(barrier.epoch.curr, test_epoch(2));
+        }
         let msg = timeout(Duration::from_secs(1), down_rx.recv())
             .await
             .unwrap()
@@ -673,14 +709,14 @@ mod tests {
             .expect("downstream should receive barrier(2)");
         let barriers = msg.as_barrier_batch().unwrap();
         assert_eq!(barriers.len(), 1);
-        assert_eq!(barriers[0].epoch.curr, test_epoch(2));
+        assert_eq!(barriers[0].epoch.curr, test_epoch(last_epoch));
 
         let observed2 = timeout(Duration::from_secs(1), barrier_out_rx.recv())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert_eq!(observed2.epoch.curr, test_epoch(2));
+        assert_eq!(observed2.epoch.curr, test_epoch(last_epoch));
 
         barrier_driver.abort();
     }
@@ -689,11 +725,16 @@ mod tests {
     /// order: chunk(1) -> chunk(2) -> barrier(2), while barrier(1) is surfaced via barrier stream.
     #[tokio::test]
     async fn test_barrier_chunk_ordering_in_dispatch() {
-        run_barrier_chunk_ordering_test(false).await;
+        run_barrier_chunk_ordering_test(false, None).await;
+    }
+
+    #[tokio::test]
+    async fn test_read_limit_in_dispatch() {
+        run_barrier_chunk_ordering_test(false, Some(1)).await;
     }
 
     #[tokio::test]
     async fn test_aligned_barrier_chunk_ordering_in_dispatch() {
-        run_barrier_chunk_ordering_test(true).await;
+        run_barrier_chunk_ordering_test(true, None).await;
     }
 }

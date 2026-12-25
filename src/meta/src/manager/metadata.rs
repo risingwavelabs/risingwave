@@ -620,7 +620,7 @@ impl MetadataManager {
         fragment_id: FragmentId,
         throttle_type: risingwave_pb::common::ThrottleType,
         rate_limit: Option<u32>,
-    ) -> MetaResult<PbStreamNode> {
+    ) -> MetaResult<(risingwave_pb::common::ThrottleType, PbStreamNode)> {
         self.catalog_controller
             .update_fragment_rate_limit_by_fragment_id(fragment_id as _, throttle_type, rate_limit)
             .await
