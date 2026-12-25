@@ -1257,6 +1257,7 @@ impl LogicalPlanRoot {
         is_iceberg_engine_internal: bool,
         target_table: Option<Arc<TableCatalog>>,
         partition_info: Option<PartitionComputeInfo>,
+        upsert_requires_retract: bool,
         user_specified_columns: bool,
         auto_refresh_schema_from_table: Option<Arc<TableCatalog>>,
     ) -> Result<StreamSink> {
@@ -1350,6 +1351,7 @@ impl LogicalPlanRoot {
             properties,
             format_desc,
             partition_info,
+            upsert_requires_retract,
             auto_refresh_schema_from_table,
         )
     }

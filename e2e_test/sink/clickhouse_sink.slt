@@ -64,3 +64,48 @@ DROP TABLE t6;
 
 system ok
 clickhouse --query="DROP TABLE demo_test"
+
+# A collapsing engine needs the old row of an update to cancel it. A ReplacingMergeTree does not.
+system ok
+clickhouse --multiquery --query="DROP TABLE IF EXISTS collapsing_test; DROP TABLE IF EXISTS replacing_test; CREATE TABLE collapsing_test(id Int32, v Int32, sign Int8) ENGINE = CollapsingMergeTree(sign) ORDER BY id; CREATE TABLE replacing_test(id Int32, v Int32, is_deleted UInt8) ENGINE = ReplacingMergeTree ORDER BY id; SYSTEM STOP MERGES replacing_test;"
+
+statement ok
+CREATE TABLE t7 (id int primary key, v int);
+
+statement ok
+CREATE SINK s7_collapsing FROM t7 WITH (
+    ${RISEDEV_CLICKHOUSE_WITH_OPTIONS_COMMON},
+    type = 'upsert',
+    primary_key = 'id',
+    clickhouse.table = 'collapsing_test',
+);
+
+statement ok
+CREATE SINK s7_replacing FROM t7 WITH (
+    ${RISEDEV_CLICKHOUSE_WITH_OPTIONS_COMMON},
+    type = 'upsert',
+    primary_key = 'id',
+    clickhouse.table = 'replacing_test',
+    clickhouse.delete.column = 'is_deleted',
+);
+
+statement ok
+INSERT INTO t7 VALUES (1, 10);
+
+statement ok
+FLUSH;
+
+statement ok
+UPDATE t7 SET v = 20;
+
+statement ok
+FLUSH;
+
+system ok retry 30 backoff 1s
+test "$(clickhouse --query="SELECT sum(sign), sum(v * sign), (SELECT groupArray(v) FROM (SELECT v FROM replacing_test ORDER BY v)) FROM collapsing_test FORMAT CSV")" = '1,20,"[10,20]"'
+
+statement ok
+DROP TABLE t7 CASCADE;
+
+system ok
+clickhouse --multiquery --query="DROP TABLE collapsing_test; DROP TABLE replacing_test"

@@ -891,6 +891,12 @@ pub trait Sink: TryFrom<SinkParam, Error = SinkError> {
         false
     }
 
+    /// Whether an upsert sink with the given properties must be planned as
+    /// [`catalog::SinkType::Retract`], since its downstream table needs the old row of each update.
+    async fn upsert_requires_retract(_properties: BTreeMap<String, String>) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Validates an `ALTER SINK` transition and the resulting configuration.
     ///
     /// `config` contains the merged sink properties, while `alter_props` contains only the
