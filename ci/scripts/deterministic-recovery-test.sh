@@ -82,6 +82,19 @@ ${EXTRA_ARGS:-} \
 ./e2e_test/streaming/\*\*/\*.slt 2> $LOGDIR/recovery-streaming-{}.log && rm $LOGDIR/recovery-streaming-{}.log) \
 | awk -W interactive "{print \"(seed = {}): \" \$0; fflush()}")'
 
+# `mv_on_singleton_mv_4153.slt` exercises table -> MV -> MV cross-database backfills. The
+# cross-database runner injects compute recovery after submitting each background MV, before
+# progress waits, and before downstream drops. Meta/frontend recovery remains covered by the
+# generic recovery lanes above.
+echo "--- deterministic simulation e2e, ci-3cn-2fe-1meta, recovery, cross-database streaming"
+seq "$TEST_NUM" | parallel --ungroup 'set -o pipefail && ((MADSIM_TEST_SEED={} $RW_SIM \
+--cross-db \
+--kill-compute \
+--kill-rate=${KILL_RATE} \
+${EXTRA_ARGS:-} \
+./e2e_test/streaming/bug_fixes/mv_on_singleton_mv_4153.slt 2> $LOGDIR/recovery-cross-db-streaming-{}.log && rm $LOGDIR/recovery-cross-db-streaming-{}.log) \
+| awk -W interactive "{print \"(seed = {}): \" \$0; fflush()}")'
+
 echo "--- deterministic simulation e2e, ci-3cn-2fe-1meta, recovery, batch"
 seq "$TEST_NUM" | parallel --ungroup 'set -o pipefail && ((MADSIM_TEST_SEED={} $RW_SIM \
 --kill \
