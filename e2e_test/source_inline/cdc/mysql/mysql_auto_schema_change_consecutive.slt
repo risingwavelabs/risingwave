@@ -45,6 +45,17 @@ select id, c1, c2 from rw_mysql_auto_schema_change_consecutive order by id;
 1 NULL NULL
 2 10 20
 
+# Debezium sends the full schema, so the second ADD alone could create both columns.
+# The table starts at version 0 and each successful replacement increments it once.
+query T
+select f.node #>> '{materialize,table,version,version}'
+from rw_catalog.rw_fragment_infos f
+join rw_catalog.rw_tables t on t.id = f.table_id
+where t.name = 'rw_mysql_auto_schema_change_consecutive'
+  and f.node->'materialize' is not null;
+----
+2
+
 # Exercise another consecutive pair after the first replacements have completed.
 system ok
 mysql -e "
