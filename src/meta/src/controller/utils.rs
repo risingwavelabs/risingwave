@@ -2311,11 +2311,35 @@ pub async fn rename_relation_refer(
     let mut to_update_relations = vec![];
     macro_rules! rename_relation_ref {
         ($entity:ident, $table:ident, $identity:ident, $object_id:expr) => {{
-            let (mut relation, obj) = $entity::find_by_id($object_id)
+            let streaming_job = streaming_job::Entity::find_by_id($object_id.as_raw_id())
+                .one(txn)
+                .await?;
+            let Some((mut relation, obj)) = $entity::find_by_id($object_id)
                 .find_also_related(Object)
                 .one(txn)
                 .await?
-                .unwrap();
+            else {
+                // Temporary jobs have no definition to rewrite. Only CDC replacements
+                // preserve the current name when they commit.
+                if streaming_job.is_some_and(|job| job.job_status != JobStatus::Created) {
+                    if object_type == ObjectType::Table
+                        && Table::find_by_id(object_id.as_table_id())
+                            .filter(table::Column::CdcTableId.is_not_null())
+                            .count(txn)
+                            .await?
+                            != 0
+                    {
+                        continue;
+                    }
+                    return Err(MetaError::permission_denied(
+                        "cannot rename a relation while it is being replaced",
+                    ));
+                }
+                return Err(MetaError::catalog_id_not_found(
+                    stringify!($table),
+                    $object_id,
+                ));
+            };
             relation.definition =
                 alter_relation_rename_refs(&relation.definition, old_name, object_name)
                     .with_context(|| {
@@ -2327,9 +2351,6 @@ pub async fn rename_relation_refer(
                 ..Default::default()
             };
             active_model.update(txn).await?;
-            let streaming_job = streaming_job::Entity::find_by_id($object_id.as_raw_id())
-                .one(txn)
-                .await?;
             to_update_relations.push(PbObject {
                 object_info: Some(PbObjectInfo::$entity(
                     ObjectModel(relation, obj.unwrap(), streaming_job).into(),

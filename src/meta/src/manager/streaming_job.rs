@@ -17,9 +17,11 @@ use std::collections::HashSet;
 use risingwave_common::bail_not_implemented;
 use risingwave_common::catalog::TableVersionId;
 use risingwave_common::id::{ConnectionId, DatabaseId, JobId, SchemaId, SecretId, TableId, UserId};
+use risingwave_connector::source::cdc::{CdcSourceExternalTableIdentifier, Postgres};
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::prelude::{SourceModel, TableModel};
 use risingwave_meta_model::{TableVersion, source, table};
+use risingwave_pb::catalog::table::CdcTableType;
 use risingwave_pb::catalog::{CreateType, Index, PbSource, Sink, Table};
 use risingwave_pb::ddl_service::TableJobType;
 use sea_orm::entity::prelude::*;
@@ -271,21 +273,26 @@ impl StreamingJob {
         }
     }
 
-    /// Verify the new version is the next version of the original version.
+    /// Check the next schema version and ensure a replacement preserves the CDC binding.
     pub async fn verify_version_for_replace(&self, txn: &DatabaseTransaction) -> MetaResult<()> {
         let id = self.id();
 
         match self {
-            StreamingJob::Table(_source, table, _table_job_type) => {
+            StreamingJob::Table(_, table, _) => {
                 let new_version = table.get_version()?.get_version();
-                let original_version: Option<TableVersion> =
-                    TableModel::find_by_id(id.as_mv_table_id())
-                        .select_only()
-                        .column(table::Column::Version)
-                        .into_tuple()
-                        .one(txn)
-                        .await?
-                        .ok_or_else(|| MetaError::catalog_id_not_found(self.job_type_str(), id))?;
+                let (original_version, cdc_table_id) = TableModel::find_by_id(id.as_mv_table_id())
+                    .select_only()
+                    .columns([table::Column::Version, table::Column::CdcTableId])
+                    .into_tuple::<(Option<TableVersion>, Option<String>)>()
+                    .one(txn)
+                    .await?
+                    .ok_or_else(|| MetaError::catalog_id_not_found(self.job_type_str(), id))?;
+                // A source name can be reused by a different source without a version bump.
+                if !matches_cdc_table_id(cdc_table_id.as_deref(), table) {
+                    return Err(MetaError::permission_denied(
+                        "replacement would change the CDC table ID",
+                    ));
+                }
                 let original_version = original_version
                     .expect("version for table should exist")
                     .to_protobuf();
@@ -325,4 +332,21 @@ impl StreamingJob {
     pub fn is_sink_into_table(&self) -> bool {
         matches!(self, Self::Sink(sink, _) if sink.target_table.is_some())
     }
+}
+
+fn matches_cdc_table_id(stored: Option<&str>, planned: &Table) -> bool {
+    if stored == planned.cdc_table_id.as_deref() {
+        return true;
+    }
+
+    // Before #27752, Postgres IDs could retain quoting from the TABLE clause.
+    // Only unquote the stored name. The planned ID already uses the Debezium name.
+    if planned.cdc_table_type() == CdcTableType::Postgres
+        && let Some((source_id, name)) = stored.and_then(|id| id.split_once('.'))
+        && let Some(parts) = Postgres::split_quoted_identifier(name)
+        && let [schema, table] = parts.as_slice()
+    {
+        return planned.cdc_table_id.as_deref() == Some(&format!("{source_id}.{schema}.{table}"));
+    }
+    false
 }

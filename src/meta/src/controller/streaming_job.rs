@@ -55,7 +55,7 @@ use risingwave_meta_model::*;
 use risingwave_pb::catalog::table::PbEngine;
 use risingwave_pb::catalog::{PbConnection, PbCreateType, PbTable};
 use risingwave_pb::common::ThrottleType;
-use risingwave_pb::ddl_service::streaming_job_resource_type;
+use risingwave_pb::ddl_service::{TableJobType, streaming_job_resource_type};
 use risingwave_pb::meta::alter_connector_props_request::AlterIcebergTableIds;
 use risingwave_pb::meta::list_rate_limits_response::RateLimitInfo;
 use risingwave_pb::meta::object::PbObjectInfo;
@@ -79,7 +79,7 @@ use sea_orm::{
 };
 use thiserror_ext::AsReport;
 
-use super::rename::IndexItemRewriter;
+use super::rename::{IndexItemRewriter, preserve_cdc_table_names};
 use crate::barrier::Command;
 use crate::controller::ObjectModel;
 use crate::controller::catalog::{
@@ -2216,9 +2216,27 @@ impl CatalogController {
 
         // Update catalog
         match streaming_job {
-            StreamingJob::Table(_, table, _table_job_type) => {
-                let original_column_catalogs =
-                    get_table_columns(txn, original_job_id.as_mv_table_id()).await?;
+            StreamingJob::Table(_, mut table, table_job_type) => {
+                let original_column_catalogs = if table_job_type == TableJobType::SharedCdcSource {
+                    // Neither table nor source renames advance the table's schema version.
+                    // Read both names in the transaction that commits the replacement.
+                    let (current_name, definition, columns) = Table::find_by_id(table.id)
+                        .select_only()
+                        .columns([
+                            table::Column::Name,
+                            table::Column::Definition,
+                            table::Column::Columns,
+                        ])
+                        .into_tuple::<(String, String, ColumnCatalogArray)>()
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| MetaError::catalog_id_not_found("table", table.id))?;
+                    preserve_cdc_table_names(&definition, &mut table.definition)?;
+                    table.name = current_name;
+                    columns
+                } else {
+                    get_table_columns(txn, table.id).await?
+                };
                 let schema_changed = original_column_catalogs.to_protobuf() != table.columns;
                 let is_iceberg = table
                     .engine

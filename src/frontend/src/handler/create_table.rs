@@ -27,9 +27,9 @@ use pgwire::pg_response::{PgResponse, StatementType};
 use prost::Message as _;
 use risingwave_common::acl::AclMode;
 use risingwave_common::catalog::{
-    CdcKeyComparison, CdcTableDesc, ColumnCatalog, ColumnDesc, ConflictBehavior,
-    DEFAULT_SCHEMA_NAME, Engine, ICEBERG_SINK_PREFIX, ICEBERG_SOURCE_PREFIX,
-    RISINGWAVE_ICEBERG_ROW_ID, ROW_ID_COLUMN_NAME, TableId,
+    CdcKeyComparison, CdcTableDesc, ColumnCatalog, ColumnDesc, ConflictBehavior, Engine,
+    ICEBERG_SINK_PREFIX, ICEBERG_SOURCE_PREFIX, RISINGWAVE_ICEBERG_ROW_ID, ROW_ID_COLUMN_NAME,
+    TableId,
 };
 use risingwave_common::config::MetaBackend;
 use risingwave_common::global_jvm::Jvm;
@@ -41,7 +41,7 @@ use risingwave_common::{bail, bail_not_implemented};
 use risingwave_connector::source::cdc::external::ExternalCdcTableType;
 use risingwave_connector::source::cdc::{
     CDC_COLUMN_EXCLUDE_LIST, CdcSourceExternalTableIdentifier, build_cdc_table_id,
-    parse_cdc_column_exclude_list,
+    parse_cdc_column_exclude_list, source_id_from_cdc_table_id,
 };
 use risingwave_connector::{
     AUTO_SCHEMA_CHANGE_KEY, WithOptionsSecResolved, WithPropertiesExt, dispatch_cdc_source_type,
@@ -2004,8 +2004,20 @@ pub async fn generate_stream_graph_for_replace_table(
             )?;
 
             let session = &handler_args.session;
-            let (source, resolved_table_name) =
-                get_source_and_resolved_table_name(session, cdc_table.clone(), table_name.clone())?;
+            // A rename or swap can make the name in the saved definition refer to another
+            // source. Bind the replacement to the original source before reading its properties.
+            let source_id = original_catalog
+                .cdc_table_id
+                .as_deref()
+                .and_then(source_id_from_cdc_table_id)
+                .context("missing or invalid CDC table ID")?;
+            let source = session
+                .env()
+                .catalog_reader()
+                .read_guard()
+                .get_source_by_id_with_db(&session.database(), source_id)?
+                .clone();
+            check_cdc_source_select_privilege(session, &source)?;
 
             let (cdc_with_options, external_table_name) = derive_with_options_for_cdc_table(
                 &source.with_properties,
@@ -2044,7 +2056,7 @@ pub async fn generate_stream_graph_for_replace_table(
                     .collect(),
                 include_column_options,
                 table_name,
-                resolved_table_name,
+                original_catalog.name.clone(),
                 original_catalog.database_id,
                 original_catalog.schema_id,
                 original_catalog.id(),
@@ -2082,32 +2094,6 @@ pub async fn generate_stream_graph_for_replace_table(
     }
 
     Ok((graph, table, source, job_type))
-}
-
-fn get_source_and_resolved_table_name(
-    session: &Arc<SessionImpl>,
-    cdc_table: CdcTableInfo,
-    table_name: ObjectName,
-) -> Result<(Arc<SourceCatalog>, String)> {
-    let db_name = &session.database();
-    let (_, resolved_table_name) = Binder::resolve_schema_qualified_name(db_name, &table_name)?;
-
-    let (source_schema, source_name) =
-        Binder::resolve_schema_qualified_name(db_name, &cdc_table.source_name)?;
-
-    let source = {
-        let catalog_reader = session.env().catalog_reader().read_guard();
-        let schema_name = source_schema.unwrap_or(DEFAULT_SCHEMA_NAME.to_owned());
-        let (source, _) = catalog_reader.get_source_by_name(
-            db_name,
-            SchemaPath::Name(schema_name.as_str()),
-            source_name.as_str(),
-        )?;
-        source.clone()
-    };
-    check_cdc_source_select_privilege(session, &source)?;
-
-    Ok((source, resolved_table_name))
 }
 
 pub(crate) fn check_cdc_source_select_privilege(
@@ -2233,7 +2219,8 @@ fn bind_webhook_info(
 #[cfg(test)]
 mod tests {
     use risingwave_common::catalog::{
-        DEFAULT_DATABASE_NAME, ROW_ID_COLUMN_NAME, RW_TIMESTAMP_COLUMN_NAME, RW_VNODE_COLUMN_NAME,
+        DEFAULT_DATABASE_NAME, DEFAULT_SCHEMA_NAME, ROW_ID_COLUMN_NAME, RW_TIMESTAMP_COLUMN_NAME,
+        RW_VNODE_COLUMN_NAME,
     };
     use risingwave_common::types::StructType;
 

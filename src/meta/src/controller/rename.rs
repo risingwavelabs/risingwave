@@ -31,9 +31,37 @@ use crate::MetaResult;
 /// out the definition and the parser's message, which quotes it, because the connector options in a
 /// definition can have secrets.
 fn parse_definition(definition: &str) -> MetaResult<Statement> {
-    let ast = Parser::parse_sql(definition)
-        .map_err(|_| anyhow!("failed to parse the stored definition"))?;
-    Ok(Itertools::exactly_one(ast.into_iter()).expect("should contains only one statement"))
+    Parser::parse_exactly_one(definition)
+        .map_err(|_| anyhow!("failed to parse the stored definition").into())
+}
+
+/// Keep the catalog's table and source names while applying the planned CDC schema.
+pub(super) fn preserve_cdc_table_names(current: &str, planned: &mut String) -> MetaResult<()> {
+    let Statement::CreateTable {
+        name: current_name,
+        cdc_table_info: Some(current_cdc),
+        ..
+    } = parse_definition(current)?
+    else {
+        return Err(anyhow!("expected a stored CDC table definition").into());
+    };
+    let mut stmt = parse_definition(planned)?;
+    let Statement::CreateTable {
+        name,
+        cdc_table_info: Some(cdc),
+        ..
+    } = &mut stmt
+    else {
+        return Err(anyhow!("expected a CDC table replacement definition").into());
+    };
+    if *name != current_name || cdc.source_name != current_cdc.source_name {
+        *name = current_name;
+        cdc.source_name = current_cdc.source_name;
+        *planned = stmt
+            .try_to_string()
+            .map_err(|_| anyhow!("failed to rewrite the CDC table definition"))?;
+    }
+    Ok(())
 }
 
 /// `alter_relation_rename` renames a relation to a new name in its `Create` statement, and returns
