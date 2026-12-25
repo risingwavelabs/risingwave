@@ -25,7 +25,6 @@ use itertools::Itertools;
 use risingwave_common::util::epoch::EpochPair;
 use risingwave_pb::common::WorkerNode;
 use risingwave_pb::id::{ActorId, PartialGraphId, TableId, WorkerId};
-use risingwave_pb::stream_plan::IcebergPkIndexCompactionContext;
 use risingwave_pb::stream_plan::barrier_mutation::Mutation;
 use risingwave_pb::stream_service::BarrierCompleteResponse;
 use risingwave_pb::stream_service::streaming_control_stream_response::{
@@ -37,11 +36,11 @@ use crate::barrier::BarrierKind;
 use crate::barrier::command::PostCollectCommand;
 use crate::barrier::context::GlobalBarrierWorkerContext;
 use crate::barrier::info::BarrierInfo;
-use crate::barrier::notifier::{CollectionNotifier, NotifierStarter};
 use crate::barrier::rpc::{ControlStreamManager, WorkerNodeEvent};
 use crate::barrier::utils::{BarrierItemCollector, NodeToCollect, is_valid_after_worker_err};
 use crate::manager::MetaSrvEnv;
 use crate::model::StreamJobActorsToCreate;
+use crate::notification::{CollectionNotifier, NotifierStarter};
 use crate::{MetaError, MetaResult};
 
 #[derive(Debug)]
@@ -133,10 +132,7 @@ impl PartialGraphRunningState {
             .collect(resp.epoch, resp.worker_id, resp);
     }
 
-    fn barrier_collected<'a>(
-        &mut self,
-        temp_ref: &'a CollectedBarrierTempRef,
-    ) -> Option<CollectedBarrier<'a>> {
+    fn barrier_collected(&mut self) -> Option<CollectedBarrier<'_>> {
         if let Some((epoch, info)) = self.barrier_item_collector.barrier_collected() {
             self.stat
                 .observe_barrier_latency(epoch, info.elapsed_secs());
@@ -144,7 +140,17 @@ impl PartialGraphRunningState {
                 self.barrier_item_collector.inflight_barrier_num(),
                 self.barrier_item_collector.collected_barrier_num(),
             );
-            Some(temp_ref.collected_barrier(epoch, self.pending_barrier_num()))
+            let pending_barrier_num = self.pending_barrier_num();
+            let (collected_epoch, resps, _) = self
+                .barrier_item_collector
+                .last_collected()
+                .expect("should exist");
+            assert_eq!(collected_epoch, epoch);
+            Some(CollectedBarrier {
+                epoch,
+                resps,
+                pending_barrier_num,
+            })
         } else {
             None
         }
@@ -185,18 +191,17 @@ enum PartialGraphStatus {
 }
 
 impl PartialGraphStatus {
-    fn collect<'a>(
+    fn collect(
         &mut self,
         worker_id: WorkerId,
         resp: BarrierCompleteResponse,
-        temp_ref: &'a CollectedBarrierTempRef,
-    ) -> Option<PartialGraphEvent<'a>> {
+    ) -> Option<PartialGraphEvent<'_>> {
         assert_eq!(worker_id, resp.worker_id);
         match self {
             PartialGraphStatus::Running { state, .. } => {
                 state.collect(resp);
                 state
-                    .barrier_collected(temp_ref)
+                    .barrier_collected()
                     .map(PartialGraphEvent::BarrierCollected)
             }
             PartialGraphStatus::Resetting(_) => None,
@@ -219,69 +224,6 @@ impl PartialGraphStatus {
                 } else {
                     None
                 }
-            }
-        }
-    }
-}
-
-/// Holding the reference to a static empty map as a temporary workaround for borrow checker limitation on `CollectedBarrier`.
-/// Mod local method can create a `CollectedBarrierTempRef` locally, and the created `CollectedBarrier` will temporarily reference
-/// to the `CollectedBarrierTempRef`. The method must fill in the correct reference before returning in a mod-pub method.
-///
-/// This struct *must* be private to ensure that the invalid lifetime won't be leaked outside.
-struct CollectedBarrierTempRef {
-    resps: &'static HashMap<WorkerId, BarrierCompleteResponse>,
-}
-
-impl CollectedBarrierTempRef {
-    fn new() -> Self {
-        static EMPTY: std::sync::LazyLock<HashMap<WorkerId, BarrierCompleteResponse>> =
-            std::sync::LazyLock::new(HashMap::new);
-        CollectedBarrierTempRef { resps: &EMPTY }
-    }
-
-    fn collected_barrier(
-        &self,
-        epoch: EpochPair,
-        pending_barrier_num: usize,
-    ) -> CollectedBarrier<'_> {
-        CollectedBarrier {
-            epoch,
-            resps: self.resps,
-            pending_barrier_num,
-        }
-    }
-
-    fn correct_lifetime<'a>(
-        &self,
-        event: PartialGraphManagerEvent<'_>,
-        manager: &'a PartialGraphManager,
-    ) -> PartialGraphManagerEvent<'a> {
-        match event {
-            PartialGraphManagerEvent::PartialGraph(partial_graph_id, event) => {
-                let event = match event {
-                    PartialGraphEvent::BarrierCollected(collected) => {
-                        let pending_barrier_num = collected.pending_barrier_num;
-                        let state = manager.running_graph(partial_graph_id);
-                        let (epoch, resps, _) = state
-                            .barrier_item_collector
-                            .last_collected()
-                            .expect("should exist");
-                        assert_eq!(epoch, collected.epoch);
-                        PartialGraphEvent::BarrierCollected(CollectedBarrier {
-                            epoch,
-                            resps,
-                            pending_barrier_num,
-                        })
-                    }
-                    PartialGraphEvent::Reset(resps) => PartialGraphEvent::Reset(resps),
-                    PartialGraphEvent::Initialized => PartialGraphEvent::Initialized,
-                    PartialGraphEvent::Error(worker_id) => PartialGraphEvent::Error(worker_id),
-                };
-                PartialGraphManagerEvent::PartialGraph(partial_graph_id, event)
-            }
-            PartialGraphManagerEvent::Worker(worker_id, event) => {
-                PartialGraphManagerEvent::Worker(worker_id, event)
             }
         }
     }
@@ -495,7 +437,6 @@ impl PartialGraphManager {
         &mut self,
         partial_graph_id: PartialGraphId,
         mutation: Option<Mutation>,
-        compaction_context: Option<IcebergPkIndexCompactionContext>,
         node_actors: &HashMap<WorkerId, HashSet<ActorId>>,
         table_ids_to_sync: impl Iterator<Item = TableId>,
         nodes_to_sync_table: impl Iterator<Item = WorkerId>,
@@ -509,7 +450,6 @@ impl PartialGraphManager {
         let node_to_collect = self.control_stream_manager.inject_barrier(
             partial_graph_id,
             mutation,
-            compaction_context,
             &info.barrier_info,
             node_actors,
             table_ids_to_sync,
@@ -660,7 +600,6 @@ impl PartialGraphRecoverer<'_> {
         let node_to_collect = self.manager.control_stream_manager.inject_barrier(
             partial_graph_id,
             Some(mutation),
-            None,
             barrier_info,
             node_actors,
             table_ids_to_sync,
@@ -719,20 +658,10 @@ impl PartialGraphManager {
         &'a mut self,
         context: &Arc<impl GlobalBarrierWorkerContext>,
     ) -> PartialGraphManagerEvent<'a> {
-        let temp_ref = CollectedBarrierTempRef::new();
-        let event = self.next_event_inner(context, &temp_ref).await;
-        temp_ref.correct_lifetime(event, self)
-    }
-
-    async fn next_event_inner<'a>(
-        &mut self,
-        context: &Arc<impl GlobalBarrierWorkerContext>,
-        temp_ref: &'a CollectedBarrierTempRef,
-    ) -> PartialGraphManagerEvent<'a> {
         for (&partial_graph_id, graph) in &mut self.graphs {
             match graph {
                 PartialGraphStatus::Running { state, .. } => {
-                    if let Some(collected) = state.barrier_collected(temp_ref) {
+                    if let Some(collected) = state.barrier_collected() {
                         return PartialGraphManagerEvent::PartialGraph(
                             partial_graph_id,
                             PartialGraphEvent::BarrierCollected(collected),
@@ -781,7 +710,7 @@ impl PartialGraphManager {
                                 .graphs
                                 .get_mut(&partial_graph_id)
                                 .expect("should exist")
-                                .collect(worker_id, resp, temp_ref)
+                                .collect(worker_id, resp)
                             {
                                 return PartialGraphManagerEvent::PartialGraph(
                                     partial_graph_id,

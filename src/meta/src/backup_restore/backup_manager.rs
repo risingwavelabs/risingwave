@@ -23,6 +23,7 @@ use risingwave_backup::{MetaBackupJobId, MetaSnapshotId, MetaSnapshotManifest};
 use risingwave_common::bail;
 use risingwave_common::config::ObjectStoreConfig;
 use risingwave_common::system_param::reader::SystemParamsRead;
+use risingwave_common::system_param::{StateStoreUrl, StateStoreUrlRef};
 use risingwave_hummock_sdk::HummockRawObjectId;
 use risingwave_object_store::object::build_remote_object_store;
 use risingwave_object_store::object::object_metrics::ObjectStoreMetrics;
@@ -64,7 +65,7 @@ impl BackupJobHandle {
 
 pub type BackupManagerRef = Arc<BackupManager>;
 /// (url, dir)
-type StoreConfig = (String, String);
+type StoreConfig = (StateStoreUrl, String);
 
 /// `BackupManager` manages lifecycle of all existent backups and the running backup job.
 pub struct BackupManager {
@@ -77,6 +78,13 @@ pub struct BackupManager {
     meta_metrics: Arc<MetaMetrics>,
     /// (job id, status, message)
     latest_job_info: ArcSwap<(MetaBackupJobId, BackupJobStatus, String)>,
+    #[cfg(test)]
+    pub(crate) snapshot_captured: tokio::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 
 impl BackupManager {
@@ -84,10 +92,10 @@ impl BackupManager {
         env: MetaSrvEnv,
         hummock_manager: HummockManagerRef,
         metrics: Arc<MetaMetrics>,
-        store_url: &str,
+        store_url: StateStoreUrlRef<'_>,
         store_dir: &str,
     ) -> MetaResult<Arc<Self>> {
-        let store_config = (store_url.to_owned(), store_dir.to_owned());
+        let store_config = (store_url.into(), store_dir.to_owned());
         let store = create_snapshot_store(
             &store_config,
             metrics.object_store_metric.clone(),
@@ -116,7 +124,7 @@ impl BackupManager {
                     Some(notification) => {
                         if let LocalNotification::SystemParamsChange(p) = notification {
                             let new_config = (
-                                p.backup_storage_url().to_owned(),
+                                p.backup_storage_url().into(),
                                 p.backup_storage_directory().to_owned(),
                             );
                             this.handle_new_config(new_config).await;
@@ -138,7 +146,7 @@ impl BackupManager {
         if let Err(e) = self.set_store(new_config.clone()).await {
             // Retry is driven by periodic system params notification.
             tracing::warn!(
-                url = &new_config.0,
+                url = new_config.0.to_string(),
                 dir = &new_config.1,
                 error = %e.as_report(),
                 "failed to apply new backup config",
@@ -160,6 +168,8 @@ impl BackupManager {
             metrics: BackupManagerMetrics::default(),
             meta_metrics,
             latest_job_info: ArcSwap::from_pointee((0, BackupJobStatus::NotFound, "".into())),
+            #[cfg(test)]
+            snapshot_captured: Default::default(),
         }
     }
 
@@ -262,14 +272,12 @@ impl BackupManager {
             BackupJobResult::Succeeded => {
                 self.metrics.job_latency_success.observe(job_latency);
                 tracing::info!("succeeded backup job {}", job_id);
-                self.env
-                    .notification_manager()
-                    .notify_hummock_without_version(
-                        Operation::Update,
-                        Info::MetaBackupManifestId(MetaBackupManifestId {
-                            id: self.backup_store.load().0.manifest().await.manifest_id,
-                        }),
-                    );
+                self.env.notification_manager().notify_hummock(
+                    Operation::Update,
+                    Info::MetaBackupManifestId(MetaBackupManifestId {
+                        id: self.backup_store.load().0.manifest().await.manifest_id,
+                    }),
+                );
                 self.latest_job_info.store(Arc::new((
                     job_id,
                     BackupJobStatus::Succeeded,
@@ -304,14 +312,12 @@ impl BackupManager {
     /// Deletes existent backups from backup storage.
     pub async fn delete_backups(&self, ids: &[MetaSnapshotId]) -> MetaResult<()> {
         self.backup_store.load().0.delete(ids).await?;
-        self.env
-            .notification_manager()
-            .notify_hummock_without_version(
-                Operation::Update,
-                Info::MetaBackupManifestId(MetaBackupManifestId {
-                    id: self.backup_store.load().0.manifest().await.manifest_id,
-                }),
-            );
+        self.env.notification_manager().notify_hummock(
+            Operation::Update,
+            Info::MetaBackupManifestId(MetaBackupManifestId {
+                id: self.backup_store.load().0.manifest().await.manifest_id,
+            }),
+        );
         Ok(())
     }
 
@@ -360,6 +366,14 @@ impl BackupWorker {
                 .build(job_id, hummock_version_builder)
                 .await?;
             let snapshot = snapshot_builder.finish()?;
+            #[cfg(test)]
+            {
+                let gate = backup_manager_clone.snapshot_captured.lock().await.take();
+                if let Some((captured, publish)) = gate {
+                    captured.send(()).unwrap();
+                    publish.await.unwrap();
+                }
+            }
             backup_manager_clone
                 .backup_store
                 .load()
@@ -384,7 +398,7 @@ async fn create_snapshot_store(
 ) -> MetaResult<ObjectStoreMetaSnapshotStorage> {
     let object_store = Arc::new(
         build_remote_object_store(
-            &config.0,
+            config.0.expose(),
             metric,
             "Meta Backup",
             Arc::new(object_store_config.clone()),

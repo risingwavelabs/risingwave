@@ -943,7 +943,7 @@ pub mod range_delete_backward_compatibility_serde_struct {
 
         pub fn encode_length_prefixed(&self, mut buf: impl BufMut) {
             buf.put_u32(self.table_id.as_raw_id());
-            buf.put_u32(self.table_key.0.as_slice().len() as u32);
+            buf.put_u32(self.table_key.0.len() as u32);
             buf.put_slice(self.table_key.0.as_slice());
         }
     }

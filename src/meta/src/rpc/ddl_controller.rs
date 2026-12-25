@@ -37,11 +37,12 @@ use risingwave_connector::WithOptionsSecResolved;
 use risingwave_connector::connector_common::validate_connection;
 use risingwave_connector::sink::SinkParam;
 use risingwave_connector::sink::iceberg::IcebergSink;
-use risingwave_connector::source::cdc::CdcScanOptions;
+use risingwave_connector::source::cdc::{CdcScanOptions, RW_TABLE_BACKFILL_ENABLE_KEY};
 use risingwave_connector::source::{
     ConnectorProperties, SourceEnumeratorContext, UPSTREAM_SOURCE_KEY,
 };
 use risingwave_meta_model::object::ObjectType;
+use risingwave_meta_model::refresh_job::RefreshState;
 use risingwave_meta_model::{
     ConnectionId, DatabaseId, DispatcherType, FragmentId, FunctionId, IndexId, JobStatus, ObjectId,
     SchemaId, SecretId, SinkId, SourceId, StreamingParallelism, SubscriptionId, UserId, ViewId,
@@ -57,7 +58,7 @@ use risingwave_pb::ddl_service::{
     alter_swap_rename_request, streaming_job_resource_type,
 };
 use risingwave_pb::meta::table_fragments::fragment::FragmentDistributionType as PbFragmentDistributionType;
-use risingwave_pb::plan_common::PbColumnCatalog;
+use risingwave_pb::plan_common::{PbColumnCatalog, PbExternalTableDesc};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{
     PbDispatchOutputMapping, PbStreamFragmentGraph, PbStreamNode, PbUpstreamSinkInfo,
@@ -70,14 +71,14 @@ use tokio::sync::Semaphore;
 use tokio::time::sleep;
 use tracing::Instrument;
 
-use crate::barrier::{BarrierManagerRef, Command};
-use crate::controller::catalog::{DropTableConnectorContext, ReleaseContext};
+use crate::barrier::{BarrierManagerRef, Command, build_sink_schema_change};
+use crate::controller::catalog::{
+    CrossDbSubscriptionInfo, DropTableConnectorContext, ReleaseContext,
+};
 use crate::controller::streaming_job::{FinishAutoRefreshSchemaSinkContext, SinkIntoTableContext};
 use crate::controller::utils::build_select_node_list;
 use crate::error::{MetaErrorInner, bail_invalid_parameter};
-use crate::manager::iceberg_compaction::IcebergCompactionManagerRef;
 use crate::manager::iceberg_pk_index_sink::IcebergPkIndexSinkManager;
-use crate::manager::sink_coordination::SinkCoordinatorManager;
 use crate::manager::{
     IGNORED_NOTIFICATION_VERSION, LocalNotification, MetaSrvEnv, MetadataManager,
     NotificationVersion, StreamingJob, StreamingJobType,
@@ -95,7 +96,7 @@ use crate::stream::{
     FragmentGraphDownstreamContext, FragmentGraphUpstreamContext, GlobalStreamManagerRef,
     ParallelismPolicy, ReplaceStreamJobContext, ReschedulePolicy, SourceChange, SourceManagerRef,
     StreamFragmentGraph, UpstreamSinkInfo, check_sink_fragments_support_refresh_schema,
-    cleanup_dropped_streaming_jobs, create_source_worker, first_variant_column,
+    check_sink_schema_change, create_source_worker, first_variant_column,
     rewrite_refresh_schema_sink_fragment, state_match, validate_sink,
 };
 use crate::telemetry::report_event;
@@ -229,7 +230,7 @@ impl DdlCommand {
             DdlCommand::CreateSecret(secret) => Left(secret.name.clone()),
             DdlCommand::AlterSecret(secret) => Left(secret.name.clone()),
             DdlCommand::DropSecret(id, _) => Right(id.as_object_id()),
-            DdlCommand::CommentOn(comment) => Right(comment.table_id.into()),
+            DdlCommand::CommentOn(comment) => Right(ObjectId::new(comment.object_id)),
             DdlCommand::CreateSubscription(subscription) => Left(subscription.name.clone()),
             DdlCommand::DropSubscription(id, _) => Right(id.as_object_id()),
             DdlCommand::AlterSubscriptionRetention {
@@ -286,8 +287,6 @@ pub struct DdlController {
     pub(crate) stream_manager: GlobalStreamManagerRef,
     pub(crate) source_manager: SourceManagerRef,
     barrier_manager: BarrierManagerRef,
-    sink_manager: SinkCoordinatorManager,
-    iceberg_compaction_manager: IcebergCompactionManagerRef,
     iceberg_pk_index_sink_manager: IcebergPkIndexSinkManager,
 
     // The semaphore is used to limit the number of concurrent streaming job creation.
@@ -409,8 +408,6 @@ impl DdlController {
         stream_manager: GlobalStreamManagerRef,
         source_manager: SourceManagerRef,
         barrier_manager: BarrierManagerRef,
-        sink_manager: SinkCoordinatorManager,
-        iceberg_compaction_manager: IcebergCompactionManagerRef,
         iceberg_pk_index_sink_manager: IcebergPkIndexSinkManager,
     ) -> Self {
         let creating_streaming_job_permits = Arc::new(CreatingStreamingJobPermit::new(&env).await);
@@ -420,8 +417,6 @@ impl DdlController {
             stream_manager,
             source_manager,
             barrier_manager,
-            sink_manager,
-            iceberg_compaction_manager,
             iceberg_pk_index_sink_manager,
             creating_streaming_job_permits,
             seq: Arc::new(AtomicU64::new(0)),
@@ -688,6 +683,25 @@ impl DdlController {
         source: Source,
         iceberg_table_id: Option<TableId>,
     ) -> MetaResult<NotificationVersion> {
+        if let Some(cdc_table_desc) = source
+            .info
+            .as_ref()
+            .and_then(|info| info.external_table.as_ref())
+        {
+            assert!(iceberg_table_id.is_none());
+            // A CDC table source has no streaming job, so validate the declared schema against
+            // the upstream table here, the same way `CREATE TABLE ... FROM <cdc source>` does
+            // while creating its job.
+            // CDC table sources require snapshot = 'false'.
+            self.validate_cdc_table_desc(cdc_table_desc, false).await?;
+            let (_, version) = self
+                .metadata_manager
+                .catalog_controller
+                .create_source(source, iceberg_table_id)
+                .await?;
+            return Ok(version);
+        }
+
         let handle = create_source_worker(
             &source,
             self.source_manager.metrics.clone(),
@@ -731,11 +745,11 @@ impl DdlController {
             .run_command(database_id, Command::ResetSource { source_id })
             .await?;
 
-        // RESET SOURCE doesn't modify catalog, so return the current catalog version
+        // RESET SOURCE doesn't modify catalog, so return the current catalog version.
         let version = self
             .metadata_manager
             .catalog_controller
-            .notify_frontend_trivial()
+            .current_notification_version()
             .await;
         Ok(version)
     }
@@ -964,18 +978,10 @@ impl DdlController {
     ) -> MetaResult<NotificationVersion> {
         tracing::debug!("alter subscription retention");
         let _reschedule_job_lock = self.stream_manager.reschedule_lock_read_guard().await;
-        let (version, subscription) = self
+        let version = self
             .metadata_manager
             .catalog_controller
             .alter_subscription_retention(subscription_id, retention_seconds, definition)
-            .await?;
-        self.stream_manager
-            .alter_subscription_retention(
-                subscription.database_id,
-                subscription.id,
-                subscription.dependent_table_id,
-                subscription.retention_seconds,
-            )
             .await?;
         tracing::debug!("finish alter subscription retention");
         Ok(version)
@@ -1063,24 +1069,48 @@ impl DdlController {
         if let Some(NodeBody::StreamCdcScan(stream_cdc_scan)) = node_body
             && let Some(ref cdc_table_desc) = stream_cdc_scan.cdc_table_desc
         {
-            let options_with_secret = WithOptionsSecResolved::new(
-                cdc_table_desc.connect_properties.clone(),
-                cdc_table_desc.secret_refs.clone(),
-            );
-
-            let mut props = ConnectorProperties::extract(options_with_secret, true)?;
-            props.init_from_pb_cdc_table_desc(cdc_table_desc);
-
-            // Try creating a split enumerator to validate
-            let _enumerator = props
-                .create_split_enumerator(SourceEnumeratorContext::dummy().into())
+            let disable_backfill = stream_cdc_scan
+                .options
+                .as_ref()
+                .map_or(stream_cdc_scan.disable_backfill, |o| o.disable_backfill);
+            self.validate_cdc_table_desc(cdc_table_desc, !disable_backfill)
                 .await?;
-
             tracing::debug!(?table_id, "validate cdc table success");
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    /// Validates a CDC table descriptor against its upstream table, by creating a throw-away
+    /// split enumerator: the connector validator checks that the table exists and that the
+    /// declared columns and primary key match the upstream ones.
+    pub(crate) async fn validate_cdc_table_desc(
+        &self,
+        cdc_table_desc: &PbExternalTableDesc,
+        table_backfill_enabled: bool,
+    ) -> MetaResult<()> {
+        let options_with_secret = WithOptionsSecResolved::new(
+            cdc_table_desc.connect_properties.clone(),
+            cdc_table_desc.secret_refs.clone(),
+        );
+
+        let mut props = ConnectorProperties::extract(options_with_secret, true)?;
+        props.init_from_pb_cdc_table_desc(cdc_table_desc);
+        // PostgreSQL publication coverage depends on the table's scan options, which
+        // are separate from the shared source's connection properties.
+        if let ConnectorProperties::PostgresCdc(pg) = &mut props {
+            pg.properties.insert(
+                RW_TABLE_BACKFILL_ENABLE_KEY.into(),
+                table_backfill_enabled.to_string(),
+            );
+        }
+
+        let _enumerator = props
+            .create_split_enumerator(SourceEnumeratorContext::dummy().into())
+            .await?;
+
+        Ok(())
     }
 
     pub async fn validate_table_for_sink(&self, table_id: TableId) -> MetaResult<()> {
@@ -1210,7 +1240,6 @@ impl DdlController {
 
         let name = streaming_job.name();
         let definition = streaming_job.definition();
-        let database_id = streaming_job.database_id();
         let source_id = match &streaming_job {
             StreamingJob::Table(Some(src), _, _) | StreamingJob::Source(src) => Some(src.id),
             _ => None,
@@ -1253,29 +1282,16 @@ impl DdlController {
                     .catalog_controller
                     .try_abort_creating_streaming_job(job_id, is_cancelled)
                     .await?;
-                self.iceberg_compaction_manager
-                    .clear_maintenance_for_aborted_job(&abort_result);
-                if let Some(cancel_info) = abort_result.cancel_info {
-                    self.stream_manager
-                        .barrier_scheduler
-                        .run_command(database_id, cancel_info.command)
-                        .await?;
-                    cleanup_dropped_streaming_jobs(
-                        &self.stream_manager.refresh_manager,
-                        &self.stream_manager.hummock_manager,
-                        &self.stream_manager.metadata_manager,
-                        cancel_info.streaming_job_ids,
-                        cancel_info.state_table_ids,
-                        "cancel_streaming_job",
-                    )
+                let aborted = abort_result.aborted;
+                self.stream_manager
+                    .cleanup_aborted_streaming_job(abort_result)
                     .await?;
-                }
                 if let Some(cancel_notifier) = cancel_notifier {
                     let _ = cancel_notifier.send(true).inspect_err(|err| {
                         tracing::warn!("failed to notify cancellation result: {err}")
                     });
                 }
-                if abort_result.aborted {
+                if aborted {
                     tracing::warn!(id = %job_id, is_cancelled, "aborted streaming job");
                     // FIXME: might also need other cleanup here
                     if let Some(source_id) = source_id {
@@ -1306,6 +1322,17 @@ impl DdlController {
             StreamFragmentGraph::new(&self.env, fragment_graph, &streaming_job)?;
         streaming_job.set_info_from_graph(&fragment_graph);
 
+        let cross_db_upstream_table_ids = fragment_graph
+            .collect_snapshot_backfill_info()?
+            .1
+            .upstream_mv_table_id_to_backfill_epoch
+            .into_keys();
+        let cross_db_subscriptions = self
+            .metadata_manager
+            .catalog_controller
+            .create_cross_db_subscriptions(streaming_job.id(), cross_db_upstream_table_ids)
+            .await?;
+
         // create internal table catalogs and refill table id.
         let incomplete_internal_tables = fragment_graph
             .incomplete_internal_tables()
@@ -1320,7 +1347,7 @@ impl DdlController {
 
         // create fragment and actor catalogs.
         tracing::debug!(id = %streaming_job.id(), "building streaming job");
-        let (mut ctx, stream_job_fragments) = self
+        let (ctx, stream_job_fragments) = self
             .build_stream_job(
                 ctx,
                 streaming_job,
@@ -1328,9 +1355,10 @@ impl DdlController {
                 resource_type,
                 streaming_job_model,
                 since_timestamp_epoch,
+                cross_db_subscriptions,
+                replace_sink,
             )
             .await?;
-        ctx.replace_sink = replace_sink;
 
         let streaming_job = &ctx.streaming_job;
 
@@ -1372,13 +1400,13 @@ impl DdlController {
                 // commit.
                 if crate::manager::iceberg_pk_index_sink::is_iceberg_pk_index_sink(&sink.properties)
                 {
-                    let iceberg_config =
-                        crate::manager::iceberg_pk_index_sink::build_iceberg_config(sink)?;
                     self.iceberg_pk_index_sink_manager
                         .register_sink(
                             sink.id,
-                            crate::barrier::to_partial_graph_id(sink.database_id, None),
-                            iceberg_config,
+                            crate::barrier::to_partial_graph_id(
+                                sink.database_id,
+                                Some(sink.id.as_job_id()),
+                            ),
                         )
                         .await
                         .map_err(|e| anyhow!(e).context("register v3 sink worker"))?;
@@ -1472,8 +1500,10 @@ impl DdlController {
             removed_sink_fragment_by_targets,
             removed_iceberg_table_sinks,
             removed_iceberg_sink_ids,
-            removed_iceberg_pk_index_sink_ids,
+            removed_cross_db_subscriptions,
         } = release_ctx;
+        self.iceberg_pk_index_sink_manager
+            .retire_sinks(removed_iceberg_sink_ids);
 
         // Notify serving module about deleted fragments so it can clean up serving vnode mappings.
         // This is driven by the fragment model deletion (cascade from Object::delete_many),
@@ -1498,6 +1528,14 @@ impl DdlController {
             )
             .await;
 
+        // Cross-database subscriptions keep the upstream log store alive for the downstream job,
+        // so remove them only after the downstream drop barrier has completed.
+        for subscription in removed_cross_db_subscriptions {
+            self.stream_manager
+                .drop_cross_db_subscription(&subscription)
+                .await;
+        }
+
         // clean up sources after dropping streaming jobs.
         // Otherwise, e.g., Kafka consumer groups might be recreated after deleted.
         self.source_manager
@@ -1516,11 +1554,6 @@ impl DdlController {
             .await;
 
         // clean up iceberg table sinks
-        let iceberg_sink_ids: Vec<SinkId> = removed_iceberg_table_sinks
-            .iter()
-            .map(|sink| sink.id)
-            .collect();
-
         for sink in removed_iceberg_table_sinks {
             let sink_param = SinkParam::try_from_sink_catalog(sink.into())
                 .expect("Iceberg sink should be valid");
@@ -1544,28 +1577,6 @@ impl DdlController {
                         );
                     });
             }
-        }
-
-        // stop sink coordinators for iceberg table sinks
-        if !iceberg_sink_ids.is_empty() {
-            self.sink_manager
-                .stop_sink_coordinator(iceberg_sink_ids)
-                .await;
-        }
-
-        // Covers user-created iceberg sinks dropped via CASCADE, which are not in
-        // `removed_iceberg_table_sinks` above.
-        for sink_id in removed_iceberg_sink_ids {
-            self.iceberg_compaction_manager
-                .clear_iceberg_maintenance_by_sink_id(sink_id);
-        }
-
-        // Unregister per-sink commit coordinators for any dropped pk-index iceberg sink,
-        // including user-created sinks with arbitrary names (not just the
-        // `__iceberg_sink_%` auto-created ones above).
-        if !removed_iceberg_pk_index_sink_ids.is_empty() {
-            self.iceberg_pk_index_sink_manager
-                .unregister_sinks(removed_iceberg_pk_index_sink_ids);
         }
 
         // remove secrets.
@@ -1593,7 +1604,20 @@ impl DdlController {
 
         let job_id = streaming_job.id();
 
-        let _reschedule_job_lock = self.stream_manager.reschedule_lock_read_guard().await;
+        let _reschedule_job_lock = self.stream_manager.reschedule_lock_write_guard().await;
+        if let StreamingJob::Table(_, table, _) = &streaming_job
+            && self
+                .metadata_manager
+                .catalog_controller
+                .get_refresh_job_state(table.id)
+                .await?
+                .is_some_and(|state| state != RefreshState::Idle)
+        {
+            bail!(
+                "Cannot alter table {} because it is being refreshed",
+                table.name
+            );
+        }
         let ctx = StreamContext::from_protobuf(fragment_graph.get_ctx().unwrap());
 
         // Ensure the max parallelism unchanged before replacing table.
@@ -1662,6 +1686,24 @@ impl DdlController {
                         variant_column.name_with_hidden(),
                         sink_names,
                     )));
+                }
+                // Reject before creating any temporary replacement catalogs or scheduling a barrier.
+                for sink in &auto_refresh_schema_sinks {
+                    let change = build_sink_schema_change(
+                        &sink.columns,
+                        newly_added_columns
+                            .iter()
+                            .map(|column| Field::from(&column.column_desc).to_prost()),
+                        &removed_columns
+                            .iter()
+                            .map(|column| column.name().to_owned())
+                            .collect_vec(),
+                    );
+                    check_sink_schema_change(&self.stream_manager.sink_manager, sink, &change)
+                        .await.with_context(|| format!(
+                            "schema change rejected before barrier scheduling for table {}: sink {} ({}) failed precheck",
+                            table.name, sink.name, sink.id
+                        ))?;
                 }
                 let mut sinks = Vec::with_capacity(auto_refresh_schema_sinks.len());
                 for sink in auto_refresh_schema_sinks {
@@ -1892,8 +1934,9 @@ impl DdlController {
                     .catalog_controller
                     .try_abort_creating_streaming_job(job_id.id(), true)
                     .await?;
-                self.iceberg_compaction_manager
-                    .clear_maintenance_for_aborted_job(&abort_result);
+                self.stream_manager
+                    .cleanup_aborted_streaming_job(abort_result)
+                    .await?;
                 IGNORED_NOTIFICATION_VERSION
             }
             JobStatus::Creating => {
@@ -1922,6 +1965,8 @@ impl DdlController {
         resource_type: streaming_job_resource_type::ResourceType,
         streaming_job_model: streaming_job::Model,
         since_timestamp_epoch: Option<u64>,
+        cross_db_subscriptions: Vec<CrossDbSubscriptionInfo>,
+        replace_sink: Option<SinkId>,
     ) -> MetaResult<(CreateStreamingJobContext, StreamJobFragmentsToCreate)> {
         let id = stream_job.id();
         let max_parallelism = NonZeroUsize::new(fragment_graph.max_parallelism()).unwrap();
@@ -1952,12 +1997,6 @@ impl DdlController {
 
         let locality_fragment_state_table_mapping =
             fragment_graph.find_locality_provider_fragment_state_table_mapping();
-
-        // check if log store exists for all cross-db upstreams
-        self.metadata_manager
-            .catalog_controller
-            .validate_cross_db_snapshot_backfill(&cross_db_snapshot_backfill_info)
-            .await?;
 
         let upstream_table_ids = fragment_graph
             .dependent_table_ids()
@@ -2088,13 +2127,14 @@ impl DdlController {
             option: CreateStreamingJobOption {},
             snapshot_backfill_info,
             cross_db_snapshot_backfill_info,
+            cross_db_subscriptions,
             fragment_backfill_ordering,
             locality_fragment_state_table_mapping,
             cdc_table_snapshot_splits,
             is_serverless_backfill,
             resource_type,
             streaming_job_model: streaming_job_model.clone(),
-            replace_sink: None,
+            replace_sink,
             refresh_interval_sec: streaming_job_model.refresh_interval_sec.map(|s| s as u64),
             since_timestamp_epoch,
         };
@@ -2148,14 +2188,18 @@ impl DdlController {
         // handle drop table's associated source
         let mut drop_table_connector_ctx = None;
         if let Some(to_remove_source_id) = drop_table_associated_source_id {
-            // drop table's associated source means the fragment containing the table has just one internal table (associated source's state table)
-            debug_assert!(old_internal_table_ids.len() == 1);
+            let old_internal_tables = self
+                .metadata_manager
+                .get_table_catalog_by_ids(&old_internal_table_ids)
+                .await?;
+            let to_remove_state_table_ids = fragment_graph
+                .fit_internal_tables_for_drop_connector(&old_fragments, old_internal_tables)?;
 
             drop_table_connector_ctx = Some(DropTableConnectorContext {
                 // we do not remove the original table catalog as it's still needed for the streaming job
-                // just need to remove the ref to the state table
+                // just need to remove the refs to the state tables of the connector
                 to_change_streaming_job_id: id,
-                to_remove_state_table_id: old_internal_table_ids[0], // asserted before
+                to_remove_state_table_ids,
                 to_remove_source_id,
             });
         } else if stream_job.is_materialized_view() {
@@ -2441,7 +2485,7 @@ impl DdlController {
                 let catalog_version = self
                     .metadata_manager
                     .catalog_controller
-                    .notify_frontend_trivial()
+                    .current_notification_version()
                     .await;
                 let hummock_version_id = self.barrier_manager.get_hummock_version_id().await;
                 return Ok(WaitVersion {

@@ -27,6 +27,8 @@ use risingwave_common::types::{DataType, Datum};
 use risingwave_common::util::value_encoding::DatumToProtoExt;
 use risingwave_common::util::worker_util::DEFAULT_RESOURCE_GROUP;
 use risingwave_common::{bail, hash};
+use risingwave_connector::WithOptionsSecResolved;
+use risingwave_connector::source::cdc::{CDC_COLUMN_EXCLUDE_LIST, parse_cdc_column_exclude_list};
 use risingwave_meta_model::fragment::DistributionType;
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::prelude::*;
@@ -54,10 +56,15 @@ use risingwave_pb::meta::{
 };
 use risingwave_pb::plan_common::column_desc::GeneratedOrDefaultColumn;
 use risingwave_pb::plan_common::{ColumnCatalog, DefaultColumnDesc};
+use risingwave_pb::secret::PbSecretRef;
+use risingwave_pb::secret::secret_ref::PbRefAsType;
 use risingwave_pb::stream_plan::{PbDispatchOutputMapping, PbDispatcher, PbDispatcherType};
 use risingwave_pb::user::grant_privilege::{PbActionWithGrantOption, PbObject as PbGrantObject};
 use risingwave_pb::user::{PbAction, PbGrantPrivilege, PbUserInfo};
-use risingwave_sqlparser::ast::Statement as SqlStatement;
+use risingwave_sqlparser::ast::{
+    CstyleEscapedString, Ident, ObjectName, SecretRefAsType, SecretRefValue, SqlOption,
+    SqlOptionValue, Statement as SqlStatement, Value,
+};
 use risingwave_sqlparser::parser::Parser;
 use sea_orm::sea_query::{
     Alias, CommonTableExpression, Expr, OnConflict, Query, QueryStatementBuilder, SelectStatement,
@@ -544,6 +551,71 @@ where
     let cnt: i64 = res.try_get_by(0)?;
 
     Ok(cnt != 0)
+}
+
+/// Formats SQL options with secret values properly resolved.
+///
+/// This function processes configuration options that may contain sensitive data:
+/// - Plaintext options are directly converted to `SqlOption`.
+/// - Secret options are retrieved from the database and formatted as `SECRET {name}` without
+///   exposing the actual secret value.
+pub async fn format_with_option_secret_resolved(
+    txn: &DatabaseTransaction,
+    options_with_secret: &WithOptionsSecResolved,
+) -> MetaResult<Vec<SqlOption>> {
+    let mut options = Vec::new();
+    for (k, v) in options_with_secret.as_plaintext() {
+        let sql_option = SqlOption::try_from((k, v))
+            .map_err(|e| MetaError::invalid_parameter(e.to_report_string()))?;
+        options.push(sql_option);
+    }
+    for (name, secret_ref) in options_with_secret.as_secret() {
+        let secret_ref_value = resolve_secret_ref_value(txn, secret_ref).await?;
+        options.push(SqlOption::from_secret_ref(name, secret_ref_value));
+    }
+    Ok(options)
+}
+
+async fn resolve_secret_ref_value(
+    txn: &DatabaseTransaction,
+    secret_ref: &PbSecretRef,
+) -> MetaResult<SecretRefValue> {
+    let (secret, object) = Secret::find_by_id(secret_ref.secret_id)
+        .find_also_related(Object)
+        .one(txn)
+        .await?
+        .ok_or_else(|| MetaError::catalog_id_not_found("secret", secret_ref.secret_id))?;
+    let object =
+        object.ok_or_else(|| MetaError::catalog_id_not_found("object", secret_ref.secret_id))?;
+    let schema_id = object.schema_id.ok_or_else(|| {
+        MetaError::invalid_parameter(format!(
+            "secret {} does not belong to a schema",
+            secret_ref.secret_id
+        ))
+    })?;
+    let schema = Schema::find_by_id(schema_id)
+        .one(txn)
+        .await?
+        .ok_or_else(|| MetaError::catalog_id_not_found("schema", schema_id))?;
+
+    let ref_as = match PbRefAsType::try_from(secret_ref.ref_as) {
+        Ok(PbRefAsType::File) => SecretRefAsType::File,
+        Ok(PbRefAsType::Text | PbRefAsType::Unspecified) => SecretRefAsType::Text,
+        Err(_) => {
+            return Err(MetaError::invalid_parameter(format!(
+                "invalid reference type {} for secret {}",
+                secret_ref.ref_as, secret_ref.secret_id
+            )));
+        }
+    };
+
+    Ok(SecretRefValue {
+        secret_name: ObjectName(vec![
+            Ident::from_real_value(&schema.name),
+            Ident::from_real_value(&secret.name),
+        ]),
+        ref_as,
+    })
 }
 
 /// `ensure_object_id` ensures the existence of target object in the cluster.
@@ -2027,7 +2099,7 @@ pub fn extract_external_table_name_from_definition(table_definition: &str) -> Op
                 error = %e.as_report(),
                 "failed to parse table definition")
         })
-        .unwrap()
+        .ok()?
         .try_into()
         .unwrap();
     if let SqlStatement::CreateTable { cdc_table_info, .. } = &mut definition {
@@ -2037,6 +2109,28 @@ pub fn extract_external_table_name_from_definition(table_definition: &str) -> Op
     } else {
         None
     }
+}
+
+/// Columns listed in `column.exclude.list` in a CDC table definition. Empty if the definition
+/// cannot be parsed or has no such option.
+pub fn extract_cdc_excluded_columns_from_definition(table_definition: &str) -> HashSet<String> {
+    let Ok(SqlStatement::CreateTable { with_options, .. }) =
+        Parser::parse_exactly_one(table_definition)
+    else {
+        return HashSet::new();
+    };
+    with_options
+        .iter()
+        .find(|o| o.name.real_value() == CDC_COLUMN_EXCLUDE_LIST)
+        .and_then(|o| match &o.value {
+            SqlOptionValue::Value(Value::SingleQuotedString(s))
+            | SqlOptionValue::Value(Value::CstyleEscapedString(CstyleEscapedString {
+                value: s,
+                ..
+            })) => Some(parse_cdc_column_exclude_list(s)),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// `rename_relation` renames the target relation and its definition,
@@ -2064,7 +2158,8 @@ pub async fn rename_relation(
             let old_name = relation.name.clone();
             relation.name = object_name.into();
             if obj.obj_type != ObjectType::View {
-                relation.definition = alter_relation_rename(&relation.definition, object_name);
+                relation.definition = alter_relation_rename(&relation.definition, object_name)
+                    .with_context(|| format!("failed to rename {old_name}"))?;
             }
             let active_model = $table::ActiveModel {
                 $identity: Set(relation.$identity),
@@ -2222,7 +2317,10 @@ pub async fn rename_relation_refer(
                 .await?
                 .unwrap();
             relation.definition =
-                alter_relation_rename_refs(&relation.definition, old_name, object_name);
+                alter_relation_rename_refs(&relation.definition, old_name, object_name)
+                    .with_context(|| {
+                        format!("failed to update the definition of {}", relation.name)
+                    })?;
             let active_model = $table::ActiveModel {
                 $identity: Set(relation.$identity),
                 definition: Set(relation.definition.clone()),
@@ -2249,6 +2347,10 @@ pub async fn rename_relation_refer(
             ObjectType::Sink => {
                 rename_relation_ref!(Sink, sink, sink_id, obj.oid.as_sink_id())
             }
+            // A CDC table source refers to the shared CDC source it reads from.
+            ObjectType::Source => {
+                rename_relation_ref!(Source, source, source_id, obj.oid.as_source_id())
+            }
             ObjectType::Subscription => {
                 rename_relation_ref!(
                     Subscription,
@@ -2269,7 +2371,7 @@ pub async fn rename_relation_refer(
             }
             _ => {
                 bail!(
-                    "only the table, sink, subscription, view and index will depend on other objects."
+                    "only the table, source, sink, subscription, view and index will depend on other objects."
                 )
             }
         }
@@ -2278,9 +2380,7 @@ pub async fn rename_relation_refer(
     Ok(to_update_relations)
 }
 
-/// Validate that subscription can be safely deleted, meeting any of the following conditions:
-/// 1. The upstream table is not referred to by any cross-db mv.
-/// 2. After deleting the subscription, the upstream table still has at least one subscription.
+/// Reject direct deletion of an internal cross-database subscription.
 pub async fn validate_subscription_deletion<C>(
     txn: &C,
     subscription_id: SubscriptionId,
@@ -2288,55 +2388,17 @@ pub async fn validate_subscription_deletion<C>(
 where
     C: ConnectionTrait,
 {
-    let upstream_table_id: ObjectId = Subscription::find_by_id(subscription_id)
+    let cross_db_downstream_job_id: Option<JobId> = Subscription::find_by_id(subscription_id)
         .select_only()
-        .column(subscription::Column::DependentTableId)
+        .column(subscription::Column::CrossDbDownstreamJobId)
         .into_tuple()
         .one(txn)
         .await?
         .ok_or_else(|| MetaError::catalog_id_not_found("subscription", subscription_id))?;
-
-    let cnt = Subscription::find()
-        .filter(subscription::Column::DependentTableId.eq(upstream_table_id))
-        .count(txn)
-        .await?;
-    if cnt > 1 {
-        // Ensure that at least one subscription is remained for the upstream table
-        // once the subscription is dropped.
-        return Ok(());
-    }
-
-    // Ensure that the upstream table is not referred by any cross-db mv.
-    let obj_alias = Alias::new("o1");
-    let used_by_alias = Alias::new("o2");
-    let count = ObjectDependency::find()
-        .join_as(
-            JoinType::InnerJoin,
-            object_dependency::Relation::Object2.def(),
-            obj_alias.clone(),
-        )
-        .join_as(
-            JoinType::InnerJoin,
-            object_dependency::Relation::Object1.def(),
-            used_by_alias.clone(),
-        )
-        .filter(
-            object_dependency::Column::Oid
-                .eq(upstream_table_id)
-                .and(object_dependency::Column::UsedBy.ne(subscription_id))
-                .and(
-                    Expr::col((obj_alias, object::Column::DatabaseId))
-                        .ne(Expr::col((used_by_alias, object::Column::DatabaseId))),
-                ),
-        )
-        .count(txn)
-        .await?;
-
-    if count != 0 {
-        return Err(MetaError::permission_denied(format!(
-            "Referenced by {} cross-db objects.",
-            count
-        )));
+    if cross_db_downstream_job_id.is_some() {
+        return Err(MetaError::permission_denied(
+            "internal cross-database subscriptions cannot be dropped directly".to_owned(),
+        ));
     }
 
     Ok(())

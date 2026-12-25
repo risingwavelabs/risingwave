@@ -22,22 +22,25 @@ use futures::stream::{self, StreamExt};
 use futures_async_stream::try_stream;
 use risingwave_common::catalog::ColumnId;
 use risingwave_common::id::TableId;
+use risingwave_common_rate_limit::RateLimiter;
 use risingwave_connector::source::filesystem::OpendalFsSplit;
 use risingwave_connector::source::filesystem::opendal_source::OpendalSource;
 use risingwave_connector::source::reader::desc::SourceDesc;
 use risingwave_connector::source::{
     BoxStreamingFileSourceChunkStream, SourceContext, SourceCtrlOpts, SplitImpl,
 };
+use risingwave_pb::common::ThrottleType;
 use thiserror_ext::AsReport;
 
 use crate::common::rate_limit::limited_chunk_size;
+use crate::executor::LoadAction;
 use crate::executor::prelude::*;
 use crate::executor::source::{
-    StreamSourceCore, apply_rate_limit_with_for_streaming_file_source_reader,
-    get_split_offset_col_idx, prune_additional_cols, source_reader_event_to_chunk_stream,
+    StreamSourceCore, apply_shared_rate_limit_to_file_source_reader, get_split_offset_col_idx,
+    prune_additional_cols, source_reader_event_to_chunk_stream,
 };
 use crate::executor::stream_reader::StreamReaderWithPause;
-use crate::task::LocalBarrierManager;
+use crate::task::{LoadProgress, LocalBarrierManager};
 
 const BATCH_SIZE: usize = 1000;
 
@@ -55,6 +58,9 @@ where
 
     /// Optional rate limit in rows/s to control data ingestion speed.
     rate_limit_rps: Option<u32>,
+
+    /// Shared with the running reader, so a `Throttle` mutation applies to the file being read.
+    rate_limiter: Arc<RateLimiter>,
 
     /// Local barrier manager for reporting load finished.
     barrier_manager: LocalBarrierManager,
@@ -82,6 +88,7 @@ where
             stream_source_core: Some(stream_source_core),
             upstream: Some(upstream),
             rate_limit_rps,
+            rate_limiter: Arc::new(RateLimiter::new(rate_limit_rps.into())),
             barrier_manager,
             associated_table_id: associated_table_id.unwrap(),
             _marker: PhantomData,
@@ -114,7 +121,7 @@ where
         source_ctx: SourceContext,
         source_desc: &SourceDesc,
         split: OpendalFsSplit<Src>,
-        rate_limit_rps: Option<u32>,
+        rate_limiter: Arc<RateLimiter>,
     ) -> StreamExecutorResult<BoxStreamingFileSourceChunkStream> {
         let (stream, _) = source_desc
             .source
@@ -132,10 +139,7 @@ where
                 .map(|item| item.map(Some))
                 .chain(stream::once(async { Ok(None) }))
                 .boxed();
-        Ok(
-            apply_rate_limit_with_for_streaming_file_source_reader(optional_stream, rate_limit_rps)
-                .boxed(),
-        )
+        Ok(apply_shared_rate_limit_to_file_source_reader(optional_stream, rate_limiter).boxed())
     }
 
     async fn replace_with_new_batch_reader<const BIASED: bool>(
@@ -145,7 +149,7 @@ where
         column_ids: Vec<ColumnId>,
         source_ctx: SourceContext,
         source_desc: &SourceDesc,
-        rate_limit_rps: Option<u32>,
+        rate_limiter: Arc<RateLimiter>,
     ) -> StreamExecutorResult<()> {
         let mut batch = Vec::with_capacity(BATCH_SIZE);
         for _ in 0..BATCH_SIZE {
@@ -167,7 +171,7 @@ where
                     source_ctx.clone(),
                     source_desc,
                     split,
-                    rate_limit_rps,
+                    rate_limiter.clone(),
                 )
                 .await?
                 .map_err(StreamExecutorError::connector_error);
@@ -223,12 +227,27 @@ where
                         Message::Barrier(barrier) => {
                             if let Some(mutation) = barrier.mutation.as_deref() {
                                 match mutation {
+                                    Mutation::Throttle(fragment_to_apply) => {
+                                        if let Some(entry) =
+                                            fragment_to_apply.get(&self.actor_ctx.fragment_id)
+                                            && entry.throttle_type() == ThrottleType::Source
+                                            && entry.rate_limit != self.rate_limit_rps
+                                        {
+                                            tracing::info!(
+                                                "updating rate limit from {:?} to {:?}",
+                                                self.rate_limit_rps,
+                                                entry.rate_limit
+                                            );
+                                            self.rate_limit_rps = entry.rate_limit;
+                                            self.rate_limiter.update(entry.rate_limit.into());
+                                        }
+                                    }
                                     Mutation::Pause => stream.pause_stream(),
                                     Mutation::Resume => stream.resume_stream(),
-                                    Mutation::RefreshStart {
-                                        associated_source_id,
-                                        ..
-                                    } if associated_source_id == &core.source_id => {
+                                    Mutation::Load {
+                                        source_id,
+                                        action: LoadAction::Start,
+                                    } if *source_id == core.source_id => {
                                         tracing::info!(
                                             ?barrier.epoch,
                                             actor_id = %self.actor_ctx.id,
@@ -236,7 +255,7 @@ where
                                             table_id = %self.associated_table_id,
                                             queue_len = file_queue.len(),
                                             files_in_progress,
-                                            "RefreshStart: clearing batch OpenDAL fetch state"
+                                            "load started, clearing batch OpenDAL fetch state"
                                         );
                                         file_queue.clear();
                                         files_in_progress = 0;
@@ -244,15 +263,16 @@ where
                                         is_refreshing = true;
                                         stream.replace_data_stream(stream::pending().boxed());
                                     }
-                                    Mutation::ListFinish {
-                                        associated_source_id,
-                                    } if associated_source_id == &core.source_id => {
+                                    Mutation::Load {
+                                        source_id,
+                                        action: LoadAction::ListFinish,
+                                    } if *source_id == core.source_id => {
                                         tracing::info!(
                                             ?barrier.epoch,
                                             actor_id = %self.actor_ctx.id,
                                             source_id = %core.source_id,
                                             table_id = %self.associated_table_id,
-                                            "received ListFinish mutation"
+                                            "listing finished"
                                         );
                                         list_finished = true;
                                     }
@@ -273,11 +293,11 @@ where
                                     table_id = %self.associated_table_id,
                                     "Reporting batch OpenDAL source load finished"
                                 );
-                                self.barrier_manager.report_source_load_finished(
+                                self.barrier_manager.report_load_progress(
                                     barrier.epoch,
                                     self.actor_ctx.id,
-                                    self.associated_table_id,
                                     core.source_id,
+                                    LoadProgress::ReaderDone,
                                 );
                                 list_finished = false;
                                 is_refreshing = false;
@@ -285,7 +305,13 @@ where
 
                             yield Message::Barrier(barrier);
 
-                            if files_in_progress == 0 && !file_queue.is_empty() && is_refreshing {
+                            // A paused source starts no reader: a reader built with a chunk size of 0
+                            // would read parquet files as empty.
+                            if files_in_progress == 0
+                                && !file_queue.is_empty()
+                                && is_refreshing
+                                && self.rate_limit_rps != Some(0)
+                            {
                                 let source_ctx = Self::build_source_ctx(
                                     &self.actor_ctx,
                                     &source_desc,
@@ -299,7 +325,7 @@ where
                                     core.column_ids.clone(),
                                     source_ctx,
                                     &source_desc,
-                                    self.rate_limit_rps,
+                                    self.rate_limiter.clone(),
                                 )
                                 .await?;
                             }

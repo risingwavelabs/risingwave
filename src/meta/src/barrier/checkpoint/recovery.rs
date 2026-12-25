@@ -19,11 +19,13 @@ use std::task::{Context, Poll};
 use futures::FutureExt;
 use prometheus::{HistogramTimer, IntCounter};
 use risingwave_common::catalog::DatabaseId;
+use risingwave_common::id::JobId;
 use risingwave_meta_model::WorkerId;
 use risingwave_pb::id::PartialGraphId;
 use risingwave_pb::meta::event_log::{Event, EventRecovery};
 use risingwave_pb::stream_service::streaming_control_stream_response::ResetPartialGraphResponse;
 use thiserror_ext::AsReport;
+use tokio::sync::oneshot::Sender;
 use tracing::{info, warn};
 
 use crate::barrier::DatabaseRuntimeInfoSnapshot;
@@ -82,6 +84,8 @@ pub(crate) struct DatabaseRecoveringState {
     stage: DatabaseRecoveringStage,
     retry_backoff_strategy: RetryBackoffStrategy,
     metrics: DatabaseRecoveryMetrics,
+    /// Explicit RECOVER requests stay pending across reset and initialization retries.
+    waiters: Vec<Sender<()>>,
 }
 
 pub(super) enum RecoveringStateAction {
@@ -128,6 +132,7 @@ impl DatabaseRecoveringState {
             },
             retry_backoff_strategy,
             metrics,
+            waiters: vec![],
         }
     }
 
@@ -245,14 +250,32 @@ impl CheckpointControl {
 pub(crate) struct EnterReset;
 
 impl DatabaseStatusAction<'_, EnterReset> {
+    pub(crate) fn job_ids(&self) -> HashSet<JobId> {
+        let database_status = self
+            .control
+            .databases
+            .get(&self.database_id)
+            .expect("should exist");
+        match database_status {
+            DatabaseCheckpointControlStatus::Running(database) => database
+                .database_info
+                .job_ids()
+                .chain(database.independent_checkpoint_job_controls.keys().copied())
+                .collect(),
+            DatabaseCheckpointControlStatus::Recovering(_) => {
+                unreachable!("should only enter reset from a running database")
+            }
+        }
+    }
+
     pub(crate) fn enter(
         self,
         barrier_complete_output: Option<BarrierCompleteOutput>,
         partial_graph_manager: &mut PartialGraphManager,
-    ) {
+    ) -> MetaResult<()> {
         let event_log_manager_ref = self.control.env.event_log_manager_ref();
         if let Some(output) = barrier_complete_output {
-            self.control.ack_completed(partial_graph_manager, output);
+            self.control.ack_completed(partial_graph_manager, output)?;
         }
         let database_status = self
             .control
@@ -298,6 +321,7 @@ impl DatabaseStatusAction<'_, EnterReset> {
                         },
                         retry_backoff_strategy: get_retry_backoff_strategy(),
                         metrics,
+                        waiters: vec![],
                     });
             }
             DatabaseCheckpointControlStatus::Recovering(state) => match &mut state.stage {
@@ -323,22 +347,44 @@ impl DatabaseStatusAction<'_, EnterReset> {
                 }
             },
         }
+        Ok(())
     }
 }
 
 impl CheckpointControl {
+    /// Only running databases need a new reset. An empty database has no state to
+    /// recover, and overlapping requests join the current recovery.
     pub(crate) fn on_adhoc_recovery(
         &mut self,
         database_id: DatabaseId,
     ) -> Option<DatabaseStatusAction<'_, EnterReset>> {
-        // The barrier worker calls this only after `contains_database` succeeds. This lookup runs
-        // before the recovery path can suspend, so no barrier event can remove it in between.
-        match self.databases.get(&database_id).expect("should exist") {
-            DatabaseCheckpointControlStatus::Running(_) => {
-                Some(self.new_database_status_action(database_id, EnterReset))
+        self.database_info(database_id)?;
+        Some(self.new_database_status_action(database_id, EnterReset))
+    }
+
+    /// Global recovery replaces checkpoint control, but a database may still be
+    /// recovering afterwards. Keep its callers until the new state is known.
+    pub(crate) fn take_recovery_waiters(&mut self) -> Vec<(Option<DatabaseId>, Sender<()>)> {
+        let mut waiters = vec![];
+        for (&database_id, status) in &mut self.databases {
+            if let DatabaseCheckpointControlStatus::Recovering(state) = status {
+                waiters.extend(state.waiters.drain(..).map(|tx| (Some(database_id), tx)));
             }
-            // An overlapping request should wait for the ongoing recovery instead of restarting it.
-            DatabaseCheckpointControlStatus::Recovering(_) => None,
+        }
+        waiters
+    }
+
+    pub(crate) fn notify_or_defer_recovery(
+        &mut self,
+        database_id: Option<DatabaseId>,
+        sender: Sender<()>,
+    ) {
+        if let Some(DatabaseCheckpointControlStatus::Recovering(state)) =
+            database_id.and_then(|id| self.databases.get_mut(&id))
+        {
+            state.waiters.push(sender);
+        } else if sender.send(()).is_err() {
+            warn!(?database_id, "failed to notify finish of adhoc recovery");
         }
     }
 
@@ -417,6 +463,7 @@ impl DatabaseStatusAction<'_, EnterInitializing> {
             stream_actors,
             mut source_splits,
             batch_refresh,
+            iceberg_v3,
         } = rendered_info;
         let mut recoverer = partial_graph_manager.start_recover();
         let result: MetaResult<_> = try {
@@ -435,6 +482,7 @@ impl DatabaseStatusAction<'_, EnterInitializing> {
                 &self.control.hummock_version_stats,
                 &mut cdc_table_snapshot_splits,
                 batch_refresh,
+                iceberg_v3,
             )?
         };
         match result {
@@ -499,22 +547,24 @@ impl DatabaseStatusAction<'_, EnterInitializing> {
         };
     }
 
-    pub(crate) fn remove(self) {
-        self.control
-            .databases
-            .remove(&self.database_id)
-            .expect("should exist");
+    pub(crate) fn remove(self) -> Vec<Sender<()>> {
+        let Some(DatabaseCheckpointControlStatus::Recovering(state)) =
+            self.control.databases.remove(&self.database_id)
+        else {
+            unreachable!("can only remove a recovering database")
+        };
         self.control
             .env
             .shared_actor_infos()
             .remove_database(self.database_id);
+        state.waiters
     }
 }
 
 pub(crate) struct EnterRunning;
 
 impl DatabaseStatusAction<'_, EnterRunning> {
-    pub(crate) fn enter(self) {
+    pub(crate) fn enter(self) -> (HashSet<JobId>, Vec<Sender<()>>) {
         info!(database_id = ?self.database_id, "database enter running");
         let event_log_manager_ref = self.control.env.event_log_manager_ref();
         event_log_manager_ref.add_event_logs(vec![Event::Recovery(
@@ -557,9 +607,17 @@ impl DatabaseStatusAction<'_, EnterRunning> {
                     DatabaseRecoveringStage::Initializing {
                         initial_barrier_collector,
                     } => {
-                        *database_status = DatabaseCheckpointControlStatus::Running(
-                            initial_barrier_collector.finish(),
-                        );
+                        let database = initial_barrier_collector.finish();
+                        let running_job_ids = database
+                            .independent_checkpoint_job_controls
+                            .iter()
+                            .filter_map(|(job_id, control)| {
+                                control.running().is_some().then_some(*job_id)
+                            })
+                            .collect();
+                        let waiters = take(&mut state.waiters);
+                        *database_status = DatabaseCheckpointControlStatus::Running(database);
+                        (running_job_ids, waiters)
                     }
                 }
             }

@@ -298,6 +298,26 @@ impl fmt::Debug for ColumnOrder {
     }
 }
 
+/// Returns the index of the first `ORDER BY` column of a streaming TopN operator if watermarks on
+/// that column can be forwarded by the operator, i.e. when the column is ordered `ASC NULLS LAST`.
+///
+/// A watermark `wm` on a column promises that no row with the column value `< wm` will ever arrive
+/// again. To forward it, the operator must guarantee that it will never emit any change (insertion,
+/// deletion or update) to rows with the column value `< wm` afterwards. A row arriving at a TopN
+/// operator can only change its own output and the output of rows ordered *after* it, by evicting
+/// them from or restoring them into the top N. When the first `ORDER BY` column is ordered
+/// `ASC NULLS LAST`, all such rows are not smaller than the arriving row in that column, which is
+/// `>= wm` (or NULL, treated as the largest) by the watermark guarantee. With `DESC` or
+/// `ASC NULLS FIRST` ordering, an arriving row may evict rows with values `< wm` instead, so
+/// watermarks on the column must be dropped.
+///
+/// The rule is shared by the optimizer and the executors so that they stay in sync.
+pub fn topn_watermark_forwardable_order_key(order_by: &[ColumnOrder]) -> Option<usize> {
+    let first = order_by.first()?;
+    (first.order_type.is_ascending() && first.order_type.nulls_are_largest())
+        .then_some(first.column_index)
+}
+
 pub struct ColumnOrderDisplay<'a> {
     pub column_order: &'a ColumnOrder,
     pub input_schema: &'a Schema,
@@ -449,7 +469,8 @@ where
     .expect("items in the same `Array` type should be able to compare")
 }
 
-fn compare_rows_in_chunk(
+/// Compares row `lhs_idx` of `lhs_data_chunk` with row `rhs_idx` of `rhs_data_chunk` by `column_orders`.
+pub fn compare_rows_in_chunk(
     lhs_data_chunk: &DataChunk,
     lhs_idx: usize,
     rhs_data_chunk: &DataChunk,
@@ -605,7 +626,36 @@ mod tests {
     use super::*;
     use crate::array::{ListValue, StructValue};
     use crate::row::OwnedRow;
-    use crate::types::{DataType, Datum, ScalarImpl, StructType};
+    use crate::types::{DataType, Datum, ScalarImpl, ScalarRefImpl, StructType};
+
+    #[test]
+    fn test_varchar_comparison_is_utf8_binary() {
+        let values = ["", "A", "a", "aa", "z", "é", "中", "😀"];
+        for pair in values.windows(2) {
+            let lhs = Some(ScalarRefImpl::Utf8(pair[0]));
+            let rhs = Some(ScalarRefImpl::Utf8(pair[1]));
+            assert_eq!(
+                cmp_datum(lhs, rhs, OrderType::ascending()),
+                pair[0].as_bytes().cmp(pair[1].as_bytes())
+            );
+            assert_eq!(
+                cmp_datum(lhs, rhs, OrderType::descending()),
+                pair[0].as_bytes().cmp(pair[1].as_bytes()).reverse()
+            );
+        }
+
+        // Canonically equivalent Unicode strings remain distinct under the C/binary contract.
+        let decomposed = "e\u{301}";
+        let precomposed = "é";
+        assert_eq!(
+            cmp_datum(
+                Some(ScalarRefImpl::Utf8(decomposed)),
+                Some(ScalarRefImpl::Utf8(precomposed)),
+                OrderType::ascending(),
+            ),
+            decomposed.as_bytes().cmp(precomposed.as_bytes())
+        );
+    }
 
     #[test]
     fn test_order_type() {

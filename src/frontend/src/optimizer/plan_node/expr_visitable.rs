@@ -18,6 +18,14 @@ use super::*;
 /// To visit recursively, call `visit_exprs_recursive` on [`VisitExprsRecursive`].
 pub trait ExprVisitable {
     fn visit_exprs(&self, _v: &mut dyn ExprVisitor) {}
+
+    /// Check this operator's own expressions, without visiting input plans.
+    fn requires_frontend_context(&self) -> bool {
+        let mut finder =
+            crate::expr::FunctionCallFinder::new(crate::expr::is_frontend_context_function);
+        self.visit_exprs(&mut finder);
+        finder.found()
+    }
 }
 
 impl<C: ConventionMarker> ExprVisitable for PlanRef<C> {

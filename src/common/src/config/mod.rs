@@ -49,7 +49,7 @@ pub mod system;
 pub mod utils;
 use std::collections::BTreeMap;
 use std::fs;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use anyhow::Context;
 use clap::ValueEnum;
@@ -72,7 +72,7 @@ use crate::for_all_params;
 pub const MAX_CONNECTION_WINDOW_SIZE: u32 = (1 << 31) - 1;
 /// Use a large value for HTTP/2 stream window size to improve the performance of remote exchange,
 /// as we don't rely on this for back-pressure.
-pub const STREAM_WINDOW_SIZE: u32 = 32 * 1024 * 1024; // 32 MB
+pub const STREAM_WINDOW_SIZE: u32 = 32 * 1024 * 1024; // 32 MiB
 
 /// [`RwConfig`] corresponds to the whole config file `risingwave.toml`. Each field corresponds to a
 /// section.
@@ -136,11 +136,37 @@ pub struct RpcClientConfig {
     /// Set to 0 to keep the previous unlimited behavior.
     #[serde(default = "default::developer::rpc_client_pool_setup_concurrency")]
     pub pool_setup_concurrency: usize,
+    /// Initial receive window, in bytes, for each HTTP/2 stream.
+    /// Valid values are 1 through 2147483647.
+    #[serde(skip, default = "default::developer::stream_window_size")]
+    pub stream_window_size: u32,
+    #[serde(skip)]
+    #[config_doc(omitted)]
+    pub keepalive: RpcKeepaliveConfig,
+}
+
+#[serde_with::apply(Option => #[serde(with = "none_as_empty_string")])]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RpcKeepaliveConfig {
+    /// Interval in seconds between HTTP/2 keepalive pings.
+    #[serde(default)]
+    pub http2_keep_alive_interval: Option<NonZeroU64>,
+    /// Time in seconds to wait for a keepalive ping acknowledgement.
+    #[serde(default)]
+    pub keep_alive_timeout: Option<NonZeroU64>,
+    /// Whether to send keepalive pings when there are no active RPCs.
+    #[serde(default)]
+    pub keep_alive_while_idle: Option<bool>,
 }
 
 pub use risingwave_common_metrics::MetricLevel;
 
 impl RwConfig {
+    /// Validate configuration constraints after loading and applying CLI overrides.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.streaming.validate()
+    }
+
     pub const fn default_connection_pool_size(&self) -> u16 {
         self.server.connection_pool_size
     }
@@ -221,6 +247,10 @@ pub mod default {
 
         pub fn stream_chunk_size() -> usize {
             256
+        }
+
+        pub fn stream_window_size() -> u32 {
+            crate::config::STREAM_WINDOW_SIZE
         }
 
         pub fn stream_exchange_initial_permits() -> usize {
@@ -437,12 +467,24 @@ pub mod default {
             1024
         }
 
+        pub fn iceberg_update_ordered_max_tasks() -> u64 {
+            16
+        }
+
         pub fn iceberg_sink_positional_delete_cache_size() -> usize {
             1024
         }
 
         pub fn iceberg_sink_write_parquet_max_row_group_rows() -> usize {
             100_000
+        }
+
+        pub fn iceberg_pk_index_sink_lookup_concurrency() -> usize {
+            64
+        }
+
+        pub fn iceberg_pk_index_sink_max_batch_rows() -> usize {
+            4096
         }
 
         pub fn materialize_force_overwrite_on_no_check() -> bool {
@@ -479,6 +521,14 @@ pub mod default {
 
         pub fn enable_state_table_vnode_stats_pruning() -> bool {
             false
+        }
+
+        pub fn enable_locality_sort_buffer() -> bool {
+            true
+        }
+
+        pub fn locality_sort_buffer_activate_threshold() -> u64 {
+            65536
         }
 
         pub fn cache_refill_policy() -> CacheRefillPolicy {
@@ -532,6 +582,94 @@ pub mod tests {
         let expected = rw_config_to_markdown();
         let actual = expect_test::expect_file!["../../../config/docs.md"];
         actual.assert_eq(&expected);
+    }
+
+    #[test]
+    fn test_meta_worker_client_keepalive() {
+        let config: RwConfig = toml::from_str(
+            r#"
+            [meta.developer.compute_client_config]
+            http2_keep_alive_interval = 30
+            keep_alive_while_idle = false
+
+            [meta.developer.stream_client_config]
+            connect_timeout_secs = 7
+            keep_alive_timeout = 5
+            keep_alive_while_idle = true
+            "#,
+        )
+        .unwrap();
+        let compute = &config.meta.developer.compute_client_config.keepalive;
+        assert_eq!(compute.http2_keep_alive_interval, NonZeroU64::new(30));
+        assert_eq!(compute.keep_alive_timeout, None);
+        assert_eq!(compute.keep_alive_while_idle, Some(false));
+
+        let stream = &config.meta.developer.stream_client_config;
+        assert_eq!(stream.connect_timeout_secs, 7);
+        assert_eq!(stream.keepalive.http2_keep_alive_interval, None);
+        assert_eq!(stream.keepalive.keep_alive_timeout, NonZeroU64::new(5));
+        assert_eq!(stream.keepalive.keep_alive_while_idle, Some(true));
+    }
+
+    #[test]
+    fn test_meta_worker_client_rejects_zero_keepalive_durations() {
+        for client in ["compute_client_config", "stream_client_config"] {
+            for setting in ["http2_keep_alive_interval", "keep_alive_timeout"] {
+                let config = format!("[meta.developer.{client}]\n{setting} = 0");
+                assert!(toml::from_str::<RwConfig>(&config).is_err(), "{config}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_stream_window_size() {
+        assert_eq!(
+            RpcClientConfig::default().stream_window_size,
+            32 * 1024 * 1024
+        );
+        for (size, valid) in [
+            (0, false),
+            (1, true),
+            (1 << 20, true),
+            (i32::MAX as u32, true),
+            (1 << 31, false),
+        ] {
+            let config: RwConfig = toml::from_str(&format!(
+                r#"
+                [streaming.developer.compute_client_config]
+                stream_window_size = {size}
+                connect_timeout_secs = 17
+                pool_setup_concurrency = 3
+                "#
+            ))
+            .unwrap();
+            let client = &config.streaming.developer.compute_client_config;
+            assert_eq!(client.stream_window_size, size);
+            assert_eq!(
+                config
+                    .batch
+                    .developer
+                    .compute_client_config
+                    .stream_window_size,
+                STREAM_WINDOW_SIZE
+            );
+            assert_eq!(client.connect_timeout_secs, 17);
+            assert_eq!(client.pool_setup_concurrency, 3);
+            assert_eq!(config.validate().is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn test_sql_option_redaction_allowlist_config() {
+        let config: RwConfig = toml::from_str("").unwrap();
+        assert_eq!(config.batch.redact_sql_option_allowlist, ["primary_key"]);
+
+        let config: RwConfig = toml::from_str("[batch]\nredact_sql_option_allowlist = []").unwrap();
+        assert!(config.batch.redact_sql_option_allowlist.is_empty());
+
+        let config: RwConfig =
+            toml::from_str("[batch]\nredact_sql_option_allowlist = ['partition_key']").unwrap();
+        assert_eq!(config.batch.redact_sql_option_allowlist, ["partition_key"]);
     }
 
     #[test]
@@ -660,6 +798,58 @@ pub mod tests {
         {
             item_doc.default = format!("{}", value);
         }
+    }
+
+    #[test]
+    fn test_opendal_chunked_streaming_read_config() {
+        let config: ObjectStoreConfig = toml::from_str("").unwrap();
+        assert_eq!(config.opendal_streaming_read_chunk_size, 0);
+        assert_eq!(config.opendal_streaming_read_chunk_concurrency, 1);
+
+        let config: ObjectStoreConfig = toml::from_str(
+            "opendal_streaming_read_chunk_size = 1024\nopendal_streaming_read_chunk_concurrency = 4",
+        )
+        .unwrap();
+        assert_eq!(config.opendal_streaming_read_chunk_size, 1024);
+        assert_eq!(config.opendal_streaming_read_chunk_concurrency, 4);
+
+        let config: ObjectStoreConfig =
+            toml::from_str("opendal_streaming_read_chunk_size = 0").unwrap();
+        assert_eq!(config.opendal_streaming_read_chunk_size, 0);
+    }
+
+    #[test]
+    fn test_http_client_rotation_config() {
+        for (input, expected) in [
+            ("", None),
+            ("http_client_rotation_interval_ms = \"\"", None),
+            ("http_client_rotation_interval_ms = 60000", Some(60000)),
+        ] {
+            let config: RwConfig =
+                toml::from_str(&format!("[storage.object_store.s3]\n{input}")).unwrap();
+            assert_eq!(
+                config
+                    .storage
+                    .object_store
+                    .s3
+                    .http_client_rotation_interval_ms,
+                expected
+            );
+            let roundtrip: RwConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(
+                roundtrip
+                    .storage
+                    .object_store
+                    .s3
+                    .http_client_rotation_interval_ms,
+                expected
+            );
+        }
+        let error = toml::from_str::<RwConfig>(
+            "[storage.object_store.s3]\nhttp_client_rotation_interval_ms = 0",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("must be greater than 0"));
     }
 
     #[test]
@@ -904,6 +1094,22 @@ pub mod tests {
             duplicate field `compute_client_config`
         "#]]
         .assert_eq(&config.to_string());
+    }
+
+    #[test]
+    fn test_storage_sstable_meta_fetch_concurrency() {
+        let default: RwConfig = toml::from_str("").unwrap();
+        assert_eq!(default.storage.sstable_meta_fetch_concurrency, 1);
+        let config: RwConfig =
+            toml::from_str("[storage]\nsstable_meta_fetch_concurrency = 8").unwrap();
+        assert_eq!(config.storage.sstable_meta_fetch_concurrency, 8);
+        let error = toml::from_str::<RwConfig>("[storage]\nsstable_meta_fetch_concurrency = 0")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("storage.sstable_meta_fetch_concurrency must be greater than 0")
+        );
     }
 
     #[test]

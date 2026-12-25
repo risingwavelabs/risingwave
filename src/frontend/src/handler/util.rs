@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use core::str::FromStr;
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -29,7 +30,7 @@ use pin_project_lite::pin_project;
 use risingwave_common::array::DataChunk;
 use risingwave_common::catalog::Field;
 use risingwave_common::config::FrontendConfig;
-use risingwave_common::id::ObjectId;
+use risingwave_common::id::RelationId;
 use risingwave_common::row::Row as _;
 use risingwave_common::types::{
     DataType, Interval, ScalarRefImpl, Timestamptz, write_date_time_tz,
@@ -52,8 +53,8 @@ use tokio::time::{Duration, sleep};
 use crate::catalog::root_catalog::SchemaPath;
 use crate::error::ErrorCode::ProtocolError;
 use crate::error::{ErrorCode, Result as RwResult, RwError};
-use crate::session::{SessionImpl, current};
-use crate::{Binder, HashSet, TableCatalog};
+use crate::session::SessionImpl;
+use crate::{Binder, TableCatalog};
 
 pub fn ensure_local_fs_connector_allowed(session: &SessionImpl, connector: &str) -> RwResult<()> {
     let is_local_fs_connector = is_local_fs_connector(connector);
@@ -81,7 +82,7 @@ fn is_local_fs_connector(connector: &str) -> bool {
 }
 
 pin_project! {
-    /// Wrapper struct that converts a stream of DataChunk to a stream of RowSet based on formatting
+    /// Wrapper struct that converts a stream of `DataChunk` to a stream of `RowSet` based on formatting
     /// parameters.
     ///
     /// This is essentially `StreamExt::map(self, move |res| res.map(|chunk| to_pg_rows(chunk,
@@ -235,13 +236,6 @@ impl CompatibleFormatEncode {
     /// Convert `self` to [`FormatEncodeOptions`] and warn the user if the syntax is deprecated.
     pub fn into_v2_with_warning(self) -> FormatEncodeOptions {
         match self {
-            CompatibleFormatEncode::RowFormat(inner) => {
-                // TODO: should be warning
-                current::notice_to_user(
-                    "RisingWave will stop supporting the syntax \"ROW FORMAT\" in future versions, which will be changed to \"FORMAT ... ENCODE ...\" syntax.",
-                );
-                inner.into_format_encode_v2()
-            }
             CompatibleFormatEncode::V2(inner) => inner,
         }
     }
@@ -380,11 +374,13 @@ pub fn reject_internal_table_dependencies<'a, I>(
     statement_name: &str,
 ) -> RwResult<()>
 where
-    I: IntoIterator<Item = &'a ObjectId>,
+    I: IntoIterator<Item = &'a RelationId>,
 {
     let catalog_reader = session.env().catalog_reader().read_guard();
-    for object_id in dependent_relations {
-        if let Ok(table) = catalog_reader.get_any_table_by_id(object_id.as_table_id()) {
+    for relation_id in dependent_relations {
+        if let Ok(table) =
+            catalog_reader.get_any_table_by_id(relation_id.as_object_id().as_table_id())
+        {
             reject_internal_table_dependency(table.as_ref(), statement_name)?;
         }
     }

@@ -71,7 +71,7 @@ labels:
   - "src\\/frontend\\/src\\/metrics_reader\\.rs"
   - "src\\/batch\\/executors\\/src\\/executor\\/get_channel_delta_stats\\.rs"
   - "src\\/frontend\\/src\\/optimizer\\/rule\\/table_function_to_internal_get_channel_delta_stats\\.rs"
-  - "e2e_test\\/table_function\\/internal_get_channel_delta_stats\\.slt"
+  - "e2e_test\\/monitoring\\/internal_get_channel_delta_stats\\.slt"
   - "ci\\/scripts\\/e2e-monitoring-tests\\.sh"
 
 - label: "ci/main-cron/run-selected"
@@ -80,7 +80,7 @@ labels:
   - "src\\/frontend\\/src\\/metrics_reader\\.rs"
   - "src\\/batch\\/executors\\/src\\/executor\\/get_channel_delta_stats\\.rs"
   - "src\\/frontend\\/src\\/optimizer\\/rule\\/table_function_to_internal_get_channel_delta_stats\\.rs"
-  - "e2e_test\\/table_function\\/internal_get_channel_delta_stats\\.slt"
+  - "e2e_test\\/monitoring\\/internal_get_channel_delta_stats\\.slt"
   - "ci\\/scripts\\/e2e-monitoring-tests\\.sh"
 
 - label: "ci/run-e2e-source-tests"
@@ -199,6 +199,9 @@ labels:
 
 - label: "ci/run-e2e-clickhouse-sink-tests"
   files:
+  - "ci\\/scripts\\/e2e-clickhouse-sink-test\\.sh"
+  - "e2e_test\\/commands\\/clickhouse"
+  - "e2e_test\\/sink\\/clickhouse_sink\\.slt"
   - "src\\/connector\\/src\\/sink\\/clickhouse\\.rs"
 
 - label: "ci/run-e2e-sqlserver-sink-tests"
@@ -214,16 +217,26 @@ labels:
 
 - label: "ci/run-e2e-doris-sink-tests"
   files:
+  - "ci\\/scripts\\/e2e-doris-sink-test\\.sh"
+  - "e2e_test\\/commands\\/doris"
+  - "e2e_test\\/sink\\/doris_sink\\.slt"
   - "src\\/connector\\/src\\/sink\\/doris\\.rs"
   - "src\\/connector\\/src\\/sink\\/doris_starrocks_connector\\.rs"
 
 - label: "ci/run-e2e-starrocks-sink-tests"
   files:
+  - "ci\\/scripts\\/e2e-starrocks-sink-test\\.sh"
+  - "e2e_test\\/commands\\/starrocks"
+  - "e2e_test\\/sink\\/starrocks.*"
   - "src\\/connector\\/src\\/sink\\/starrocks\\.rs"
   - "src\\/connector\\/src\\/sink\\/doris_starrocks_connector\\.rs"
 
 - label: "ci/run-e2e-cassandra-sink-tests"
   files:
+  - "ci\\/scripts\\/e2e-cassandra-sink-test\\.sh"
+  - "e2e_test\\/commands\\/cassandra-cqlsh"
+  - "e2e_test\\/sink\\/cassandra_sink\\.slt"
+  - "java\\/connector-node\\/risingwave-sink-cassandra\\/.*"
   - "src\\/connector\\/src\\/sink\\/remote\\.rs"
 
 - label: "ci/run-e2e-mongodb-sink-tests"

@@ -17,6 +17,7 @@ use risingwave_common::catalog::Field;
 
 use crate::binder::statement::RewriteExprsRecursive;
 use crate::binder::{BoundQuery, Relation, ShareId};
+use crate::catalog::ViewId;
 use crate::error::{ErrorCode, Result};
 use crate::optimizer::plan_node::generic::{_CHANGELOG_ROW_ID, CHANGELOG_OP};
 
@@ -26,19 +27,28 @@ use crate::optimizer::plan_node::generic::{_CHANGELOG_ROW_ID, CHANGELOG_OP};
 #[derive(Debug, Clone)]
 pub enum BoundShareInput {
     Query(BoundQuery),
-    ChangeLog(Relation),
+    View {
+        query: BoundQuery,
+        view_id: ViewId,
+    },
+    ChangeLog {
+        relation: Relation,
+        /// Key column indices in the source schema
+        key_indices: Option<Vec<usize>>,
+        distribution_key_indices: Option<Vec<usize>>,
+    },
 }
 impl BoundShareInput {
     pub fn fields(&self) -> Result<Vec<(bool, Field)>> {
         match self {
-            BoundShareInput::Query(q) => Ok(q
+            BoundShareInput::Query(q) | BoundShareInput::View { query: q, .. } => Ok(q
                 .schema()
                 .fields()
                 .iter()
                 .cloned()
                 .map(|f| (false, f))
                 .collect_vec()),
-            BoundShareInput::ChangeLog(r) => {
+            BoundShareInput::ChangeLog { relation: r, .. } => {
                 let (fields, _name) = if let Relation::BaseTable(bound_base_table) = r {
                     (
                         bound_base_table.table_catalog.columns().to_vec(),
@@ -94,8 +104,10 @@ pub struct BoundShare {
 impl RewriteExprsRecursive for BoundShare {
     fn rewrite_exprs_recursive(&mut self, rewriter: &mut impl crate::expr::ExprRewriter) {
         match &mut self.input {
-            BoundShareInput::Query(q) => q.rewrite_exprs_recursive(rewriter),
-            BoundShareInput::ChangeLog(r) => r.rewrite_exprs_recursive(rewriter),
+            BoundShareInput::Query(q) | BoundShareInput::View { query: q, .. } => {
+                q.rewrite_exprs_recursive(rewriter)
+            }
+            BoundShareInput::ChangeLog { relation: r, .. } => r.rewrite_exprs_recursive(rewriter),
         };
     }
 }

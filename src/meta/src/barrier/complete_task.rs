@@ -24,20 +24,20 @@ use risingwave_common::must_match;
 use risingwave_common::util::deployment::Deployment;
 use risingwave_pb::hummock::HummockVersionStats;
 use risingwave_pb::id::{DatabaseId, PartialGraphId};
-use risingwave_pb::stream_service::barrier_complete_response::{
-    PbIcebergPkIndexSinkMetadata, PbListFinishedSource, PbLoadFinishedSource,
-};
+use risingwave_pb::stream_service::barrier_complete_response::PbRefreshFinishedActor;
 use tokio::task::JoinHandle;
 
 use crate::barrier::checkpoint::CheckpointControl;
 use crate::barrier::context::GlobalBarrierWorkerContext;
 use crate::barrier::info::BarrierInfo;
+use crate::barrier::load_progress::LoadReport;
 use crate::barrier::partial_graph::{PartialGraphBarrierInfo, PartialGraphManager};
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::rpc::from_partial_graph_id;
 use crate::barrier::schedule::PeriodicBarriers;
 use crate::hummock::CommitEpochInfo;
 use crate::manager::MetaSrvEnv;
+use crate::manager::iceberg_pk_index_sink::IcebergPkIndexPreCommitMetadata;
 use crate::rpc::metrics::GLOBAL_META_METRICS;
 use crate::{MetaError, MetaResult};
 
@@ -65,14 +65,13 @@ pub(super) struct CompleteBarrierTask {
     pub(super) finished_cdc_table_backfill: Vec<JobId>,
     /// `partial_graph_id` -> barrier info for post-collect processing
     pub(super) epoch_infos: HashMap<PartialGraphId, PartialGraphBarrierInfo>,
-    /// Source listing completion events that need `ListFinish` commands
-    pub(super) list_finished_source_ids: Vec<PbListFinishedSource>,
-    /// Source load completion events that need `LoadFinish` commands
-    pub(super) load_finished_source_ids: Vec<PbLoadFinishedSource>,
-    /// Table IDs that have finished materialize refresh and need completion signaling
-    pub(super) refresh_finished_table_job_ids: Vec<JobId>,
-    /// Iceberg pk-index sink reports collected during this barrier
-    pub(super) iceberg_pk_index_sink_metadata: Vec<PbIcebergPkIndexSinkMetadata>,
+    /// Load progress of refresh cycles, which schedules their `ListFinish` and `LoadFinish`
+    pub(super) refresh_load_progress: Vec<LoadReport>,
+    /// Materialize actors that have finished their part of a table refresh
+    pub(super) refresh_finished_actors: Vec<PbRefreshFinishedActor>,
+    /// Iceberg pk-index sink reports and optional compaction overwrite metadata collected during
+    /// this barrier. They are grouped per sink into one pre-commit before Hummock commits.
+    pub(super) iceberg_pk_index_pre_commit_metadata: Vec<IcebergPkIndexPreCommitMetadata>,
 }
 
 impl CompleteBarrierTask {
@@ -106,15 +105,19 @@ impl CompleteBarrierTask {
                 .barrier_wait_commit_latency
                 .start_timer();
 
-            // Iceberg pk-index sink metadata reports are handled in three steps around hummock `commit_epoch`:
-            //   1. pre_commit: persist pending rows under `pending_sink_state` (no iceberg I/O).
+            // Iceberg pk-index sink metadata is handled in four steps around Hummock `commit_epoch`:
+            //   1. pre_commit: aggregate ordinary reports, or compaction metadata with resolver
+            //      reports in a compaction End epoch, and persist one pending row per sink under
+            //      `pending_sink_state`.
             //   2. commit_epoch: advance hummock.
             //   3. commit: drive iceberg overwrite_files for queued epochs.
             //   4. advance_committed_epochs: advance the per-partial-graph committed epoch cursor.
             let mut iceberg_pk_index_commit_sink_ids = Vec::new();
-            if !self.iceberg_pk_index_sink_metadata.is_empty() {
+            if !self.iceberg_pk_index_pre_commit_metadata.is_empty() {
                 let res = context
-                    .pre_commit_iceberg_pk_index_sink_metadata(self.iceberg_pk_index_sink_metadata)
+                    .pre_commit_iceberg_pk_index_sink_metadata(
+                        self.iceberg_pk_index_pre_commit_metadata,
+                    )
                     .await?;
                 iceberg_pk_index_commit_sink_ids = res;
             }
@@ -132,40 +135,13 @@ impl CompleteBarrierTask {
                 .map(|(id, info)| (*id, info.barrier_info.prev_epoch()));
             context.advance_iceberg_pk_index_sink_committed_epochs(epochs);
 
-            // Handle list finished source IDs for refreshable batch sources
-            // Spawn this asynchronously to avoid deadlock during barrier collection
-            //
-            // This step is for fs-like refreshable-batch sources, which need to list the data first finishing loading. It guarantees finishing listing before loading.
-            // The other sources can skip this step.
-
-            if !self.list_finished_source_ids.is_empty() {
-                context
-                    .handle_list_finished_source_ids(self.list_finished_source_ids.clone())
-                    .await?;
-            }
-
-            // Handle load finished source IDs for refreshable batch sources
-            // Spawn this asynchronously to avoid deadlock during barrier collection
-            if !self.load_finished_source_ids.is_empty() {
-                context
-                    .handle_load_finished_source_ids(self.load_finished_source_ids.clone())
-                    .await?;
-            }
-
-            // Handle refresh finished table IDs for materialized view refresh completion
-            if !self.refresh_finished_table_job_ids.is_empty() {
-                context
-                    .handle_refresh_finished_table_ids(self.refresh_finished_table_job_ids.clone())
-                    .await?;
-            }
-
             for (partial_graph_id, info) in self.epoch_infos {
                 let (database_id, job_id) = from_partial_graph_id(partial_graph_id);
                 let command_name = info.post_collect_command.command_name().to_owned();
                 let elapsed_secs = info.elapsed_secs();
                 notifiers.extend(info.notifier);
                 context
-                    .post_collect_command(info.post_collect_command)
+                    .post_collect_command(info.post_collect_command, info.barrier_info.epoch())
                     .await?;
                 if job_id.is_none() {
                     Self::report_complete_event(
@@ -176,6 +152,19 @@ impl CompleteBarrierTask {
                         command_name,
                     );
                 }
+            }
+
+            // Refresh stage reports come after the commands of the barrier took effect: a stage
+            // may finish within the barrier that started the cycle.
+            if !self.refresh_load_progress.is_empty() {
+                context
+                    .handle_refresh_load_progress(self.refresh_load_progress)
+                    .await?;
+            }
+            if !self.refresh_finished_actors.is_empty() {
+                context
+                    .handle_refresh_finished_actors(self.refresh_finished_actors)
+                    .await?;
             }
 
             wait_commit_timer.observe_duration();

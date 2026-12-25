@@ -6,8 +6,8 @@
   logical_plan: |-
     LogicalProject { exprs: [(t.x + t.y) as $expr4, t.y, 2:Int32, (1:Int32 + row_number) as $expr5, sum] }
     └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY $expr1 ORDER BY $expr2 ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), sum(t.x) OVER(PARTITION BY $expr3 ORDER BY $expr2 ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, (t.y + t.y) as $expr1, (t.x - 1:Int32) as $expr2, (t.x * t.x) as $expr3] }
-        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode, (t.y + t.y) as $expr1, (t.x - 1:Int32) as $expr2, (t.x * t.x) as $expr3] }
+        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
 - id: window function call in ORDER BY
   sql: |
     create table t(x int);
@@ -16,8 +16,8 @@
     LogicalProject { exprs: [t.x] }
     └─LogicalProject { exprs: [t.x, row_number] }
       └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.x ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-        └─LogicalProject { exprs: [t.x, t._row_id, t._rw_timestamp] }
-          └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp] }
+        └─LogicalProject { exprs: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
+          └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
 - id: window function call in GROUP BY
   sql: |
     create table t(x int);
@@ -70,8 +70,8 @@
   logical_plan: |-
     LogicalProject { exprs: [first_value] }
     └─LogicalOverWindow { window_functions: [first_value(t.x) OVER(ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)] }
-      └─LogicalProject { exprs: [t.x, t._row_id, t._rw_timestamp] }
-        └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
+        └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchProject { exprs: [first_value] }
     └─BatchOverWindow { window_functions: [first_value(t.x) OVER(ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)] }
@@ -87,8 +87,8 @@
   logical_plan: |-
     LogicalProject { exprs: [first_value] }
     └─LogicalOverWindow { window_functions: [first_value(t.x) OVER(ROWS BETWEEN 2 FOLLOWING AND 2 FOLLOWING)] }
-      └─LogicalProject { exprs: [t.x, t._row_id, t._rw_timestamp, 2:Int32] }
-        └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode, 2:Int32] }
+        └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchProject { exprs: [first_value] }
     └─BatchOverWindow { window_functions: [first_value(t.x) OVER(ROWS BETWEEN 2 FOLLOWING AND 2 FOLLOWING)] }
@@ -114,8 +114,8 @@
   logical_plan: |-
     LogicalProject { exprs: [t.x, t.y, first_value] }
     └─LogicalOverWindow { window_functions: [first_value(t.x) OVER(PARTITION BY t.y ORDER BY t.x ASC ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)] }
-      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp] }
-        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchOverWindow { window_functions: [first_value(t.x) OVER(PARTITION BY t.y ORDER BY t.x ASC ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)] }
@@ -134,8 +134,8 @@
   logical_plan: |-
     LogicalProject { exprs: [t.x, t.y, first_value] }
     └─LogicalOverWindow { window_functions: [first_value(t.x) OVER(PARTITION BY t.y ORDER BY t.x ASC ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)] }
-      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp] }
-        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchOverWindow { window_functions: [first_value(t.x) OVER(PARTITION BY t.y ORDER BY t.x ASC ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)] }
@@ -155,8 +155,8 @@
   logical_plan: |-
     LogicalProject { exprs: [sum] }
     └─LogicalOverWindow { window_functions: [sum(t.x) OVER(ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)] }
-      └─LogicalProject { exprs: [t.x, t._row_id, t._rw_timestamp] }
-        └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
+        └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchNestedLoopJoin { type: Inner, predicate: true, output: [sum(sum(t.x))] }
     ├─BatchExchange { order: [], dist: Single }
@@ -177,8 +177,8 @@
   logical_plan: |-
     LogicalProject { exprs: [t.x, t.y, sum, max, min] }
     └─LogicalOverWindow { window_functions: [sum(t.x) OVER(PARTITION BY t.y ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), max(t.x) OVER(PARTITION BY t.y ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), min(t.w) OVER(PARTITION BY t.y ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)] }
-      └─LogicalProject { exprs: [t.x, t.y, t.z, t.w, t._row_id, t._rw_timestamp] }
-        └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t.w, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.x, t.y, t.z, t.w, t._row_id, t._rw_timestamp, t._rw_vnode] }
+        └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t.w, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchHashJoin { type: Inner, predicate: t.y IS NOT DISTINCT FROM t.y, output: [t.x, t.y, sum(t.x), max(t.x), min(t.w)] }
@@ -190,12 +190,12 @@
   stream_plan: |-
     StreamMaterialize { columns: [x, y, sum, max, min, t._row_id(hidden), t.y(hidden)], stream_key: [t._row_id, y], pk_columns: [t._row_id, y], pk_conflict: NoCheck }
     └─StreamExchange { dist: HashShard(t.y, t._row_id) }
-      └─StreamHashJoin { type: Inner, predicate: t.y IS NOT DISTINCT FROM t.y, output: [t.x, t.y, sum(t.x), max(t.x), min(t.w), t._row_id, t.y] }
+      └─StreamHashJoin { type: Inner, predicate: t.y IS NOT DISTINCT FROM t.y, output: [t.x, t.y, $expr1, max(t.x), min(t.w), t._row_id, t.y] }
         ├─StreamExchange { dist: HashShard(t.y) }
         │ └─StreamShare { id: 1 }
         │   └─StreamTableScan { table: t, columns: [t.x, t.y, t.w, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
-        └─StreamProject { exprs: [t.y, sum(t.x), max(t.x), min(t.w)] }
-          └─StreamHashAgg { group_key: [t.y], aggs: [sum(t.x), max(t.x), min(t.w), count] }
+        └─StreamProject { exprs: [t.y, Case((count(t.x) = 0:Int64), null:Int64, sum(t.x)) as $expr1, max(t.x), min(t.w)] }
+          └─StreamHashAgg { group_key: [t.y], aggs: [sum(t.x), max(t.x), min(t.w), count(t.x), count] }
             └─StreamExchange { dist: HashShard(t.y) }
               └─StreamShare { id: 1 }
                 └─StreamTableScan { table: t, columns: [t.x, t.y, t.w, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
@@ -206,8 +206,8 @@
   logical_plan: |-
     LogicalProject { exprs: [t.x, t.y, min] }
     └─LogicalOverWindow { window_functions: [min(t.x) OVER(PARTITION BY t.y ROWS BETWEEN 10 PRECEDING AND CURRENT ROW)] }
-      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp] }
-        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchOverWindow { window_functions: [min(t.x) OVER(PARTITION BY t.y ROWS BETWEEN 10 PRECEDING AND CURRENT ROW)] }
@@ -226,8 +226,8 @@
   logical_plan: |-
     LogicalProject { exprs: [t.x, t.y, min] }
     └─LogicalOverWindow { window_functions: [min(t.x) OVER(PARTITION BY t.y ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING)] }
-      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp] }
-        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchOverWindow { window_functions: [min(t.x) OVER(PARTITION BY t.y ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING)] }
@@ -266,8 +266,8 @@
   logical_plan: |-
     LogicalProject { exprs: [t.x, t.y, max] }
     └─LogicalOverWindow { window_functions: [max(t.x) OVER(PARTITION BY t.y ORDER BY t.x ASC RANGE BETWEEN 100 PRECEDING AND CURRENT ROW)] }
-      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp] }
-        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchOverWindow { window_functions: [max(t.x) OVER(PARTITION BY t.y ORDER BY t.x ASC RANGE BETWEEN 100 PRECEDING AND CURRENT ROW)] }
@@ -286,8 +286,8 @@
   logical_plan: |-
     LogicalProject { exprs: [t.x, t.y, max] }
     └─LogicalOverWindow { window_functions: [max(t.x) OVER(PARTITION BY t.y ORDER BY t.x ASC RANGE BETWEEN 100 PRECEDING AND UNBOUNDED FOLLOWING)] }
-      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp] }
-        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchOverWindow { window_functions: [max(t.x) OVER(PARTITION BY t.y ORDER BY t.x ASC RANGE BETWEEN 100 PRECEDING AND UNBOUNDED FOLLOWING)] }
@@ -306,8 +306,8 @@
   logical_plan: |-
     LogicalProject { exprs: [t.x, t.y, first_value] }
     └─LogicalOverWindow { window_functions: [first_value(t.x) OVER(PARTITION BY t.y ORDER BY t.x DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp] }
-        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchOverWindow { window_functions: [first_value(t.x) OVER(PARTITION BY t.y ORDER BY t.x DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
@@ -331,8 +331,8 @@
     └─LogicalFilter { predicate: (t.z > 0:Int32) AND (t.y > 0:Int32) AND (t.x > 0:Int32) AND ($expr4 <= 3.0:Decimal) AND ($expr5 > 1.0:Decimal) }
       └─LogicalProject { exprs: [t.x, t.y, t.z, Case((count = 0:Int32), null:Decimal, Sqrt((Greatest((sum::Decimal - ((sum::Decimal * sum::Decimal) / count::Decimal)), 0:Int32::Decimal) / count::Decimal))) as $expr4, Case((count <= 1:Int32), null:Decimal, Sqrt((Greatest((sum::Decimal - ((sum::Decimal * sum::Decimal) / count::Decimal)), 0:Int32::Decimal) / (count - 1:Int32)::Decimal))) as $expr5] }
         └─LogicalOverWindow { window_functions: [sum($expr1) OVER(PARTITION BY t.z ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), sum($expr2) OVER(PARTITION BY t.z ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), count($expr2) OVER(PARTITION BY t.z ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), sum($expr3) OVER(PARTITION BY t.z ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), sum(t.x) OVER(PARTITION BY t.z ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), count(t.x) OVER(PARTITION BY t.z ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.x, t.y, t.z, t.w, t._row_id, t._rw_timestamp, ((t.x - t.y) * (t.x - t.y)) as $expr1, (t.x - t.y) as $expr2, (t.x * t.x) as $expr3] }
-            └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t.w, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.x, t.y, t.z, t.w, t._row_id, t._rw_timestamp, t._rw_vnode, ((t.x - t.y) * (t.x - t.y)) as $expr1, (t.x - t.y) as $expr2, (t.x * t.x) as $expr3] }
+            └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t.w, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchProject { exprs: [t.x, t.y, t.z, Case((count = 0:Int32), null:Decimal, Sqrt((Greatest((sum::Decimal - ((sum::Decimal * sum::Decimal) / count::Decimal)), 0:Decimal) / count::Decimal))) as $expr4, Case((count <= 1:Int32), null:Decimal, Sqrt((Greatest((sum::Decimal - ((sum::Decimal * sum::Decimal) / count::Decimal)), 0:Decimal) / (count - 1:Int32)::Decimal))) as $expr5] }
@@ -366,8 +366,8 @@
     └─LogicalFilter { predicate: (t.z > 0:Int32) AND (t.y > 0:Int32) AND (t.x > 0:Int32) AND ($expr4 <= 3.0:Decimal) }
       └─LogicalProject { exprs: [t.x, t.y, t.z, Case((count = 0:Int32), null:Decimal, (sum::Decimal / count::Decimal)) as $expr4] }
         └─LogicalOverWindow { window_functions: [sum($expr1) OVER(PARTITION BY $expr2 ORDER BY $expr3 ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), count($expr1) OVER(PARTITION BY $expr2 ORDER BY $expr3 ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.x, t.y, t.z, t.w, t._row_id, t._rw_timestamp, (t.z * t.z) as $expr1, (t.y + 1:Int32) as $expr2, Abs(t.w) as $expr3] }
-            └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t.w, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.x, t.y, t.z, t.w, t._row_id, t._rw_timestamp, t._rw_vnode, (t.z * t.z) as $expr1, (t.y + 1:Int32) as $expr2, Abs(t.w) as $expr3] }
+            └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t.w, t._row_id, t._rw_timestamp, t._rw_vnode] }
   optimized_logical_plan_for_batch: |-
     LogicalProject { exprs: [t.x, t.y, t.z, Case((count = 0:Int32), null:Decimal, (sum::Decimal / count::Decimal)) as $expr4] }
     └─LogicalFilter { predicate: (t.z > 0:Int32) AND (t.y > 0:Int32) AND (t.x > 0:Int32) AND (Case((count = 0:Int32), null:Decimal, (sum::Decimal / count::Decimal)) <= 3.0:Decimal) }
@@ -398,8 +398,8 @@
   logical_plan: |-
     LogicalProject { exprs: [t.id, Case((count = 0:Int32), null:Float64, (sum / count::Float64)) as $expr1] }
     └─LogicalOverWindow { window_functions: [sum(t.val) OVER(PARTITION BY t.grp ORDER BY t.id ASC ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING), count(t.val) OVER(PARTITION BY t.grp ORDER BY t.id ASC ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING)] }
-      └─LogicalProject { exprs: [t.id, t.grp, t.val, t._row_id, t._rw_timestamp] }
-        └─LogicalScan { table: t, columns: [t.id, t.grp, t.val, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.id, t.grp, t.val, t._row_id, t._rw_timestamp, t._rw_vnode] }
+        └─LogicalScan { table: t, columns: [t.id, t.grp, t.val, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchProject { exprs: [t.id, Case((count = 0:Int32), null:Float64, (sum / count::Float64)) as $expr1] }
@@ -425,8 +425,8 @@
   logical_plan: |-
     LogicalProject { exprs: [row_number, rank, dense_rank] }
     └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.x ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), rank() OVER(PARTITION BY t.x ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), dense_rank() OVER(PARTITION BY t.x ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-      └─LogicalProject { exprs: [t.x, t._row_id, t._rw_timestamp] }
-        └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
+        └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
   optimized_logical_plan_for_stream: |-
     LogicalProject { exprs: [row_number, rank, dense_rank] }
     └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.x ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), rank() OVER(PARTITION BY t.x ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), dense_rank() OVER(PARTITION BY t.x ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
@@ -451,8 +451,8 @@
   logical_plan: |-
     LogicalProject { exprs: [row_number] }
     └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.x ORDER BY t.y ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp] }
-        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchProject { exprs: [row_number] }
@@ -477,8 +477,8 @@
     └─LogicalFilter { predicate: (row_number < 3:Int32) }
       └─LogicalProject { exprs: [t.x, row_number] }
         └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.x ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.x, t._row_id, t._rw_timestamp] }
-            └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
+            └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchFilter { predicate: (row_number < 3:Int32) }
@@ -503,8 +503,8 @@
     └─LogicalFilter { predicate: (row_number = 2:Int32) }
       └─LogicalProject { exprs: [t.x, t.y, row_number] }
         └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.x ORDER BY t.y ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp] }
-            └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+            └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchFilter { predicate: (row_number = 2:Int32) }
@@ -531,8 +531,8 @@
     └─LogicalFilter { predicate: (row_number <= 3:Int32) }
       └─LogicalProject { exprs: [t.x, t.y, row_number] }
         └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.y ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp] }
-            └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+            └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
   optimized_logical_plan_for_batch: |-
     LogicalProject { exprs: [t.x, t.y] }
     └─LogicalFilter { predicate: (row_number <= 3:Int32) }
@@ -562,8 +562,8 @@
     └─LogicalFilter { predicate: (row_number < 3:Int32) AND (t.x > t.y) }
       └─LogicalProject { exprs: [t.x, t.y, row_number] }
         └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.y ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp] }
-            └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+            └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
   optimized_logical_plan_for_batch: |-
     LogicalProject { exprs: [t.x, t.y] }
     └─LogicalFilter { predicate: (row_number < 3:Int32) AND (t.x > t.y) }
@@ -676,8 +676,8 @@
     └─LogicalFilter { predicate: (rank <= 3:Int32) }
       └─LogicalProject { exprs: [t.x, t.y, rank] }
         └─LogicalOverWindow { window_functions: [rank() OVER(PARTITION BY t.y ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp] }
-            └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+            └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
   optimized_logical_plan_for_batch: |-
     LogicalProject { exprs: [t.x, t.y] }
     └─LogicalFilter { predicate: (rank <= 3:Int32) }
@@ -708,8 +708,8 @@
     └─LogicalFilter { predicate: (rank <= 3:Int32) AND (rank > 1:Int32) }
       └─LogicalProject { exprs: [t.x, t.y, rank] }
         └─LogicalOverWindow { window_functions: [rank() OVER(PARTITION BY t.y ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp] }
-            └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+            └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchProject { exprs: [t.x, t.y] }
@@ -825,8 +825,8 @@
     └─LogicalFilter { predicate: (3:Int32 < row_number) AND (row_number = 6:Int32) AND (row_number <= 5:Int32) }
       └─LogicalProject { exprs: [t.x, t.y, row_number] }
         └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.y ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp] }
-            └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+            └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchProject { exprs: [t.x, t.y] }
@@ -853,8 +853,8 @@
     └─LogicalFilter { predicate: (row_number = 1:Int32) }
       └─LogicalProject { exprs: [t.x, t.y, row_number] }
         └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.x ORDER BY t.y ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp] }
-            └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+            └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
   optimized_logical_plan_for_batch: |-
     LogicalProject { exprs: [t.x, t.y] }
     └─LogicalFilter { predicate: (row_number = 1:Int32) }
@@ -886,8 +886,8 @@
     └─LogicalFilter { predicate: (row_number <= 1:Int32) }
       └─LogicalProject { exprs: [t.x, t.y, t.z, row_number] }
         └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.x, t.y ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.x, t.y, t.z, t._row_id, t._rw_timestamp] }
-            └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.x, t.y, t.z, t._row_id, t._rw_timestamp, t._rw_vnode] }
+            └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t._row_id, t._rw_timestamp, t._rw_vnode] }
   optimized_logical_plan_for_batch: |-
     LogicalProject { exprs: [t.z] }
     └─LogicalFilter { predicate: (row_number <= 1:Int32) }
@@ -921,21 +921,26 @@
     └── BatchPlanNode
 
     Table 0
-    ├── columns: [ t_x, t_y, t_z, t__row_id, _rw_timestamp ]
+    ├── columns: [ t_x, t_y, t_z, t__row_id, _rw_timestamp, _rw_vnode ]
     ├── primary key: [ $0 ASC, $1 ASC, $0 ASC, $3 ASC ]
     ├── value indices: [ 0, 1, 2, 3 ]
     ├── distribution key: [ 0, 1 ]
     └── read pk prefix len hint: 2
 
     Table 1
-    ├── columns: [ vnode, epoch, row_count, is_epoch_finished, _row_id, _rw_timestamp ]
+    ├── columns: [ vnode, epoch, row_count, is_epoch_finished, _row_id, _rw_timestamp, _rw_vnode ]
     ├── primary key: [ $0 ASC ]
     ├── value indices: [ 1, 2, 3, 4 ]
     ├── distribution key: [ 0 ]
     ├── read pk prefix len hint: 1
     └── vnode column idx: 0
 
-    Table 4294967294 { columns: [ z, t.x, t.y, _rw_timestamp ], primary key: [ $1 ASC, $2 ASC ], value indices: [ 0, 1, 2 ], distribution key: [ 1, 2 ], read pk prefix len hint: 2 }
+    Table 4294967294
+    ├── columns: [ z, t.x, t.y, _rw_timestamp, _rw_vnode ]
+    ├── primary key: [ $1 ASC, $2 ASC ]
+    ├── value indices: [ 0, 1, 2 ]
+    ├── distribution key: [ 1, 2 ]
+    └── read pk prefix len hint: 2
 
 - id: TopN among multiple window function calls
   sql: |
@@ -955,8 +960,8 @@
     └─LogicalFilter { predicate: (row_number < 10:Int32) AND (row_number < 10:Int32) AND (rank < 10:Int32) }
       └─LogicalProject { exprs: [t.x, t.y, t.z, row_number, row_number, rank] }
         └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.x ORDER BY t.y ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), row_number() OVER(PARTITION BY t.x, t.y ORDER BY t.z ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), rank() OVER(PARTITION BY t.x, t.y ORDER BY t.z ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.x, t.y, t.z, t._row_id, t._rw_timestamp] }
-            └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.x, t.y, t.z, t._row_id, t._rw_timestamp, t._rw_vnode] }
+            └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t._row_id, t._rw_timestamp, t._rw_vnode] }
   optimized_logical_plan_for_stream: |-
     LogicalProject { exprs: [row_number] }
     └─LogicalFilter { predicate: (row_number < 10:Int32) AND (row_number < 10:Int32) }
@@ -1001,8 +1006,8 @@
     └─LogicalFilter { predicate: (row_number < 10:Int32) }
       └─LogicalProject { exprs: [t.x, t.y, t.z, row_number, row_number, rank] }
         └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.x ORDER BY t.y ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), row_number() OVER(PARTITION BY t.x, t.y ORDER BY t.z ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), rank() OVER(PARTITION BY t.x, t.y ORDER BY t.z ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.x, t.y, t.z, t._row_id, t._rw_timestamp] }
-            └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.x, t.y, t.z, t._row_id, t._rw_timestamp, t._rw_vnode] }
+            └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t._row_id, t._rw_timestamp, t._rw_vnode] }
   optimized_logical_plan_for_stream: |-
     LogicalProject { exprs: [row_number, rank] }
     └─LogicalFilter { predicate: (row_number < 10:Int32) }
@@ -1043,8 +1048,8 @@
     └─LogicalFilter { predicate: ($expr1 < 10:Int32) }
       └─LogicalProject { exprs: [t.a, t.b, t.c, (row_number - 1:Int32) as $expr1] }
         └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.a ORDER BY t.b ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.a, t.b, t.c, t._row_id, t._rw_timestamp] }
-            └─LogicalScan { table: t, columns: [t.a, t.b, t.c, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.a, t.b, t.c, t._row_id, t._rw_timestamp, t._rw_vnode] }
+            └─LogicalScan { table: t, columns: [t.a, t.b, t.c, t._row_id, t._rw_timestamp, t._rw_vnode] }
   optimized_logical_plan_for_batch: |-
     LogicalProject { exprs: [t.a, t.b, t.c] }
     └─LogicalFilter { predicate: ((row_number - 1:Int32) < 10:Int32) }
@@ -1069,8 +1074,8 @@
     └─LogicalFilter { predicate: ($expr1 = 6:Int32) }
       └─LogicalProject { exprs: [t.a, t.b, t.c, (row_number + 5:Int32) as $expr1] }
         └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.a ORDER BY t.b ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.a, t.b, t.c, t._row_id, t._rw_timestamp] }
-            └─LogicalScan { table: t, columns: [t.a, t.b, t.c, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.a, t.b, t.c, t._row_id, t._rw_timestamp, t._rw_vnode] }
+            └─LogicalScan { table: t, columns: [t.a, t.b, t.c, t._row_id, t._rw_timestamp, t._rw_vnode] }
   optimized_logical_plan_for_batch: |-
     LogicalProject { exprs: [t.a, t.b, t.c] }
     └─LogicalFilter { predicate: ((row_number + 5:Int32) = 6:Int32) }
@@ -1095,8 +1100,8 @@
     └─LogicalFilter { predicate: ($expr1 = 2:Int32) }
       └─LogicalProject { exprs: [t.a, t.b, t.c, (row_number + 1:Int32) as $expr1] }
         └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.a ORDER BY t.b ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.a, t.b, t.c, t._row_id, t._rw_timestamp] }
-            └─LogicalScan { table: t, columns: [t.a, t.b, t.c, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.a, t.b, t.c, t._row_id, t._rw_timestamp, t._rw_vnode] }
+            └─LogicalScan { table: t, columns: [t.a, t.b, t.c, t._row_id, t._rw_timestamp, t._rw_vnode] }
   optimized_logical_plan_for_batch: |-
     LogicalProject { exprs: [t.a, t.b, t.c, (row_number + 1:Int32) as $expr1] }
     └─LogicalFilter { predicate: ((row_number + 1:Int32) = 2:Int32) }
@@ -1123,8 +1128,8 @@
     └─LogicalFilter { predicate: ($expr1 = 3:Int32) }
       └─LogicalProject { exprs: [t.a, t.b, t.c, ((row_number * 2:Int32) + 1:Int32) as $expr1] }
         └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.a ORDER BY t.b ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-          └─LogicalProject { exprs: [t.a, t.b, t.c, t._row_id, t._rw_timestamp] }
-            └─LogicalScan { table: t, columns: [t.a, t.b, t.c, t._row_id, t._rw_timestamp] }
+          └─LogicalProject { exprs: [t.a, t.b, t.c, t._row_id, t._rw_timestamp, t._rw_vnode] }
+            └─LogicalScan { table: t, columns: [t.a, t.b, t.c, t._row_id, t._rw_timestamp, t._rw_vnode] }
   optimized_logical_plan_for_batch: |-
     LogicalProject { exprs: [t.a, t.b, t.c, ((row_number * 2:Int32) + 1:Int32) as $expr1] }
     └─LogicalFilter { predicate: (((row_number * 2:Int32) + 1:Int32) = 3:Int32) }
@@ -1181,13 +1186,14 @@
     ) WHERE rownum <= 3;
   stream_plan: |-
     StreamMaterialize { columns: [window_start, window_end, supplier_id, price, cnt], stream_key: [window_start, window_end, supplier_id], pk_columns: [window_start, window_end, supplier_id], pk_conflict: NoCheck }
-    └─StreamGroupTopN { order: [sum(bid.price) DESC], limit: 3, offset: 0, group_key: [$expr1, $expr2] }
+    └─StreamGroupTopN { order: [$expr3 DESC], limit: 3, offset: 0, group_key: [$expr1, $expr2] }
       └─StreamExchange { dist: HashShard($expr1, $expr2) }
-        └─StreamHashAgg { group_key: [$expr1, $expr2, bid.supplier_id], aggs: [sum(bid.price), count] }
-          └─StreamExchange { dist: HashShard($expr1, $expr2, bid.supplier_id) }
-            └─StreamProject { exprs: [$expr1, ($expr1 + '00:10:00':Interval) as $expr2, bid.supplier_id, bid.price, bid._row_id] }
-              └─StreamProject { exprs: [bid.bidtime, bid.price, bid.supplier_id, TumbleStart(bid.bidtime, '00:10:00':Interval) as $expr1, bid._row_id] }
-                └─StreamTableScan { table: bid, columns: [bid.bidtime, bid.price, bid.supplier_id, bid._row_id], stream_scan_type: SnapshotBackfill, stream_key: [bid._row_id], pk: [_row_id], dist: UpstreamHashShard(bid._row_id) }
+        └─StreamProject { exprs: [$expr1, $expr2, bid.supplier_id, Case((count(bid.price) = 0:Int64), null:Decimal, sum(bid.price)) as $expr3, count] }
+          └─StreamHashAgg { group_key: [$expr1, $expr2, bid.supplier_id], aggs: [sum(bid.price), count, count(bid.price)] }
+            └─StreamExchange { dist: HashShard($expr1, $expr2, bid.supplier_id) }
+              └─StreamProject { exprs: [$expr1, ($expr1 + '00:10:00':Interval) as $expr2, bid.supplier_id, bid.price, bid._row_id] }
+                └─StreamProject { exprs: [bid.bidtime, bid.price, bid.supplier_id, TumbleStart(bid.bidtime, '00:10:00':Interval) as $expr1, bid._row_id] }
+                  └─StreamTableScan { table: bid, columns: [bid.bidtime, bid.price, bid.supplier_id, bid._row_id], stream_scan_type: SnapshotBackfill, stream_key: [bid._row_id], pk: [_row_id], dist: UpstreamHashShard(bid._row_id) }
 - before:
   - create_bid
   sql: |
@@ -1222,8 +1228,8 @@
         └─LogicalFilter { predicate: (row_number <= 3:Int32) }
           └─LogicalProject { exprs: [t.x, t.y, t.z, row_number] }
             └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.x ORDER BY t.y ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-              └─LogicalProject { exprs: [t.x, t.y, t.z, t._row_id, t._rw_timestamp] }
-                └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t._row_id, t._rw_timestamp] }
+              └─LogicalProject { exprs: [t.x, t.y, t.z, t._row_id, t._rw_timestamp, t._rw_vnode] }
+                └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchProject { exprs: [t.z] }
@@ -1258,9 +1264,9 @@
       │   └─LogicalFilter { predicate: (row_number = 1:Int32) }
       │     └─LogicalProject { exprs: [t.x, t.y, t.z, row_number] }
       │       └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.x ORDER BY t.y ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-      │         └─LogicalProject { exprs: [t.x, t.y, t.z, t._row_id, t._rw_timestamp] }
-      │           └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t._row_id, t._rw_timestamp] }
-      └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t._row_id, t._rw_timestamp] }
+      │         └─LogicalProject { exprs: [t.x, t.y, t.z, t._row_id, t._rw_timestamp, t._rw_vnode] }
+      │           └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t._row_id, t._rw_timestamp, t._rw_vnode] }
+      └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchHashJoin { type: Inner, predicate: t.x = t.x, output: [t.x, t.x, t.z, t.y, t.z] }
@@ -1288,8 +1294,8 @@
   logical_plan: |-
     LogicalProject { exprs: [t.x, t.y, t.z, rank, sum, row_number, rank] }
     └─LogicalOverWindow { window_functions: [rank() OVER(PARTITION BY t.x ORDER BY t.y ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), sum(t.x) OVER(PARTITION BY t.z ORDER BY t.y ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), row_number() OVER(PARTITION BY t.x ORDER BY t.y ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), rank() OVER(PARTITION BY t.y ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-      └─LogicalProject { exprs: [t.x, t.y, t.z, t._row_id, t._rw_timestamp] }
-        └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.x, t.y, t.z, t._row_id, t._rw_timestamp, t._rw_vnode] }
+        └─LogicalScan { table: t, columns: [t.x, t.y, t.z, t._row_id, t._rw_timestamp, t._rw_vnode] }
   optimized_logical_plan_for_batch: |-
     LogicalOverWindow { window_functions: [rank() OVER(PARTITION BY t.y ORDER BY t.x ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
     └─LogicalOverWindow { window_functions: [row_number() OVER(PARTITION BY t.x ORDER BY t.y ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
@@ -1428,8 +1434,8 @@
   logical_plan: |-
     LogicalProject { exprs: [count, count, count, count, count, count] }
     └─LogicalOverWindow { window_functions: [count() OVER(PARTITION BY 1:Int32 ORDER BY t.i ASC RANGE BETWEEN 1 PRECEDING AND CURRENT ROW), count() OVER(PARTITION BY 1:Int32 ORDER BY t.bi ASC RANGE BETWEEN 1 PRECEDING AND CURRENT ROW), count() OVER(PARTITION BY 1:Int32 ORDER BY t.d ASC RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW), count() OVER(PARTITION BY 1:Int32 ORDER BY t.f ASC RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW), count() OVER(PARTITION BY 1:Int32 ORDER BY t.ts ASC RANGE BETWEEN 1 day 01:00:00 PRECEDING AND CURRENT ROW), count() OVER(PARTITION BY 1:Int32 ORDER BY t.tstz ASC RANGE BETWEEN 00:01:00 PRECEDING AND CURRENT ROW)] }
-      └─LogicalProject { exprs: [t.i, t.bi, t.d, t.f, t.da, t.t, t.ts, t.tstz, t.itv, t._row_id, t._rw_timestamp, 1:Int32] }
-        └─LogicalScan { table: t, columns: [t.i, t.bi, t.d, t.f, t.da, t.t, t.ts, t.tstz, t.itv, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.i, t.bi, t.d, t.f, t.da, t.t, t.ts, t.tstz, t.itv, t._row_id, t._rw_timestamp, t._rw_vnode, 1:Int32] }
+        └─LogicalScan { table: t, columns: [t.i, t.bi, t.d, t.f, t.da, t.t, t.ts, t.tstz, t.itv, t._row_id, t._rw_timestamp, t._rw_vnode] }
   optimized_logical_plan_for_stream: |-
     LogicalProject { exprs: [count, count, count, count, count, count] }
     └─LogicalOverWindow { window_functions: [count() OVER(PARTITION BY 1:Int32 ORDER BY t.tstz ASC RANGE BETWEEN 00:01:00 PRECEDING AND CURRENT ROW)] }
@@ -1533,8 +1539,8 @@
   logical_plan: |-
     LogicalProject { exprs: [first_value, first_value, first_value, first_value, first_value, first_value] }
     └─LogicalOverWindow { window_functions: [first_value(t.i) OVER(PARTITION BY t.bi ORDER BY t.i ASC SESSION WITH GAP 10), first_value(t.bi) OVER(PARTITION BY t.i ORDER BY t.bi ASC SESSION WITH GAP 10), first_value(t.i) OVER(PARTITION BY t.bi ORDER BY t.d ASC SESSION WITH GAP 1.5), first_value(t.i) OVER(PARTITION BY t.bi ORDER BY t.f ASC SESSION WITH GAP 1.5), first_value(t.i) OVER(PARTITION BY t.bi ORDER BY t.ts ASC SESSION WITH GAP 1 day 01:00:00), first_value(t.i) OVER(PARTITION BY t.bi ORDER BY t.tstz ASC SESSION WITH GAP 00:01:00)] }
-      └─LogicalProject { exprs: [t.i, t.bi, t.d, t.f, t.da, t.t, t.ts, t.tstz, t.itv, t._row_id, t._rw_timestamp] }
-        └─LogicalScan { table: t, columns: [t.i, t.bi, t.d, t.f, t.da, t.t, t.ts, t.tstz, t.itv, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.i, t.bi, t.d, t.f, t.da, t.t, t.ts, t.tstz, t.itv, t._row_id, t._rw_timestamp, t._rw_vnode] }
+        └─LogicalScan { table: t, columns: [t.i, t.bi, t.d, t.f, t.da, t.t, t.ts, t.tstz, t.itv, t._row_id, t._rw_timestamp, t._rw_vnode] }
   optimized_logical_plan_for_stream: |-
     LogicalProject { exprs: [first_value, first_value, first_value, first_value, first_value, first_value] }
     └─LogicalOverWindow { window_functions: [first_value(t.i) OVER(PARTITION BY t.bi ORDER BY t.tstz ASC SESSION WITH GAP 00:01:00)] }
@@ -1581,8 +1587,8 @@
   logical_plan: |-
     LogicalProject { exprs: [first_value, last_value] }
     └─LogicalOverWindow { window_functions: [first_value(t.i) OVER(PARTITION BY t.bi ORDER BY t.ts ASC SESSION WITH GAP 00:10:00), last_value(t.i) OVER(PARTITION BY t.bi ORDER BY t.ts ASC SESSION WITH GAP 00:10:00)] }
-      └─LogicalProject { exprs: [t.i, t.bi, t.ts, t._row_id, t._rw_timestamp] }
-        └─LogicalScan { table: t, columns: [t.i, t.bi, t.ts, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.i, t.bi, t.ts, t._row_id, t._rw_timestamp, t._rw_vnode] }
+        └─LogicalScan { table: t, columns: [t.i, t.bi, t.ts, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchProject { exprs: [first_value, last_value] }
@@ -1597,6 +1603,101 @@
         └─StreamEowcSort { sort_column: t.ts }
           └─StreamExchange { dist: HashShard(t.bi) }
             └─StreamTableScan { table: t, columns: [t.i, t.bi, t.ts, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+  eowc_stream_dist_plan: |+
+    Fragment 0
+    StreamMaterialize { columns: [window_start, window_end, t._row_id(hidden), t.bi(hidden)], stream_key: [t._row_id, t.bi], pk_columns: [t._row_id, t.bi], pk_conflict: NoCheck }
+    └── StreamProject { exprs: [first_value, last_value, t._row_id, t.bi] }
+        └── StreamEowcOverWindow { window_functions: [first_value(t.i) OVER(PARTITION BY t.bi ORDER BY t.ts ASC SESSION WITH GAP 00:10:00), last_value(t.i) OVER(PARTITION BY t.bi ORDER BY t.ts ASC SESSION WITH GAP 00:10:00)] }
+            ├── tables: [ EowcOverWindow: 0, EowcOverWindowIntermediateState: 1, EowcOverWindowWatermarkTrigger: 2 ]
+            └── StreamEowcSort { sort_column: t.ts } { tables: [ Sort: 3 ] }
+                └── StreamExchange Hash([1]) from 1
+
+    Fragment 1
+    StreamTableScan { table: t, columns: [t.i, t.bi, t.ts, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) } { tables: [ StreamScan: 4 ] }
+    ├── Upstream
+    └── BatchPlanNode
+
+    Table 0 { columns: [ t_i, t_bi, t_ts, t__row_id, _rw_timestamp, _rw_vnode ], primary key: [ $1 ASC, $2 ASC, $3 ASC ], value indices: [ 0, 1, 2, 3 ], distribution key: [ 1 ], read pk prefix len hint: 1 }
+
+    Table 1 { columns: [ t_bi, state_0, state_1, progress, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 0, 1, 2, 3 ], distribution key: [ 0 ], read pk prefix len hint: 1 }
+
+    Table 2 { columns: [ trigger_watermark, trigger_exclusive, t_bi, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC, $1 ASC, $2 ASC ], value indices: [ 0, 1, 2 ], distribution key: [ 2 ], read pk prefix len hint: 0 }
+
+    Table 3 { columns: [ t_i, t_bi, t_ts, t__row_id, _rw_timestamp, _rw_vnode ], primary key: [ $2 ASC, $1 ASC, $3 ASC ], value indices: [ 0, 1, 2, 3 ], distribution key: [ 1 ], read pk prefix len hint: 0 }
+
+    Table 4
+    ├── columns: [ vnode, epoch, row_count, is_epoch_finished, _row_id, _rw_timestamp, _rw_vnode ]
+    ├── primary key: [ $0 ASC ]
+    ├── value indices: [ 1, 2, 3, 4 ]
+    ├── distribution key: [ 0 ]
+    ├── read pk prefix len hint: 1
+    └── vnode column idx: 0
+
+    Table 4294967294 { columns: [ window_start, window_end, t._row_id, t.bi, _rw_timestamp, _rw_vnode ], primary key: [ $2 ASC, $3 ASC ], value indices: [ 0, 1, 2, 3 ], distribution key: [ 3 ], read pk prefix len hint: 2 }
+
+- sql: |
+    create table t (i int, bi bigint, f float, watermark for f as f - 1) append only;
+    select
+        count(*) over (partition by bi order by f range between 1 preceding and 1 preceding) as cnt
+    from t;
+  eowc_stream_dist_plan: |+
+    Fragment 0
+    StreamMaterialize { columns: [cnt, t._row_id(hidden), t.bi(hidden)], stream_key: [t._row_id, t.bi], pk_columns: [t._row_id, t.bi], pk_conflict: NoCheck }
+    └── StreamProject { exprs: [count, t._row_id, t.bi] }
+        └── StreamEowcOverWindow { window_functions: [count() OVER(PARTITION BY t.bi ORDER BY t.f ASC RANGE BETWEEN 1 PRECEDING AND 1 PRECEDING)] }
+            ├── tables: [ EowcOverWindow: 0, EowcOverWindowIntermediateState: 1, EowcOverWindowWatermarkTrigger: 2 ]
+            └── StreamEowcSort { sort_column: t.f } { tables: [ Sort: 3 ] }
+                └── StreamExchange Hash([0]) from 1
+
+    Fragment 1
+    StreamTableScan { table: t, columns: [t.bi, t.f, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+    ├── tables: [ StreamScan: 4 ]
+    ├── Upstream
+    └── BatchPlanNode
+
+    Table 0
+    ├── columns: [ t_bi, t_f, t__row_id, _rw_timestamp, _rw_vnode ]
+    ├── primary key: [ $0 ASC, $1 ASC, $2 ASC ]
+    ├── value indices: [ 0, 1, 2 ]
+    ├── distribution key: [ 0 ]
+    └── read pk prefix len hint: 1
+
+    Table 1
+    ├── columns: [ t_bi, state_0, progress, _rw_timestamp, _rw_vnode ]
+    ├── primary key: [ $0 ASC ]
+    ├── value indices: [ 0, 1, 2 ]
+    ├── distribution key: [ 0 ]
+    └── read pk prefix len hint: 1
+
+    Table 2
+    ├── columns: [ trigger_watermark, trigger_exclusive, t_bi, _rw_timestamp, _rw_vnode ]
+    ├── primary key: [ $0 ASC, $1 ASC, $2 ASC ]
+    ├── value indices: [ 0, 1, 2 ]
+    ├── distribution key: [ 2 ]
+    └── read pk prefix len hint: 0
+
+    Table 3
+    ├── columns: [ t_bi, t_f, t__row_id, _rw_timestamp, _rw_vnode ]
+    ├── primary key: [ $1 ASC, $0 ASC, $2 ASC ]
+    ├── value indices: [ 0, 1, 2 ]
+    ├── distribution key: [ 0 ]
+    └── read pk prefix len hint: 0
+
+    Table 4
+    ├── columns: [ vnode, epoch, row_count, is_epoch_finished, _row_id, _rw_timestamp, _rw_vnode ]
+    ├── primary key: [ $0 ASC ]
+    ├── value indices: [ 1, 2, 3, 4 ]
+    ├── distribution key: [ 0 ]
+    ├── read pk prefix len hint: 1
+    └── vnode column idx: 0
+
+    Table 4294967294
+    ├── columns: [ cnt, t._row_id, t.bi, _rw_timestamp, _rw_vnode ]
+    ├── primary key: [ $1 ASC, $2 ASC ]
+    ├── value indices: [ 0, 1, 2 ]
+    ├── distribution key: [ 2 ]
+    └── read pk prefix len hint: 2
+
 - sql: |
     create table t (i int, bi bigint, d decimal, f float, da date, t time, ts timestamp, tstz timestamptz, itv interval);
     select
@@ -1638,8 +1739,8 @@
   logical_plan: |-
     LogicalProject { exprs: [first_value] }
     └─LogicalOverWindow { window_functions: [first_value(t.val IGNORE NULLS) OVER(PARTITION BY 1:Int32 ORDER BY t.ts ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
-      └─LogicalProject { exprs: [t.ts, t.val, t._row_id, t._rw_timestamp, 1:Int32] }
-        └─LogicalScan { table: t, columns: [t.ts, t.val, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.ts, t.val, t._row_id, t._rw_timestamp, t._rw_vnode, 1:Int32] }
+        └─LogicalScan { table: t, columns: [t.ts, t.val, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchProject { exprs: [first_value] }
@@ -1663,8 +1764,8 @@
   logical_plan: |-
     LogicalProject { exprs: [last_value] }
     └─LogicalOverWindow { window_functions: [last_value(t.val IGNORE NULLS) OVER(PARTITION BY 1:Int32 ORDER BY t.ts ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)] }
-      └─LogicalProject { exprs: [t.ts, t.val, t._row_id, t._rw_timestamp, 1:Int32] }
-        └─LogicalScan { table: t, columns: [t.ts, t.val, t._row_id, t._rw_timestamp] }
+      └─LogicalProject { exprs: [t.ts, t.val, t._row_id, t._rw_timestamp, t._rw_vnode, 1:Int32] }
+        └─LogicalScan { table: t, columns: [t.ts, t.val, t._row_id, t._rw_timestamp, t._rw_vnode] }
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchProject { exprs: [last_value] }
@@ -1724,3 +1825,108 @@
     Caused by:
       Feature is not yet implemented: `IGNORE NULLS` is not supported for `lead` yet
     No tracking issue yet. Feel free to submit a feature request at https://github.com/risingwavelabs/risingwave/issues/new?labels=type%2Ffeature&template=feature_request.yml
+- name: forward watermark on the first order key column for frames without following rows
+  sql: |
+    create table t (a int, b int, ts timestamp, watermark for ts as ts - interval '1 minute') append only;
+    select
+      *,
+      lag(b) over (partition by a order by ts),
+      row_number() over (partition by a order by ts),
+      sum(b) over (partition by a order by ts range between interval '1 hour' preceding and current row)
+    from t;
+  stream_plan: |-
+    StreamMaterialize { columns: [a, b, ts, lag, row_number, sum, t._row_id(hidden)], stream_key: [t._row_id, a], pk_columns: [t._row_id, a], pk_conflict: NoCheck, watermark_columns: [ts] }
+    └─StreamProject { exprs: [t.a, t.b, t.ts, first_value, row_number, sum, t._row_id], output_watermarks: [[t.ts]] }
+      └─StreamOverWindow { window_functions: [first_value(t.b) OVER(PARTITION BY t.a ORDER BY t.ts ASC ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING), sum(t.b) OVER(PARTITION BY t.a ORDER BY t.ts ASC RANGE BETWEEN 01:00:00 PRECEDING AND CURRENT ROW), row_number() OVER(PARTITION BY t.a ORDER BY t.ts ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)], output_watermarks: [[t.ts]] }
+        └─StreamExchange { dist: HashShard(t.a) }
+          └─StreamTableScan { table: t, columns: [t.a, t.b, t.ts, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: do not forward watermark on the order key column if any frame has following rows
+  sql: |
+    create table t (a int, b int, ts timestamp, watermark for ts as ts - interval '1 minute') append only;
+    select
+      *,
+      lag(b) over (partition by a order by ts),
+      lead(b) over (partition by a order by ts)
+    from t;
+  stream_plan: |-
+    StreamMaterialize { columns: [a, b, ts, t._row_id(hidden), lag, lead], stream_key: [t._row_id, a], pk_columns: [t._row_id, a], pk_conflict: NoCheck }
+    └─StreamOverWindow { window_functions: [first_value(t.b) OVER(PARTITION BY t.a ORDER BY t.ts ASC ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING), first_value(t.b) OVER(PARTITION BY t.a ORDER BY t.ts ASC ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING)] }
+      └─StreamExchange { dist: HashShard(t.a) }
+        └─StreamTableScan { table: t, columns: [t.a, t.b, t.ts, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: do not forward watermark on the order key column for descending order with preceding rows
+  sql: |
+    create table t (a int, b int, ts timestamp, watermark for ts as ts - interval '1 minute') append only;
+    select
+      *,
+      row_number() over (partition by a order by ts desc)
+    from t;
+  stream_plan: |-
+    StreamMaterialize { columns: [a, b, ts, t._row_id(hidden), row_number], stream_key: [t._row_id, a], pk_columns: [t._row_id, a], pk_conflict: NoCheck }
+    └─StreamOverWindow { window_functions: [row_number() OVER(PARTITION BY t.a ORDER BY t.ts DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)] }
+      └─StreamExchange { dist: HashShard(t.a) }
+        └─StreamTableScan { table: t, columns: [t.a, t.b, t.ts, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: forward watermark on the first order key column for descending order with only following rows
+  sql: |
+    create table t (a int, b int, ts timestamp, watermark for ts as ts - interval '1 minute') append only;
+    select
+      *,
+      lead(b) over (partition by a order by ts desc)
+    from t;
+  stream_plan: |-
+    StreamMaterialize { columns: [a, b, ts, t._row_id(hidden), lead], stream_key: [t._row_id, a], pk_columns: [t._row_id, a], pk_conflict: NoCheck, watermark_columns: [ts] }
+    └─StreamOverWindow { window_functions: [first_value(t.b) OVER(PARTITION BY t.a ORDER BY t.ts DESC ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING)], output_watermarks: [[t.ts]] }
+      └─StreamExchange { dist: HashShard(t.a) }
+        └─StreamTableScan { table: t, columns: [t.a, t.b, t.ts, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: do not forward watermark on the order key column if NULLs are not ordered as the largest
+  sql: |
+    create table t (a int, b int, ts timestamp, watermark for ts as ts - interval '1 minute') append only;
+    select
+      *,
+      lag(b) over (partition by a order by ts asc nulls first)
+    from t;
+  stream_plan: |-
+    StreamMaterialize { columns: [a, b, ts, t._row_id(hidden), lag], stream_key: [t._row_id, a], pk_columns: [t._row_id, a], pk_conflict: NoCheck }
+    └─StreamOverWindow { window_functions: [first_value(t.b) OVER(PARTITION BY t.a ORDER BY t.ts ASC NULLS FIRST ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)] }
+      └─StreamExchange { dist: HashShard(t.a) }
+        └─StreamTableScan { table: t, columns: [t.a, t.b, t.ts, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: do not forward watermark on non-first order key columns
+  sql: |
+    create table t (a int, b int, ts timestamp, watermark for ts as ts - interval '1 minute') append only;
+    select
+      *,
+      lag(b) over (partition by a order by b, ts)
+    from t;
+  stream_plan: |-
+    StreamMaterialize { columns: [a, b, ts, t._row_id(hidden), lag], stream_key: [t._row_id, a], pk_columns: [t._row_id, a], pk_conflict: NoCheck }
+    └─StreamOverWindow { window_functions: [first_value(t.b) OVER(PARTITION BY t.a ORDER BY t.b ASC, t.ts ASC ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)] }
+      └─StreamExchange { dist: HashShard(t.a) }
+        └─StreamTableScan { table: t, columns: [t.a, t.b, t.ts, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: always forward watermark on partition key columns
+  sql: |
+    create table t (a int, b int, ts timestamp, watermark for ts as ts - interval '1 minute') append only;
+    select
+      *,
+      lead(b) over (partition by ts order by b)
+    from t;
+  stream_plan: |-
+    StreamMaterialize { columns: [a, b, ts, t._row_id(hidden), lead], stream_key: [t._row_id, ts], pk_columns: [t._row_id, ts], pk_conflict: NoCheck, watermark_columns: [ts] }
+    └─StreamOverWindow { window_functions: [first_value(t.b) OVER(PARTITION BY t.ts ORDER BY t.b ASC ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING)], output_watermarks: [[t.ts]] }
+      └─StreamExchange { dist: HashShard(t.ts) }
+        └─StreamTableScan { table: t, columns: [t.a, t.b, t.ts, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: forwarded watermark enables state cleaning of a downstream join on the watermark column
+  sql: |
+    create table t1 (k int, ts int, v int, watermark for ts as ts - 5) append only;
+    create table t2 (ts int, x int, watermark for ts as ts - 5) append only;
+    select w.k, w.ts, w.v, w.lag_v, t2.x
+    from (select k, ts, v, lag(v) over (partition by k order by ts) as lag_v from t1) w
+    join t2 on w.ts = t2.ts;
+  stream_plan: |-
+    StreamMaterialize { columns: [k, ts, v, lag_v, x, t1._row_id(hidden), t2._row_id(hidden)], stream_key: [t1._row_id, k, t2._row_id, ts], pk_columns: [t1._row_id, k, t2._row_id, ts], pk_conflict: NoCheck, watermark_columns: [ts] }
+    └─StreamExchange { dist: HashShard(t1.k, t1.ts, t1._row_id, t2._row_id) }
+      └─StreamHashJoin [window] { type: Inner, predicate: t1.ts = t2.ts, conditions_to_clean_state_in_join_key: [(t1.ts = t2.ts)], output_watermarks: [[t1.ts]], output: [t1.k, t1.ts, t1.v, first_value, t2.x, t1._row_id, t2._row_id] }
+        ├─StreamExchange { dist: HashShard(t1.ts) }
+        │ └─StreamOverWindow { window_functions: [first_value(t1.v) OVER(PARTITION BY t1.k ORDER BY t1.ts ASC ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)], output_watermarks: [[t1.ts]] }
+        │   └─StreamExchange { dist: HashShard(t1.k) }
+        │     └─StreamTableScan { table: t1, columns: [t1.k, t1.ts, t1.v, t1._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t1._row_id], pk: [_row_id], dist: UpstreamHashShard(t1._row_id) }
+        └─StreamExchange { dist: HashShard(t2.ts) }
+          └─StreamTableScan { table: t2, columns: [t2.ts, t2.x, t2._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t2._row_id], pk: [_row_id], dist: UpstreamHashShard(t2._row_id) }

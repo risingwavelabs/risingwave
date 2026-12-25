@@ -442,7 +442,7 @@ struct ShowCreateObjectRow {
 #[fields(style = "Title Case")]
 struct ShowSubscriptionRow {
     name: ObjectNameField,
-    retention_seconds: i64,
+    retention_seconds: Option<i64>,
 }
 
 #[derive(Fields)]
@@ -619,7 +619,7 @@ pub async fn handle_show_object(
                     .iter_subscription_with_acl(&current_user)
                     .map(|t| ShowSubscriptionRow {
                         name: with_schema_name(&schema.name, &t.name),
-                        retention_seconds: t.retention_seconds as i64,
+                        retention_seconds: t.retention_seconds.map(|v| v as i64),
                     })
                     .collect()
             });
@@ -832,15 +832,23 @@ pub async fn handle_show_object(
     };
 
     // Apply filters.
-    let rows = rows.into_iter().filter(|row| match &filter {
-        Some(ShowStatementFilter::Like(pattern)) => like_default(&row.base_name(), pattern),
-        Some(ShowStatementFilter::ILike(pattern)) => i_like_default(&row.base_name(), pattern),
-        Some(ShowStatementFilter::Where(..)) => unreachable!(),
-        None => true,
-    });
+    let mut result = Vec::new();
+
+    for row in rows {
+        let matched = match &filter {
+            Some(ShowStatementFilter::Like(pattern)) => like_default(&row.base_name(), pattern)?,
+            Some(ShowStatementFilter::ILike(pattern)) => i_like_default(&row.base_name(), pattern)?,
+            Some(ShowStatementFilter::Where(..)) => unreachable!(),
+            None => true,
+        };
+
+        if matched {
+            result.push(row);
+        }
+    }
 
     Ok(PgResponse::builder(StatementType::SHOW_COMMAND)
-        .rows(rows)
+        .rows(result)
         .into())
 }
 

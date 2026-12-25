@@ -16,7 +16,7 @@
 #![feature(type_alias_impl_trait)]
 #![feature(impl_trait_in_assoc_type)]
 #![cfg_attr(coverage, feature(coverage_attribute))]
-#![warn(clippy::large_futures, clippy::large_stack_frames)]
+#![warn(clippy::large_futures, clippy::large_unopt_stack_frames)]
 
 #[macro_use]
 extern crate tracing;

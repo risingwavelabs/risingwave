@@ -19,7 +19,7 @@ use std::time::Duration;
 use risingwave_common::config::{
     AsyncStackTraceOption, MetricLevel, RwConfig, extract_storage_memory_config, load_config,
 };
-use risingwave_common::monitor::{RouterExt, TcpConfig};
+use risingwave_common::monitor::{GLOBAL_METRICS_REGISTRY, RouterExt, TcpConfig};
 use risingwave_common::system_param::local_manager::LocalSystemParamsManager;
 use risingwave_common::system_param::reader::{SystemParamsRead, SystemParamsReader};
 use risingwave_common::telemetry::manager::TelemetryManager;
@@ -80,7 +80,6 @@ pub async fn prepare_start_parameters(
     let compactor_metrics = Arc::new(GLOBAL_COMPACTOR_METRICS.clone());
 
     let state_store_url = system_params_reader.state_store();
-    let state_store_url = state_store_url.expose();
 
     let storage_memory_config = extract_storage_memory_config(&config);
     let storage_opts: Arc<StorageOpts> = Arc::new(StorageOpts::from((
@@ -127,6 +126,7 @@ pub async fn prepare_start_parameters(
 
     let object_store = build_remote_object_store(
         state_store_url
+            .expose()
             .strip_prefix("hummock+")
             .expect("object store must be hummock for compactor server"),
         object_metrics,
@@ -226,6 +226,10 @@ pub async fn compactor_serve(
         compactor_mode,
         CompactorMode::DedicatedIceberg | CompactorMode::SharedIceberg
     );
+    if is_iceberg_compactor && config.server.metrics_level > MetricLevel::Disabled {
+        iceberg_storage_opendal::install_prometheus_metrics(&GLOBAL_METRICS_REGISTRY)
+            .expect("failed to install Iceberg OpenDAL metrics");
+    }
 
     let compaction_executor = Arc::new(CompactionExecutor::new(
         opts.compaction_worker_threads_number,

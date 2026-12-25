@@ -36,7 +36,7 @@ pub use plan_visitor::DataFusionExecuteCheckerExt;
 pub use plan_visitor::{
     ExecutionModeDecider, PlanVisitor, RelationCollectorVisitor, SysTableVisitor,
 };
-use risingwave_pb::plan_common::source_refresh_mode::RefreshMode;
+use risingwave_pb::plan_common::source_ingest_mode::IngestMode;
 
 pub mod backfill_order_strategy;
 mod logical_optimization;
@@ -66,6 +66,7 @@ use risingwave_common::util::column_index_mapping::ColIndexMapping;
 use risingwave_common::util::iter_util::ZipEqDebug;
 use risingwave_connector::WithPropertiesExt;
 use risingwave_connector::sink::catalog::SinkFormatDesc;
+use risingwave_connector::sink::iceberg::ENABLE_PK_INDEX;
 
 use self::heuristic_optimizer::ApplyOrder;
 use self::plan_node::generic::{self, PhysicalPlanRef};
@@ -93,7 +94,7 @@ use crate::optimizer::plan_node::{
     StreamUpstreamSinkUnion, StreamVectorIndexWrite, ToStream, VisitExprsRecursive,
 };
 use crate::optimizer::plan_visitor::{
-    LocalityBackfillScanEstimator, LocalityProviderCounter, RwTimestampValidator,
+    LocalityBackfillScanEstimator, LocalityProviderCounter, SystemColumnValidator,
     TemporalJoinValidator,
 };
 use crate::optimizer::property::Distribution;
@@ -589,21 +590,8 @@ impl BatchPlanRoot {
 
     /// Optimize and generate a batch query plan for local execution.
     pub fn gen_batch_local_plan(self) -> Result<BatchPlanRef> {
-        let mut plan = self.plan;
-
-        // Convert to local plan node
-        plan = plan.to_local_with_order_required(&self.required_order)?;
-
-        // We remark that since the `to_local_with_order_required` does not enforce single
-        // distribution, we enforce at the root if needed.
-        let insert_exchange = match plan.distribution() {
-            Distribution::Single => require_additional_exchange_on_root_in_local_mode(plan.clone()),
-            _ => true,
-        };
-        if insert_exchange {
-            plan =
-                BatchExchange::new(plan, self.required_order.clone(), Distribution::Single).into()
-        }
+        let plan = self.plan.to_local()?;
+        let mut plan = plan_node::enforce_frontend_single(plan, &self.required_order)?.plan;
 
         // Add Project if the any position of `self.out_fields` is set to zero.
         if self.out_fields.count_ones(..) != self.out_fields.len() {
@@ -624,6 +612,7 @@ impl BatchPlanRoot {
             ApplyOrder::BottomUp,
         ))?;
 
+        validate_frontend_execution(&plan)?;
         Ok(plan)
     }
 }
@@ -707,6 +696,14 @@ impl LogicalPlanRoot {
             ctx.trace(plan.explain_to_string());
         }
 
+        // Run after expression rewrites and project merging, so asynchronous evaluation windows
+        // never include unrelated synchronous computations. Keep nested expressions intact.
+        plan = plan.optimize_by_rules(&OptimizationStage::new(
+            "Split asynchronous StreamProject",
+            vec![StreamProjectSplitRule::create()],
+            ApplyOrder::BottomUp,
+        ))?;
+
         #[cfg(debug_assertions)]
         InputRefValidator.validate(plan.clone());
 
@@ -717,10 +714,12 @@ impl LogicalPlanRoot {
             ).into());
         }
 
-        if RwTimestampValidator::select_rw_timestamp_in_stream_query(plan.clone()) {
+        if let Some(column) =
+            SystemColumnValidator::unsupported_column_in_stream_query(plan.clone())
+        {
             return Err(ErrorCode::NotSupported(
-                "selecting `_rw_timestamp` in a streaming query is not allowed".to_owned(),
-                "please run the sql in batch mode or remove the column `_rw_timestamp` from the streaming query".to_owned(),
+                format!("selecting `{column}` in a streaming query is not allowed"),
+                format!("please run the sql in batch mode or remove the column `{column}` from the streaming query"),
             ).into());
         }
 
@@ -961,12 +960,12 @@ impl LogicalPlanRoot {
             .map(|c| c.column_desc.clone())
             .collect();
 
-        let mut not_null_idxs = vec![];
-        for (idx, column) in column_descs.iter().enumerate() {
-            if !column.nullable {
-                not_null_idxs.push(idx);
-            }
-        }
+        // The NOT NULL filter goes on the union below, after generated columns are computed, so its
+        // schema has all `columns`, generated ones included, in order.
+        let not_null_idxs = columns
+            .iter()
+            .positions(|c| !c.column_desc.nullable)
+            .collect_vec();
 
         let version_column_indices = if !with_version_columns.is_empty() {
             find_version_column_indices(&columns, with_version_columns)?
@@ -1129,10 +1128,10 @@ impl LogicalPlanRoot {
                 catalog.with_properties.supports_full_reload_refresh()
                     && matches!(
                         catalog
-                            .refresh_mode
+                            .ingest_mode
                             .as_ref()
-                            .map(|refresh_mode| refresh_mode.refresh_mode),
-                        Some(Some(RefreshMode::FullReload(_)))
+                            .map(|ingest_mode| ingest_mode.ingest_mode),
+                        Some(Some(IngestMode::FullReload(_)))
                     )
             })
             .unwrap_or(false);
@@ -1261,7 +1260,36 @@ impl LogicalPlanRoot {
         user_specified_columns: bool,
         auto_refresh_schema_from_table: Option<Arc<TableCatalog>>,
     ) -> Result<StreamSink> {
-        let backfill_type = if since_timestamp {
+        let is_iceberg_v3 = properties.is_iceberg_connector()
+            && properties
+                .get(ENABLE_PK_INDEX)
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+
+        if is_iceberg_v3 && auto_refresh_schema_from_table.is_some() {
+            return Err(ErrorCode::InvalidInputSyntax(
+                "Iceberg sink with `enable_pk_index='true'` does not support `auto.schema.change='true'`."
+                    .to_owned(),
+            )
+            .into());
+        }
+
+        let backfill_type = if is_iceberg_v3 {
+            if without_snapshot || since_timestamp {
+                return Err(ErrorCode::InvalidInputSyntax(
+                    "Iceberg sinks with `enable_pk_index = 'true'` always require snapshot backfill"
+                        .to_owned(),
+                )
+                .into());
+            }
+            if target_table.is_some() {
+                return Err(ErrorCode::InvalidInputSyntax(
+                    "Iceberg sinks with `enable_pk_index = 'true'` cannot bypass snapshot backfill"
+                        .to_owned(),
+                )
+                .into());
+            }
+            BackfillType::SnapshotBackfill
+        } else if since_timestamp {
             assert!(
                 target_table.is_none(),
                 "should not allow since_timestamp for sink-into-table"
@@ -1307,7 +1335,7 @@ impl LogicalPlanRoot {
         }
         let stream_plan = self.gen_optimized_stream_plan(emit_on_window_close, backfill_type)?;
         let target_columns_to_plan_mapping = target_table.as_ref().map(|t| {
-            let columns = t.columns_without_rw_timestamp();
+            let columns = t.columns_without_system_columns();
             stream_plan.target_columns_to_plan_mapping(&columns, user_specified_columns)
         });
 
@@ -1350,6 +1378,9 @@ impl LogicalPlanRoot {
 
 impl<P: PlanPhase> PlanRoot<P> {
     /// used when the plan has a target relation such as DML and sink into table, return the mapping from table's columns to the plan's schema
+    ///
+    /// The result has one entry per column in `tar_cols`, so it can be indexed by a column's position in
+    /// the table. Columns that the plan doesn't provide, including generated columns, map to `None`.
     pub fn target_columns_to_plan_mapping(
         &self,
         tar_cols: &[ColumnCatalog],
@@ -1368,16 +1399,22 @@ impl<P: PlanPhase> PlanRoot<P> {
             .map(|(i, name)| (name.as_ref(), *i))
             .collect::<BTreeMap<_, _>>();
 
+        // Without a column list, the plan's columns go to the target's DML columns by position,
+        // skipping generated columns.
+        let mut dml_i = 0;
         tar_cols
             .iter()
-            .enumerate()
-            .filter(|(_, tar_col)| tar_col.can_dml())
-            .map(|(tar_i, tar_col)| {
-                if user_specified_columns {
+            .map(|tar_col| {
+                if !tar_col.can_dml() {
+                    return None;
+                }
+                let plan_i = if user_specified_columns {
                     visible_col_idxes_by_name.get(tar_col.name()).cloned()
                 } else {
-                    (tar_i < visible_col_idxes.len()).then(|| visible_cols[tar_i].0)
-                }
+                    visible_col_idxes.get(dml_i).copied()
+                };
+                dml_i += 1;
+                plan_i
             })
             .collect()
     }
@@ -1444,6 +1481,44 @@ fn inline_session_timezone_in_exprs<C: ConventionMarker>(
     }
 }
 
+/// Whether any expression in the plan needs the frontend scheduler's runtime context.
+pub(crate) fn requires_frontend_context(plan: &BatchPlanRef) -> bool {
+    use crate::expr::{FunctionCallFinder, is_frontend_context_function};
+
+    let mut finder = FunctionCallFinder::new(is_frontend_context_function);
+    plan.visit_exprs_recursive(&mut finder);
+    finder.found()
+}
+
+/// Validate the local stage contract before fragmentation and serialization.
+fn validate_frontend_execution(plan: &BatchPlanRef) -> Result<()> {
+    fn visit(plan: &BatchPlanRef, on_compute: bool) -> Result<()> {
+        if plan.as_batch_exchange().is_some() {
+            if on_compute {
+                return Err(ErrorCode::InternalError(
+                    "local compute stages must not contain exchanges".into(),
+                )
+                .into());
+            }
+            for input in plan.inputs() {
+                visit(&input, true)?;
+            }
+            return Ok(());
+        }
+        if on_compute && plan_node::is_frontend_only(plan) {
+            return Err(ErrorCode::InternalError(
+                "local operator is in an incompatible execution stage".into(),
+            )
+            .into());
+        }
+        for input in plan.inputs() {
+            visit(&input, on_compute)?;
+        }
+        Ok(())
+    }
+    visit(plan, false)
+}
+
 fn exist_and_no_exchange_before(
     plan: &BatchPlanRef,
     is_candidate: fn(&BatchPlanRef) -> bool,
@@ -1508,19 +1583,129 @@ fn require_additional_exchange_on_root_in_distributed_mode(plan: BatchPlanRef) -
     })
 }
 
-/// The purpose is same as `require_additional_exchange_on_root_in_distributed_mode`. We separate
-/// them for the different requirement of plan node in different execute mode.
-fn require_additional_exchange_on_root_in_local_mode(plan: BatchPlanRef) -> bool {
-    assert_eq!(plan.distribution(), &Distribution::Single);
-    exist_and_no_exchange_before(&plan, |plan| {
-        plan.is_user_table_scan() || plan.is_source_scan() || plan.is_insert()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optimizer::plan_node::LogicalValues;
+    use crate::optimizer::plan_node::batch::BatchPlanNodeMetadata;
+    use crate::optimizer::plan_node::{
+        BatchSeqScan, BatchUnion, BatchValues, LocalModeLocation, LogicalValues, ToLocalBatch,
+        enforce_frontend_single,
+    };
+
+    fn singleton_scan() -> BatchPlanRef {
+        use risingwave_common::util::sort_util::OrderType;
+
+        use crate::optimizer::plan_node::utils::TableCatalogBuilder;
+
+        let mut builder = TableCatalogBuilder::default();
+        builder.add_column(&Field::with_name(DataType::Int32, "uid"));
+        builder.add_order_column(0, OrderType::ascending());
+        let table = builder.build(vec![], 0);
+        BatchSeqScan::new(
+            generic::TableScan::new_for_batch(
+                vec![0],
+                Arc::new(table),
+                vec![],
+                vec![],
+                OptimizerContext::mock(),
+                crate::utils::Condition::true_cond(),
+                None,
+            ),
+            vec![],
+            None,
+        )
+        .into()
+    }
+
+    #[tokio::test]
+    async fn test_local_compute_requirement_stops_at_exchange() {
+        use crate::expr::InputRef;
+
+        let scan = singleton_scan().to_local().unwrap();
+        assert_eq!(scan.plan.distribution(), &Distribution::Single);
+        assert_eq!(scan.location, LocalModeLocation::Compute);
+        let order = scan.plan.order().clone();
+        assert!(!order.is_any());
+        let project = BatchProject::new(generic::Project::new(
+            vec![InputRef::new(0, DataType::Int32).into()],
+            scan.plan,
+        ));
+        let plan = project.to_local().unwrap();
+        assert!(plan.plan.as_batch_project().is_some());
+        assert_eq!(plan.location, LocalModeLocation::Compute);
+        let gathered = enforce_frontend_single(plan, &order).unwrap();
+        assert!(gathered.plan.as_batch_exchange().is_some());
+        assert_eq!(gathered.plan.order(), &order);
+        assert_eq!(
+            gathered.plan.inputs()[0].distribution(),
+            &Distribution::Single
+        );
+        assert_eq!(gathered.location, LocalModeLocation::Frontend);
+        validate_frontend_execution(&gathered.plan).unwrap();
+        assert!(gathered.clone().expect_compute().is_err());
+        assert_eq!(
+            enforce_frontend_single(gathered.clone(), &order).unwrap(),
+            gathered
+        );
+
+        let nested = BatchExchange::new(gathered.plan, order, Distribution::Single).into();
+        assert!(validate_frontend_execution(&nested).is_err());
+
+        let values: BatchPlanRef = BatchValues::new(generic::Values::new(
+            vec![vec![crate::expr::ExprImpl::literal_int(1)]],
+            Schema::new(vec![Field::with_name(DataType::Int32, "uid")]),
+            OptimizerContext::mock(),
+        ))
+        .into();
+        assert_eq!(
+            enforce_frontend_single(values.to_local().unwrap(), &Order::any())
+                .unwrap()
+                .plan,
+            values
+        );
+    }
+
+    #[tokio::test]
+    async fn test_frontend_context_gathers_single_compute_inputs() {
+        use crate::expr::{ExprType, FunctionCall, InputRef};
+
+        let scan = singleton_scan();
+        let order = scan.order().clone();
+        let call = FunctionCall::new_unchecked(
+            ExprType::PgGetUserbyid,
+            vec![InputRef::new(0, DataType::Int32).into()],
+            DataType::Varchar,
+        )
+        .into();
+        let project: BatchPlanRef =
+            BatchProject::new(generic::Project::new(vec![call], scan.clone())).into();
+        let plan = project.to_local().unwrap();
+        let exchange = plan.plan.inputs()[0].clone();
+        assert!(exchange.as_batch_exchange().is_some());
+        assert_eq!(exchange.order(), &order);
+        assert_eq!(exchange.inputs()[0].distribution(), &Distribution::Single);
+        assert_eq!(plan.location, LocalModeLocation::Frontend);
+        assert!(plan.clone().expect_compute().is_err());
+        validate_frontend_execution(&plan.plan).unwrap();
+
+        // Each input must be gathered independently: gathering the whole union would
+        // move the frontend expression and its existing exchange into a compute stage.
+        let other = BatchProject::new(generic::Project::new(
+            vec![crate::expr::ExprImpl::literal_varchar("other".into())],
+            scan,
+        ))
+        .into();
+        let union = BatchUnion::new(generic::Union {
+            all: true,
+            inputs: vec![project, other],
+            source_col: None,
+        });
+        let result = union.to_local().unwrap();
+        assert!(result.plan.inputs()[0].as_batch_project().is_some());
+        assert!(result.plan.inputs()[1].as_batch_exchange().is_some());
+        assert_eq!(result.location, LocalModeLocation::Frontend);
+        validate_frontend_execution(&result.plan).unwrap();
+    }
 
     #[tokio::test]
     async fn test_as_subplan() {

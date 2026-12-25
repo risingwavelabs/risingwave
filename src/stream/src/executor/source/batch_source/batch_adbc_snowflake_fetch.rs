@@ -20,21 +20,20 @@ use futures::stream;
 use itertools::Itertools;
 use parking_lot::RwLock;
 use risingwave_common::array::Op;
-use risingwave_common::array::arrow::arrow_array_58 as arrow;
+use risingwave_common::array::arrow::{arrow_array_58 as arrow, from_arrow58_record_batch};
 use risingwave_common::id::TableId;
 use risingwave_common::types::{JsonbVal, Scalar, ScalarRef};
 use risingwave_connector::source::ConnectorProperties;
-use risingwave_connector::source::adbc_snowflake::{
-    AdbcSnowflakeArrowConvert, AdbcSnowflakeProperties,
-};
+use risingwave_connector::source::adbc_snowflake::AdbcSnowflakeProperties;
 use risingwave_connector::source::reader::desc::SourceDesc;
 use thiserror_ext::AsReport;
 
 use super::batch_adbc_snowflake_list::AdbcSnowflakeSplit;
+use crate::executor::LoadAction;
 use crate::executor::prelude::*;
 use crate::executor::source::StreamSourceCore;
 use crate::executor::stream_reader::StreamReaderWithPause;
-use crate::task::LocalBarrierManager;
+use crate::task::{LoadProgress, LocalBarrierManager};
 
 pub struct BatchAdbcSnowflakeFetchExecutor<S: StateStore> {
     actor_ctx: ActorContextRef,
@@ -119,16 +118,16 @@ impl<S: StateStore> BatchAdbcSnowflakeFetchExecutor<S> {
                                 match mutation {
                                     Mutation::Pause => stream.pause_stream(),
                                     Mutation::Resume => stream.resume_stream(),
-                                    Mutation::RefreshStart {
-                                        associated_source_id,
-                                        ..
-                                    } if associated_source_id == &core.source_id => {
+                                    Mutation::Load {
+                                        source_id,
+                                        action: LoadAction::Start,
+                                    } if *source_id == core.source_id => {
                                         tracing::info!(
                                             ?barrier.epoch,
                                             actor_id = %self.actor_ctx.id,
                                             source_id = %core.source_id,
                                             table_id = %self.associated_table_id,
-                                            "RefreshStart:"
+                                            "load started"
                                         );
 
                                         // reset states and abort current workload
@@ -140,15 +139,16 @@ impl<S: StateStore> BatchAdbcSnowflakeFetchExecutor<S> {
 
                                         need_rebuild_reader = true;
                                     }
-                                    Mutation::ListFinish {
-                                        associated_source_id,
-                                    } if associated_source_id == &core.source_id => {
+                                    Mutation::Load {
+                                        source_id,
+                                        action: LoadAction::ListFinish,
+                                    } if *source_id == core.source_id => {
                                         tracing::info!(
                                             ?barrier.epoch,
                                             actor_id = %self.actor_ctx.id,
                                             source_id = %core.source_id,
                                             table_id = %self.associated_table_id,
-                                            "ListFinish:"
+                                            "listing finished"
                                         );
                                         is_list_finished = true;
                                     }
@@ -171,11 +171,11 @@ impl<S: StateStore> BatchAdbcSnowflakeFetchExecutor<S> {
                                     table_id = %self.associated_table_id,
                                     "Reporting load finished"
                                 );
-                                self.barrier_manager.report_source_load_finished(
+                                self.barrier_manager.report_load_progress(
                                     barrier.epoch,
                                     self.actor_ctx.id,
-                                    self.associated_table_id,
                                     core.source_id,
+                                    LoadProgress::ReaderDone,
                                 );
 
                                 // reset flags
@@ -358,14 +358,13 @@ impl<S: StateStore> BatchAdbcSnowflakeFetchExecutor<S> {
         split_id: &str,
         batches: Vec<RecordBatch>,
     ) -> StreamExecutorResult<Vec<StreamChunk>> {
-        let converter = AdbcSnowflakeArrowConvert;
         let mut chunks = Vec::new();
 
         for batch in batches {
             // Convert Arrow RecordBatch to RisingWave DataChunk
             // The column order in the RecordBatch matches the Snowflake query result,
             // which is consistent with the schema inferred by get_arrow_schema() in the connector.
-            let data_chunk = converter.chunk_from_record_batch(&batch)?;
+            let data_chunk = from_arrow58_record_batch(&batch)?;
 
             // Convert DataChunk to StreamChunk (all inserts)
             let stream_chunk = StreamChunk::from_parts(

@@ -159,6 +159,54 @@ For example, run the Redis sink test locally without preparing Redis separately:
 ./risedev k
 ```
 
+Run the ClickHouse sink test in the same way:
+
+```sh
+./risedev d local-clickhouse-sink-test
+./risedev slt './e2e_test/sink/clickhouse_sink.slt'
+./risedev k
+```
+
+For the Cassandra sink test, Start your Docker daemon and enable `ENABLE_MINIO=true` and
+`ENABLE_BUILD_RW_CONNECTOR=true` in `risedev-components.user.env` (or use `./risedev configure`).
+The Cassandra sink requires the Java connector libraries even though Cassandra itself runs in Docker.
+Ensure JDK 21 is available to the build and runtime, and rebuild with `./risedev b` after enabling the connector.
+
+From the repository root, run:
+
+```sh
+./risedev d local-cassandra-sink-test
+./risedev slt './e2e_test/sink/cassandra_sink.slt'
+./risedev k
+```
+
+Run the Doris sink test in the same way:
+
+```sh
+./risedev d local-doris-sink-test
+./risedev slt './e2e_test/sink/doris_sink.slt'
+./risedev k
+```
+
+Run the ClickHouse sink test in the same way:
+
+```sh
+./risedev d local-clickhouse-sink-test
+./risedev slt './e2e_test/sink/clickhouse_sink.slt'
+./risedev k
+```
+
+To run the StarRocks sink test locally, use the Docker-backed StarRocks profile:
+
+```sh
+./risedev d local-starrocks-sink-test
+./risedev slt './e2e_test/sink/starrocks_sink.slt'
+./risedev k
+```
+
+When running this test against user-managed StarRocks, configure the endpoint and admin credentials, and set
+`database-is-disposable: true`. The test drops the configured database and its test users during setup and cleanup.
+
 ### Tips for writing `system` commands
 
 Refer to
@@ -231,4 +279,107 @@ and [#16514](https://github.com/risingwavelabs/risingwave/pull/16514) (Docker ba
 3. Add environment variables you want to use in the `slt` tests in `src/risedevtool/src/risedev_env.rs`.
 4. Write tests according to the style explained in the previous section.
 
-<!-- That's all?? -->
+### CDC primary-key ordering validation
+
+CDC snapshot/stream merging compares primary keys in RisingWave, so upstream snapshot
+ordering must agree with RisingWave ordering. PostgreSQL, MySQL, and SQL Server readers
+reject known incompatible key types or text collations. Unknown types are not rejected
+solely because ordering equivalence has not been established; existing schema and type
+decoding restrictions still apply.
+
+SQL Server alias types are checked using their underlying system type and the column's
+collation. Column names are resolved by SQL Server's catalog collation, so identifier
+case/accent handling agrees with the snapshot query. PostgreSQL matching B-tree indexes
+must provide `ASC NULLS LAST` for every leading primary-key column, either by a forward
+scan of `ASC NULLS LAST` keys or a backward scan of `DESC NULLS FIRST` keys.
+
+For PostgreSQL TEXT/VARCHAR keys, collation identity must match between the query and
+the index, even when different collations have identical sorting behavior. Native libc
+C/POSIX columns keep their collation, so an ordinary primary-key index in a default-C
+database is sufficient. Columns with other locale rules still require explicit C
+ordering and a matching index. Selection is per column, including composite keys;
+existing explicit-C secondary indexes remain usable. The database provider is checked
+before treating its default locale as bytewise (an ICU database's libc locale is not
+its actual ordering).
+
+A CDC table can opt out with `WITH (bypass_pk_order_validation = 'true')` (default:
+`false`). This bypasses primary-key ordering checks, including PostgreSQL's encoding
+and matching-index checks, and logs a warning. PostgreSQL TEXT/VARCHAR snapshot
+expressions still use bytewise ordering: native libc C/POSIX column collations (including
+a database default with those semantics), or explicit `COLLATE pg_catalog."C"` otherwise.
+Connection, schema, and value decoding errors remain errors. The option applies to both serial snapshot readers and
+parallel snapshot split generation/readers.
+
+Bypassing validation does not make incompatible orders equivalent: snapshot/CDC merging
+can produce incorrect results if the upstream key order differs. It also does not make
+previously persisted snapshot positions compatible with a changed ordering contract.
+
+### PostgreSQL CDC from a physical standby
+
+A `postgres-cdc` source can read both the initial snapshot and the logical change
+stream from the same physical standby. RisingWave detects recovery automatically.
+Use a stable endpoint for one replica. A load-balanced reader endpoint can route
+snapshot queries and replication connections to different servers with different
+replay positions and slots.
+
+1. Use [PostgreSQL 16 or later](https://www.postgresql.org/docs/16/logicaldecoding-explanation.html)
+   with `wal_level = logical` on both servers, enough replication slots and WAL
+   senders, and `hot_standby_feedback = on` on the standby. Use a physical slot
+   between the primary and standby to protect catalog history across disconnects.
+   On [RDS for PostgreSQL 16.1 or later](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PostgreSQL.Replication.ReadReplicas.LogicalDecoding.html),
+   enable `rds.logical_replication = 1` on both instances and apply the parameter
+   changes before creating the source.
+2. On the primary, grant the CDC user replication and table read privileges and
+   create the publication, for example `CREATE PUBLICATION orders_pub FOR TABLE public.orders`.
+   Wait until the standby has replayed the DDL. Make future publication changes on
+   the primary, including adding tables before creating their RisingWave tables.
+3. Point RisingWave at the standby and give each source its own logical slot.
+   RisingWave can create the slot there. On an idle primary, running
+   `SELECT pg_log_standby_snapshot()` on the primary while the slot is being created
+   can speed up initialization.
+
+```sql
+CREATE SOURCE orders_pg WITH (
+    connector = 'postgres-cdc',
+    hostname = 'orders-replica.example.com',
+    port = '5432',
+    username = 'cdc_reader',
+    password = 'replace_me',
+    database.name = 'shop',
+    publication.name = 'orders_pub',
+    publication.create.enable = 'false',
+    slot.name = 'rw_orders'
+);
+
+CREATE TABLE orders (*) FROM orders_pg TABLE 'public.orders';
+```
+
+On both primaries and standbys, RisingWave checks at table creation that a snapshot
+can stay consistent with the change stream. The publication must include all rows
+of the table and publish inserts, updates, and deletes. To consume only future
+changes from a publication that filters rows or omits operations, use
+`CREATE TABLE orders (*) WITH (snapshot = 'false') FROM orders_pg TABLE 'public.orders'`.
+
+Backfill uses the replay LSN because received WAL can contain changes that are
+still invisible to SQL queries. The difference between `pg_cdc_upstream_max_lsn`
+and `pg_cdc_confirmed_flush_lsn` measures local logical slot lag in bytes. Monitor
+physical replication lag separately on the primary, along with retained WAL on
+both servers and slot conflicts on the standby.
+
+On both primaries and standbys, RisingWave ignores Debezium heartbeats until
+their offsets include a processed LSN (`lsn_proc`). A transaction ID alone does
+not establish a resume position. On a standby, Debezium sends heartbeats without
+running SQL, so the CDC user needs no `EXECUTE` privilege on `pg_logical_emit_message`.
+On recovery, a standby reader can report a live replication connection while
+it waits for the next transaction to locate the resume point. Slot feedback
+remains disabled during that search.
+
+If published tables are idle while other tables generate WAL, the slot may
+retain WAL. Operators can optionally schedule
+`SELECT pg_logical_emit_message(true, 'heartbeat', now()::text)`
+on the primary in the published database. RisingWave needs no primary credentials.
+
+After a promotion or replica replacement, verify the endpoint and the original
+slot's validity and continuity before resuming. A new slot with the same name on
+another replica does not guarantee continuity. If the slot was invalidated or the
+required WAL is gone, recreate the source and backfill its tables.

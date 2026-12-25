@@ -15,7 +15,7 @@
 use anyhow::Context;
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
-use google_cloud_pubsub::subscription::SeekTo;
+use gcloud_pubsub::subscription::SeekTo;
 use risingwave_common::bail;
 
 use crate::error::ConnectorResult;
@@ -45,10 +45,6 @@ impl SplitEnumerator for PubsubSplitEnumerator {
         }
 
         properties.subscriber_config()?;
-
-        if properties.credentials.is_none() && properties.emulator_host.is_none() {
-            bail!("credentials must be set if not using the pubsub emulator")
-        }
 
         let sub = properties.subscription_client().await?;
         if !sub

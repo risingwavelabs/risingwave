@@ -1,0 +1,341 @@
+- name: gather below frontend projection
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT pg_get_userbyid(uid) FROM frontend_ids;
+  expected_outputs:
+    - batch_local_plan
+
+- name: gather below frontend filter
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT uid FROM frontend_ids WHERE pg_get_userbyid(uid) = 'root';
+  expected_outputs:
+    - batch_local_plan
+
+- name: nested frontend expression preserves ordering
+  sql: |
+    CREATE TABLE frontend_ids (uid int PRIMARY KEY);
+    SELECT upper(pg_get_userbyid(uid)) FROM frontend_ids ORDER BY uid;
+  expected_outputs:
+    - batch_local_plan
+
+- name: frontend function in projection lambda
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT array_transform(ARRAY[uid], |id| pg_get_userbyid(id)) FROM frontend_ids;
+  expected_outputs:
+    - batch_local_plan
+
+- name: frontend function in filter lambda
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT uid FROM frontend_ids WHERE (array_transform(ARRAY[uid], |id| pg_get_userbyid(id)))[1] = 'root';
+  expected_outputs:
+    - batch_local_plan
+
+- name: conditional expression remains above exchange
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT CASE WHEN uid > 0 THEN pg_get_userbyid(uid) ELSE NULL END FROM frontend_ids;
+  expected_outputs:
+    - batch_local_plan
+
+- name: project set argument needs frontend context
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT unnest(ARRAY[pg_get_userbyid(uid)]) FROM frontend_ids;
+  expected_outputs:
+    - batch_local_plan
+
+- name: frontend recovery functions
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT uid, pg_is_in_recovery(), rw_recovery_status(), rw_cluster_id() FROM frontend_ids;
+  expected_outputs:
+    - batch_local_plan
+
+- name: aggregate frontend expression
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT count(pg_get_userbyid(uid)) FROM frontend_ids;
+  expected_outputs:
+    - batch_local_plan
+
+- name: frontend context in join predicate
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT a.uid FROM frontend_ids a JOIN frontend_ids b ON pg_get_userbyid(a.uid) = pg_get_userbyid(b.uid);
+  expected_outputs:
+    - batch_local_plan
+
+- name: frontend context in one union input
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT pg_get_userbyid(uid) FROM frontend_ids UNION ALL SELECT uid::varchar FROM frontend_ids;
+  expected_outputs:
+    - batch_local_plan
+
+- name: ordinary arithmetic still runs on compute
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT uid + 1 FROM frontend_ids;
+  expected_outputs:
+    - batch_local_plan
+
+- name: pure frontend helper still runs on compute
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT rw_epoch_to_ts(uid::bigint) FROM frontend_ids;
+  expected_outputs:
+    - batch_local_plan
+
+- name: frontend context overrides auto session mode
+  sql: |
+    SET query_mode = auto;
+    CREATE TABLE frontend_ids (uid int);
+    EXPLAIN SELECT pg_get_userbyid(uid) FROM frontend_ids;
+  expected_outputs:
+    - explain_output
+
+- name: standalone frontend context in auto mode
+  sql: |
+    SET query_mode = auto;
+    EXPLAIN SELECT pg_is_in_recovery();
+  expected_outputs:
+    - explain_output
+
+- name: frontend context overrides local session mode
+  sql: |
+    SET query_mode = local;
+    CREATE TABLE frontend_ids (uid int);
+    EXPLAIN SELECT pg_get_userbyid(uid) FROM frontend_ids;
+  expected_outputs:
+    - explain_output
+
+- name: standalone frontend context in local mode
+  sql: |
+    SET query_mode = local;
+    EXPLAIN SELECT pg_is_in_recovery();
+  expected_outputs:
+    - explain_output
+
+- name: frontend context overrides distributed session mode
+  sql: |
+    SET query_mode = distributed;
+    CREATE TABLE frontend_ids (uid int);
+    EXPLAIN SELECT pg_get_userbyid(uid) FROM frontend_ids;
+  expected_outputs:
+    - explain_output
+
+- name: standalone frontend context in distributed mode
+  sql: |
+    SET query_mode = distributed;
+    EXPLAIN SELECT pg_is_in_recovery();
+  expected_outputs:
+    - explain_output
+
+- name: frontend context conflicts with mandatory distributed insert select
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    EXPLAIN INSERT INTO frontend_ids SELECT uid FROM frontend_ids WHERE pg_is_in_recovery();
+  expected_outputs:
+    - planner_error
+
+- name: frontend context conflicts with mandatory distributed update
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    EXPLAIN UPDATE frontend_ids SET uid = uid WHERE pg_is_in_recovery();
+  expected_outputs:
+    - planner_error
+
+- name: frontend context conflicts with mandatory distributed delete
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    EXPLAIN DELETE FROM frontend_ids WHERE pg_is_in_recovery();
+  expected_outputs:
+    - planner_error
+
+- name: literal lambda with frontend context is evaluated at runtime
+  sql: |
+    SELECT array_transform(ARRAY[1], |id| pg_get_userbyid(1));
+  expected_outputs:
+    - batch_local_plan
+
+- name: insert values cannot send frontend context to compute
+  sql: |
+    CREATE TABLE frontend_names (name varchar);
+    EXPLAIN INSERT INTO frontend_names VALUES (pg_get_userbyid(1));
+  expected_outputs:
+    - planner_error
+
+- name: warmup overrides auto session mode
+  sql: |
+    SET query_mode = auto;
+    CREATE TABLE warmup_ids (id int);
+    EXPLAIN SELECT rw_warmup(id) FROM warmup_ids;
+  expected_outputs:
+    - explain_output
+
+- name: warmup overrides local session mode
+  sql: |
+    SET query_mode = local;
+    CREATE TABLE warmup_ids (id int);
+    EXPLAIN SELECT rw_warmup(id) FROM warmup_ids;
+  expected_outputs:
+    - explain_output
+
+- name: warmup overrides distributed session mode
+  sql: |
+    SET query_mode = distributed;
+    CREATE TABLE warmup_ids (id int);
+    EXPLAIN SELECT rw_warmup(id) FROM warmup_ids;
+  expected_outputs:
+    - explain_output
+
+- name: warmup filter remains above exchange
+  sql: |
+    CREATE TABLE warmup_ids (id int);
+    SELECT id FROM warmup_ids WHERE rw_warmup(id) > 0;
+  expected_outputs:
+    - batch_local_plan
+
+- name: warmup lambda remains above exchange
+  sql: |
+    CREATE TABLE warmup_ids (id int);
+    SELECT array_transform(ARRAY[id], |v| rw_warmup(1)) FROM warmup_ids;
+  expected_outputs:
+    - batch_local_plan
+
+- name: warmup conditional preserves ordering
+  sql: |
+    CREATE TABLE warmup_ids (id int PRIMARY KEY);
+    SELECT CASE WHEN id > 0 THEN rw_warmup(id) ELSE 0 END FROM warmup_ids ORDER BY id;
+  expected_outputs:
+    - batch_local_plan
+
+- name: normal count keeps its distribution exchange
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT count(*) FROM frontend_ids;
+  expected_outputs:
+    - batch_local_plan
+
+- name: normal grouped aggregate keeps its distribution exchange
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT uid, count(*) FROM frontend_ids GROUP BY uid;
+  expected_outputs:
+    - batch_local_plan
+
+- name: normal limit keeps its partial and global operators
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT uid FROM frontend_ids LIMIT 2;
+  expected_outputs:
+    - batch_local_plan
+
+- name: normal topn keeps its partial and global operators
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT uid FROM frontend_ids ORDER BY uid LIMIT 2;
+  expected_outputs:
+    - batch_local_plan
+
+- name: limit does not hide frontend context below its exchange
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT pg_get_userbyid(uid) FROM frontend_ids LIMIT 2;
+  expected_outputs:
+    - batch_local_plan
+
+- name: topn does not hide frontend context below its exchange
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT pg_get_userbyid(uid) FROM frontend_ids ORDER BY uid LIMIT 2;
+  expected_outputs:
+    - batch_local_plan
+
+- name: catalog input and local lookup join remain in the root stage
+  sql: |
+    CREATE TABLE frontend_annotations (table_id int PRIMARY KEY, note varchar);
+    SELECT c.name, a.note FROM rw_catalog.rw_tables c
+    LEFT JOIN frontend_annotations a ON a.table_id = c.id;
+  expected_outputs:
+    - batch_local_plan
+
+- name: values classifies its own frontend expression
+  sql: |
+    VALUES (pg_get_userbyid(1));
+  expected_outputs:
+    - batch_local_plan
+
+- name: table function classifies its own frontend argument
+  sql: |
+    SELECT * FROM unnest(ARRAY[pg_get_userbyid(1)]);
+  expected_outputs:
+    - batch_local_plan
+
+- name: aggregate filter classifies its own frontend expression
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT count(*) FILTER (WHERE pg_is_in_recovery()) FROM frontend_ids;
+  expected_outputs:
+    - batch_local_plan
+
+- name: residual join predicate classifies its own frontend expression
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    SELECT a.uid FROM frontend_ids a JOIN frontend_ids b
+    ON a.uid = b.uid AND pg_get_userbyid(a.uid + b.uid) = 'root';
+  expected_outputs:
+    - batch_local_plan
+
+- name: singleton MV scan keeps Single distribution below its gather
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    CREATE MATERIALIZED VIEW frontend_count AS SELECT count(*) AS c FROM frontend_ids;
+    SELECT * FROM frontend_count;
+  expected_outputs:
+    - batch_local_plan
+
+- name: pure projection propagates the singleton scan compute requirement
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    CREATE MATERIALIZED VIEW frontend_count AS SELECT count(*) AS c FROM frontend_ids;
+    SELECT c + 1 FROM frontend_count;
+  expected_outputs:
+    - batch_local_plan
+
+- name: frontend expression gathers a singleton MV input
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    CREATE MATERIALIZED VIEW frontend_count AS SELECT count(*) AS c FROM frontend_ids;
+    SELECT CASE WHEN c > 0 THEN pg_get_userbyid(1) ELSE NULL END FROM frontend_count;
+  expected_outputs:
+    - batch_local_plan
+
+- name: union gathers singleton compute inputs independently
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    CREATE MATERIALIZED VIEW frontend_count AS SELECT count(*) AS c FROM frontend_ids;
+    SELECT CASE WHEN c > 0 THEN pg_get_userbyid(1) ELSE NULL END FROM frontend_count
+    UNION ALL SELECT c::varchar FROM frontend_count;
+  expected_outputs:
+    - batch_local_plan
+
+- name: frontend returning expression gathers a Single Insert
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    INSERT INTO frontend_ids VALUES (1) RETURNING pg_get_userbyid(uid);
+  expected_outputs:
+    - batch_local_plan
+
+- name: local lookup join gathers its singleton outer scan
+  sql: |
+    CREATE TABLE frontend_ids (uid int);
+    CREATE MATERIALIZED VIEW frontend_count AS SELECT count(*) AS c FROM frontend_ids;
+    CREATE TABLE frontend_annotations (id bigint PRIMARY KEY, note varchar);
+    SELECT c.c, a.note FROM frontend_count c
+    LEFT JOIN frontend_annotations a ON a.id = c.c;
+  expected_outputs:
+    - batch_local_plan

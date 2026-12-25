@@ -54,7 +54,7 @@ impl RowEncoder for BytesEncoder {
                 if let Some(scalar_impl) = datum {
                     result = scalar_impl.into_bytea().to_vec();
                 } else {
-                    result = vec![];
+                    result.clear();
                 }
             } else {
                 return Err(crate::sink::SinkError::Encode(format!(

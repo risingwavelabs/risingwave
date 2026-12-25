@@ -434,9 +434,9 @@ impl<M: MeasureDistanceBuilder, R: Rng> HnswBuilder<InMemoryVectorStore, HnswGra
         );
         for (i, node) in graph.nodes.iter().enumerate() {
             println!("node {} has {} levels", i, node.num_levels());
-            for level in 0..node.num_levels() {
+            for (level, neighbours) in node.level_neighbours.iter().enumerate() {
                 print!("level {}: ", level);
-                for (_, &neighbor) in &node.level_neighbours[level] {
+                for (_, &neighbor) in neighbours {
                     print!("{} ", neighbor);
                 }
                 println!()
@@ -447,7 +447,7 @@ impl<M: MeasureDistanceBuilder, R: Rng> HnswBuilder<InMemoryVectorStore, HnswGra
     pub async fn insert(&mut self, vec: VectorRef<'_>, info: &[u8]) -> HnswStats {
         let node = new_node(&self.options, &mut self.rng);
         let stat = if let Some(graph) = &mut self.graph {
-            let Ok(stat) = insert_graph::<M, _>(
+            insert_graph::<M, _>(
                 &self.vector_store,
                 &mut self.ctx,
                 graph,
@@ -455,8 +455,8 @@ impl<M: MeasureDistanceBuilder, R: Rng> HnswBuilder<InMemoryVectorStore, HnswGra
                 vec,
                 self.options.ef_construction,
             )
-            .await;
-            stat
+            .await
+            .into_ok()
         } else {
             self.graph = Some(HnswGraphBuilder::first(node));
             HnswStats::default()

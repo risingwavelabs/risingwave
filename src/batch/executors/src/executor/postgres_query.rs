@@ -55,8 +55,7 @@ pub fn postgres_row_to_owned_row(
     schema: &Schema,
 ) -> Result<OwnedRow, BatchError> {
     let mut datums = vec![];
-    for i in 0..schema.fields.len() {
-        let rw_field = &schema.fields[i];
+    for (i, rw_field) in schema.fields.iter().enumerate() {
         let name = rw_field.name.as_str();
         let datum = postgres_cell_to_scalar_impl(&row, &rw_field.data_type, i, name)?;
         datums.push(datum);
@@ -123,7 +122,7 @@ impl PostgresQueryExecutor {
     async fn do_execute(self: Box<Self>) {
         tracing::debug!("postgres_query_executor: started");
 
-        let client = create_pg_client(&self.config, None).await?;
+        let client = create_pg_client(&self.config, None, None).await?;
 
         let params: &[&str] = &[];
         let row_stream = client

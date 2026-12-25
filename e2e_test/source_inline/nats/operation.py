@@ -2,11 +2,14 @@ import asyncio
 import time
 import json
 import os
+import re
+import urllib.request
 from nats.aio.client import Client as NATS
 from nats.js.api import StreamConfig
 import psycopg2
 
 NATS_SERVER = os.environ.get("NATS_SERVER_URL", os.environ.get("RISEDEV_NATS_SERVER_URL", "nats://nats-server:4222"))
+COMPUTE_METRICS_URL = os.environ.get("RW_COMPUTE_METRICS_URL", "http://127.0.0.1:1222/metrics")
 
 async def create_stream(stream_name: str, subjects: str):
     # Create a NATS client
@@ -32,7 +35,7 @@ async def create_stream(stream_name: str, subjects: str):
 
         # Add the stream
         await js.add_stream(stream_config)
-        print(f"Stream '{stream_name}' added successfully with subject '{subject}'.")
+        print(f"Stream '{stream_name}' added successfully with subjects {subjects}.")
 
     except Exception as e:
         print(f"Error: {e}")
@@ -42,13 +45,17 @@ async def create_stream(stream_name: str, subjects: str):
         await nc.close()
         print("Disconnected from NATS server.")
 
-async def produce_message(stream_name: str, subject: str):
+async def produce_message(subject: str, with_headers: bool = False):
     nc = NATS()
     await nc.connect(servers=[NATS_SERVER])
     js = nc.jetstream()
     for i in range(100):
-        payload = {"i": i}
-        await js.publish(subject, str.encode(json.dumps(payload)))
+        payload = str.encode(json.dumps({"i": i}))
+        if with_headers:
+            headers = {"foo": "bar", "hop": str(i)}
+            await js.publish(subject, payload, headers=headers)
+        else:
+            await js.publish(subject, payload)
 
     await nc.close()
 
@@ -110,6 +117,49 @@ async def ensure_all_ack(stream_name: str, consumer_name: str):
         raise Exception(f"Consumer {consumer_name} on stream {stream_name} has {consumer.num_pending} pending messages")
     await nc.close()
 
+
+METRIC_LINE = re.compile(r'^(\w+)\{(.*)\}\s+(\S+)$')
+METRIC_LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
+
+
+def read_ack_metrics(metrics: str, source_name: str):
+    """Return the NATS JetStream ack success count and failure counts by error type of one source."""
+    success = 0.0
+    failures = {}
+    for line in metrics.splitlines():
+        match = METRIC_LINE.match(line)
+        if not match:
+            continue
+        name, labels, value = match.groups()
+        labels = dict(METRIC_LABEL.findall(labels))
+        if labels.get("source_name") != source_name or labels.get("connector_type") != "nats_jetstream":
+            continue
+        if name == "source_connector_ack_success_count":
+            success += float(value)
+        elif name == "source_connector_ack_failure_count":
+            error_type = labels.get("error_type")
+            failures[error_type] = failures.get(error_type, 0.0) + float(value)
+    return success, failures
+
+
+def validate_ack_metrics(source_name: str, timeout_secs: int = 60):
+    """Check that acks of a source are reported as successes and never as failures."""
+    deadline = time.time() + timeout_secs
+    while True:
+        with urllib.request.urlopen(COMPUTE_METRICS_URL, timeout=5) as response:
+            metrics = response.read().decode()
+        success, failures = read_ack_metrics(metrics, source_name)
+        failures = {error_type: count for error_type, count in failures.items() if count > 0}
+        print(f"Acks of {source_name}: success={success}, failures={failures}")
+        if failures:
+            raise Exception(f"NATS JetStream acks of {source_name} were counted as failures: {failures}")
+        if success > 0:
+            return
+        if time.time() >= deadline:
+            raise Exception(f"No successful NATS JetStream ack of {source_name} within {timeout_secs}s")
+        time.sleep(1)
+
+
 if __name__ == "__main__":
     import sys
     if len(sys.argv) < 2:
@@ -117,7 +167,7 @@ if __name__ == "__main__":
         sys.exit(1)
 
     command = sys.argv[1]
-    if command in ["create_stream", "produce_stream"]:
+    if command in ["create_stream", "produce_stream", "produce_stream_with_headers"]:
         if len(sys.argv) != 4:
             print("Error: Both stream name and subject are required")
             sys.exit(1)
@@ -127,7 +177,9 @@ if __name__ == "__main__":
         if command == "create_stream":
             asyncio.run(create_stream(stream_name, subject))
         elif command == "produce_stream":
-            asyncio.run(produce_message(stream_name, subject))
+            asyncio.run(produce_message(subject))
+        elif command == "produce_stream_with_headers":
+            asyncio.run(produce_message(subject, with_headers=True))
     elif command == "validate_state":
         if len(sys.argv) != 4:
             print("Error: Both table name and expected count are required")
@@ -142,7 +194,12 @@ if __name__ == "__main__":
         stream_name = sys.argv[2]
         consumer_name = sys.argv[3]
         asyncio.run(ensure_all_ack(stream_name, consumer_name))
+    elif command == "validate_ack_metrics":
+        if len(sys.argv) != 3:
+            print("Error: Source name is required")
+            sys.exit(1)
+        validate_ack_metrics(sys.argv[2])
     else:
         print(f"Unknown command: {command}")
-        print("Supported commands: create_stream, produce_stream, validate_state, ensure_all_ack")
+        print("Supported commands: create_stream, produce_stream, produce_stream_with_headers, validate_state, ensure_all_ack, validate_ack_metrics")
         sys.exit(1)

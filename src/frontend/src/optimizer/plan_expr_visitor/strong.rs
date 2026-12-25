@@ -357,6 +357,7 @@ impl Strong {
             | ExprType::PgIsInRecovery
             | ExprType::PgTableIsVisible
             | ExprType::RwRecoveryStatus
+            | ExprType::RwWarmup
             | ExprType::RwClusterId
             | ExprType::RwFragmentVnodes
             | ExprType::RwActorVnodes
@@ -370,6 +371,7 @@ impl Strong {
             | ExprType::CompositeCast
             | ExprType::RwEpochToTs
             | ExprType::OpenaiEmbedding
+            | ExprType::AiDecide
             | ExprType::HasDatabasePrivilege
             | ExprType::Random
             | ExprType::ClockTimestamp

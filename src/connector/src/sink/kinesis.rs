@@ -260,8 +260,7 @@ mod opaque_type {
                     let max_record_count = min(MAX_RECORD_COUNT, total_count - start_idx);
                     let mut records = Vec::with_capacity(max_record_count);
                     let mut total_payload_size = 0;
-                    for i in start_idx..(start_idx + max_record_count) {
-                        let (record, size) = &self.entries[i];
+                    for (record, size) in &self.entries[start_idx..start_idx + max_record_count] {
                         if *size >= MAX_SINGLE_RECORD_PAYLOAD_SIZE {
                             warn!(
                                 size,

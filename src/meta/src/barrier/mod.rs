@@ -16,15 +16,17 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::anyhow;
 use risingwave_common::catalog::{DatabaseId, TableId};
+use risingwave_meta_model::WorkerId;
 use risingwave_pb::catalog::Database;
+use risingwave_pb::common::WorkerNode;
 use risingwave_pb::hummock::HummockVersionStats;
 use risingwave_pb::meta::PbRecoveryStatus;
 use tokio::sync::oneshot::Sender;
 
-use self::notifier::Notifier;
 use crate::barrier::info::BarrierInfo;
 use crate::manager::ActiveStreamingWorkerNodes;
 use crate::model::{ActorId, BackfillUpstreamType, FragmentId, StreamActor, SubscriptionId};
+use crate::notification::Notifier;
 use crate::{MetaError, MetaResult};
 
 mod backfill_order_control;
@@ -32,12 +34,13 @@ pub mod cdc_progress;
 mod checkpoint;
 mod command;
 pub use command::RescheduleContext;
+pub(crate) use command::build_sink_schema_change;
 mod complete_task;
 pub(super) mod context;
 mod edge_builder;
 mod info;
+mod load_progress;
 mod manager;
-mod notifier;
 mod partial_graph;
 mod progress;
 mod rpc;
@@ -52,10 +55,11 @@ pub use backfill_order_control::{BackfillNode, BackfillOrderState};
 use risingwave_common::id::JobId;
 use risingwave_pb::ddl_service::PbBackfillType;
 
+pub use self::checkpoint::snapshot_backfill_max_pending_barrier_num;
 pub use self::command::{
-    BarrierKind, BatchRefreshInfo, Command, CreateStreamingJobCommandInfo, CreateStreamingJobType,
-    ReplaceStreamJobPlan, Reschedule, ReschedulePlan, ResumeBackfillTarget, SinceEpochInfo,
-    SnapshotBackfillInfo,
+    BarrierKind, Command, CreateStreamingJobCommandInfo, CreateStreamingJobType,
+    IcebergPkIndexCompactionOverwrite, IndependentStreamingJobType, ReplaceStreamJobPlan,
+    Reschedule, ReschedulePlan, ResumeBackfillTarget, SinceEpochInfo, SnapshotBackfillInfo,
 };
 pub(crate) use self::info::{SharedActorInfos, SharedFragmentInfo};
 pub use self::manager::{BarrierManagerRef, GlobalBarrierManager};
@@ -70,11 +74,28 @@ use crate::stream::cdc::CdcTableSnapshotSplits;
 /// The reason why the cluster is recovering.
 enum RecoveryReason {
     /// After bootstrap.
-    Bootstrap,
+    Bootstrap(Sender<HashMap<WorkerId, WorkerNode>>),
     /// After failure.
     Failover(MetaError),
     /// Manually triggered
     Adhoc,
+}
+
+/// Recovery state exposed by the barrier manager, without completion notifiers.
+enum RecoveryStatus {
+    Bootstrap,
+    Failover(MetaError),
+    Adhoc,
+}
+
+impl From<&RecoveryReason> for RecoveryStatus {
+    fn from(reason: &RecoveryReason) -> Self {
+        match reason {
+            RecoveryReason::Bootstrap(_) => Self::Bootstrap,
+            RecoveryReason::Failover(err) => Self::Failover(err.clone()),
+            RecoveryReason::Adhoc => Self::Adhoc,
+        }
+    }
 }
 
 /// Status of barrier manager.
@@ -82,7 +103,7 @@ enum BarrierManagerStatus {
     /// Barrier manager is starting.
     Starting,
     /// Barrier manager is under recovery.
-    Recovering(RecoveryReason),
+    Recovering(RecoveryStatus),
     /// Barrier manager is running.
     Running,
 }
@@ -100,8 +121,8 @@ impl From<&BarrierManagerStatus> for PbRecoveryStatus {
         match status {
             BarrierManagerStatus::Starting => Self::StatusStarting,
             BarrierManagerStatus::Recovering(reason) => match reason {
-                RecoveryReason::Bootstrap => Self::StatusStarting,
-                RecoveryReason::Failover(_) | RecoveryReason::Adhoc => Self::StatusRecovering,
+                RecoveryStatus::Bootstrap => Self::StatusStarting,
+                RecoveryStatus::Failover(_) | RecoveryStatus::Adhoc => Self::StatusRecovering,
             },
             BarrierManagerStatus::Running => Self::StatusRunning,
         }
@@ -147,7 +168,7 @@ struct BarrierWorkerRuntimeInfoSnapshot {
     state_table_committed_epochs: HashMap<TableId, u64>,
     /// `table_id` -> (`Vec<non-checkpoint epoch>`, checkpoint epoch)
     state_table_log_epochs: HashMap<TableId, Vec<(Vec<u64>, u64)>>,
-    mv_depended_subscriptions: HashMap<TableId, HashMap<SubscriptionId, u64>>,
+    mv_depended_subscriptions: HashMap<TableId, HashSet<SubscriptionId>>,
     creating_jobs: HashSet<JobId>,
     hummock_version_stats: HummockVersionStats,
     database_infos: Vec<Database>,
@@ -233,7 +254,7 @@ struct DatabaseRuntimeInfoSnapshot {
     state_table_committed_epochs: HashMap<TableId, u64>,
     /// `table_id` -> (`Vec<non-checkpoint epoch>`, checkpoint epoch)
     state_table_log_epochs: HashMap<TableId, Vec<(Vec<u64>, u64)>>,
-    mv_depended_subscriptions: HashMap<TableId, HashMap<SubscriptionId, u64>>,
+    mv_depended_subscriptions: HashMap<TableId, HashSet<SubscriptionId>>,
     creating_jobs: HashSet<JobId>,
     cdc_table_snapshot_splits: HashMap<JobId, CdcTableSnapshotSplits>,
 }

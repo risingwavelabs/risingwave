@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use risingwave_common::catalog::TableId;
@@ -27,14 +28,18 @@ use risingwave_hummock_sdk::version::{GroupDelta, HummockVersion, HummockVersion
 use risingwave_hummock_sdk::{
     CompactionGroupId, FrontendHummockVersionDelta, HummockSstableId, HummockVersionId,
 };
+use risingwave_meta_model::hummock_version_delta;
 use risingwave_pb::hummock::{
     CompatibilityVersion, GroupConstruct, HummockVersionDeltas, HummockVersionStats,
     StateTableInfoDelta,
 };
 use risingwave_pb::meta::subscribe_response::{Info, Operation};
-use sea_orm::{ConnectionTrait, EntityTrait};
+use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
+use thiserror_ext::AsReport;
 
 use super::TableCommittedEpochNotifiers;
+use super::gc::change_log_retention::RetainedChangeLogBatch;
+use crate::controller::SqlMetaStore;
 use crate::hummock::model::CompactionGroup;
 use crate::hummock::model::ext::to_table_change_log_meta_store_model;
 use crate::manager::{MetaOpts, NotificationManager};
@@ -66,6 +71,7 @@ pub(super) struct HummockVersionTransaction<'a> {
     orig_version: &'a mut Arc<HummockVersion>,
     orig_deltas: &'a mut BTreeMap<HummockVersionId, HummockVersionDelta>,
     orig_table_change_log: &'a mut HashMap<TableId, TableChangeLog>,
+    change_log_retention: &'a super::gc::change_log_retention::ChangeLogObjectRetention,
     notification_manager: &'a NotificationManager,
     table_committed_epoch_notifiers: Option<&'a Mutex<TableCommittedEpochNotifiers>>,
     meta_metrics: &'a MetaMetrics,
@@ -85,6 +91,7 @@ impl<'a> HummockVersionTransaction<'a> {
         version: &'a mut Arc<HummockVersion>,
         deltas: &'a mut BTreeMap<HummockVersionId, HummockVersionDelta>,
         table_change_log: &'a mut HashMap<TableId, TableChangeLog>,
+        change_log_retention: &'a super::gc::change_log_retention::ChangeLogObjectRetention,
         notification_manager: &'a NotificationManager,
         table_committed_epoch_notifiers: Option<&'a Mutex<TableCommittedEpochNotifiers>>,
         meta_metrics: &'a MetaMetrics,
@@ -95,6 +102,7 @@ impl<'a> HummockVersionTransaction<'a> {
             orig_version: version,
             orig_deltas: deltas,
             orig_table_change_log: table_change_log,
+            change_log_retention,
             pre_applied_version: None,
             disable_apply_to_txn: false,
             notification_manager,
@@ -275,12 +283,18 @@ impl InMemValTransaction for HummockVersionTransaction<'_> {
                     &change_log_delta,
                 );
             }
-            self.orig_table_change_log
-                .retain(|table_id, _| !table_change_log_delta.delete_all.contains(table_id));
+            for table_id in table_change_log_delta.delete_all {
+                if let Some(change_log) = self.orig_table_change_log.remove(&table_id) {
+                    // Move the whole changelog into retention. GC enumerates its object
+                    // IDs later, outside the tracker mutex and this versioning write lock.
+                    self.change_log_retention
+                        .retain_batch(RetainedChangeLogBatch::ChangeLog(Arc::new(change_log)));
+                }
+            }
 
             if !self.disable_apply_to_txn {
                 let pb_deltas = deltas.iter().map(|delta| delta.to_protobuf()).collect();
-                self.notification_manager.notify_hummock_without_version(
+                self.notification_manager.notify_hummock(
                     Operation::Add,
                     Info::HummockVersionDeltas(risingwave_pb::hummock::HummockVersionDeltas {
                         version_deltas: pb_deltas,
@@ -306,7 +320,7 @@ impl InMemValTransaction for HummockVersionTransaction<'_> {
             }
 
             for delta in deltas {
-                assert!(self.orig_deltas.insert(delta.id, delta.clone()).is_none());
+                assert!(self.orig_deltas.insert(delta.id, delta).is_none());
             }
 
             trigger_delta_log_stats(self.meta_metrics, self.orig_deltas.len());
@@ -374,6 +388,42 @@ where
         }
         Ok(())
     }
+
+    /// Retries until the meta store answers, because no other version can be saved before this is known.
+    async fn is_persisted(&self, meta_store: &SqlMetaStore) -> bool {
+        let delta = match &self.pre_applied_version {
+            Some((_, deltas, _)) if !self.disable_apply_to_txn => {
+                deltas.last().expect("should not be empty")
+            }
+            _ => return false,
+        };
+        loop {
+            match is_version_delta_persisted(meta_store, delta).await {
+                Ok(is_persisted) => return is_persisted,
+                Err(err) => {
+                    tracing::warn!(error = %err.as_report(), version_id = %delta.id, "failed to check whether a version has been persisted, will retry");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+}
+
+async fn is_version_delta_persisted(
+    meta_store: &SqlMetaStore,
+    delta: &HummockVersionDelta,
+) -> MetadataModelResult<bool> {
+    // The transaction may still be in progress after its connection has been lost. Reading the row would
+    // not wait for the end of the transaction, but writing it does.
+    let mut txn = meta_store.conn.begin().await?;
+    delta.upsert_in_transaction(&mut txn).await?;
+    txn.rollback().await?;
+
+    let persisted = hummock_version_delta::Entity::find_by_id(delta.id)
+        .one(&meta_store.conn)
+        .await?;
+    // Another delta with this id may be left over from a transaction that was cancelled.
+    Ok(persisted.is_some_and(|m| m.full_version_delta.to_protobuf() == delta.to_protobuf()))
 }
 
 pub(super) struct SingleDeltaTransaction<'a, 'b> {

@@ -47,7 +47,10 @@ use crate::hummock::metrics_utils::{
 use crate::hummock::model::CompactionGroup;
 use crate::hummock::sequence::{next_compaction_group_id, next_sstable_id};
 use crate::hummock::time_travel::should_mark_next_time_travel_version_snapshot;
-use crate::hummock::{HummockManager, commit_multi_var_with_provided_txn};
+use crate::hummock::{
+    CommittedTableChangeLogProgress, HummockManager, commit_multi_var_with_provided_txn,
+};
+use crate::model::VarTransaction;
 
 pub struct NewTableFragmentInfo {
     pub table_ids: HashSet<TableId>,
@@ -63,6 +66,7 @@ pub struct CommitEpochInfo {
     pub vector_index_delta: HashMap<TableId, VectorIndexDelta>,
     /// `table_id` -> `committed_epoch`
     pub tables_to_commit: HashMap<TableId, u64>,
+    pub table_change_log_progress: Vec<CommittedTableChangeLogProgress>,
 
     pub truncate_tables: HashSet<TableId>,
 }
@@ -79,6 +83,7 @@ impl HummockManager {
             change_log_delta,
             vector_index_delta,
             tables_to_commit,
+            table_change_log_progress,
             truncate_tables,
         } = commit_info;
         let mut versioning_guard = self
@@ -120,6 +125,7 @@ impl HummockManager {
             &mut versioning.current_version,
             &mut versioning.hummock_version_deltas,
             &mut versioning.table_change_log,
+            &self.gc_manager.change_log_retention,
             self.env.notification_manager(),
             Some(&self.table_committed_epoch_notifiers),
             &self.metrics,
@@ -240,9 +246,10 @@ impl HummockManager {
             group_id_to_truncate_tables,
         );
 
+        let mut time_travel_snapshot_interval_counter =
+            VarTransaction::new(&mut versioning.time_travel_snapshot_interval_counter);
         if should_mark_next_time_travel_version_snapshot(&time_travel_delta) {
-            // Unable to invoke mark_next_time_travel_version_snapshot because versioning is already mutable borrowed.
-            versioning.time_travel_snapshot_interval_counter = u64::MAX;
+            *time_travel_snapshot_interval_counter = u64::MAX;
         }
 
         // Apply stats changes.
@@ -281,16 +288,23 @@ impl HummockManager {
             );
             table_metrics.inc_write_throughput(stats_value as u64);
         }
+        let saves_time_travel_metadata = self
+            .env
+            .system_params_reader()
+            .await
+            .time_travel_retention_ms()
+            > 0;
         let mut time_travel_version = None;
-        if versioning.time_travel_snapshot_interval_counter
+        if !saves_time_travel_metadata {
+            // Later versions can't be rebuilt from the last snapshot without the delta of this one.
+            *time_travel_snapshot_interval_counter = u64::MAX;
+        } else if *time_travel_snapshot_interval_counter
             >= self.env.opts.hummock_time_travel_snapshot_interval
         {
-            versioning.time_travel_snapshot_interval_counter = 0;
+            *time_travel_snapshot_interval_counter = 0;
             time_travel_version = Some(version.latest_version());
         } else {
-            versioning.time_travel_snapshot_interval_counter = versioning
-                .time_travel_snapshot_interval_counter
-                .saturating_add(1);
+            *time_travel_snapshot_interval_counter += 1;
         }
         let time_travel_tables_to_commit =
             table_compaction_group_mapping
@@ -309,8 +323,8 @@ impl HummockManager {
             .into_iter()
             .collect();
         let mut txn = self.env.meta_store_ref().conn.begin().await?;
-        let version_snapshot_sst_ids = self
-            .write_time_travel_metadata(
+        let version_snapshot_sst_ids = if saves_time_travel_metadata {
+            self.write_time_travel_metadata(
                 &txn,
                 time_travel_version,
                 time_travel_delta,
@@ -318,12 +332,17 @@ impl HummockManager {
                 &versioning.last_time_travel_snapshot_sst_ids,
                 time_travel_tables_to_commit,
             )
-            .await?;
+            .await?
+        } else {
+            None
+        };
         commit_multi_var_with_provided_txn!(
+            self.meta_store_ref(),
             txn,
             version,
             version_stats,
-            compaction_group_manager_txn
+            compaction_group_manager_txn,
+            time_travel_snapshot_interval_counter
         )?;
         if let Some(version_snapshot_sst_ids) = version_snapshot_sst_ids {
             versioning.last_time_travel_snapshot_sst_ids = version_snapshot_sst_ids;
@@ -343,23 +362,38 @@ impl HummockManager {
             .values()
             .flat_map(|l| l.get_object_ids())
             .collect::<HashSet<_>>();
-        drop(versioning_guard);
+        // Publish candidates while the committed groups are protected from deletion.
+        if !self.env.opts.compaction_deterministic_test {
+            for id in &modified_compaction_groups {
+                self.try_send_compaction_request(*id, compact_task::TaskType::Dynamic);
+            }
+        }
+        {
+            // Hand off publication from versioning to statistics. A merge that sees the
+            // committed version must wait for its load observations, but the per-table
+            // sampling work itself runs after releasing the version lock.
+            let stats = (!self.env.opts.compaction_deterministic_test)
+                .then(|| self.table_write_throughput_statistic_manager.write());
+            drop(versioning_guard);
+            if let Some(mut stats) = stats {
+                // Commit membership is authoritative: raw SST statistics can still mention
+                // dropped tables. Empty commits for live tables are real zero observations.
+                let now = tokio::time::Instant::now();
+                for &table_id in tables_to_commit.keys() {
+                    let bytes = table_stats_change.get(&table_id).map_or(0, |stat| {
+                        (stat.total_value_size + stat.total_key_size).max(0) as u64
+                    });
+                    stats.record_commit(table_id, bytes, now);
+                }
+            }
+        }
+        self.update_table_change_log_progress(table_change_log_progress);
+        drop(table_stats_change);
         let may_delete_object_ids =
             &table_change_log_object_ids_before_commit - &table_change_log_object_ids_after_commit;
         self.gc_manager
             .add_may_delete_object_ids(may_delete_object_ids.into_iter());
 
-        // Don't trigger compactions if we enable deterministic compaction
-        if !self.env.opts.compaction_deterministic_test {
-            // commit_epoch may contains SSTs from any compaction group
-            for id in &modified_compaction_groups {
-                self.try_send_compaction_request(*id, compact_task::TaskType::Dynamic);
-            }
-            if !table_stats_change.is_empty() {
-                self.collect_table_write_throughput(table_stats_change)
-                    .await;
-            }
-        }
         if !modified_compaction_groups.is_empty() {
             self.try_update_write_limits(&modified_compaction_groups)
                 .await;
@@ -369,26 +403,6 @@ impl HummockManager {
             self.check_state_consistency().await;
         }
         Ok(())
-    }
-
-    async fn collect_table_write_throughput(&self, table_stats: PbTableStatsMap) {
-        let params = self.env.system_params_reader().await;
-        let barrier_interval_ms = params.barrier_interval_ms() as u64;
-        let checkpoint_secs = std::cmp::max(
-            1,
-            params.checkpoint_frequency() * barrier_interval_ms / 1000,
-        );
-
-        let mut table_throughput_statistic_manager =
-            self.table_write_throughput_statistic_manager.write();
-        let timestamp = chrono::Utc::now().timestamp();
-
-        for (table_id, stat) in table_stats {
-            let throughput = ((stat.total_value_size + stat.total_key_size) as f64
-                / checkpoint_secs as f64) as u64;
-            table_throughput_statistic_manager
-                .add_table_throughput_with_ts(table_id, throughput, timestamp);
-        }
     }
 
     async fn correct_commit_ssts(
@@ -549,11 +563,9 @@ fn rewrite_commit_sstables_to_sub_level(
             accumulated_size += sst.sst_size;
             ssts.push(sst);
             if accumulated_size > sub_level_size_limit {
-                level.push(ssts);
+                level.push(std::mem::take(&mut ssts));
 
-                // reset the accumulated size and ssts
                 accumulated_size = 0;
-                ssts = vec![];
             }
         }
 

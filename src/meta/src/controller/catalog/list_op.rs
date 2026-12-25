@@ -15,7 +15,6 @@
 use risingwave_common::catalog::FragmentTypeMask;
 use risingwave_common::id::JobId;
 use risingwave_meta_model::refresh_job::{self, RefreshState};
-use risingwave_pb::meta::ObjectDependency as PbObjectDependency;
 use sea_orm::prelude::DateTime;
 
 use super::*;
@@ -32,19 +31,40 @@ impl CatalogController {
         Ok(RefreshJob::find().all(&inner.db).await?)
     }
 
-    pub async fn get_refresh_job_state_by_table_id(
+    /// The refresh jobs that are not idle, of one database or of all.
+    pub async fn list_refreshing_jobs(
+        &self,
+        database_id: Option<DatabaseId>,
+    ) -> MetaResult<Vec<refresh_job::Model>> {
+        let inner = self.inner.read().await;
+        let database_cond = database_id
+            .map(|database_id| object::Column::DatabaseId.eq(database_id))
+            .unwrap_or_else(|| SimpleExpr::from(true));
+        Ok(RefreshJob::find()
+            .join(JoinType::InnerJoin, refresh_job::Relation::Table.def())
+            .join(JoinType::InnerJoin, table::Relation::Object1.def())
+            .filter(
+                refresh_job::Column::CurrentStatus
+                    .ne(RefreshState::Idle)
+                    .and(database_cond),
+            )
+            .all(&inner.db)
+            .await?)
+    }
+
+    /// The refresh state of a table, or `None` if the table is not refreshable.
+    pub async fn get_refresh_job_state(
         &self,
         table_id: TableId,
-    ) -> MetaResult<RefreshState> {
+    ) -> MetaResult<Option<RefreshState>> {
         let inner = self.inner.read().await;
-        let (refresh_job_state,): (RefreshState,) = RefreshJob::find_by_id(table_id)
+        let state: Option<(RefreshState,)> = RefreshJob::find_by_id(table_id)
             .select_only()
             .select_column(refresh_job::Column::CurrentStatus)
             .into_tuple()
             .one(&inner.db)
-            .await?
-            .ok_or_else(|| MetaError::catalog_id_not_found("refresh_job", table_id))?;
-        Ok(refresh_job_state)
+            .await?;
+        Ok(state.map(|(state,)| state))
     }
 
     pub async fn list_refreshable_table_ids(&self) -> MetaResult<Vec<TableId>> {
@@ -159,10 +179,7 @@ impl CatalogController {
 
     pub async fn list_created_object_dependencies(&self) -> MetaResult<Vec<PbObjectDependency>> {
         let inner = self.inner.read().await;
-        let txn = inner.db.begin().await?;
-        let dependencies = list_object_dependencies(&txn, false).await?;
-        txn.commit().await?;
-        Ok(dependencies)
+        inner.list_created_object_dependencies().await
     }
 
     pub async fn list_schemas(&self) -> MetaResult<Vec<PbSchema>> {
@@ -308,9 +325,9 @@ impl CatalogController {
         inner.list_sinks().await
     }
 
-    pub async fn list_subscriptions(&self) -> MetaResult<Vec<PbSubscription>> {
+    pub async fn list_user_created_subscriptions(&self) -> MetaResult<Vec<PbSubscription>> {
         let inner = self.inner.read().await;
-        inner.list_subscriptions().await
+        inner.list_user_created_subscriptions().await
     }
 
     pub async fn list_views(&self) -> MetaResult<Vec<PbView>> {

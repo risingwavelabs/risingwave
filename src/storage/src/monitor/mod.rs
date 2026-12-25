@@ -12,11 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod cache_refill_metrics;
+pub use cache_refill_metrics::*;
 mod hummock_state_store_metrics;
 use futures::Future;
 pub use hummock_state_store_metrics::*;
 mod monitored_store;
 pub use monitored_store::*;
+mod pin_cache_metrics;
+pub(crate) use pin_cache_metrics::GLOBAL_PIN_CACHE_METRICS;
+
 mod hummock_metrics;
 pub use hummock_metrics::*;
 

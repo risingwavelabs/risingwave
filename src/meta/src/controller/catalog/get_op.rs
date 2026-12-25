@@ -268,18 +268,7 @@ impl CatalogController {
 
     pub async fn get_sink_by_id(&self, sink_id: SinkId) -> MetaResult<Option<PbSink>> {
         let inner = self.inner.read().await;
-        let sink_objs = Sink::find_by_id(sink_id)
-            .find_also_related(Object)
-            .one(&inner.db)
-            .await?;
-        if let Some((sink, obj)) = sink_objs {
-            let streaming_job = streaming_job::Entity::find_by_id(sink.sink_id.as_job_id())
-                .one(&inner.db)
-                .await?;
-            Ok(Some(ObjectModel(sink, obj.unwrap(), streaming_job).into()))
-        } else {
-            Ok(None)
-        }
+        inner.get_sink_by_id(sink_id).await
     }
 
     pub async fn get_sink_auto_refresh_schema_from(
@@ -344,31 +333,37 @@ impl CatalogController {
         Ok(subscription)
     }
 
+    /// Returns subscriptions grouped by their dependent upstream table.
+    ///
+    /// If `database_id` is specified, it filters on the dependent table's database. In
+    /// particular, an implicit cross-database subscription is selected with its upstream
+    /// database even though the subscription object itself belongs to the downstream database.
     pub async fn get_mv_depended_subscriptions(
         &self,
         database_id: Option<DatabaseId>,
-    ) -> MetaResult<HashMap<TableId, HashMap<SubscriptionId, u64>>> {
+    ) -> MetaResult<HashMap<TableId, HashSet<SubscriptionId>>> {
         let inner = self.inner.read().await;
         let select = Subscription::find()
             .select_only()
             .select_column(subscription::Column::SubscriptionId)
-            .select_column(subscription::Column::DependentTableId)
-            .select_column(subscription::Column::RetentionSeconds);
+            .select_column(subscription::Column::DependentTableId);
         let select = if let Some(database_id) = database_id {
             select
-                .join(JoinType::InnerJoin, subscription::Relation::Object.def())
+                .join(
+                    JoinType::InnerJoin,
+                    subscription::Relation::DependentObject.def(),
+                )
                 .filter(object::Column::DatabaseId.eq(database_id))
         } else {
             select
         };
-        let subscription_objs: Vec<(SubscriptionId, TableId, i64)> =
+        let subscription_objs: Vec<(SubscriptionId, TableId)> =
             select.into_tuple().all(&inner.db).await?;
-        let mut map: HashMap<_, HashMap<_, _>> = HashMap::new();
-        // Write object at the same time we write subscription, so we must be able to get obj
-        for (subscription_id, dependent_table_id, retention_seconds) in subscription_objs {
+        let mut map: HashMap<_, HashSet<_>> = HashMap::new();
+        for (subscription_id, dependent_table_id) in subscription_objs {
             map.entry(dependent_table_id)
                 .or_default()
-                .insert(subscription_id, retention_seconds as _);
+                .insert(subscription_id);
         }
         Ok(map)
     }
@@ -791,5 +786,22 @@ impl CatalogController {
         C: ConnectionTrait,
     {
         fetch_streaming_job_extra_info(txn, job_ids).await
+    }
+}
+
+impl CatalogControllerInner {
+    pub(crate) async fn get_sink_by_id(&self, sink_id: SinkId) -> MetaResult<Option<PbSink>> {
+        let sink_objs = Sink::find_by_id(sink_id)
+            .find_also_related(Object)
+            .one(&self.db)
+            .await?;
+        if let Some((sink, obj)) = sink_objs {
+            let streaming_job = streaming_job::Entity::find_by_id(sink.sink_id.as_job_id())
+                .one(&self.db)
+                .await?;
+            Ok(Some(ObjectModel(sink, obj.unwrap(), streaming_job).into()))
+        } else {
+            Ok(None)
+        }
     }
 }

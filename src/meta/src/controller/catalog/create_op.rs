@@ -19,7 +19,6 @@ use risingwave_pb::common::PbObjectType;
 use risingwave_pb::meta::PbObjectDependency;
 
 use super::*;
-use crate::barrier::SnapshotBackfillInfo;
 
 impl CatalogController {
     pub(crate) async fn create_object(
@@ -120,17 +119,18 @@ impl CatalogController {
         }
         txn.commit().await?;
 
-        let mut version = self
-            .notify_frontend(
-                NotificationOperation::Add,
-                NotificationInfo::Database(ObjectModel(db.clone(), db_obj, None).into()),
-            )
-            .await;
+        let mut notifications = self.frontend_notification_batch();
+        notifications.add(
+            NotificationOperation::Add,
+            NotificationInfo::Database(ObjectModel(db.clone(), db_obj, None).into()),
+        );
         for schema in schemas {
-            version = self
-                .notify_frontend(NotificationOperation::Add, NotificationInfo::Schema(schema))
-                .await;
+            notifications.add(NotificationOperation::Add, NotificationInfo::Schema(schema));
         }
+        let version = notifications
+            .publish()
+            .await
+            .expect("the database notification batch contains the database");
 
         Ok((version, db))
     }
@@ -159,17 +159,18 @@ impl CatalogController {
 
         txn.commit().await?;
 
-        let mut version = self
-            .notify_frontend(
-                NotificationOperation::Add,
-                NotificationInfo::Schema(ObjectModel(schema, schema_obj, None).into()),
-            )
-            .await;
+        let mut notifications = self.frontend_notification_batch();
+        notifications.add(
+            NotificationOperation::Add,
+            NotificationInfo::Schema(ObjectModel(schema, schema_obj, None).into()),
+        );
 
         // notify default privileges for schemas
-        if !updated_user_info.is_empty() {
-            version = self.notify_users_update(updated_user_info).await;
-        }
+        Self::add_users_update_notifications(&mut notifications, updated_user_info);
+        let version = notifications
+            .publish()
+            .await
+            .expect("the schema notification batch contains the schema");
 
         Ok(version)
     }
@@ -209,6 +210,84 @@ impl CatalogController {
         Ok(())
     }
 
+    pub async fn create_cross_db_subscriptions(
+        &self,
+        downstream_job_id: JobId,
+        upstream_table_ids: impl IntoIterator<Item = TableId>,
+    ) -> MetaResult<Vec<CrossDbSubscriptionInfo>> {
+        let inner = self.inner.write().await;
+        let txn = inner.db.begin().await?;
+
+        let downstream_object = Object::find_by_id(downstream_job_id)
+            .one(&txn)
+            .await?
+            .ok_or_else(|| MetaError::catalog_id_not_found("streaming job", downstream_job_id))?;
+        let upstream_table_ids = upstream_table_ids.into_iter().collect::<HashSet<_>>();
+        let mut upstream_objects = Object::find()
+            .filter(
+                object::Column::Oid.is_in(
+                    upstream_table_ids
+                        .iter()
+                        .copied()
+                        .map(TableId::as_object_id),
+                ),
+            )
+            .all(&txn)
+            .await?;
+        if upstream_objects.len() != upstream_table_ids.len() {
+            return Err(MetaError::catalog_id_not_found(
+                "cross-database upstream table",
+                downstream_job_id,
+            ));
+        }
+        upstream_objects.sort_by_key(|object| object.oid);
+
+        let mut subscriptions = Vec::with_capacity(upstream_objects.len());
+        for upstream_object in upstream_objects {
+            if upstream_object.obj_type != ObjectType::Table {
+                return Err(MetaError::invalid_parameter(format!(
+                    "cross-database subscription upstream {} is not a table",
+                    upstream_object.oid
+                )));
+            }
+            let upstream_database_id = upstream_object.database_id.ok_or_else(|| {
+                anyhow!(
+                    "cross-database subscription upstream {} has no database",
+                    upstream_object.oid
+                )
+            })?;
+            let subscription_object = Self::create_object(
+                &txn,
+                ObjectType::Subscription,
+                downstream_object.owner_id,
+                Some(downstream_job_id.as_object_id()),
+            )
+            .await?;
+            let subscription = subscription::Model {
+                subscription_id: subscription_object.oid.as_subscription_id(),
+                name: format!(
+                    "__cross_db_subscription_{}_{}",
+                    downstream_job_id, upstream_object.oid
+                ),
+                retention_seconds: None,
+                definition: String::new(),
+                subscription_state: SubscriptionState::Init as i32,
+                dependent_table_id: upstream_object.oid.as_table_id(),
+                cross_db_downstream_job_id: Some(downstream_job_id),
+            };
+            Subscription::insert(subscription.clone().into_active_model())
+                .exec(&txn)
+                .await?;
+            subscriptions.push(CrossDbSubscriptionInfo {
+                subscription_id: subscription.subscription_id,
+                upstream_table_id: subscription.dependent_table_id,
+                upstream_database_id,
+            });
+        }
+        txn.commit().await?;
+        Ok(subscriptions)
+    }
+
     pub async fn create_source(
         &self,
         mut pb_source: PbSource,
@@ -231,6 +310,14 @@ impl CatalogController {
         // handle secret ref
         let secret_ids = get_referred_secret_ids_from_source(&pb_source)?;
         let connection_ids = get_referred_connection_ids_from_source(&pb_source);
+        let cdc_source_id = pb_source
+            .info
+            .as_ref()
+            .and_then(|info| info.external_table.as_ref())
+            .map(|table| table.source_id);
+        if let Some(cdc_source_id) = cdc_source_id {
+            ensure_object_id(ObjectType::Source, cdc_source_id, &txn).await?;
+        }
 
         let source_obj = Self::create_object(
             &txn,
@@ -243,17 +330,32 @@ impl CatalogController {
         .await?;
         let source_id = source_obj.oid.as_source_id();
         pb_source.id = source_id;
+        if let Some(external_table) = pb_source
+            .info
+            .as_mut()
+            .and_then(|info| info.external_table.as_mut())
+        {
+            external_table.table_id = source_id.as_cdc_table_id();
+            // The connect properties were only needed to validate the descriptor. Consumers
+            // resolve them from the upstream shared source when they are planned, so persisting
+            // a copy here would only make credentials and secret references stale after
+            // `ALTER SOURCE`.
+            external_table.connect_properties.clear();
+            external_table.secret_refs.clear();
+        }
         let source: source::ActiveModel = pb_source.clone().into();
         Source::insert(source).exec(&txn).await?;
 
-        // add secret and connection dependency
+        // Add secret, connection, and upstream shared CDC source dependencies.
         let dep_relation_ids = secret_ids
             .iter()
             .copied()
             .map_into()
-            .chain(connection_ids.iter().copied().map_into());
-        let dependencies = if !secret_ids.is_empty() || !connection_ids.is_empty() {
-            ObjectDependency::insert_many(dep_relation_ids.map(|id| {
+            .chain(connection_ids.iter().copied().map_into())
+            .chain(cdc_source_id.map(|id| id.as_object_id()))
+            .collect_vec();
+        let dependencies = if !dep_relation_ids.is_empty() {
+            ObjectDependency::insert_many(dep_relation_ids.into_iter().map(|id| {
                 object_dependency::ActiveModel {
                     oid: Set(id),
                     used_by: Set(source_id.as_object_id()),
@@ -273,6 +375,11 @@ impl CatalogController {
                     object_id: source_id.as_object_id(),
                     referenced_object_id: id.as_object_id(),
                     referenced_object_type: PbObjectType::Connection as _,
+                }))
+                .chain(cdc_source_id.map(|id| PbObjectDependency {
+                    object_id: source_id.as_object_id(),
+                    referenced_object_id: id.as_object_id(),
+                    referenced_object_type: PbObjectType::Source as _,
                 }))
                 .collect_vec()
         } else {
@@ -314,19 +421,38 @@ impl CatalogController {
 
         txn.commit().await?;
 
+        let mut notifications = self.frontend_notification_batch();
+        let mut finished_job_ids = Vec::with_capacity(job_notifications.len());
         for (job_id, (op, objects, user_info, dependencies)) in job_notifications {
-            let mut version = self
-                .notify_frontend(
-                    op,
-                    NotificationInfo::ObjectGroup(PbObjectGroup {
-                        objects,
-                        dependencies,
-                    }),
-                )
-                .await;
-            if !user_info.is_empty() {
-                version = self.notify_users_update(user_info).await;
-            }
+            notifications.add(
+                op,
+                NotificationInfo::ObjectGroup(PbObjectGroup {
+                    objects,
+                    dependencies,
+                }),
+            );
+            Self::add_users_update_notifications(&mut notifications, user_info);
+            finished_job_ids.push(job_id);
+        }
+
+        notifications.add(
+            NotificationOperation::Add,
+            NotificationInfo::ObjectGroup(PbObjectGroup {
+                objects: vec![PbObject {
+                    object_info: Some(PbObjectInfo::Source(pb_source)),
+                }],
+                dependencies,
+            }),
+        );
+
+        // notify default privileges for source
+        Self::add_users_update_notifications(&mut notifications, updated_user_info);
+        let version = notifications
+            .publish()
+            .await
+            .expect("the source notification batch contains the source");
+
+        for job_id in finished_job_ids {
             inner
                 .creating_table_finish_notifier
                 .values_mut()
@@ -337,23 +463,6 @@ impl CatalogController {
                         }
                     }
                 });
-        }
-
-        let mut version = self
-            .notify_frontend(
-                NotificationOperation::Add,
-                NotificationInfo::ObjectGroup(PbObjectGroup {
-                    objects: vec![PbObject {
-                        object_info: Some(PbObjectInfo::Source(pb_source)),
-                    }],
-                    dependencies,
-                }),
-            )
-            .await;
-
-        // notify default privileges for source
-        if !updated_user_info.is_empty() {
-            version = self.notify_users_update(updated_user_info).await;
         }
 
         Ok((source_id, version))
@@ -391,17 +500,18 @@ impl CatalogController {
 
         txn.commit().await?;
 
-        let mut version = self
-            .notify_frontend(
-                NotificationOperation::Add,
-                NotificationInfo::Function(pb_function),
-            )
-            .await;
+        let mut notifications = self.frontend_notification_batch();
+        notifications.add(
+            NotificationOperation::Add,
+            NotificationInfo::Function(pb_function),
+        );
 
         // notify default privileges for functions
-        if !updated_user_info.is_empty() {
-            version = self.notify_users_update(updated_user_info).await;
-        }
+        Self::add_users_update_notifications(&mut notifications, updated_user_info);
+        let version = notifications
+            .publish()
+            .await
+            .expect("the function notification batch contains the function");
 
         Ok(version)
     }
@@ -472,29 +582,30 @@ impl CatalogController {
             );
         }
 
-        let mut version = self
-            .notify_frontend(
-                NotificationOperation::Add,
-                NotificationInfo::ObjectGroup(PbObjectGroup {
-                    objects: vec![PbObject {
-                        object_info: Some(PbObjectInfo::Connection(pb_connection)),
-                    }],
-                    dependencies: dep_secrets
-                        .iter()
-                        .map(|secret_id| PbObjectDependency {
-                            object_id: conn_obj.oid,
-                            referenced_object_id: secret_id.as_object_id(),
-                            referenced_object_type: PbObjectType::Secret as _,
-                        })
-                        .collect(),
-                }),
-            )
-            .await;
+        let mut notifications = self.frontend_notification_batch();
+        notifications.add(
+            NotificationOperation::Add,
+            NotificationInfo::ObjectGroup(PbObjectGroup {
+                objects: vec![PbObject {
+                    object_info: Some(PbObjectInfo::Connection(pb_connection)),
+                }],
+                dependencies: dep_secrets
+                    .iter()
+                    .map(|secret_id| PbObjectDependency {
+                        object_id: conn_obj.oid,
+                        referenced_object_id: secret_id.as_object_id(),
+                        referenced_object_type: PbObjectType::Secret as _,
+                    })
+                    .collect(),
+            }),
+        );
 
         // notify default privileges for connections
-        if !updated_user_info.is_empty() {
-            version = self.notify_users_update(updated_user_info).await;
-        }
+        Self::add_users_update_notifications(&mut notifications, updated_user_info);
+        let version = notifications
+            .publish()
+            .await
+            .expect("the connection notification batch contains the connection");
 
         Ok(version)
     }
@@ -537,17 +648,18 @@ impl CatalogController {
             .notification_manager()
             .notify_compute_without_version(Operation::Add, Info::Secret(secret_plain.clone()));
 
-        let mut version = self
-            .notify_frontend(
-                NotificationOperation::Add,
-                NotificationInfo::Secret(secret_plain),
-            )
-            .await;
+        let mut notifications = self.frontend_notification_batch();
+        notifications.add(
+            NotificationOperation::Add,
+            NotificationInfo::Secret(secret_plain),
+        );
 
         // notify default privileges for secrets
-        if !updated_user_info.is_empty() {
-            version = self.notify_users_update(updated_user_info).await;
-        }
+        Self::add_users_update_notifications(&mut notifications, updated_user_info);
+        let version = notifications
+            .publish()
+            .await
+            .expect("the secret notification batch contains the secret");
 
         Ok(version)
     }
@@ -602,63 +714,24 @@ impl CatalogController {
         let updated_user_info = grant_default_privileges_automatically(&txn, view_obj.oid).await?;
 
         txn.commit().await?;
-        let mut version = self
-            .notify_frontend(
-                NotificationOperation::Add,
-                NotificationInfo::ObjectGroup(PbObjectGroup {
-                    objects: vec![PbObject {
-                        object_info: Some(PbObjectInfo::View(pb_view)),
-                    }],
-                    dependencies,
-                }),
-            )
-            .await;
+        let mut notifications = self.frontend_notification_batch();
+        notifications.add(
+            NotificationOperation::Add,
+            NotificationInfo::ObjectGroup(PbObjectGroup {
+                objects: vec![PbObject {
+                    object_info: Some(PbObjectInfo::View(pb_view)),
+                }],
+                dependencies,
+            }),
+        );
 
         // notify default privileges for views
-        if !updated_user_info.is_empty() {
-            version = self.notify_users_update(updated_user_info).await;
-        }
+        Self::add_users_update_notifications(&mut notifications, updated_user_info);
+        let version = notifications
+            .publish()
+            .await
+            .expect("the view notification batch contains the view");
 
         Ok(version)
-    }
-
-    pub async fn validate_cross_db_snapshot_backfill(
-        &self,
-        cross_db_snapshot_backfill_info: &SnapshotBackfillInfo,
-    ) -> MetaResult<()> {
-        if cross_db_snapshot_backfill_info
-            .upstream_mv_table_id_to_backfill_epoch
-            .is_empty()
-        {
-            return Ok(());
-        }
-
-        let inner = self.inner.read().await;
-        let table_ids = cross_db_snapshot_backfill_info
-            .upstream_mv_table_id_to_backfill_epoch
-            .keys()
-            .copied()
-            .map_into()
-            .collect_vec();
-        let cnt = Subscription::find()
-            .select_only()
-            .column(subscription::Column::DependentTableId)
-            .distinct()
-            .filter(subscription::Column::DependentTableId.is_in::<TableId, _>(table_ids))
-            .count(&inner.db)
-            .await? as usize;
-
-        if cnt
-            < cross_db_snapshot_backfill_info
-                .upstream_mv_table_id_to_backfill_epoch
-                .keys()
-                .count()
-        {
-            return Err(MetaError::permission_denied(
-                "Some upstream tables are not subscribed".to_owned(),
-            ));
-        }
-
-        Ok(())
     }
 }

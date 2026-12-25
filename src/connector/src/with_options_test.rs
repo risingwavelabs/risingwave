@@ -29,7 +29,7 @@ fn connector_crate_path() -> PathBuf {
     Path::new(&connector_crate_path).to_path_buf()
 }
 
-fn common_files() -> impl IntoIterator<Item = walkdir::Result<DirEntry>> {
+fn common_files() -> impl IntoIterator<Item = Result<DirEntry, walkdir::Error>> {
     WalkDir::new(
         connector_crate_path()
             .join("src")
@@ -690,51 +690,7 @@ mod sink_properties {{
 /// Map of source connector names to their `allow_alter_on_fly` field names
 pub static SOURCE_ALLOW_ALTER_ON_FLY_FIELDS: LazyLock<HashMap<String, HashSet<String>>> = LazyLock::new(|| {{
     use source_properties::*;
-    let mut map = HashMap::new();
-    // CDC Properties - added for schema.change.failure.policy
-    map.try_insert(
-        std::any::type_name::<MysqlCdcProperties>().to_owned(),
-        [
-            "cdc.source.wait.streaming.start.timeout".to_owned(),
-            "debezium.max.queue.size".to_owned(),
-            "debezium.queue.memory.ratio".to_owned(),
-            "hostname".to_owned(),
-            "port".to_owned(),
-            "password".to_owned(),
-        ].into_iter().collect(),
-    ).unwrap();
-    map.try_insert(
-        std::any::type_name::<PostgresCdcProperties>().to_owned(),
-        [
-            "cdc.source.wait.streaming.start.timeout".to_owned(),
-            "debezium.max.queue.size".to_owned(),
-            "debezium.queue.memory.ratio".to_owned(),
-            "debezium.heartbeat.interval.ms".to_owned(),
-            "hostname".to_owned(),
-            "port".to_owned(),
-            "password".to_owned(),
-        ].into_iter().collect(),
-    ).unwrap();
-    map.try_insert(
-        std::any::type_name::<SqlServerCdcProperties>().to_owned(),
-        [
-            "cdc.source.wait.streaming.start.timeout".to_owned(),
-            "debezium.max.queue.size".to_owned(),
-            "debezium.queue.memory.ratio".to_owned(),
-            "hostname".to_owned(),
-            "port".to_owned(),
-            "password".to_owned(),
-        ].into_iter().collect(),
-    ).unwrap();
-
-    map.try_insert(
-        std::any::type_name::<MongodbCdcProperties>().to_owned(),
-        [
-            "cdc.source.wait.streaming.start.timeout".to_owned(),
-            "debezium.max.queue.size".to_owned(),
-            "debezium.queue.memory.ratio".to_owned(),
-        ].into_iter().collect(),
-    ).unwrap();{source_entries}
+    let mut map = HashMap::new();{source_entries}
     map
 }});
 

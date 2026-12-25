@@ -29,6 +29,7 @@ use risingwave_common::config::Role;
 use risingwave_common::config::storage::FileCacheRuntimeConfig;
 use risingwave_common::license::Feature;
 use risingwave_common::monitor::GLOBAL_METRICS_REGISTRY;
+use risingwave_common::system_param::StateStoreUrlRef;
 use risingwave_common_service::RpcNotificationClient;
 use risingwave_hummock_sdk::{HummockEpoch, HummockSstableObjectId, SyncResult};
 use risingwave_object_store::object::build_remote_object_store;
@@ -43,8 +44,8 @@ use crate::hummock::none::NoneRecentFilter;
 use crate::hummock::sharded::ShardedRecentFilter;
 use crate::hummock::simple::SimpleRecentFilter;
 use crate::hummock::{
-    Block, BlockCacheEventListener, HummockError, HummockStorage, Sstable, SstableBlockIndex,
-    SstableStore, SstableStoreConfig,
+    Block, BlockCacheEventListener, HummockError, HummockStorage, SstableBlockIndex,
+    SstableMetaCacheValue, SstableStore, SstableStoreConfig,
 };
 use crate::memory::MemoryStateStore;
 use crate::memory::sled::SledStateStore;
@@ -482,50 +483,42 @@ pub mod verify {
         type Iter = impl StateStoreReadIter;
         type RevIter = impl StateStoreReadIter;
 
-        // TODO: may avoid manual async fn when the bug of rust compiler is fixed. Currently it will
-        // fail to compile.
-        #[expect(clippy::manual_async_fn)]
-        fn iter(
+        async fn iter(
             &self,
             key_range: TableKeyRange,
 
             read_options: ReadOptions,
-        ) -> impl Future<Output = StorageResult<Self::Iter>> + '_ {
-            async move {
-                let actual = self
-                    .actual
-                    .iter(key_range.clone(), read_options.clone())
-                    .await?;
-                let expected = if let Some(expected) = &self.expected {
-                    Some(expected.iter(key_range, read_options).await?)
-                } else {
-                    None
-                };
+        ) -> StorageResult<Self::Iter> {
+            let actual = self
+                .actual
+                .iter(key_range.clone(), read_options.clone())
+                .await?;
+            let expected = if let Some(expected) = &self.expected {
+                Some(expected.iter(key_range, read_options).await?)
+            } else {
+                None
+            };
 
-                Ok(verify_iter::<StateStoreKeyedRow>(actual, expected))
-            }
+            Ok(verify_iter::<StateStoreKeyedRow>(actual, expected))
         }
 
-        #[expect(clippy::manual_async_fn)]
-        fn rev_iter(
+        async fn rev_iter(
             &self,
             key_range: TableKeyRange,
 
             read_options: ReadOptions,
-        ) -> impl Future<Output = StorageResult<Self::RevIter>> + '_ {
-            async move {
-                let actual = self
-                    .actual
-                    .rev_iter(key_range.clone(), read_options.clone())
-                    .await?;
-                let expected = if let Some(expected) = &self.expected {
-                    Some(expected.rev_iter(key_range, read_options).await?)
-                } else {
-                    None
-                };
+        ) -> StorageResult<Self::RevIter> {
+            let actual = self
+                .actual
+                .rev_iter(key_range.clone(), read_options.clone())
+                .await?;
+            let expected = if let Some(expected) = &self.expected {
+                Some(expected.rev_iter(key_range, read_options).await?)
+            } else {
+                None
+            };
 
-                Ok(verify_iter::<StateStoreKeyedRow>(actual, expected))
-            }
+            Ok(verify_iter::<StateStoreKeyedRow>(actual, expected))
         }
     }
 
@@ -596,46 +589,40 @@ pub mod verify {
         type Iter<'a> = impl StateStoreIter + 'a;
         type RevIter<'a> = impl StateStoreIter + 'a;
 
-        #[expect(clippy::manual_async_fn)]
-        fn iter(
+        async fn iter(
             &self,
             key_range: TableKeyRange,
             read_options: ReadOptions,
-        ) -> impl Future<Output = StorageResult<Self::Iter<'_>>> + Send + '_ {
-            async move {
-                let actual = self
-                    .actual
-                    .iter(key_range.clone(), read_options.clone())
-                    .await?;
-                let expected = if let Some(expected) = &self.expected {
-                    Some(expected.iter(key_range, read_options).await?)
-                } else {
-                    None
-                };
+        ) -> StorageResult<Self::Iter<'_>> {
+            let actual = self
+                .actual
+                .iter(key_range.clone(), read_options.clone())
+                .await?;
+            let expected = if let Some(expected) = &self.expected {
+                Some(expected.iter(key_range, read_options).await?)
+            } else {
+                None
+            };
 
-                Ok(verify_iter::<StateStoreKeyedRow>(actual, expected))
-            }
+            Ok(verify_iter::<StateStoreKeyedRow>(actual, expected))
         }
 
-        #[expect(clippy::manual_async_fn)]
-        fn rev_iter(
+        async fn rev_iter(
             &self,
             key_range: TableKeyRange,
             read_options: ReadOptions,
-        ) -> impl Future<Output = StorageResult<Self::RevIter<'_>>> + Send + '_ {
-            async move {
-                let actual = self
-                    .actual
-                    .rev_iter(key_range.clone(), read_options.clone())
-                    .await?;
-                let expected = if let Some(expected) = &self.expected {
-                    Some(expected.rev_iter(key_range, read_options).await?)
-                } else {
-                    None
-                };
+        ) -> StorageResult<Self::RevIter<'_>> {
+            let actual = self
+                .actual
+                .rev_iter(key_range.clone(), read_options.clone())
+                .await?;
+            let expected = if let Some(expected) = &self.expected {
+                Some(expected.rev_iter(key_range, read_options).await?)
+            } else {
+                None
+            };
 
-                Ok(verify_iter::<StateStoreKeyedRow>(actual, expected))
-            }
+            Ok(verify_iter::<StateStoreKeyedRow>(actual, expected))
         }
 
         fn insert(
@@ -782,7 +769,7 @@ impl StateStoreImpl {
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     #[expect(clippy::borrowed_box)]
     pub async fn new(
-        s: &str,
+        s: StateStoreUrlRef<'_>,
         role: Role,
         opts: Arc<StorageOpts>,
         hummock_meta_client: Arc<MonitoredHummockMetaClient>,
@@ -803,21 +790,24 @@ impl StateStoreImpl {
                 .memory(opts.meta_cache_capacity_mb * MB)
                 .with_shards(opts.meta_cache_shard_num)
                 .with_eviction_config(opts.meta_cache_eviction_config.clone())
-                .with_weighter(|_: &HummockSstableObjectId, value: &Box<Sstable>| {
-                    std::mem::size_of::<HummockSstableObjectId>()
-                        + value.estimated_meta_cache_memory_weight()
-                })
+                .with_weighter(
+                    |_: &HummockSstableObjectId, value: &SstableMetaCacheValue| {
+                        std::mem::size_of::<HummockSstableObjectId>()
+                            + value.estimated_meta_cache_memory_weight()
+                    },
+                )
                 .storage();
 
             if !opts.meta_file_cache_dir.is_empty() {
                 if let Err(e) = Feature::ElasticDiskCache.check_available() {
                     tracing::warn!(error = %e.as_report(), "ElasticDiskCache is not available.");
                 } else {
-                    let device = FsDeviceBuilder::new(&opts.meta_file_cache_dir)
+                    let device_builder = FsDeviceBuilder::new(&opts.meta_file_cache_dir)
                         .with_capacity(opts.meta_file_cache_capacity_mb * MB)
-                        .with_throttle(opts.meta_file_cache_throttle.clone())
-                        .build()
-                        .map_err(HummockError::foyer_error)?;
+                        .with_throttle(opts.meta_file_cache_throttle.clone());
+                    #[cfg(target_os = "linux")]
+                    let device_builder = device_builder.with_direct(opts.meta_file_cache_direct_io);
+                    let device = device_builder.build().map_err(HummockError::foyer_error)?;
                     let engine_builder = BlockEngineConfig::new(device)
                         .with_block_size(opts.meta_file_cache_file_capacity_mb * MB)
                         .with_indexer_shards(opts.meta_file_cache_indexer_shards)
@@ -868,11 +858,12 @@ impl StateStoreImpl {
                 if let Err(e) = Feature::ElasticDiskCache.check_available() {
                     tracing::warn!(error = %e.as_report(), "ElasticDiskCache is not available.");
                 } else {
-                    let device = FsDeviceBuilder::new(&opts.data_file_cache_dir)
+                    let device_builder = FsDeviceBuilder::new(&opts.data_file_cache_dir)
                         .with_capacity(opts.data_file_cache_capacity_mb * MB)
-                        .with_throttle(opts.data_file_cache_throttle.clone())
-                        .build()
-                        .map_err(HummockError::foyer_error)?;
+                        .with_throttle(opts.data_file_cache_throttle.clone());
+                    #[cfg(target_os = "linux")]
+                    let device_builder = device_builder.with_direct(opts.data_file_cache_direct_io);
+                    let device = device_builder.build().map_err(HummockError::foyer_error)?;
                     let engine_builder = BlockEngineConfig::new(device)
                         .with_block_size(opts.data_file_cache_file_capacity_mb * MB)
                         .with_indexer_shards(opts.data_file_cache_indexer_shards)
@@ -941,7 +932,7 @@ impl StateStoreImpl {
             )
         };
 
-        let store = match s {
+        let store = match s.expose() {
             hummock if hummock.starts_with("hummock+") => {
                 let object_store = build_remote_object_store(
                     hummock.strip_prefix("hummock+").unwrap(),
@@ -1004,7 +995,7 @@ impl StateStoreImpl {
                 StateStoreImpl::sled(SledStateStore::new(path), storage_metrics.clone())
             }
 
-            other => unimplemented!("{} state store is not supported", other),
+            _ => unimplemented!("{} state store is not supported", s),
         };
 
         Ok(store)

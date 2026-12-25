@@ -30,31 +30,33 @@ use risingwave_pb::common::WorkerNode;
 use risingwave_pb::hummock::HummockVersionStats;
 use risingwave_pb::source::{ConnectorSplit, ConnectorSplits};
 use risingwave_pb::stream_plan::barrier_mutation::{Mutation, PbMutation};
-use risingwave_pb::stream_plan::update_mutation::PbDispatcherUpdate;
 use risingwave_pb::stream_plan::{
-    AddMutation, PbStartFragmentBackfillMutation, PbSubscriptionUpstreamInfo, PbUpdateMutation,
-    PbUpstreamSinkInfo,
+    AddMutation, PbDropSubscriptionsMutation, PbStartFragmentBackfillMutation,
+    PbSubscriptionUpstreamInfo, PbUpdateMutation, PbUpstreamSinkInfo,
 };
 use tracing::warn;
 
 use crate::barrier::cdc_progress::CdcTableBackfillTracker;
+use crate::barrier::checkpoint::independent_job::IcebergV3JobCheckpointControl;
 use crate::barrier::checkpoint::{
     BatchRefreshJobCheckpointControl, BatchRefreshLogicalFragments, CreatingStreamingJobControl,
-    DatabaseCheckpointControl, IndependentCheckpointJobControl,
+    DatabaseCheckpointControl, IndependentCheckpointJob, IndependentCheckpointJobControl,
 };
 use crate::barrier::command::{
     CreateStreamingJobCommandInfo, PostCollectCommand, ReschedulePlan, ThrottleConfigMap,
 };
-use crate::barrier::context::CreateSnapshotBackfillJobCommandInfo;
-use crate::barrier::edge_builder::{EdgeBuilderFragmentInfo, FragmentEdgeBuilder};
+use crate::barrier::context::CreateIndependentStreamingJobCommandInfo;
+use crate::barrier::edge_builder::FragmentEdgeBuilder;
 use crate::barrier::info::{
     BarrierInfo, CreateStreamingJobStatus, InflightDatabaseInfo, InflightStreamingJobInfo,
     SubscriberType,
 };
-use crate::barrier::notifier::NotifierStarter;
 use crate::barrier::partial_graph::{PartialGraphBarrierInfo, PartialGraphManager};
 use crate::barrier::rpc::to_partial_graph_id;
-use crate::barrier::{BarrierKind, Command, CreateStreamingJobType, TracedEpoch};
+use crate::barrier::schedule::PeriodicBarriers;
+use crate::barrier::{
+    BarrierKind, Command, CreateStreamingJobType, IndependentStreamingJobType, TracedEpoch,
+};
 use crate::controller::fragment::{InflightActorInfo, InflightFragmentInfo};
 use crate::controller::scale::{
     ComponentFragmentAligner, EnsembleActorTemplate, LoadedFragment, NoShuffleEnsemble,
@@ -64,9 +66,10 @@ use crate::model::{
     ActorId, ActorNewNoShuffle, FragmentDownstreamRelation, FragmentId, StreamActor, StreamContext,
     StreamJobActorsToCreate, StreamJobFragmentsToCreate,
 };
+use crate::notification::NotifierStarter;
 use crate::stream::cdc::parallel_cdc_table_backfill_fragment;
 use crate::stream::{
-    GlobalActorIdGen, ReplaceJobSplitPlan, SourceManager, SplitAssignment,
+    GlobalActorIdGen, RefreshCycleActors, ReplaceJobSplitPlan, SourceManager, SplitAssignment,
     fill_snapshot_backfill_epoch,
 };
 use crate::{MetaError, MetaResult};
@@ -256,6 +259,8 @@ pub(crate) fn resolve_no_shuffle_ensembles(
 /// This determines the parallelism for each no-shuffle ensemble (either from an existing
 /// inflight upstream or computed fresh), and produces `StreamActor` instances with worker
 /// placements and actor-level no-shuffle mappings.
+/// `assignment_job_id` is the stable logical job ID, which can differ from the
+/// temporary catalog model's ID when replacing a job.
 ///
 /// The process follows three steps:
 /// 1. For each ensemble, resolve `EnsembleActorTemplate` (from existing or fresh).
@@ -267,6 +272,7 @@ pub(super) fn render_actors(
     definition: &str,
     ctx: &StreamContext,
     streaming_job_model: &streaming_job::Model,
+    assignment_job_id: JobId,
     actor_id_counter: &AtomicU32,
     worker_map: &HashMap<WorkerId, WorkerNode>,
     ensembles: &[NoShuffleEnsemble],
@@ -329,6 +335,7 @@ pub(super) fn render_actors(
 
             EnsembleActorTemplate::render_new(
                 streaming_job_model,
+                assignment_job_id,
                 worker_map,
                 None,
                 database_resource_group.to_owned(),
@@ -376,7 +383,56 @@ pub(super) fn render_actors(
         actor_location: result_actor_location,
     })
 }
+
+fn load_independent_job_fragments(
+    fragments: &StreamJobFragmentsToCreate,
+) -> HashMap<FragmentId, LoadedFragment> {
+    let job_id = fragments.stream_job_id();
+    fragments
+        .inner
+        .fragments
+        .iter()
+        .map(|(&fragment_id, fragment)| {
+            (
+                fragment_id,
+                LoadedFragment {
+                    fragment_id,
+                    job_id,
+                    fragment_type_mask: fragment.fragment_type_mask,
+                    distribution_type: fragment.distribution_type.into(),
+                    vnode_count: fragment.vnode_count(),
+                    nodes: fragment.nodes.clone(),
+                    state_table_ids: fragment.state_table_ids.iter().copied().collect(),
+                    parallelism: None,
+                },
+            )
+        })
+        .collect()
+}
+
 impl DatabaseCheckpointControl {
+    fn take_pending_independent_job_subscriptions_to_drop(
+        &mut self,
+    ) -> Vec<PbSubscriptionUpstreamInfo> {
+        take(&mut self.pending_independent_job_subscriptions_to_drop)
+            .into_iter()
+            .filter(|info| {
+                let upstream_job_id = info.upstream_mv_table_id.as_job_id();
+                if !self.database_info.contains_job(upstream_job_id) {
+                    // The upstream job and its materialize executors have already been removed, so
+                    // there is no subscriber left to unregister or notify.
+                    return false;
+                }
+                assert_matches!(
+                    self.database_info
+                        .unregister_subscriber(upstream_job_id, info.subscriber_id),
+                    Some(SubscriberType::SnapshotBackfill)
+                );
+                true
+            })
+            .collect()
+    }
+
     /// Collect table IDs to commit and actor IDs to collect from current fragment infos.
     fn collect_base_info(&self) -> (HashSet<TableId>, HashMap<WorkerId, HashSet<ActorId>>) {
         let table_ids_to_commit = self.database_info.existing_table_ids().collect();
@@ -411,6 +467,7 @@ impl DatabaseCheckpointControl {
         notifier: &mut Option<NotifierStarter>,
         barrier_info: BarrierInfo,
         partial_graph_manager: &mut PartialGraphManager,
+        periodic_barriers: &mut PeriodicBarriers,
         hummock_version_stats: &HummockVersionStats,
         worker_nodes: &HashMap<WorkerId, WorkerNode>,
     ) -> MetaResult<ApplyCommandInfo> {
@@ -475,6 +532,10 @@ impl DatabaseCheckpointControl {
 
         let mut notify_database_graph = command.is_some();
         let mut throttle_config: Option<ThrottleConfigMap> = None;
+        // The compaction command injects its Begin barrier into the target Iceberg partial graph
+        // directly. Remember that job so the common forwarding loop does not inject the original
+        // upstream barrier into the same partial graph a second time.
+        let mut skip_forward_to_iceberg_job = None;
 
         // Each variant handles its own pre-apply, edge building, mutation generation,
         // collect base info, and post-apply. The match produces values consumed by the
@@ -490,9 +551,9 @@ impl DatabaseCheckpointControl {
             Some(Command::CreateStreamingJob {
                 mut info,
                 job_type:
-                    CreateStreamingJobType::SnapshotBackfill {
+                    CreateStreamingJobType::Independent {
                         mut snapshot_backfill_info,
-                        since_epoch,
+                        kind: IndependentStreamingJobType::SnapshotBackfill { since_epoch },
                     },
                 cross_db_snapshot_backfill_info,
             }) => {
@@ -507,6 +568,7 @@ impl DatabaseCheckpointControl {
                     &info.definition,
                     &info.stream_job_fragments.inner.ctx,
                     &info.streaming_job_model,
+                    info.streaming_job_model.job_id,
                     partial_graph_manager
                         .control_stream_manager()
                         .env
@@ -560,23 +622,31 @@ impl DatabaseCheckpointControl {
                         .keys()
                         .cloned()
                         .collect();
-                    // Build edges first (needed for no-shuffle mapping used in split resolution)
-                    let mut edges = self.database_info.build_edge(
-                        Some((&info, true)),
-                        None,
-                        None,
-                        partial_graph_manager.control_stream_manager(),
-                        &actors.stream_actors,
-                        &actors.actor_location,
-                    );
+                    // Build the independent graph's internal edges first. The no-shuffle mapping
+                    // is needed for split resolution, while cross-graph edges are deferred until
+                    // the job starts consuming upstream.
+                    let partial_graph_id =
+                        to_partial_graph_id(info.streaming_job.database_id(), Some(job_id));
+                    let (mut edges, actor_new_no_shuffle) = FragmentEdgeBuilder::new()
+                        .add_new_logical_fragments(
+                            info.stream_job_fragments
+                                .fragments
+                                .values()
+                                .map(|fragment| (partial_graph_id, fragment)),
+                            &actors.stream_actors,
+                            &actors.actor_location,
+                            partial_graph_manager.control_stream_manager(),
+                        )
+                        .finish_fragments()
+                        .add_relations(&info.stream_job_fragments.downstreams)?
+                        .build();
                     // Phase 2: Resolve source-level DiscoveredSplits to actor-level SplitAssignment
                     let resolved_split_assignment = resolve_source_splits(
                         &info,
                         &actors,
-                        edges.actor_new_no_shuffle(),
+                        &actor_new_no_shuffle,
                         &self.database_info,
                     )?;
-
                     let Entry::Vacant(entry) =
                         self.independent_checkpoint_job_controls.entry(job_id)
                     else {
@@ -586,12 +656,14 @@ impl DatabaseCheckpointControl {
                     let term_id = self.term_id.as_str();
                     let job = CreatingStreamingJobControl::new(
                         entry,
-                        CreateSnapshotBackfillJobCommandInfo {
+                        CreateIndependentStreamingJobCommandInfo {
                             info: info.clone(),
                             snapshot_backfill_info: snapshot_backfill_info.clone(),
                             cross_db_snapshot_backfill_info,
                             resolved_split_assignment: resolved_split_assignment.clone(),
-                            refresh_interval_sec: None,
+                            kind: IndependentStreamingJobType::SnapshotBackfill {
+                                since_epoch: None,
+                            },
                         },
                         notifier.as_mut(),
                         snapshot_backfill_upstream_tables,
@@ -623,20 +695,19 @@ impl DatabaseCheckpointControl {
                         );
                     }
 
+                    let create_job_type = CreateStreamingJobType::Independent {
+                        snapshot_backfill_info,
+                        kind: IndependentStreamingJobType::SnapshotBackfill { since_epoch },
+                    };
                     let mutation = Command::create_streaming_job_to_mutation(
                         &info,
-                        &CreateStreamingJobType::SnapshotBackfill {
-                            snapshot_backfill_info,
-                            since_epoch,
-                        },
+                        &create_job_type,
                         [],
                         self.state.is_paused(),
-                        &mut edges,
-                        partial_graph_manager.control_stream_manager(),
+                        edges,
                         None,
                         &resolved_split_assignment,
                         &actors.stream_actors,
-                        &actors.actor_location,
                     )?;
 
                     let (table_ids, node_actors) = self.collect_base_info();
@@ -651,7 +722,135 @@ impl DatabaseCheckpointControl {
             }
             Some(Command::CreateStreamingJob {
                 mut info,
-                job_type: CreateStreamingJobType::BatchRefresh(mut batch_refresh_info),
+                job_type:
+                    CreateStreamingJobType::Independent {
+                        mut snapshot_backfill_info,
+                        kind: IndependentStreamingJobType::IcebergV3,
+                    },
+                cross_db_snapshot_backfill_info,
+            }) => {
+                notify_database_graph = false;
+                assert!(!self.state.is_paused());
+                let snapshot_epoch = barrier_info.prev_epoch();
+                for snapshot_backfill_epoch in snapshot_backfill_info
+                    .upstream_mv_table_id_to_backfill_epoch
+                    .values_mut()
+                {
+                    assert_eq!(
+                        snapshot_backfill_epoch.replace(snapshot_epoch),
+                        None,
+                        "must not set previously"
+                    );
+                }
+                for fragment in info.stream_job_fragments.inner.fragments.values_mut() {
+                    fill_snapshot_backfill_epoch(
+                        &mut fragment.nodes,
+                        Some(&snapshot_backfill_info),
+                        &cross_db_snapshot_backfill_info,
+                    )?;
+                }
+
+                let fragments = load_independent_job_fragments(&info.stream_job_fragments);
+                let job_id = info.stream_job_fragments.stream_job_id();
+                let render_result =
+                    IcebergV3JobCheckpointControl::render_actors_and_build_job_info(
+                        &fragments,
+                        &info.stream_job_fragments.downstreams,
+                        &info.definition,
+                        partial_graph_manager
+                            .control_stream_manager()
+                            .env
+                            .actor_id_generator(),
+                        worker_nodes,
+                        partial_graph_manager.control_stream_manager(),
+                        &info.database_resource_group,
+                        &info.streaming_job_model,
+                        to_partial_graph_id(self.database_id, Some(job_id)),
+                    )?;
+                let snapshot_backfill_upstream_tables = snapshot_backfill_info
+                    .upstream_mv_table_id_to_backfill_epoch
+                    .keys()
+                    .copied()
+                    .collect();
+
+                let Entry::Vacant(entry) = self.independent_checkpoint_job_controls.entry(job_id)
+                else {
+                    panic!("duplicated creating Iceberg V3 job {job_id}");
+                };
+                let job = IcebergV3JobCheckpointControl::create(
+                    entry,
+                    CreateIndependentStreamingJobCommandInfo {
+                        info: info.clone(),
+                        snapshot_backfill_info: snapshot_backfill_info.clone(),
+                        cross_db_snapshot_backfill_info,
+                        resolved_split_assignment: Default::default(),
+                        kind: IndependentStreamingJobType::IcebergV3,
+                    },
+                    notifier.as_mut(),
+                    snapshot_backfill_upstream_tables,
+                    snapshot_epoch,
+                    hummock_version_stats,
+                    self.term_id.as_str(),
+                    partial_graph_manager,
+                    render_result,
+                )?;
+                self.database_info.shared_actor_infos.upsert(
+                    self.database_id,
+                    job.fragment_infos()
+                        .values()
+                        .chain(std::iter::once(job.resolver_fragment_info()))
+                        .map(|fragment| (fragment, job_id)),
+                );
+                for upstream_mv_table_id in snapshot_backfill_info
+                    .upstream_mv_table_id_to_backfill_epoch
+                    .keys()
+                {
+                    self.database_info.register_subscriber(
+                        upstream_mv_table_id.as_job_id(),
+                        info.streaming_job.id().as_subscriber_id(),
+                        SubscriberType::SnapshotBackfill,
+                    );
+                }
+
+                let subscriber_id = job_id.as_subscriber_id();
+                let mutation = Mutation::Add(AddMutation {
+                    actor_dispatchers: Default::default(),
+                    added_actors: Default::default(),
+                    actor_splits: Default::default(),
+                    pause: false,
+                    subscriptions_to_add: snapshot_backfill_info
+                        .upstream_mv_table_id_to_backfill_epoch
+                        .keys()
+                        .map(|table_id| PbSubscriptionUpstreamInfo {
+                            subscriber_id,
+                            upstream_mv_table_id: *table_id,
+                        })
+                        .collect(),
+                    backfill_nodes_to_pause: Default::default(),
+                    actor_cdc_table_snapshot_splits: None,
+                    new_upstream_sinks: Default::default(),
+                    dropped_actors: Default::default(),
+                    sink_log_store_flush: Default::default(),
+                });
+                let (table_ids, node_actors) = self.collect_base_info();
+                (
+                    Some(mutation),
+                    table_ids,
+                    None,
+                    node_actors,
+                    PostCollectCommand::barrier(),
+                )
+            }
+            Some(Command::CreateStreamingJob {
+                mut info,
+                job_type:
+                    CreateStreamingJobType::Independent {
+                        mut snapshot_backfill_info,
+                        kind:
+                            IndependentStreamingJobType::BatchRefresh {
+                                refresh_interval_sec,
+                            },
+                    },
                 cross_db_snapshot_backfill_info,
             }) => {
                 notify_database_graph = false;
@@ -664,7 +863,6 @@ impl DatabaseCheckpointControl {
                     let database_id = info.streaming_job.database_id();
 
                     // 1. Fill snapshot backfill epochs.
-                    let snapshot_backfill_info = &mut batch_refresh_info.snapshot_backfill_info;
                     for snapshot_backfill_epoch in snapshot_backfill_info
                         .upstream_mv_table_id_to_backfill_epoch
                         .values_mut()
@@ -678,7 +876,7 @@ impl DatabaseCheckpointControl {
                     for fragment in info.stream_job_fragments.inner.fragments.values_mut() {
                         fill_snapshot_backfill_epoch(
                             &mut fragment.nodes,
-                            Some(snapshot_backfill_info),
+                            Some(&snapshot_backfill_info),
                             &cross_db_snapshot_backfill_info,
                         )?;
                     }
@@ -696,11 +894,11 @@ impl DatabaseCheckpointControl {
                             .inner
                             .fragments
                             .iter()
-                            .map(|(&fid, fragment)| {
+                            .map(|(&fragment_id, fragment)| {
                                 (
-                                    fid,
+                                    fragment_id,
                                     LoadedFragment {
-                                        fragment_id: fid,
+                                        fragment_id,
                                         job_id,
                                         fragment_type_mask: fragment.fragment_type_mask,
                                         distribution_type: fragment.distribution_type.into(),
@@ -709,7 +907,7 @@ impl DatabaseCheckpointControl {
                                         state_table_ids: fragment
                                             .state_table_ids
                                             .iter()
-                                            .cloned()
+                                            .copied()
                                             .collect(),
                                         parallelism: None,
                                     },
@@ -722,16 +920,14 @@ impl DatabaseCheckpointControl {
                     // 3. Create BatchRefreshJobCheckpointControl. `new()` handles actor
                     //    rendering, the partial-graph initial barrier, and produces the
                     //    database-graph mutation for the main barrier.
-                    assert!(
-                        !self
-                            .independent_checkpoint_job_controls
-                            .contains_key(&job_id),
-                        "duplicated creating batch refresh job {job_id}"
-                    );
+                    let term_id = self.term_id.as_str();
+                    let Entry::Vacant(entry) =
+                        self.independent_checkpoint_job_controls.entry(job_id)
+                    else {
+                        panic!("duplicated creating batch refresh job {job_id}");
+                    };
 
-                    let snapshot_backfill_info_clone =
-                        batch_refresh_info.snapshot_backfill_info.clone();
-                    let refresh_interval_sec = batch_refresh_info.refresh_interval_sec;
+                    let snapshot_backfill_info_clone = snapshot_backfill_info.clone();
 
                     // Database-graph `Add` mutation: batch refresh has no actors in the
                     // database graph; it only needs to register snapshot-backfill
@@ -759,20 +955,23 @@ impl DatabaseCheckpointControl {
                     });
 
                     let job = BatchRefreshJobCheckpointControl::new(
+                        entry,
                         database_id,
                         job_id,
-                        CreateSnapshotBackfillJobCommandInfo {
+                        CreateIndependentStreamingJobCommandInfo {
                             info: info.clone(),
                             snapshot_backfill_info: snapshot_backfill_info_clone.clone(),
                             cross_db_snapshot_backfill_info,
                             resolved_split_assignment: Default::default(),
-                            refresh_interval_sec: Some(refresh_interval_sec),
+                            kind: IndependentStreamingJobType::BatchRefresh {
+                                refresh_interval_sec,
+                            },
                         },
                         notifier.as_mut(),
                         snapshot_backfill_upstream_tables,
                         snapshot_epoch,
                         hummock_version_stats,
-                        self.term_id(),
+                        term_id,
                         partial_graph_manager,
                         &logical,
                         worker_nodes,
@@ -785,9 +984,6 @@ impl DatabaseCheckpointControl {
                             fragment_infos.values().map(|f| (f, job_id)),
                         );
                     }
-
-                    self.independent_checkpoint_job_controls
-                        .insert(job_id, IndependentCheckpointJobControl::BatchRefresh(job));
 
                     // Register permanent subscriber (never unregistered until MV is dropped)
                     for upstream_mv_table_id in snapshot_backfill_info_clone
@@ -813,7 +1009,9 @@ impl DatabaseCheckpointControl {
             }
             Some(Command::CreateStreamingJob {
                 mut info,
-                job_type,
+                job_type:
+                    job_type @ (CreateStreamingJobType::Normal
+                    | CreateStreamingJobType::SinkIntoTable(_)),
                 cross_db_snapshot_backfill_info,
             }) => {
                 let ensembles = resolve_no_shuffle_ensembles(
@@ -826,6 +1024,7 @@ impl DatabaseCheckpointControl {
                     &info.definition,
                     &info.stream_job_fragments.inner.ctx,
                     &info.streaming_job_model,
+                    info.streaming_job_model.job_id,
                     partial_graph_manager
                         .control_stream_manager()
                         .env
@@ -850,19 +1049,19 @@ impl DatabaseCheckpointControl {
                         None
                     };
 
-                let mut edges = self.database_info.build_edge(
-                    Some((&info, false)),
+                let (mut edges, actor_new_no_shuffle) = self.database_info.build_edge(
+                    Some(&info),
                     None,
                     new_upstream_sink,
                     partial_graph_manager.control_stream_manager(),
                     &actors.stream_actors,
                     &actors.actor_location,
-                );
+                )?;
                 // Phase 2: Resolve source-level DiscoveredSplits to actor-level SplitAssignment
                 let resolved_split_assignment = resolve_source_splits(
                     &info,
                     &actors,
-                    edges.actor_new_no_shuffle(),
+                    &actor_new_no_shuffle,
                     &self.database_info,
                 )?;
 
@@ -870,16 +1069,6 @@ impl DatabaseCheckpointControl {
                     .replace_sink
                     .as_ref()
                     .map(|old_sink_id| old_sink_id.as_job_id());
-                if old_sink_job_id.is_some()
-                    && matches!(
-                        job_type,
-                        CreateStreamingJobType::SnapshotBackfill { .. }
-                            | CreateStreamingJobType::BatchRefresh(_)
-                    )
-                {
-                    bail!("replace sink must not use snapshot backfill");
-                }
-
                 // Pre-apply: add new job and fragments
                 let cdc_tracker = if let Some(splits) = &info.cdc_table_snapshot_splits {
                     let (fragment, _) =
@@ -945,7 +1134,7 @@ impl DatabaseCheckpointControl {
                 // CDC table snapshot splits
                 let actor_cdc_table_snapshot_splits = self
                     .database_info
-                    .assign_cdc_backfill_splits(info.stream_job_fragments.stream_job_id())?;
+                    .assign_cdc_backfill_splits(info.stream_job_fragments.stream_job_id(), None)?;
 
                 // Mutation
                 let is_currently_paused = self.state.is_paused();
@@ -954,12 +1143,10 @@ impl DatabaseCheckpointControl {
                     &job_type,
                     dropped_actors,
                     is_currently_paused,
-                    &mut edges,
-                    partial_graph_manager.control_stream_manager(),
+                    edges,
                     actor_cdc_table_snapshot_splits,
                     &resolved_split_assignment,
                     &actors.stream_actors,
-                    &actors.actor_location,
                 )?;
 
                 (
@@ -1157,6 +1344,7 @@ impl DatabaseCheckpointControl {
                     "", // replace jobs don't need mview definition
                     &plan.new_fragments.inner.ctx,
                     &plan.streaming_job_model,
+                    plan.streaming_job.id(),
                     partial_graph_manager
                         .control_stream_manager()
                         .env
@@ -1205,14 +1393,14 @@ impl DatabaseCheckpointControl {
                 }
 
                 // Build edges first (needed for no-shuffle mapping used in split resolution)
-                let mut edges = self.database_info.build_edge(
+                let (mut edges, actor_new_no_shuffle) = self.database_info.build_edge(
                     None,
                     Some(&plan),
                     None,
                     partial_graph_manager.control_stream_manager(),
                     &render_result.stream_actors,
                     &render_result.actor_location,
-                );
+                )?;
 
                 // Phase 2: Resolve splits to actor-level assignment.
                 let fragment_actor_ids: HashMap<FragmentId, Vec<ActorId>> = render_result
@@ -1237,7 +1425,7 @@ impl DatabaseCheckpointControl {
                         SourceManager::resolve_replace_source_splits(
                             &plan.new_fragments,
                             &plan.replace_upstream,
-                            edges.actor_new_no_shuffle(),
+                            &actor_new_no_shuffle,
                             |_fragment_id, actor_id| {
                                 self.database_info.fragment_infos().find_map(|fragment| {
                                     fragment
@@ -1293,12 +1481,12 @@ impl DatabaseCheckpointControl {
 
                 // Mutation (must be generated before removing old fragments,
                 // because it reads actor info from database_info)
-                let mutation = Command::replace_stream_job_to_mutation(
+                let mutation = Some(Command::replace_stream_job_to_mutation(
                     &plan,
-                    &mut edges,
+                    edges,
                     &mut self.database_info,
                     &resolved_split_assignment,
-                )?;
+                )?);
 
                 // Post-apply: remove old fragments
                 {
@@ -1355,12 +1543,11 @@ impl DatabaseCheckpointControl {
             Some(Command::CreateSubscription {
                 subscription_id,
                 upstream_mv_table_id,
-                retention_second,
             }) => {
                 self.database_info.register_subscriber(
                     upstream_mv_table_id.as_job_id(),
                     subscription_id.as_subscriber_id(),
-                    SubscriberType::Subscription(retention_second),
+                    SubscriberType::Subscription,
                 );
                 let mutation = Some(Command::create_subscription_to_mutation(
                     upstream_mv_table_id,
@@ -1404,20 +1591,17 @@ impl DatabaseCheckpointControl {
                 )
             }
 
-            Some(Command::AlterSubscriptionRetention {
-                subscription_id,
-                upstream_mv_table_id,
-                retention_second,
-            }) => {
-                self.database_info.update_subscription_retention(
-                    upstream_mv_table_id.as_job_id(),
-                    subscription_id.as_subscriber_id(),
-                    retention_second,
-                );
-                self.apply_simple_command(None, "AlterSubscriptionRetention")
-            }
-
             Some(Command::ConnectorPropsChange(config)) => {
+                // PK-index commit pacing lives in Meta rather than in the sink executor.
+                for (object_id, properties) in &config {
+                    if let Some(IndependentCheckpointJob::IcebergV3(job)) = self
+                        .independent_checkpoint_job_controls
+                        .get_mut(&object_id.as_job_id())
+                        .and_then(IndependentCheckpointJobControl::running_mut)
+                    {
+                        job.update_commit_checkpoint_interval(properties)?;
+                    }
+                }
                 let mutation = Some(Command::connector_props_change_to_mutation(&config));
                 let (table_ids, node_actors) = self.collect_base_info();
                 (
@@ -1432,16 +1616,32 @@ impl DatabaseCheckpointControl {
             Some(Command::Refresh {
                 table_id,
                 associated_source_id,
+                staging_table_id,
+                trigger_time,
             }) => {
-                let mutation = Some(Command::refresh_to_mutation(table_id, associated_source_id));
-                self.apply_simple_command(mutation, "Refresh")
+                let mutation = Some(Command::start_load_mutation(associated_source_id));
+                let actors = RefreshCycleActors::from_fragments(
+                    self.database_info.job_fragment_infos(table_id.as_job_id()),
+                );
+                let (table_ids, node_actors) = self.collect_base_info();
+                (
+                    mutation,
+                    table_ids,
+                    None,
+                    node_actors,
+                    PostCollectCommand::RefreshStarted {
+                        table_id,
+                        database_id: self.database_info.database_id,
+                        associated_source_id,
+                        staging_table_id,
+                        trigger_time,
+                        actors,
+                    },
+                )
             }
 
-            Some(Command::ListFinish {
-                table_id: _,
-                associated_source_id,
-            }) => {
-                let mutation = Some(Command::list_finish_to_mutation(associated_source_id));
+            Some(Command::ListFinish { source_id }) => {
+                let mutation = Some(Command::list_finish_mutation(source_id));
                 self.apply_simple_command(mutation, "ListFinish")
             }
 
@@ -1451,6 +1651,25 @@ impl DatabaseCheckpointControl {
             }) => {
                 let mutation = Some(Command::load_finish_to_mutation(associated_source_id));
                 self.apply_simple_command(mutation, "LoadFinish")
+            }
+
+            Some(Command::FinishRefresh {
+                table_id,
+                staging_table_id,
+                trigger_time,
+            }) => {
+                let (table_ids, node_actors) = self.collect_base_info();
+                (
+                    None,
+                    table_ids,
+                    None,
+                    node_actors,
+                    PostCollectCommand::FinishRefresh {
+                        table_id,
+                        staging_table_id,
+                        trigger_time,
+                    },
+                )
             }
 
             Some(Command::ResetSource { source_id }) => {
@@ -1480,46 +1699,126 @@ impl DatabaseCheckpointControl {
                 ));
                 self.apply_simple_command(mutation, "InjectSourceOffsets")
             }
+
+            Some(Command::ApplyIcebergPkIndexCompaction {
+                sink_id,
+                task_id,
+                overwrite,
+            }) => {
+                let job_id = sink_id.as_job_id();
+                let job = self
+                    .independent_checkpoint_job_controls
+                    .get_mut(&job_id)
+                    .and_then(IndependentCheckpointJobControl::running_mut)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Iceberg V3 independent job for sink {} is not running",
+                            sink_id
+                        )
+                    })?;
+                let IndependentCheckpointJob::IcebergV3(job) = job else {
+                    return Err(anyhow::anyhow!(
+                        "sink {} is not controlled as an Iceberg V3 independent job",
+                        sink_id
+                    )
+                    .into());
+                };
+                job.start_apply_compaction(
+                    partial_graph_manager,
+                    &barrier_info,
+                    task_id,
+                    overwrite,
+                    notifier.as_mut().expect("command has a notifier"),
+                )?;
+                skip_forward_to_iceberg_job = Some(job_id);
+                self.apply_simple_command(None, "ApplyIcebergPkIndexCompaction")
+            }
         };
 
+        let mut independent_job_throttle_mutations = HashMap::new();
+        if let Some(config) = throttle_config.as_mut() {
+            for (&job_id, job) in &mut self.independent_checkpoint_job_controls {
+                let Some(job) = job.running_mut() else {
+                    continue;
+                };
+                let mutation = job.pre_apply_throttle(config);
+                if let Some(mutation) = mutation {
+                    independent_job_throttle_mutations
+                        .try_insert(job_id, mutation)
+                        .expect("one throttle mutation per independent job");
+                }
+            }
+        }
+
         let mut finished_snapshot_backfill_jobs = HashSet::new();
-        let mutation = match mutation {
+        let mut started_consuming_upstream_jobs = HashSet::new();
+        let mut mutation = match mutation {
             Some(mutation) => Some(mutation),
             None => {
                 let mut finished_snapshot_backfill_job_info = HashMap::new();
+                let mut update_mutation: Option<PbUpdateMutation> = None;
                 if barrier_info.kind.is_checkpoint() {
                     for (&job_id, job) in &mut self.independent_checkpoint_job_controls {
-                        if let IndependentCheckpointJobControl::CreatingStreamingJob(creating_job) =
-                            job
-                            && creating_job.should_merge_to_upstream(partial_graph_manager)
-                        {
-                            // The independent actors will stop on this barrier. Apply throttle to
-                            // the in-memory plan used to create the database-graph actors, and let
-                            // the database barrier own the collection notification.
-                            if throttle_config
-                                .as_mut()
-                                .and_then(|config| creating_job.pre_apply_throttle(config))
-                                .is_some()
-                            {
-                                notify_database_graph = true;
-                            }
+                        let Some(IndependentCheckpointJob::CreatingStreamingJob(creating_job)) =
+                            job.running_mut()
+                        else {
+                            continue;
+                        };
+                        if independent_job_throttle_mutations.contains_key(&job_id) {
+                            // A barrier carries only one mutation. Apply throttle now and retry
+                            // either lifecycle transition at the next eligible checkpoint.
+                            continue;
+                        }
+                        if creating_job.is_consuming_upstream() {
                             let info = creating_job
-                                .start_consume_upstream(partial_graph_manager, &barrier_info)?;
+                                .start_finishing(partial_graph_manager, &barrier_info)?;
                             finished_snapshot_backfill_job_info
                                 .try_insert(job_id, info)
                                 .expect("non-duplicated");
+                        } else if creating_job.should_start_consume_upstream(partial_graph_manager)
+                        {
+                            let info = creating_job.start_consume_upstream(&barrier_info);
+                            let database_partial_graph_id =
+                                to_partial_graph_id(self.database_id, None);
+                            let job_partial_graph_id =
+                                to_partial_graph_id(self.database_id, Some(job_id));
+                            let mut edge_builder = FragmentEdgeBuilder::new()
+                                .add_existing_fragments(
+                                    info.upstream_fragment_downstreams.keys().map(
+                                        |upstream_fragment_id| {
+                                            self.database_info.fragment(*upstream_fragment_id)
+                                        },
+                                    ),
+                                    database_partial_graph_id,
+                                    partial_graph_manager.control_stream_manager(),
+                                )
+                                .add_existing_fragments(
+                                    info.fragment_infos.values(),
+                                    job_partial_graph_id,
+                                    partial_graph_manager.control_stream_manager(),
+                                )
+                                .finish_fragments();
+                            for (upstream_fragment_id, downstreams) in
+                                &info.upstream_fragment_downstreams
+                            {
+                                for downstream in downstreams {
+                                    edge_builder =
+                                        edge_builder.add_edge(*upstream_fragment_id, downstream)?;
+                                }
+                            }
+                            let (edges, _) = edge_builder.build();
+                            edges.apply_to_update_mutation(update_mutation.get_or_insert_default());
+                            started_consuming_upstream_jobs.insert(job_id);
                         }
                     }
                 }
 
                 if !finished_snapshot_backfill_job_info.is_empty() {
-                    let actors_to_create = actors_to_create.get_or_insert_default();
-                    let mut subscriptions_to_drop = vec![];
-                    let mut dispatcher_update = vec![];
-                    let mut actor_splits = HashMap::new();
+                    let mutation = update_mutation.get_or_insert_default();
                     for (job_id, info) in finished_snapshot_backfill_job_info {
+                        let actors_to_create = actors_to_create.get_or_insert_default();
                         finished_snapshot_backfill_jobs.insert(job_id);
-                        subscriptions_to_drop.extend(
+                        mutation.subscriptions_to_drop.extend(
                             info.snapshot_backfill_upstream_tables.iter().map(
                                 |upstream_table_id| PbSubscriptionUpstreamInfo {
                                     subscriber_id: job_id.as_subscriber_id(),
@@ -1569,6 +1868,24 @@ impl DatabaseCheckpointControl {
                             })
                             .collect();
                         let actor_mapping = &actor_mapping;
+                        // Capture the old actor layouts before remapping the inflight fragment
+                        // information to fresh actor IDs below.
+                        let database_partial_graph_id = to_partial_graph_id(self.database_id, None);
+                        let mut edge_builder = FragmentEdgeBuilder::new()
+                            .add_existing_fragments(
+                                info.upstream_fragment_downstreams.keys().map(
+                                    |upstream_fragment_id| {
+                                        self.database_info.fragment(*upstream_fragment_id)
+                                    },
+                                ),
+                                database_partial_graph_id,
+                                partial_graph_manager.control_stream_manager(),
+                            )
+                            .add_existing_fragments(
+                                info.fragment_infos.values(),
+                                to_partial_graph_id(self.database_id, Some(job_id)),
+                                partial_graph_manager.control_stream_manager(),
+                            );
                         let new_stream_actors: HashMap<_, _> = info
                             .stream_actors
                             .into_iter()
@@ -1593,7 +1910,7 @@ impl DatabaseCheckpointControl {
                                 (fragment_id, fragment)
                             })
                             .collect();
-                        actor_splits.extend(
+                        mutation.actor_splits.extend(
                             new_fragment_info
                                 .values()
                                 .flat_map(|fragment| &fragment.actors)
@@ -1611,28 +1928,16 @@ impl DatabaseCheckpointControl {
                                 }),
                         );
                         // new actors belong to the database partial graph
-                        let partial_graph_id = to_partial_graph_id(self.database_id, None);
-                        let mut edge_builder = FragmentEdgeBuilder::new(
-                            info.upstream_fragment_downstreams
-                                .keys()
-                                .map(|upstream_fragment_id| {
-                                    self.database_info.fragment(*upstream_fragment_id)
-                                })
-                                .chain(new_fragment_info.values())
-                                .map(|fragment| {
-                                    (
-                                        fragment.fragment_id,
-                                        EdgeBuilderFragmentInfo::from_inflight(
-                                            fragment,
-                                            partial_graph_id,
-                                            partial_graph_manager.control_stream_manager(),
-                                        ),
-                                    )
-                                }),
+                        edge_builder = edge_builder.replace_existing_fragment_actors(
+                            new_fragment_info.values(),
+                            database_partial_graph_id,
+                            partial_graph_manager.control_stream_manager(),
                         );
-                        edge_builder.add_relations(&info.upstream_fragment_downstreams);
-                        edge_builder.add_relations(&info.downstreams);
-                        let mut edges = edge_builder.build();
+                        let (mut edges, _) = edge_builder
+                            .finish_fragments()
+                            .add_relations(&info.upstream_fragment_downstreams)?
+                            .add_relations(&info.downstreams)?
+                            .build();
                         let new_actors_to_create = edges.collect_actors_to_create(
                             new_fragment_info.values().map(|fragment| {
                                 (
@@ -1645,46 +1950,7 @@ impl DatabaseCheckpointControl {
                                 )
                             }),
                         );
-                        dispatcher_update.extend(
-                            info.upstream_fragment_downstreams.keys().flat_map(
-                                |upstream_fragment_id| {
-                                    let new_actor_dispatchers = edges
-                                        .dispatchers
-                                        .remove(upstream_fragment_id)
-                                        .expect("should exist");
-                                    new_actor_dispatchers.into_iter().flat_map(
-                                        |(upstream_actor_id, dispatchers)| {
-                                            dispatchers.into_iter().map(move |dispatcher| {
-                                                PbDispatcherUpdate {
-                                                    actor_id: upstream_actor_id,
-                                                    dispatcher_id: dispatcher.dispatcher_id,
-                                                    hash_mapping: dispatcher.hash_mapping,
-                                                    removed_downstream_actor_id: dispatcher
-                                                        .downstream_actor_id
-                                                        .iter()
-                                                        .map(|new_downstream_actor_id| {
-                                                            actor_mapping
-                                                            .iter()
-                                                            .find_map(
-                                                                |(old_actor_id, new_actor_id)| {
-                                                                    (new_downstream_actor_id
-                                                                        == new_actor_id)
-                                                                        .then_some(*old_actor_id)
-                                                                },
-                                                            )
-                                                            .expect("should exist")
-                                                        })
-                                                        .collect(),
-                                                    added_downstream_actor_id: dispatcher
-                                                        .downstream_actor_id,
-                                                }
-                                            })
-                                        },
-                                    )
-                                },
-                            ),
-                        );
-                        assert!(edges.is_empty(), "remaining edges: {:?}", edges);
+                        edges.apply_to_update_mutation(mutation);
                         for (worker_id, worker_actors) in new_actors_to_create {
                             node_actors.entry(worker_id).or_default().extend(
                                 worker_actors.values().flat_map(|(_, actors, _)| {
@@ -1704,18 +1970,10 @@ impl DatabaseCheckpointControl {
                             cdc_table_backfill_tracker: None, // no cdc table backfill for snapshot backfill
                         });
                     }
+                }
 
-                    Some(PbMutation::Update(PbUpdateMutation {
-                        dispatcher_update,
-                        merge_update: vec![], // no upstream update on existing actors
-                        actor_vnode_bitmap_update: Default::default(), /* no in place update vnode bitmap happened */
-                        dropped_actors: vec![], /* no actors to drop in the partial graph of database */
-                        actor_splits,
-                        actor_new_dispatchers: Default::default(), // no new dispatcher
-                        actor_cdc_table_snapshot_splits: None, /* no cdc table backfill in snapshot backfill */
-                        sink_schema_change: Default::default(), /* no sink auto schema change happened here */
-                        subscriptions_to_drop,
-                    }))
+                if let Some(mutation) = update_mutation {
+                    Some(PbMutation::Update(mutation))
                 } else {
                     let fragment_ids = self.database_info.take_pending_backfill_nodes();
                     if fragment_ids.is_empty() {
@@ -1729,38 +1987,64 @@ impl DatabaseCheckpointControl {
             }
         };
 
-        // Forward barrier to independent job controls
-        for (job_id, job) in &mut self.independent_checkpoint_job_controls {
-            match job {
-                IndependentCheckpointJobControl::CreatingStreamingJob(creating_job) => {
-                    if finished_snapshot_backfill_jobs.contains(job_id) {
-                        continue;
+        if matches!(
+            mutation,
+            None | Some(PbMutation::Update(_)) | Some(PbMutation::DropSubscriptions(_))
+        ) && !self
+            .pending_independent_job_subscriptions_to_drop
+            .is_empty()
+        {
+            let subscriptions_to_drop = self.take_pending_independent_job_subscriptions_to_drop();
+            if !subscriptions_to_drop.is_empty() {
+                match &mut mutation {
+                    None => {
+                        mutation =
+                            Some(PbMutation::DropSubscriptions(PbDropSubscriptionsMutation {
+                                info: subscriptions_to_drop,
+                            }));
                     }
-                    let throttle_mutation = throttle_config.as_mut().and_then(|config| {
-                        creating_job
-                            .pre_apply_throttle(config)
-                            .map(|mutation| (mutation, notifier.as_mut()))
-                    });
-                    creating_job.on_new_upstream_barrier(
-                        partial_graph_manager,
-                        &barrier_info,
-                        throttle_mutation,
-                    )?;
-                }
-                IndependentCheckpointJobControl::BatchRefresh(batch_refresh_job) => {
-                    let throttle_mutation = throttle_config.as_mut().and_then(|config| {
-                        batch_refresh_job
-                            .pre_apply_throttle(config)
-                            .map(|mutation| (mutation, notifier.as_mut()))
-                    });
-                    batch_refresh_job.on_new_upstream_barrier(
-                        partial_graph_manager,
-                        &barrier_info,
-                        throttle_mutation,
-                    )?;
+                    Some(PbMutation::Update(update)) => {
+                        update.subscriptions_to_drop.extend(subscriptions_to_drop);
+                    }
+                    Some(PbMutation::DropSubscriptions(drop_subscriptions)) => {
+                        drop_subscriptions.info.extend(subscriptions_to_drop);
+                    }
+                    Some(_) => unreachable!("checked compatible mutation above"),
                 }
             }
         }
+
+        // Forward barrier to independent job controls
+        for (job_id, job) in &mut self.independent_checkpoint_job_controls {
+            let Some(job) = job.running_mut() else {
+                continue;
+            };
+            if skip_forward_to_iceberg_job == Some(*job_id) {
+                debug_assert!(!independent_job_throttle_mutations.contains_key(job_id));
+                continue;
+            }
+            if finished_snapshot_backfill_jobs.contains(job_id)
+                && matches!(job, IndependentCheckpointJob::CreatingStreamingJob(_))
+            {
+                debug_assert!(!independent_job_throttle_mutations.contains_key(job_id));
+            } else {
+                let job_mutation = if started_consuming_upstream_jobs.contains(job_id) {
+                    debug_assert!(!independent_job_throttle_mutations.contains_key(job_id));
+                    Some((
+                        mutation
+                            .clone()
+                            .expect("transition should have an update mutation"),
+                        None,
+                    ))
+                } else {
+                    independent_job_throttle_mutations
+                        .remove(job_id)
+                        .map(|mutation| (mutation, notifier.as_mut()))
+                };
+                job.on_new_upstream_barrier(partial_graph_manager, &barrier_info, job_mutation)?;
+            }
+        }
+        debug_assert!(independent_job_throttle_mutations.is_empty());
 
         let database_notifier = if notify_database_graph {
             notifier.as_mut()
@@ -1770,7 +2054,6 @@ impl DatabaseCheckpointControl {
         partial_graph_manager.inject_barrier(
             to_partial_graph_id(self.database_id, None),
             mutation,
-            None,
             &node_actors,
             InflightFragmentInfo::existing_table_ids(self.database_info.fragment_infos()),
             InflightFragmentInfo::workers(self.database_info.fragment_infos()),
@@ -1789,8 +2072,173 @@ impl DatabaseCheckpointControl {
             notifier.started();
         }
 
+        if !started_consuming_upstream_jobs.is_empty() {
+            periodic_barriers.force_checkpoint_in_next_barrier(self.database_id);
+        }
+
         Ok(ApplyCommandInfo {
             jobs_to_wait: finished_snapshot_backfill_jobs,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use risingwave_meta_model::{
+        CreateType, DatabaseId, JobStatus, StreamingParallelism, database,
+    };
+    use risingwave_pb::common::{WorkerType, worker_node};
+    use risingwave_pb::meta::table_fragments::fragment::PbFragmentDistributionType;
+
+    use super::*;
+    use crate::controller::scale::{LoadedFragmentContext, preview_actor_assignments};
+    use crate::manager::MetaSrvEnv;
+    use crate::model::{Fragment, StreamJobFragments};
+    use crate::stream::rendered_layout_matches_current;
+
+    #[tokio::test]
+    async fn replacement_layout_matches_reschedule_preview() {
+        let env = MetaSrvEnv::for_test().await;
+        let database_id = DatabaseId::new(1);
+        let original_job_id = JobId::new(87);
+        let tmp_job_id = JobId::new(100);
+        let fragment_id = FragmentId::new(1);
+        let vnode_count = 256;
+        let database_info =
+            InflightDatabaseInfo::empty(database_id, env.shared_actor_infos().clone());
+        let worker_map = (1..=3)
+            .map(|id| {
+                let worker = WorkerNode {
+                    id: WorkerId::new(id),
+                    r#type: WorkerType::ComputeNode as i32,
+                    property: Some(worker_node::Property {
+                        is_streaming: true,
+                        parallelism: 2,
+                        resource_group: Some("replacement".to_owned()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                (worker.id, worker)
+            })
+            .collect();
+        let tmp_job = streaming_job::Model {
+            job_id: tmp_job_id,
+            job_status: JobStatus::Creating,
+            create_type: CreateType::Foreground,
+            timezone: None,
+            config_override: None,
+            adaptive_parallelism_strategy: None,
+            parallelism: StreamingParallelism::Fixed(4),
+            backfill_parallelism: None,
+            backfill_adaptive_parallelism_strategy: None,
+            backfill_orders: None,
+            max_parallelism: vnode_count as i32,
+            specific_resource_group: Some("replacement".to_owned()),
+            is_serverless_backfill: false,
+            refresh_interval_sec: None,
+        };
+        let fragments = StreamJobFragmentsToCreate {
+            inner: StreamJobFragments::new(
+                tmp_job_id,
+                BTreeMap::from([(
+                    fragment_id,
+                    Fragment {
+                        fragment_id,
+                        distribution_type: PbFragmentDistributionType::Hash,
+                        maybe_vnode_count: Some(vnode_count as u32),
+                        ..Default::default()
+                    },
+                )]),
+                StreamContext::default(),
+                vnode_count,
+            ),
+            downstreams: HashMap::new(),
+        };
+        let ensembles = vec![NoShuffleEnsemble::singleton(fragment_id)];
+        let actor_id_counter = AtomicU32::new(100);
+        let render_replacement = |assignment_job_id| {
+            let rendered = render_actors(
+                &fragments,
+                &database_info,
+                "",
+                &fragments.ctx,
+                &tmp_job,
+                assignment_job_id,
+                &actor_id_counter,
+                &worker_map,
+                &ensembles,
+                "default",
+            )
+            .unwrap();
+            let actors = rendered.stream_actors[&fragment_id]
+                .iter()
+                .map(|actor| {
+                    (
+                        actor.actor_id,
+                        InflightActorInfo {
+                            worker_id: rendered.actor_location[&actor.actor_id],
+                            vnode_bitmap: actor.vnode_bitmap.clone(),
+                            splits: vec![],
+                        },
+                    )
+                })
+                .collect();
+            InflightFragmentInfo {
+                fragment_id,
+                distribution_type: DistributionType::Hash,
+                fragment_type_mask: fragments.fragments[&fragment_id].fragment_type_mask,
+                vnode_count,
+                nodes: Default::default(),
+                actors,
+                state_table_ids: HashSet::new(),
+            }
+        };
+        let current = render_replacement(original_job_id);
+        assert_eq!(current.actors.len(), 4);
+
+        // Completion transfers fragment ownership to the original job without moving actors.
+        let mut completed_job = tmp_job.clone();
+        completed_job.job_id = original_job_id;
+        completed_job.job_status = JobStatus::Created;
+        let mut loaded_fragments = load_independent_job_fragments(&fragments);
+        loaded_fragments.get_mut(&fragment_id).unwrap().job_id = original_job_id;
+        let loaded = LoadedFragmentContext {
+            ensembles: ensembles.clone(),
+            job_fragments: HashMap::from([(original_job_id, loaded_fragments)]),
+            job_map: HashMap::from([(original_job_id, completed_job)]),
+            streaming_job_databases: HashMap::from([(original_job_id, database_id)]),
+            database_map: HashMap::from([(
+                database_id,
+                database::Model {
+                    database_id,
+                    name: "test_db".to_owned(),
+                    resource_group: "default".to_owned(),
+                    barrier_interval_ms: None,
+                    checkpoint_frequency: None,
+                },
+            )]),
+            ..Default::default()
+        };
+        let preview = preview_actor_assignments(&worker_map, &loaded).unwrap();
+        assert!(
+            rendered_layout_matches_current(
+                &preview.fragments,
+                &HashMap::from([(fragment_id, &current)]),
+            )
+            .unwrap()
+        );
+
+        // The old temporary-ID salt must be distinguishable with this worker/vnode fixture.
+        let temporary_id_layout = render_replacement(tmp_job_id);
+        assert!(
+            !rendered_layout_matches_current(
+                &preview.fragments,
+                &HashMap::from([(fragment_id, &temporary_id_layout)]),
+            )
+            .unwrap()
+        );
     }
 }

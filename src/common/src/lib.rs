@@ -19,7 +19,6 @@
 #![feature(trait_alias)]
 #![cfg_attr(test, feature(test))]
 #![feature(trusted_len)]
-#![feature(allocator_api)]
 #![feature(coroutines)]
 #![feature(error_generic_member_access)]
 #![feature(portable_simd)]
@@ -121,7 +120,7 @@ pub const SERVER_ENCODING: &str = "UTF8";
 /// see <https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-STANDARD-CONFORMING-STRINGS>
 pub const STANDARD_CONFORMING_STRINGS: &str = "on";
 
-pub static STATE_STORE_URL: OnceLock<String> = OnceLock::new();
+pub static STATE_STORE_URL: OnceLock<system_param::StateStoreUrl> = OnceLock::new();
 pub static DATA_DIRECTORY: OnceLock<String> = OnceLock::new();
 
 #[macro_export]
@@ -134,9 +133,8 @@ macro_rules! git_sha {
     };
 }
 
-// FIXME: We expand `unwrap_or` since it's unavailable in const context now.
-// `const_option_ext` was broken by https://github.com/rust-lang/rust/pull/110393
-// Tracking issue: https://github.com/rust-lang/rust/issues/91930
+// `git_sha!` expands to a `match` because `Option::unwrap_or` is not const yet
+// (https://github.com/rust-lang/rust/issues/143874), and it also treats an empty value as unknown.
 pub const GIT_SHA: &str = git_sha!("GIT_SHA");
 
 pub fn current_cluster_version() -> String {
