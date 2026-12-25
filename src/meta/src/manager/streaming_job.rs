@@ -271,21 +271,26 @@ impl StreamingJob {
         }
     }
 
-    /// Verify the new version is the next version of the original version.
+    /// Check the next schema version and ensure a replacement preserves the CDC binding.
     pub async fn verify_version_for_replace(&self, txn: &DatabaseTransaction) -> MetaResult<()> {
         let id = self.id();
 
         match self {
-            StreamingJob::Table(_source, table, _table_job_type) => {
+            StreamingJob::Table(_, table, _) => {
                 let new_version = table.get_version()?.get_version();
-                let original_version: Option<TableVersion> =
-                    TableModel::find_by_id(id.as_mv_table_id())
-                        .select_only()
-                        .column(table::Column::Version)
-                        .into_tuple()
-                        .one(txn)
-                        .await?
-                        .ok_or_else(|| MetaError::catalog_id_not_found(self.job_type_str(), id))?;
+                let (original_version, cdc_table_id) = TableModel::find_by_id(id.as_mv_table_id())
+                    .select_only()
+                    .columns([table::Column::Version, table::Column::CdcTableId])
+                    .into_tuple::<(Option<TableVersion>, Option<String>)>()
+                    .one(txn)
+                    .await?
+                    .ok_or_else(|| MetaError::catalog_id_not_found(self.job_type_str(), id))?;
+                // A source name can be reused by a different source without a version bump.
+                if table.cdc_table_id != cdc_table_id {
+                    return Err(MetaError::permission_denied(
+                        "replacement would change the CDC table ID",
+                    ));
+                }
                 let original_version = original_version
                     .expect("version for table should exist")
                     .to_protobuf();

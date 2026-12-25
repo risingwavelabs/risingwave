@@ -424,6 +424,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replacement_planning_keeps_the_source_when_its_name_is_reused() {
+        use crate::catalog::root_catalog::SchemaPath;
+        use crate::test_utils::LocalFrontend;
+
+        let frontend = LocalFrontend::new(Default::default()).await;
+        let create_source = "CREATE SOURCE src WITH (
+            connector = 'postgres-cdc', hostname = 'localhost', port = '5432',
+            username = 'postgres', password = '', database.name = 'db'
+        ) FORMAT PLAIN ENCODE JSON";
+        frontend.run_sql(create_source).await.unwrap();
+        frontend
+            .run_sql("CREATE TABLE t (id INT PRIMARY KEY) FROM src TABLE 'public.t'")
+            .await
+            .unwrap();
+        let session = frontend.session_ref();
+        let table = session.get_table_by_name("t", 0.into(), 1.into()).unwrap();
+
+        // Keep the pre-rename table snapshot while the source catalog advances.
+        {
+            let mut source = session
+                .env()
+                .catalog_reader()
+                .read_guard()
+                .get_source_by_name(&session.database(), SchemaPath::Name("public"), "src")
+                .unwrap()
+                .0
+                .to_prost();
+            source.name = "renamed".into();
+            let _txn = session.txn_begin_implicit();
+            session
+                .catalog_writer()
+                .unwrap()
+                .alter_source(source)
+                .await
+                .unwrap();
+        }
+        frontend.run_sql(create_source).await.unwrap();
+        let req = request(&table, table.version_id(), &["id", "qty"]);
+        let plan = Box::pin(build_table_replace_plan(
+            &session,
+            table.clone(),
+            req.cdc_table_change,
+        ))
+        .await
+        .unwrap();
+        let planned = replacement(plan.replace_job).table.unwrap();
+        assert_eq!(planned.cdc_table_id, table.cdc_table_id);
+    }
+
+    #[tokio::test]
     async fn replacement_planning_rejects_a_schema_newer_than_meta_validated() {
         let (_tx, rx) = watch::channel(1);
         let frontend = SessionManagerImpl::mock(rx);

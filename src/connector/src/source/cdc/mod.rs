@@ -89,6 +89,12 @@ pub fn build_cdc_table_id(source_id: SourceId, external_table_name: &str) -> Str
     format!("{}.{}", source_id, external_table_name)
 }
 
+/// Extract the stable source ID from a table identifier built by [`build_cdc_table_id`].
+pub fn source_id_from_cdc_table_id(cdc_table_id: &str) -> Option<SourceId> {
+    let (source_id, _) = cdc_table_id.split_once('.')?;
+    source_id.parse().ok()
+}
+
 /// Parse the value of `column.exclude.list`, e.g. `'a, b'`.
 pub fn parse_cdc_column_exclude_list(list: &str) -> HashSet<String> {
     list.split(',')

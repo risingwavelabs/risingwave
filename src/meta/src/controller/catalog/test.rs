@@ -2251,47 +2251,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cdc_replacement_preserves_table_rename() -> MetaResult<()> {
-        Box::pin(check_cdc_replacement_after_rename("new_orders", "src")).await
+    async fn test_rename_during_mv_replacement_is_rejected() -> MetaResult<()> {
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let txn = mgr.inner.read().await.db.begin().await?;
+        let (_, table_id, _) = insert_test_streaming_job(&txn, "mv", true, None).await?;
+        txn.commit().await?;
+        let table_id = table_id.unwrap();
+        let job =
+            crate::manager::StreamingJob::MaterializedView(mgr.get_table_by_id(table_id).await?);
+        mgr.create_job_catalog_for_replace(&job, None, None, None)
+            .await?;
+
+        let err = mgr
+            .alter_name(ObjectType::Table, table_id, "renamed")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("being replaced"));
+        assert_eq!(mgr.get_table_by_id(table_id).await?.name, "mv");
+        Ok(())
     }
 
-    #[tokio::test]
-    async fn test_cdc_replacement_preserves_source_rename() -> MetaResult<()> {
-        Box::pin(check_cdc_replacement_after_rename("orders", "New Source")).await
+    fn shared_cdc_source(name: &str) -> PbSource {
+        PbSource {
+            schema_id: TEST_SCHEMA_ID,
+            database_id: TEST_DATABASE_ID,
+            name: name.into(),
+            owner: TEST_OWNER_ID,
+            definition: format!("CREATE SOURCE {name} WITH (connector = 'mysql-cdc')"),
+            info: Some(StreamSourceInfo {
+                cdc_source_job: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
     }
 
-    async fn check_cdc_replacement_after_rename(
-        table_name: &str,
-        source_name: &str,
-    ) -> MetaResult<()> {
+    /// Create orders and return a plan for adding qty against its original definition.
+    async fn cdc_replacement_plan(mgr: &CatalogController) -> MetaResult<(SourceId, PbTable)> {
         use risingwave_common::catalog::{ColumnCatalog, ColumnDesc, ColumnId};
         use risingwave_common::types::DataType;
         use risingwave_pb::catalog::PbHandleConflictBehavior;
         use risingwave_pb::catalog::table::TableVersion;
-        use risingwave_pb::ddl_service::TableJobType;
-        use risingwave_sqlparser::ast::Ident;
 
-        use crate::controller::streaming_job::SinkIntoTableContext;
-        use crate::manager::StreamingJob;
-
-        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
-        let (source_id, _) = mgr
-            .create_source(
-                PbSource {
-                    schema_id: TEST_SCHEMA_ID,
-                    database_id: TEST_DATABASE_ID,
-                    name: "src".into(),
-                    owner: TEST_OWNER_ID,
-                    definition: "CREATE SOURCE src WITH (connector = 'mysql-cdc')".into(),
-                    info: Some(StreamSourceInfo {
-                        cdc_source_job: true,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await?;
+        let (source_id, _) = mgr.create_source(shared_cdc_source("src"), None).await?;
         let txn = mgr.inner.read().await.db.begin().await?;
         let table_id = CatalogController::create_object(
             &txn,
@@ -2337,24 +2339,6 @@ mod tests {
         .await?;
         txn.commit().await?;
 
-        // A lagging frontend sees the correct schema version but still uses the old name.
-        if table_name != "orders" {
-            mgr.alter_name(ObjectType::Table, table_id, table_name)
-                .await?;
-        }
-        if source_name != "src" {
-            mgr.alter_name(ObjectType::Source, source_id, source_name)
-                .await?;
-        }
-        let current = mgr.get_table_by_id(table_id).await?;
-        assert_eq!(current.version, plan.version);
-        let source_name = Ident::from_real_value(source_name);
-        assert_eq!(
-            current.definition,
-            format!(
-                "CREATE TABLE {table_name} (id INT PRIMARY KEY) FROM public.{source_name} TABLE 'db.orders'"
-            )
-        );
         plan.version = Some(TableVersion {
             version: 1,
             next_column_id: 3,
@@ -2363,10 +2347,82 @@ mod tests {
         plan.definition =
             "CREATE TABLE orders (id INT PRIMARY KEY, qty INT) FROM public.src TABLE 'db.orders'"
                 .into();
+        Ok((source_id, plan))
+    }
+
+    #[tokio::test]
+    async fn test_cdc_replacement_rejects_rebound_source_after_swap() -> MetaResult<()> {
+        use risingwave_pb::ddl_service::TableJobType;
+
+        use crate::manager::StreamingJob;
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let (source_id, mut plan) = cdc_replacement_plan(&mgr).await?;
+        let (other_id, _) = mgr.create_source(shared_cdc_source("other"), None).await?;
+        mgr.alter_swap_rename(
+            ObjectType::Source,
+            source_id.as_object_id(),
+            other_id.as_object_id(),
+        )
+        .await?;
+
+        // A frontend resolving the old name after the swap binds to the other source.
+        let table_id = plan.id;
+        plan.cdc_table_id = Some(build_cdc_table_id(other_id, "db.orders"));
+        let job = StreamingJob::Table(None, plan, TableJobType::SharedCdcSource);
+        let error = mgr
+            .create_job_catalog_for_replace(&job, None, None, None)
+            .await
+            .expect_err("a replacement must not switch CDC sources");
+        assert!(error.to_string().contains("CDC table ID"));
+        let table = mgr.get_table_by_id(table_id).await?;
+        assert_eq!(
+            table.cdc_table_id,
+            Some(build_cdc_table_id(source_id, "db.orders"))
+        );
+        assert_eq!(table.version.unwrap().version, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cdc_replacement_preserves_table_rename() -> MetaResult<()> {
+        Box::pin(check_cdc_replacement_after_rename("new_orders", "src")).await
+    }
+
+    #[tokio::test]
+    async fn test_cdc_replacement_preserves_source_rename() -> MetaResult<()> {
+        Box::pin(check_cdc_replacement_after_rename("orders", "New Source")).await
+    }
+
+    async fn check_cdc_replacement_after_rename(
+        table_name: &str,
+        source_name: &str,
+    ) -> MetaResult<()> {
+        use risingwave_pb::ddl_service::TableJobType;
+        use risingwave_sqlparser::ast::Ident;
+
+        use crate::controller::streaming_job::SinkIntoTableContext;
+        use crate::manager::StreamingJob;
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let (source_id, plan) = cdc_replacement_plan(&mgr).await?;
+        let table_id = plan.id;
+        let expected_columns = plan.columns.clone();
+
+        // A lagging frontend can still be using the old source name.
+        if source_name != "src" {
+            mgr.alter_name(ObjectType::Source, source_id, source_name)
+                .await?;
+        }
         let job = StreamingJob::Table(None, plan, TableJobType::SharedCdcSource);
         let tmp = mgr
             .create_job_catalog_for_replace(&job, None, None, None)
             .await?;
+        // The temporary job depends on the table but has no definition to rewrite.
+        if table_name != "orders" {
+            mgr.alter_name(ObjectType::Table, table_id, table_name)
+                .await?;
+        }
         mgr.finish_replace_streaming_job(
             tmp.job_id,
             job,
@@ -2381,7 +2437,12 @@ mod tests {
 
         let table = mgr.get_table_by_id(table_id).await?;
         assert_eq!(table.name, table_name);
-        assert_eq!(table.columns, vec![column("id", 1), column("qty", 2)]);
+        assert_eq!(table.columns, expected_columns);
+        assert_eq!(
+            table.cdc_table_id,
+            Some(build_cdc_table_id(source_id, "db.orders"))
+        );
+        let source_name = Ident::from_real_value(source_name);
         assert_eq!(
             table.definition,
             format!(
