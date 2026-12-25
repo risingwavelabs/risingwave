@@ -110,7 +110,7 @@ pub async fn handle_alter_source_column(
             let new_column_name = column_def.name.real_value();
             if columns
                 .iter()
-                .any(|c| c.column_desc.name == new_column_name)
+                .any(|c| !c.is_hidden() && c.name() == new_column_name)
             {
                 let message = format!(
                     "column \"{new_column_name}\" of source \"{source_name}\" already exists"
