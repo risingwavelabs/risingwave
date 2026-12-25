@@ -19,6 +19,9 @@ select * from items order by id;
 2 extra2 second [4,5,6]
 3 extra3 third [7,8,9]
 
+# The index is only used for times after it was built.
+sleep 5s
+
 statement ok
 create view cover_index_query_view as select id, text, power(distance, 2)::int as distance from (select id, text, '[3,2,1]'::vector(3) <-> embedding as distance from items FOR SYSTEM_TIME AS OF now() - '3' second order by distance limit 2);
 
@@ -28,7 +31,7 @@ explain(verbose) select * from cover_index_query_view;
 ----
 <slt:ignore>BatchProject { exprs: [Field(Unnest($1), 1:Int32) as $expr1, Field(Unnest($1), 0:Int32) as $expr2, Pow(Field(Unnest($1), 2:Int32), 2:Float64)::Int32 as $expr3] }
   └─BatchProjectSet { select_list: [Unnest($1)] }
-    └─BatchVectorSearch { top_n: 2, distance_type: L2Sqr, index_name: "i", vector: query_vector, lookup_output: [("text", Varchar), ("items.id", Int32)], include_distance: true, as_of: ProcessTimeWithInterval(("3", Second)) }
+    └─BatchVectorSearch { top_n: 2, distance_type: L2Sqr, index_name: "i", vector: query_vector, lookup_output: [("text", Varchar), ("items.id", Int32)], include_distance: true, as_of: TimestampNum(<slt:ignore>) }
       └─BatchValues { rows: [['[3,2,1]':Vector(3)]] }
 
 statement ok
@@ -39,10 +42,10 @@ query T
 explain(verbose) select * from non_cover_index_query_view;
 ----
 <slt:ignore>BatchProject { exprs: [$expr2, $expr1, items.extra, Pow($expr3, 2:Float64)::Int32 as $expr4] }
-<slt:ignore>└─BatchLookupJoin { type: Inner, predicate: $expr2 IS NOT DISTINCT FROM items.id, output: [$expr2, items.extra, $expr1, $expr3], lookup table: items, as_of: ProcessTimeWithInterval(("3", Second)) }
+<slt:ignore>└─BatchLookupJoin { type: Inner, predicate: $expr2 IS NOT DISTINCT FROM items.id, output: [$expr2, items.extra, $expr1, $expr3], lookup table: items, as_of: TimestampNum(<slt:ignore>) }
 <slt:ignore>  └─BatchProject { exprs: [Field(Unnest($1), 0:Int32) as $expr1, Field(Unnest($1), 1:Int32) as $expr2, Field(Unnest($1), 2:Int32) as $expr3] }
 <slt:ignore>    └─BatchProjectSet { select_list: [Unnest($1)] }
-<slt:ignore>      └─BatchVectorSearch { top_n: 2, distance_type: L2Sqr, index_name: "i", vector: query_vector, lookup_output: [("text", Varchar), ("items.id", Int32)], include_distance: true, as_of: ProcessTimeWithInterval(("3", Second)) }
+<slt:ignore>      └─BatchVectorSearch { top_n: 2, distance_type: L2Sqr, index_name: "i", vector: query_vector, lookup_output: [("text", Varchar), ("items.id", Int32)], include_distance: true, as_of: TimestampNum(<slt:ignore>) }
 <slt:ignore>        └─BatchValues { rows: [[OpenaiEmbedding('{"api_base": "http://127.0.0.1:8088/v1", "model": "model"}':Jsonb, 'query':Varchar)::Vector(3)]] }
 
 statement ok
@@ -54,10 +57,8 @@ explain(verbose) select * from vector_index_lookup_query_view;
 ----
 BatchExchange { order: [], dist: Single }
 └─BatchProject { exprs: [vector_info] }
-  └─BatchVectorSearch { top_n: 2, distance_type: L2Sqr, index_name: "i", vector: '[3,2,1]':Vector(3), lookup_output: [("items.id", Int32), ("text", Varchar)], include_distance: false, as_of: ProcessTimeWithInterval(("3", Second)) }
+  └─BatchVectorSearch { top_n: 2, distance_type: L2Sqr, index_name: "i", vector: '[3,2,1]':Vector(3), lookup_output: [("items.id", Int32), ("text", Varchar)], include_distance: false, as_of: TimestampNum(<slt:ignore>) }
     └─BatchValues { rows: [['[3,2,1]':Vector(3)]] }
-
-sleep 5s
 
 statement ok
 insert into items values (1, 'extra1', 'first', get_embedding('first'));

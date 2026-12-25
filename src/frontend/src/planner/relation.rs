@@ -139,7 +139,7 @@ impl Planner {
     pub(super) fn plan_base_table(&mut self, base_table: &BoundBaseTable) -> Result<PlanRef> {
         let as_of = base_table.as_of.clone();
         self.check_no_time_travel_in_stream(as_of.as_ref())?;
-        let scan = LogicalScan::from_base_table(base_table, self.ctx(), as_of.clone());
+        let scan = LogicalScan::from_base_table(base_table, self.ctx(), as_of.clone())?;
 
         match base_table.table_catalog.engine {
             Engine::Hummock => {

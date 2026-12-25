@@ -838,6 +838,7 @@ mod tests {
             refreshable: false,
             vector_index_info: None,
             cdc_table_type: None,
+            finish_epoch: None,
         }
     }
 
