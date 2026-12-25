@@ -36,6 +36,7 @@ use risingwave_pb::stream_service::streaming_control_stream_response::Response;
 use risingwave_pb::stream_service::{
     BarrierCompleteResponse, StreamingControlStreamRequest, StreamingControlStreamResponse,
 };
+use risingwave_rpc_client::error::Result as RpcResult;
 use risingwave_rpc_client::{StreamingControlHandle, UnboundedBidiStreamHandle};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{mpsc, oneshot};
@@ -51,8 +52,8 @@ use crate::barrier::rpc::from_partial_graph_id;
 use crate::barrier::schedule::MarkReadyOptions;
 use crate::barrier::worker::GlobalBarrierWorker;
 use crate::barrier::{
-    BarrierWorkerRuntimeInfoSnapshot, DatabaseRuntimeInfoSnapshot, RecoveryReason, RecoveryStatus,
-    Scheduled,
+    BarrierManagerRequest, BarrierWorkerRuntimeInfoSnapshot, DatabaseRuntimeInfoSnapshot,
+    RecoveryReason, RecoveryStatus, Scheduled,
 };
 use crate::controller::scale::{LoadedFragment, LoadedFragmentContext, NoShuffleEnsemble};
 use crate::controller::utils::StreamingJobExtraInfo;
@@ -62,7 +63,7 @@ use crate::model::{FragmentDownstreamRelation, FragmentId};
 
 enum ContextRequest {
     AbortAndMarkBlocked(RecoveryStatus),
-    MarkReady,
+    MarkReady(HashMap<DatabaseId, HashSet<JobId>>),
     ReloadRuntimeInfo(oneshot::Sender<BarrierWorkerRuntimeInfoSnapshot>),
     NewControlStream(WorkerNode, oneshot::Sender<StreamingControlHandle>),
 }
@@ -100,9 +101,10 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
         let MarkReadyOptions::Global { failed_databases } = options else {
             unreachable!()
         };
-        assert!(failed_databases.is_empty());
         assert!(running_job_ids.is_empty()); // Test jobs belong to the main graph.
-        self.0.send(ContextRequest::MarkReady).unwrap();
+        self.0
+            .send(ContextRequest::MarkReady(failed_databases))
+            .unwrap();
         Ok(())
     }
 
@@ -203,44 +205,11 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
     }
 }
 
-#[tokio::test]
-async fn test_barrier_manager_worker_crash_no_early_commit() {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let context = Arc::new(MockBarrierWorkerContext(tx));
-    let env = MetaSrvEnv::for_test_opts(MetaOpts::test(true), |param| {
-        param.per_database_isolation = Some(false);
-    })
-    .await;
-    let (_request_tx, request_rx) = mpsc::unbounded_channel();
-    let mut worker = GlobalBarrierWorker::new_inner(env, request_rx, context).await;
-    let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let (initial_workers_tx, mut initial_workers_rx) = oneshot::channel();
-
-    let _join_handle = tokio::spawn(async move {
-        worker
-            .recovery(false, RecoveryReason::Bootstrap(initial_workers_tx))
-            .await;
-        Box::pin(worker.run_inner(shutdown_rx)).await
-    });
-
-    // bootstrap recovery
-    let ContextRequest::AbortAndMarkBlocked(RecoveryStatus::Bootstrap) = rx.recv().await.unwrap()
-    else {
-        unreachable!()
-    };
-    let ContextRequest::ReloadRuntimeInfo(tx) = rx.recv().await.unwrap() else {
-        unreachable!()
-    };
-    // A failed bootstrap attempt must retain the completion sender for the successful retry.
-    drop(tx);
-    assert!(matches!(
-        initial_workers_rx.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    ));
-    let ContextRequest::ReloadRuntimeInfo(tx) = rx.recv().await.unwrap() else {
-        unreachable!()
-    };
-    let database_id = DatabaseId::new(233);
+async fn setup_workers(
+    rx: &mut UnboundedReceiver<ContextRequest>,
+    tx: oneshot::Sender<BarrierWorkerRuntimeInfoSnapshot>,
+    [database_id, second_database_id]: [DatabaseId; 2],
+) -> [MockWorker; 2] {
     let job_id1 = JobId::new(234);
     let job_id2 = JobId::new(235);
     let worker_node = |id: u32, resource_group: &str| WorkerNode {
@@ -312,9 +281,9 @@ async fn test_barrier_manager_worker_crash_no_early_commit() {
     let job_model1 = build_job_model(job_id1, worker1_group);
     let job_model2 = build_job_model(job_id2, worker2_group);
 
-    let database_model = database::Model {
+    let database_model = |database_id| database::Model {
         database_id,
-        name: "db".to_owned(),
+        name: format!("db{database_id}"),
         resource_group: "test".to_owned(),
         barrier_interval_ms: None,
         checkpoint_frequency: None,
@@ -327,12 +296,28 @@ async fn test_barrier_manager_worker_crash_no_early_commit() {
         ],
         job_fragments: HashMap::from([(job_id1, fragment_map_job1), (job_id2, fragment_map_job2)]),
         job_map: HashMap::from([(job_id1, job_model1), (job_id2, job_model2)]),
-        streaming_job_databases: HashMap::from([(job_id1, database_id), (job_id2, database_id)]),
-        database_map: HashMap::from([(database_id, database_model)]),
+        streaming_job_databases: HashMap::from([
+            (job_id1, database_id),
+            (job_id2, second_database_id),
+        ]),
+        database_map: HashMap::from([
+            (database_id, database_model(database_id)),
+            (second_database_id, database_model(second_database_id)),
+        ]),
         fragment_source_ids: HashMap::new(),
         fragment_splits: HashMap::new(),
     };
 
+    let database_infos = fragment_context
+        .database_map
+        .values()
+        .map(|db| Database {
+            id: db.database_id,
+            name: db.name.clone(),
+            resource_group: db.resource_group.clone(),
+            ..Default::default()
+        })
+        .collect();
     let recovery_context = LoadedRecoveryContext {
         fragment_context,
         job_extra_info: HashMap::from([
@@ -375,14 +360,7 @@ async fn test_barrier_manager_worker_crash_no_early_commit() {
         mv_depended_subscriptions: HashMap::new(),
         creating_jobs: HashSet::new(),
         hummock_version_stats: HummockVersionStats::default(),
-        database_infos: vec![Database {
-            id: database_id,
-            name: "".to_owned(),
-            owner: 0.into(),
-            resource_group: "test".to_owned(),
-            barrier_interval_ms: None,
-            checkpoint_frequency: None,
-        }],
+        database_infos,
         cdc_table_snapshot_splits: HashMap::new(),
     })
     .unwrap();
@@ -395,8 +373,8 @@ async fn test_barrier_manager_worker_crash_no_early_commit() {
         };
         (request_rx, response_tx, Some(handle))
     };
-    let (mut request_rx1, response_tx1, mut handle1) = make_control_stream_handle();
-    let (mut request_rx2, response_tx2, mut handle2) = make_control_stream_handle();
+    let (request_rx1, response_tx1, mut handle1) = make_control_stream_handle();
+    let (request_rx2, response_tx2, mut handle2) = make_control_stream_handle();
 
     for _ in 0..2 {
         let ContextRequest::NewControlStream(worker, tx) = rx.recv().await.unwrap() else {
@@ -411,33 +389,51 @@ async fn test_barrier_manager_worker_crash_no_early_commit() {
         }
     }
 
-    let handle_initial_barrier = async |request_rx: &mut UnboundedReceiver<
-        StreamingControlStreamRequest,
-    >,
-                                        response_tx: &UnboundedSender<_>,
-                                        worker: &WorkerNode| {
-        let Request::CreatePartialGraph(req) = request_rx.recv().await.unwrap().request.unwrap()
-        else {
-            unreachable!()
+    [
+        MockWorker {
+            node: worker1,
+            requests: request_rx1,
+            responses: response_tx1,
+        },
+        MockWorker {
+            node: worker2,
+            requests: request_rx2,
+            responses: response_tx2,
+        },
+    ]
+}
+
+struct MockWorker {
+    node: WorkerNode,
+    requests: UnboundedReceiver<StreamingControlStreamRequest>,
+    responses: UnboundedSender<RpcResult<StreamingControlStreamResponse>>,
+}
+
+impl MockWorker {
+    async fn complete_initial_barrier(
+        &mut self,
+        database_id: DatabaseId,
+    ) -> (PartialGraphId, risingwave_pb::data::Epoch) {
+        // Graph creation is broadcast to all workers, injection only to actor hosts.
+        let mut created = HashSet::new();
+        let request = loop {
+            match self.requests.recv().await.unwrap().request.unwrap() {
+                Request::CreatePartialGraph(req) => {
+                    created.insert(req.partial_graph_id);
+                }
+                Request::InjectBarrier(req) => break req,
+                other => panic!("unexpected request: {other:?}"),
+            }
         };
-        let (req_database_id, _) = from_partial_graph_id(req.partial_graph_id);
-        let partial_graph_id = req.partial_graph_id;
-        assert_eq!(req_database_id, database_id);
-        let Request::InjectBarrier(init_inject_request) =
-            request_rx.recv().await.unwrap().request.unwrap()
-        else {
-            unreachable!()
-        };
-        let (initial_req_database_id, _) =
-            from_partial_graph_id(init_inject_request.partial_graph_id);
-        let epoch = init_inject_request.barrier.unwrap().epoch.unwrap();
-        assert_eq!(epoch.prev, initial_epoch);
-        assert_eq!(partial_graph_id, init_inject_request.partial_graph_id);
-        assert_eq!(initial_req_database_id, database_id);
-        response_tx
+        let partial_graph_id = request.partial_graph_id;
+        assert!(created.contains(&partial_graph_id));
+        assert_eq!(from_partial_graph_id(partial_graph_id), (database_id, None));
+        let epoch = request.barrier.unwrap().epoch.unwrap();
+        assert_eq!(epoch.prev, test_epoch(100));
+        self.responses
             .send(Ok(StreamingControlStreamResponse {
                 response: Some(Response::CompleteBarrier(BarrierCompleteResponse {
-                    worker_id: worker.id as _,
+                    worker_id: self.node.id,
                     partial_graph_id,
                     epoch: epoch.prev,
                     ..Default::default()
@@ -445,10 +441,49 @@ async fn test_barrier_manager_worker_crash_no_early_commit() {
             }))
             .unwrap();
         (partial_graph_id, epoch)
-    };
+    }
+}
 
-    let (partial_graph_id, initial_epoch) =
-        handle_initial_barrier(&mut request_rx1, &response_tx1, &worker1).await;
+#[tokio::test]
+async fn test_barrier_manager_worker_crash_no_early_commit() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let context = Arc::new(MockBarrierWorkerContext(tx));
+    let env = MetaSrvEnv::for_test_opts(MetaOpts::test(true), |param| {
+        param.per_database_isolation = Some(false);
+    })
+    .await;
+    let (_request_tx, request_rx) = mpsc::unbounded_channel();
+    let mut worker = GlobalBarrierWorker::new_inner(env, request_rx, context).await;
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let (initial_workers_tx, mut initial_workers_rx) = oneshot::channel();
+
+    let _join_handle = tokio::spawn(async move {
+        worker
+            .recovery(false, RecoveryReason::Bootstrap(initial_workers_tx))
+            .await;
+        Box::pin(worker.run_inner(shutdown_rx)).await
+    });
+
+    // bootstrap recovery
+    let ContextRequest::AbortAndMarkBlocked(RecoveryStatus::Bootstrap) = rx.recv().await.unwrap()
+    else {
+        unreachable!()
+    };
+    let ContextRequest::ReloadRuntimeInfo(tx) = rx.recv().await.unwrap() else {
+        unreachable!()
+    };
+    // A failed bootstrap attempt must retain the completion sender for the successful retry.
+    drop(tx);
+    assert!(matches!(
+        initial_workers_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let ContextRequest::ReloadRuntimeInfo(tx) = rx.recv().await.unwrap() else {
+        unreachable!()
+    };
+    let database_id = DatabaseId::new(233);
+    let [mut worker1, mut worker2] = setup_workers(&mut rx, tx, [database_id; 2]).await;
+    let (partial_graph_id, initial_epoch) = worker1.complete_initial_barrier(database_id).await;
     for _ in 0..10 {
         yield_now().await;
     }
@@ -461,21 +496,25 @@ async fn test_barrier_manager_worker_crash_no_early_commit() {
         Err(oneshot::error::TryRecvError::Empty)
     ));
     assert_eq!(
-        handle_initial_barrier(&mut request_rx2, &response_tx2, &worker2).await,
+        worker2.complete_initial_barrier(database_id).await,
         (partial_graph_id, initial_epoch)
     );
 
-    let ContextRequest::MarkReady = rx.recv().await.unwrap() else {
+    let ContextRequest::MarkReady(failed_databases) = rx.recv().await.unwrap() else {
         unreachable!()
     };
+    assert!(failed_databases.is_empty());
     assert_eq!(
         initial_workers_rx.await.unwrap(),
-        HashMap::from([(worker1.id, worker1.clone()), (worker2.id, worker2.clone())])
+        HashMap::from([
+            (worker1.node.id, worker1.node.clone()),
+            (worker2.node.id, worker2.node.clone())
+        ])
     );
 
     // correctly collect from worker1
     let Request::InjectBarrier(init_inject_request) =
-        request_rx1.recv().await.unwrap().request.unwrap()
+        worker1.requests.recv().await.unwrap().request.unwrap()
     else {
         unreachable!()
     };
@@ -485,10 +524,11 @@ async fn test_barrier_manager_worker_crash_no_early_commit() {
     let (initial_request_database_id, _) =
         from_partial_graph_id(init_inject_request.partial_graph_id);
     assert_eq!(initial_request_database_id, database_id);
-    response_tx1
+    worker1
+        .responses
         .send(Ok(StreamingControlStreamResponse {
             response: Some(Response::CompleteBarrier(BarrierCompleteResponse {
-                worker_id: worker1.id as _,
+                worker_id: worker1.node.id,
                 partial_graph_id,
                 epoch: epoch1.prev,
                 ..Default::default()
@@ -504,7 +544,7 @@ async fn test_barrier_manager_worker_crash_no_early_commit() {
     // receive from worker2
     {
         let Request::InjectBarrier(init_inject_request) =
-            request_rx2.recv().await.unwrap().request.unwrap()
+            worker2.requests.recv().await.unwrap().request.unwrap()
         else {
             unreachable!()
         };
@@ -517,11 +557,72 @@ async fn test_barrier_manager_worker_crash_no_early_commit() {
     }
 
     // worker2 crashes before sending the response
-    drop(response_tx2);
+    drop(worker2.responses);
 
     // enter recovery
     let ContextRequest::AbortAndMarkBlocked(RecoveryStatus::Failover(_)) = rx.recv().await.unwrap()
     else {
         unreachable!()
     };
+}
+
+#[tokio::test]
+async fn test_recovery_waiter_after_initialized_worker_crashes() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let env = MetaSrvEnv::for_test_opts(MetaOpts::test(true), |param| {
+        param.per_database_isolation = Some(true);
+    })
+    .await;
+    let (request_tx, request_rx) = mpsc::unbounded_channel();
+    let mut worker =
+        GlobalBarrierWorker::new_inner(env, request_rx, Arc::new(MockBarrierWorkerContext(tx)))
+            .await;
+    let db1 = DatabaseId::new(233);
+    let db2 = DatabaseId::new(236);
+    let [mut waiter1, mut waiter2] = [db1, db2].map(|database_id| {
+        let (sender, receiver) = oneshot::channel();
+        request_tx
+            .send(BarrierManagerRequest::AdhocRecovery {
+                database_id: Some(database_id),
+                sender,
+            })
+            .unwrap();
+        receiver
+    });
+    let recovery = tokio::spawn(async move {
+        worker.recovery(false, RecoveryReason::Adhoc).await;
+        worker
+    });
+    assert!(matches!(
+        rx.recv().await,
+        Some(ContextRequest::AbortAndMarkBlocked(RecoveryStatus::Adhoc))
+    ));
+    let ContextRequest::ReloadRuntimeInfo(tx) = rx.recv().await.unwrap() else {
+        unreachable!()
+    };
+    let [mut worker1, mut worker2] = setup_workers(&mut rx, tx, [db1, db2]).await;
+
+    // The stream delivers the initial barrier response before EOF. Wait for meta to
+    // observe the disconnect before letting the second database finish initialization.
+    worker1.complete_initial_barrier(db1).await;
+    drop(worker1.responses);
+    while let Some(request) = worker1.requests.recv().await {
+        assert!(matches!(
+            request.request,
+            Some(Request::CreatePartialGraph(_))
+        ));
+    }
+    worker2.complete_initial_barrier(db2).await;
+
+    // Keep checkpoint control alive so a pending waiter can be distinguished from a dropped one.
+    let _worker = recovery.await.unwrap();
+    assert_eq!(waiter2.try_recv(), Ok(()));
+    assert_eq!(waiter1.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    let ContextRequest::MarkReady(failed_databases) = rx.recv().await.unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(
+        failed_databases,
+        HashMap::from([(db1, HashSet::from([JobId::new(234)]))])
+    );
 }

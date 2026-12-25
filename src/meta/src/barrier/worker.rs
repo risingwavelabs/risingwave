@@ -40,15 +40,14 @@ use tonic::Status;
 use tracing::{Instrument, debug, error, info, warn};
 
 use crate::barrier::checkpoint::{
-    CheckpointControl, CheckpointControlEvent, DatabaseStatusAction, EnterReset,
+    CheckpointControl, CheckpointControlEvent, DatabaseCheckpointControl,
 };
 use crate::barrier::complete_task::{BarrierCompleteOutput, CompletingTask};
 use crate::barrier::context::recovery::{RenderedDatabaseRuntimeInfo, render_runtime_info};
 use crate::barrier::context::{GlobalBarrierWorkerContext, GlobalBarrierWorkerContextImpl};
 use crate::barrier::info::InflightDatabaseInfo;
 use crate::barrier::rpc::{
-    DatabaseInitialBarrierCollector, database_partial_graphs, from_partial_graph_id,
-    merge_node_rpc_errors,
+    DatabaseInitialBarrierCollector, from_partial_graph_id, merge_node_rpc_errors,
 };
 use crate::barrier::schedule::{MarkReadyOptions, PeriodicBarriers};
 use crate::barrier::{
@@ -420,20 +419,70 @@ impl GlobalBarrierWorker<GlobalBarrierWorkerContextImpl> {
 }
 
 impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
-    async fn abort_database_and_mark_blocked(
-        context: &C,
-        entering_recovery: &DatabaseStatusAction<'_, EnterReset>,
-        err: impl Into<MetaError>,
+    async fn start_database_recovery(
+        &mut self,
+        database_id: DatabaseId,
+        reason: RecoveryReason,
+        creating_job_error: Option<String>,
     ) -> MetaResult<()> {
-        context
+        let action = match reason {
+            RecoveryReason::Adhoc => self
+                .checkpoint_control
+                .on_adhoc_recovery(database_id, &self.partial_graph_manager),
+            RecoveryReason::Failover(_) => self
+                .checkpoint_control
+                .on_report_failure(database_id, &mut self.partial_graph_manager),
+            RecoveryReason::Bootstrap(_) => unreachable!("bootstrap is global"),
+        };
+        let Some(entering_recovery) = action else {
+            return Ok(());
+        };
+        self.context
             .abort_and_mark_blocked(
                 RecoveryStart::Database {
-                    database_id: entering_recovery.database_id(),
+                    database_id,
                     job_ids: entering_recovery.job_ids(),
                 },
-                &RecoveryReason::Failover(err.into()),
+                &reason,
             )
-            .await
+            .await?;
+        if let Some(error) = creating_job_error {
+            self.context
+                .notify_creating_job_failed(Some(database_id), error)
+                .await;
+        }
+        let output = self.completing_task.wait_completing_task().await?;
+        entering_recovery.enter(output, &mut self.partial_graph_manager)
+    }
+
+    async fn finish_database_recovery(
+        &mut self,
+        database_id: DatabaseId,
+        running_job_ids: HashSet<JobId>,
+        waiters: Vec<Sender<()>>,
+    ) {
+        let result: MetaResult<()> = try {
+            self.context
+                .refresh_table_refill_runtime_state_after_recovery()
+                .await?;
+            self.context
+                .mark_ready(MarkReadyOptions::Database(database_id), running_job_ids)
+                .await?;
+        };
+        if let Err(err) = result {
+            self.failure_recovery(err).await;
+        } else {
+            // A concurrent DROP can leave no jobs to initialize. Both paths finish here.
+            self.env
+                .event_log_manager_ref()
+                .add_event_logs(vec![Event::Recovery(
+                    EventRecovery::database_recovery_success(database_id.as_raw_id()),
+                )]);
+        }
+        for sender in waiters {
+            self.checkpoint_control
+                .notify_or_defer_recovery(Some(database_id), sender);
+        }
     }
 
     fn enable_per_database_isolation(&self) -> bool {
@@ -592,11 +641,19 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                 }
                             }
                             // Handle adhoc recovery triggered by user.
-                            BarrierManagerRequest::AdhocRecovery(sender) => {
-                                self.adhoc_recovery().await;
-                                if sender.send(()).is_err() {
-                                    warn!("failed to notify finish of adhoc recovery");
+                            BarrierManagerRequest::AdhocRecovery { database_id, sender } => {
+                                if let Some(id) = database_id {
+                                    if let Err(err) = self.start_database_recovery(
+                                        id,
+                                        RecoveryReason::Adhoc,
+                                        Some(format!("adhoc recovery triggered for database {id}")),
+                                    ).await {
+                                        self.failure_recovery(err).await;
+                                    }
+                                } else {
+                                    self.adhoc_recovery().await;
                                 }
+                                self.checkpoint_control.notify_or_defer_recovery(database_id, sender);
                             }
                             BarrierManagerRequest::UpdateDatabaseBarrier( UpdateDatabaseBarrierRequest {
                                 database_id,
@@ -681,16 +738,21 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                         match event {
                             CheckpointControlEvent::EnteringInitializing(entering_initializing) => {
                                 let database_id = entering_initializing.database_id();
-                                let error = merge_node_rpc_errors(&format!("database {} reset", database_id), entering_initializing.action.0.iter().filter_map(|(worker_id, resp)| {
+                                let mut errors = entering_initializing.action.reset_resps.iter().filter_map(|(worker_id, resp)| {
                                     resp.root_err.as_ref().map(|root_err| {
                                         (*worker_id, ScoredError {
                                             error: Status::internal(&root_err.err_msg),
                                             score: Score(root_err.score)
                                         })
                                     })
-                                }));
-                                Self::report_collect_failure(&self.env, &error);
-                                self.context.notify_creating_job_failed(Some(database_id), format!("{}", error.as_report())).await;
+                                }).peekable();
+                                // A manual reset alone is not evidence of a barrier collection failure.
+                                let report_failure = !entering_initializing.action.is_adhoc_reset || errors.peek().is_some();
+                                let error = merge_node_rpc_errors(&format!("database {database_id} reset"), errors);
+                                if report_failure {
+                                    Self::report_collect_failure(&self.env, &error);
+                                }
+                                self.context.notify_creating_job_failed(Some(database_id), error.to_report_string()).await;
                                 let result: MetaResult<_> = try {
                                     let runtime_info = self.context.reload_database_runtime_info(database_id).await.inspect_err(|err| {
                                         warn!(%database_id, err = %err.as_report(), "reload runtime info failed");
@@ -731,14 +793,8 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                     }
                                     Ok(None) => {
                                         info!(%database_id, "database removed after reloading empty runtime info");
-                                        entering_initializing.remove();
-                                        self.context
-                                            .refresh_table_refill_runtime_state_after_recovery()
-                                            .await?;
-                                        // Mark ready only after the refill runtime state is refreshed.
-                                        self.context
-                                            .mark_ready(MarkReadyOptions::Database(database_id), HashSet::new())
-                                            .await?;
+                                        let waiters = entering_initializing.remove();
+                                        self.finish_database_recovery(database_id, HashSet::new(), waiters).await;
                                     }
                                     Err(e) => {
                                         entering_initializing.fail_reload_runtime_info(e);
@@ -747,13 +803,8 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                             }
                             CheckpointControlEvent::EnteringRunning(entering_running) => {
                                 let database_id = entering_running.database_id();
-                                let running_job_ids = entering_running.enter();
-                                self.context
-                                    .refresh_table_refill_runtime_state_after_recovery()
-                                    .await?;
-                                self.context
-                                    .mark_ready(MarkReadyOptions::Database(database_id), running_job_ids)
-                                    .await?;
+                                let (running_job_ids, waiters) = entering_running.enter();
+                                self.finish_database_recovery(database_id, running_job_ids, waiters).await;
                             }
                             CheckpointControlEvent::BatchRefreshTrigger { database_id, job_id } => {
                                 self.handle_batch_refresh_trigger(database_id, job_id).await?;
@@ -792,19 +843,12 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                     }
                                     Self::report_collect_failure(&self.env, &err);
                                     for database_id in failed_databases {
-                                        if let Some(entering_recovery) = self.checkpoint_control.on_report_failure(database_id, &mut self.partial_graph_manager) {
-                                            warn!(%worker_id, %database_id, "database entering recovery on node failure");
-                                            Self::abort_database_and_mark_blocked(
-                                                &self.context,
-                                                &entering_recovery,
-                                                anyhow!("reset database: {}", database_id),
-                                            )
-                                            .await?;
-                                            self.context.notify_creating_job_failed(Some(database_id), format!("database {} reset due to node {} failure: {}", database_id, worker_id, err.as_report())).await;
-                                            // TODO: add log on blocking time
-                                            let output = self.completing_task.wait_completing_task().await?;
-                                            entering_recovery.enter(output, &mut self.partial_graph_manager)?;
-                                        }
+                                        warn!(%worker_id, %database_id, "database affected by node failure");
+                                        self.start_database_recovery(
+                                            database_id,
+                                            RecoveryReason::Failover(anyhow!("reset database: {database_id}").into()),
+                                            Some(format!("database {database_id} reset due to node {worker_id} failure: {}", err.as_report())),
+                                        ).await?;
                                     }
                                 }  else {
                                     warn!(%worker_id, "no barrier to collect from worker, ignore err");
@@ -824,18 +868,12 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                         if !self.enable_per_database_isolation() {
                                                 Err(MetaError::from(anyhow!("database {database_id} report failure from {worker_id}")))?;
                                             }
-                                        if let Some(entering_recovery) = self.checkpoint_control.on_report_failure(database_id, &mut self.partial_graph_manager) {
-                                            warn!(%database_id, "database entering recovery");
-                                            Self::abort_database_and_mark_blocked(
-                                                &self.context,
-                                                &entering_recovery,
-                                                anyhow!("reset database: {}", database_id),
-                                            )
-                                            .await?;
-                                            // TODO: add log on blocking time
-                                            let output = self.completing_task.wait_completing_task().await?;
-                                            entering_recovery.enter(output, &mut self.partial_graph_manager)?;
-                                        }
+                                        warn!(%database_id, %worker_id, "database failure reported");
+                                        self.start_database_recovery(
+                                            database_id,
+                                            RecoveryReason::Failover(anyhow!("reset database: {database_id}").into()),
+                                            None,
+                                        ).await?;
                                     }
                                     PartialGraphEvent::Reset(reset_resps) => {
                                         self.checkpoint_control.on_partial_graph_reset(partial_graph_id, reset_resps);
@@ -917,17 +955,13 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                             if !self.enable_per_database_isolation() {
                                 let err = anyhow!("failed to inject barrier to databases: {:?}", (database_id, e.as_report()));
                                 Err(MetaError::from(err))?;
-                            } else if let Some(entering_recovery) = self.checkpoint_control.on_report_failure(database_id, &mut self.partial_graph_manager) {
-                                warn!(%database_id, e = %e.as_report(),"database entering recovery on inject failure");
-                                Self::abort_database_and_mark_blocked(
-                                    &self.context,
-                                    &entering_recovery,
-                                    anyhow!(e).context("inject barrier failure"),
-                                )
-                                .await?;
-                                // TODO: add log on blocking time
-                                let output = self.completing_task.wait_completing_task().await?;
-                                entering_recovery.enter(output, &mut self.partial_graph_manager)?;
+                            } else {
+                                warn!(%database_id, e = %e.as_report(), "failed to inject barrier");
+                                self.start_database_recovery(
+                                    database_id,
+                                    RecoveryReason::Failover(anyhow!(e).context("inject barrier failure").into()),
+                                    None,
+                                ).await?;
                             }
                         };
                         if let Err(e) = result {
@@ -1185,7 +1219,10 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
         // and wait for existing coordinators to stop before opening that retry window.
         self.partial_graph_manager.clear_worker();
 
-        let (failed_databases, running_job_ids) = self.recovery_inner(is_paused, reason_str).await;
+        let mut recover_txs = self.checkpoint_control.take_recovery_waiters();
+        let (failed_databases, running_job_ids) = self
+            .recovery_inner(is_paused, reason_str, &mut recover_txs)
+            .await;
         self.context
             .mark_ready(
                 MarkReadyOptions::Global { failed_databases },
@@ -1193,6 +1230,11 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
             )
             .await
             .expect("sink coordinator manager should be running after global recovery");
+
+        for (database_id, sender) in recover_txs {
+            self.checkpoint_control
+                .notify_or_defer_recovery(database_id, sender);
+        }
 
         if let RecoveryReason::Bootstrap(tx) = recovery_reason {
             // recovery_inner installs the successful attempt's placement snapshot. Send it
@@ -1206,6 +1248,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
         &mut self,
         is_paused: bool,
         recovery_reason: String,
+        recover_txs: &mut Vec<(Option<DatabaseId>, Sender<()>)>,
     ) -> (HashMap<DatabaseId, HashSet<JobId>>, HashSet<JobId>) {
         let event_log_manager_ref = self.env.event_log_manager_ref();
 
@@ -1360,12 +1403,19 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                 database_id
                             }).collect();
                             warn!(%worker_id, err = %err.as_report(), "worker node failure during recovery");
-                            for (failed_database_id, collector) in collecting_databases.extract_if(|database_id, collector| {
-                                !collector.is_valid_after_worker_err(worker_id) || affected_databases.contains(database_id)
-                            }) {
-                                warn!(%failed_database_id, %worker_id, "database failed to recovery in global recovery due to worker node err");
-                                let resetting_partial_graphs: HashSet<_> = collector.all_partial_graphs().collect();
-                                partial_graph_manager.reset_partial_graphs(resetting_partial_graphs.iter().copied());
+                            // A worker can fail after its database initialized but before the
+                            // other databases finish. Keep its RECOVER waiters pending too.
+                            let is_affected = |id: &DatabaseId, database: &DatabaseCheckpointControl| {
+                                affected_databases.contains(id) || !database.is_valid_after_worker_err(worker_id)
+                            };
+                            let collecting = collecting_databases
+                                .extract_if(|id, collector| is_affected(id, &collector.database))
+                                .map(|(id, collector)| (id, collector.database));
+                            let collected = collected_databases
+                                .extract_if(|id, database| is_affected(id, database));
+                            for (failed_database_id, database) in collecting.chain(collected) {
+                                warn!(%failed_database_id, %worker_id, "worker failure during global recovery, resetting database");
+                                let resetting_partial_graphs = database.reset_partial_graphs(&mut partial_graph_manager);
                                 assert!(failed_databases.insert(failed_database_id, resetting_partial_graphs).is_none());
                             }
                         }
@@ -1391,13 +1441,11 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                     let (database_id, _) = from_partial_graph_id(partial_graph_id);
                                     if let Some(collector) = collecting_databases.remove(&database_id) {
                                         warn!(%database_id, %worker_id, "database reset during global recovery");
-                                        let resetting_partial_graphs: HashSet<_> = collector.all_partial_graphs().collect();
-                                        partial_graph_manager.reset_partial_graphs(resetting_partial_graphs.iter().copied());
+                                        let resetting_partial_graphs = collector.database.reset_partial_graphs(&mut partial_graph_manager);
                                         assert!(failed_databases.insert(database_id, resetting_partial_graphs).is_none());
                                     } else if let Some(database) = collected_databases.remove(&database_id) {
                                         warn!(%database_id, %worker_id, "database initialized but later reset during global recovery");
-                                        let resetting_partial_graphs: HashSet<_> = database_partial_graphs(database_id, database.independent_checkpoint_job_controls.keys().copied()).collect();
-                                        partial_graph_manager.reset_partial_graphs(resetting_partial_graphs.iter().copied());
+                                        let resetting_partial_graphs = database.reset_partial_graphs(&mut partial_graph_manager);
                                         assert!(failed_databases.insert(database_id, resetting_partial_graphs).is_none());
                                     } else {
                                         assert!(failed_databases.contains_key(&database_id));
@@ -1498,7 +1546,6 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
         }))
         .instrument(tracing::info_span!("recovery_attempt"));
 
-        let mut recover_txs = vec![];
         let mut update_barrier_requests = vec![];
         pin_mut!(recovery_future);
         let mut request_rx_closed = false;
@@ -1524,8 +1571,8 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                         BarrierManagerRequest::GetCdcProgress(tx) => {
                             let _ = tx.send(Err(anyhow!("cluster under recovery[{}]", recovery_reason).into()));
                         }
-                        BarrierManagerRequest::AdhocRecovery(tx) => {
-                            recover_txs.push(tx);
+                        BarrierManagerRequest::AdhocRecovery { database_id, sender } => {
+                            recover_txs.push((database_id, sender));
                         }
                         BarrierManagerRequest::UpdateDatabaseBarrier(request) => {
                             update_barrier_requests.push(request);
@@ -1565,10 +1612,6 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                 checkpoint_frequency,
             );
             let _ = sender.send(());
-        }
-
-        for tx in recover_txs {
-            let _ = tx.send(());
         }
 
         let recovering_databases = self

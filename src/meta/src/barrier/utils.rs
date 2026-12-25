@@ -437,14 +437,14 @@ impl<K: std::fmt::Debug + Eq + std::hash::Hash, Item: std::fmt::Debug, Info: std
             .chain(self.inflight_barriers.values().map(|barrier| &barrier.info))
     }
 
-    pub(super) fn into_infos(self) -> impl Iterator<Item = Info> {
+    pub(super) fn into_infos_with_pending(self) -> impl Iterator<Item = (Info, HashSet<K>)> {
         self.inflight_barriers
             .into_values()
-            .map(|barrier| barrier.info)
+            .map(|barrier| (barrier.info, barrier.to_collect))
             .chain(
                 self.collected_barriers
                     .into_iter()
-                    .map(|barrier| barrier.info),
+                    .map(|barrier| (barrier.info, HashSet::new())),
             )
     }
 

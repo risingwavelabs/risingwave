@@ -28,5 +28,4 @@ pub(crate) use independent_job::{
     IndependentCheckpointJob, IndependentCheckpointJobControl, IndependentCheckpointJobStatus,
     is_iceberg_v3_fragment_nodes,
 };
-pub(super) use recovery::{DatabaseStatusAction, EnterReset};
 pub(super) use state::BarrierWorkerState;
