@@ -1,0 +1,320 @@
+# Recovery of Iceberg sinks with `enable_pk_index = 'true'` around auto schema changes. A sink that
+# has committed the last epoch before a schema change is rebuilt with the new plan. Otherwise, it is
+# rebuilt with the old plan and switches to the stored new plan when it reaches the change again.
+
+# Clear Iceberg tables left by a failed previous run.
+system ok
+./risedev mc rm --recursive --force hummock-minio/hummock001/iceberg_pk_index_schema_recovery/
+
+statement ok
+create secret pk_index_recovery_secret with (
+  backend = 'meta'
+) as 'hummockadmin';
+
+statement ok
+create connection pk_index_recovery_conn
+with (
+    type = 'iceberg',
+    catalog.type = 'storage',
+    warehouse.path = 's3://hummock001/iceberg_pk_index_schema_recovery',
+    s3.access.key = secret pk_index_recovery_secret,
+    s3.secret.key = secret pk_index_recovery_secret,
+    s3.endpoint = 'http://127.0.0.1:9301',
+    s3.region = 'us-west-2'
+);
+
+statement ok
+set iceberg_engine_connection = 'public.pk_index_recovery_conn';
+
+# 1. Recover after the switch has been applied.
+
+statement ok
+create table t_rec(id int primary key, v int, c int)
+with (
+    commit_checkpoint_interval = 1,
+    format_version = 3,
+    enable_pk_index = 'true'
+) engine = iceberg;
+
+statement ok
+insert into t_rec values (1, 10, 100), (2, 20, 200);
+
+statement ok
+flush;
+
+statement ok
+alter table t_rec add column n varchar;
+
+statement ok
+insert into t_rec values (3, 30, 300, 'three');
+
+statement ok
+flush;
+
+query IIIT rowsort retry 6 backoff 1s
+select * from t_rec;
+----
+1 10 100 NULL
+2 20 200 NULL
+3 30 300 three
+
+statement ok
+recover;
+
+statement ok
+update t_rec set n = 'one' where id = 1;
+
+statement ok
+flush;
+
+query IIIT rowsort retry 10 backoff 1s
+select * from t_rec;
+----
+1 10 100 one
+2 20 200 NULL
+3 30 300 three
+
+statement ok
+alter table t_rec drop column c;
+
+statement ok
+recover;
+
+statement ok
+update t_rec set n = 'two' where id = 2;
+
+statement ok
+delete from t_rec where id = 3;
+
+statement ok
+flush;
+
+query IIT rowsort retry 10 backoff 1s
+select * from t_rec;
+----
+1 10 one
+2 20 two
+
+# The Iceberg table has exactly the columns of the table: `c` has been deleted.
+
+statement ok
+create source src_rec
+with (
+    connector = 'iceberg',
+    connection = pk_index_recovery_conn,
+    database.name = 'public',
+    table.name = 't_rec'
+);
+
+query IIT rowsort
+select * from src_rec;
+----
+1 10 one
+2 20 two
+
+statement ok
+drop source src_rec;
+
+statement ok
+drop table t_rec;
+
+# 2. Recover while the sink lags behind the table with a schema switch waiting. The recovered sink
+# reads the older change log with the old plan, and then switches. A zero backfill rate limit at
+# creation holds the engine table's sink in its snapshot phase. `ALTER TABLE` returns after the sink
+# has switched, so it runs in the background.
+
+statement ok
+set backfill_rate_limit = 0;
+
+statement ok
+create table t_rec_lag(id int primary key, v int, d int)
+with (
+    commit_checkpoint_interval = 1,
+    format_version = 3,
+    enable_pk_index = 'true'
+) engine = iceberg;
+
+statement ok
+set backfill_rate_limit = default;
+
+statement ok
+insert into t_rec_lag values (1, 10, 100);
+
+statement ok
+insert into t_rec_lag values (2, 20, 200);
+
+system ok
+nohup psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -c 'alter table t_rec_lag drop column d' > /dev/null 2>&1 &
+
+query T retry 30 backoff 1s
+select string_agg(column_name, ',' order by ordinal_position) from information_schema.columns
+where table_name = 't_rec_lag';
+----
+id,v
+
+statement ok
+insert into t_rec_lag values (3, 30);
+
+statement ok
+flush;
+
+statement ok
+recover;
+
+# The sink has not switched yet, so its Iceberg table still has `d`.
+
+statement ok
+create source src_rec_lag
+with (
+    connector = 'iceberg',
+    connection = pk_index_recovery_conn,
+    database.name = 'public',
+    table.name = 't_rec_lag'
+);
+
+query III
+select id, v, d from src_rec_lag;
+----
+
+statement ok
+drop source src_rec_lag;
+
+# The next schema change waits for the previous one. It does not block other DDLs, such as the one
+# that lets the sink catch up.
+
+system ok
+nohup psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -c 'alter table t_rec_lag add column c varchar' > /dev/null 2>&1 &
+
+sleep 2s
+
+query T
+select string_agg(column_name, ',' order by ordinal_position) from information_schema.columns
+where table_name = 't_rec_lag';
+----
+id,v
+
+statement ok
+alter sink __iceberg_sink_t_rec_lag set backfill_rate_limit = default;
+
+query T retry 30 backoff 1s
+select string_agg(column_name, ',' order by ordinal_position) from information_schema.columns
+where table_name = 't_rec_lag';
+----
+id,v,c
+
+statement ok
+insert into t_rec_lag values (4, 40, 'c4');
+
+statement ok
+update t_rec_lag set c = 'c1' where id = 1;
+
+statement ok
+flush;
+
+statement ok
+set iceberg_query_storage_mode = 'iceberg';
+
+query IIT rowsort retry 10 backoff 1s
+select id, v, c from t_rec_lag;
+----
+1 10 c1
+2 20 NULL
+3 30 NULL
+4 40 c4
+
+statement ok
+set iceberg_query_storage_mode = default;
+
+# The Iceberg table has exactly the columns of the table: `d` has been deleted and `c` added.
+
+statement ok
+create source src_rec_lag
+with (
+    connector = 'iceberg',
+    connection = pk_index_recovery_conn,
+    database.name = 'public',
+    table.name = 't_rec_lag'
+);
+
+query IIT rowsort
+select * from src_rec_lag;
+----
+1 10 c1
+2 20 NULL
+3 30 NULL
+4 40 c4
+
+statement ok
+drop source src_rec_lag;
+
+statement ok
+drop table t_rec_lag;
+
+# 3. Drop the sink while a recovered schema switch is still waiting. The waiting schema change is
+# dropped with it, so the next recovery does not look for it.
+
+statement ok
+set backfill_rate_limit = 0;
+
+statement ok
+create table t_rec_drop(id int primary key, v int)
+with (
+    commit_checkpoint_interval = 1,
+    format_version = 3,
+    enable_pk_index = 'true'
+) engine = iceberg;
+
+statement ok
+set backfill_rate_limit = default;
+
+statement ok
+insert into t_rec_drop values (1, 10);
+
+system ok
+nohup psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -c 'alter table t_rec_drop add column c int' > /dev/null 2>&1 &
+
+query T retry 30 backoff 1s
+select string_agg(column_name, ',' order by ordinal_position) from information_schema.columns
+where table_name = 't_rec_drop';
+----
+id,v,c
+
+statement ok
+recover;
+
+statement ok
+drop table t_rec_drop;
+
+statement ok
+recover;
+
+statement ok
+create table t_rec_drop(id int primary key, v int)
+with (
+    commit_checkpoint_interval = 1,
+    format_version = 3,
+    enable_pk_index = 'true'
+) engine = iceberg;
+
+statement ok
+alter table t_rec_drop add column c int;
+
+statement ok
+insert into t_rec_drop values (1, 10, 100);
+
+statement ok
+flush;
+
+query III retry 10 backoff 1s
+select * from t_rec_drop;
+----
+1 10 100
+
+statement ok
+drop table t_rec_drop;
+
+statement ok
+drop connection pk_index_recovery_conn;
+
+statement ok
+drop secret pk_index_recovery_secret;

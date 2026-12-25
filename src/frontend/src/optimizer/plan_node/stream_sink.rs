@@ -469,11 +469,15 @@ impl StreamSink {
                 .map(|&column_index| columns[column_index].name())
                 .collect_vec();
             if upstream_table_pk_col_names != sink_pk_col_names {
+                // An Iceberg sink of a table without a primary key keys on the table's row id,
+                // renamed for an Iceberg engine table, and qualified by the table name for the
+                // derived sink key of a pk-index sink.
                 let is_iceberg_row_id_alias = properties.is_iceberg_connector()
-                    && upstream_table_pk_col_names.len() == 1
-                    && upstream_table_pk_col_names[0] == ROW_ID_COLUMN_NAME
-                    && sink_pk_col_names.len() == 1
-                    && sink_pk_col_names[0] == RISINGWAVE_ICEBERG_ROW_ID;
+                    && upstream_table_pk_col_names == [ROW_ID_COLUMN_NAME]
+                    && (sink_pk_col_names == [RISINGWAVE_ICEBERG_ROW_ID]
+                        || (is_iceberg_pk_index
+                            && sink_pk_col_names
+                                == [format!("{}.{ROW_ID_COLUMN_NAME}", upstream_table.name)]));
                 if !is_iceberg_row_id_alias {
                     return Err(ErrorCode::InvalidInputSyntax(format!(
                         "sink with auto schema change should have same pk as upstream table {:?}, but got {:?}",
