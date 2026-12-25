@@ -479,10 +479,33 @@ impl HummockManager {
         Ok(())
     }
 
+    /// `recorded_snapshot_epochs` reads the snapshots that the catalog records.
     pub async fn delete_time_travel_metadata(
         &self,
-        pinned_snapshot_epochs: HashMap<TableId, HashSet<HummockEpoch>>,
+        recorded_snapshot_epochs: impl Future<Output = Option<HashMap<TableId, HashSet<HummockEpoch>>>>,
     ) -> MetaResult<()> {
+        // A snapshot that is committed after this version may be pinned too, so only older ones can be
+        // deleted. See `TimeTravelPins` for the order of the two kinds of pins.
+        let (max_version_id, mut pinned_snapshot_epochs) = self
+            .on_current_version(|version| {
+                let mut pinned_epochs = self.env.time_travel_pins.pinned_epochs();
+                for (table_id, epochs) in &mut pinned_epochs {
+                    let committed_epoch = version.table_committed_epoch(*table_id);
+                    epochs.retain(|epoch| Some(*epoch) <= committed_epoch);
+                }
+                (version.id, pinned_epochs)
+            })
+            .await;
+        let Some(recorded_snapshot_epochs) = recorded_snapshot_epochs.await else {
+            tracing::warn!("time travel vacuum paused because pinned snapshots are unavailable");
+            return Ok(());
+        };
+        for (table_id, epochs) in recorded_snapshot_epochs {
+            pinned_snapshot_epochs
+                .entry(table_id)
+                .or_default()
+                .extend(epochs);
+        }
         let current_epoch_time = Epoch::now().physical_time();
         let epoch_watermark = Epoch::from_physical_time(
             current_epoch_time.saturating_sub(
@@ -493,8 +516,9 @@ impl HummockManager {
             ),
         )
         .0;
-        self.truncate_time_travel_metadata(epoch_watermark, pinned_snapshot_epochs)
+        self.truncate_time_travel_metadata(epoch_watermark, max_version_id, pinned_snapshot_epochs)
             .await?;
+        self.clear_unused_time_travel_metadata().await?;
         Ok(())
     }
 

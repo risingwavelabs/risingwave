@@ -26,6 +26,7 @@ mod metrics_utils;
 pub mod mock_hummock_meta_client;
 pub mod model;
 pub mod test_utils;
+pub mod time_travel_pins;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -111,14 +112,8 @@ pub fn start_truncate_table_change_log_loop(
                     return;
                 }
             }
-            let Some(truncate_info) = get_truncate_info().await else {
-                tracing::warn!(
-                    "table change log truncation paused because retention metadata is unavailable"
-                );
-                continue;
-            };
             if let Err(err) = hummock_manager
-                .truncate_table_change_log(truncate_info)
+                .truncate_table_change_log(get_truncate_info())
                 .await
             {
                 tracing::warn!(error = %err.as_report(), "Table change log truncation error");
@@ -174,14 +169,8 @@ pub fn start_vacuum_time_travel_metadata_loop(
                     return;
                 }
             }
-            let Some(pinned_snapshot_epochs) = get_pinned_snapshot_epochs().await else {
-                tracing::warn!(
-                    "time travel vacuum paused because pinned snapshots are unavailable"
-                );
-                continue;
-            };
             if let Err(err) = hummock_manager
-                .delete_time_travel_metadata(pinned_snapshot_epochs)
+                .delete_time_travel_metadata(get_pinned_snapshot_epochs())
                 .await
             {
                 tracing::warn!(error = %err.as_report(), "Vacuum time travel metadata error");

@@ -318,6 +318,10 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
 
     #[await_tree::instrument("finish_creating_job({job})")]
     async fn finish_creating_job(&self, job: TrackingJob) -> MetaResult<()> {
+        fail::fail_point!("finish_creating_job_err", |_| Err(anyhow::anyhow!(
+            "finish_creating_job_err"
+        )
+        .into()));
         let job_id = job.job_id();
         job.finish(&self.metadata_manager, &self.source_manager)
             .await?;
