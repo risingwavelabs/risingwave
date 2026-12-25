@@ -13,11 +13,13 @@
 // limitations under the License.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use aws_sdk_dynamodb as dynamodb;
 use aws_sdk_dynamodb::client::Client;
 use aws_smithy_types::Blob;
+use aws_smithy_types::timeout::TimeoutConfig;
 use dynamodb::types::{AttributeValue, KeySchemaElement, TableStatus, WriteRequest};
 use futures::TryFutureExt;
 use risingwave_common::array::{Op, RowRef, StreamChunk};
@@ -54,6 +56,42 @@ pub struct DynamoDbConfig {
 
     #[serde(flatten)]
     pub aws_auth_props: AwsAuthProps,
+
+    /// Time to establish a connection, in milliseconds.
+    #[serde(
+        rename = "dynamodb.sdk.connect_timeout_ms",
+        default = "default_sdk_timeout_ms"
+    )]
+    #[serde_as(as = "DisplayFromStr")]
+    #[with_option(allow_alter_on_fly)]
+    pub sdk_connect_timeout_ms: u64,
+
+    /// Time to receive the first response byte, in milliseconds.
+    #[serde(
+        rename = "dynamodb.sdk.read_timeout_ms",
+        default = "default_sdk_timeout_ms"
+    )]
+    #[serde_as(as = "DisplayFromStr")]
+    #[with_option(allow_alter_on_fly)]
+    pub sdk_read_timeout_ms: u64,
+
+    /// Total time for one API call including SDK retries, in milliseconds.
+    #[serde(
+        rename = "dynamodb.sdk.operation_timeout_ms",
+        default = "default_sdk_timeout_ms"
+    )]
+    #[serde_as(as = "DisplayFromStr")]
+    #[with_option(allow_alter_on_fly)]
+    pub sdk_operation_timeout_ms: u64,
+
+    /// Time for a single attempt within an API call, in milliseconds.
+    #[serde(
+        rename = "dynamodb.sdk.operation_attempt_timeout_ms",
+        default = "default_sdk_timeout_ms"
+    )]
+    #[serde_as(as = "DisplayFromStr")]
+    #[with_option(allow_alter_on_fly)]
+    pub sdk_operation_attempt_timeout_ms: u64,
 
     #[serde(
         rename = "dynamodb.max_batch_item_nums",
@@ -95,6 +133,10 @@ impl EnforceSecret for DynamoDbConfig {
     }
 }
 
+fn default_sdk_timeout_ms() -> u64 {
+    10000
+}
+
 fn default_max_batch_item_nums() -> usize {
     25
 }
@@ -117,13 +159,20 @@ fn default_max_batch_rows() -> usize {
 
 impl DynamoDbConfig {
     pub async fn build_client(&self) -> ConnectorResult<Client> {
-        let config = &self.aws_auth_props;
-        let aws_config = config.build_config().await?;
-
-        Ok(Client::new(&aws_config))
+        let aws_config = self.aws_auth_props.build_config().await?;
+        let timeouts = TimeoutConfig::builder()
+            .connect_timeout(Duration::from_millis(self.sdk_connect_timeout_ms))
+            .read_timeout(Duration::from_millis(self.sdk_read_timeout_ms))
+            .operation_timeout(Duration::from_millis(self.sdk_operation_timeout_ms))
+            .operation_attempt_timeout(Duration::from_millis(self.sdk_operation_attempt_timeout_ms))
+            .build();
+        let config = dynamodb::config::Builder::from(&aws_config)
+            .timeout_config(timeouts)
+            .build();
+        Ok(Client::from_conf(config))
     }
 
-    fn from_btreemap(values: BTreeMap<String, String>) -> Result<Self> {
+    fn from_btreemap(values: &BTreeMap<String, String>) -> Result<Self> {
         serde_json::from_value::<DynamoDbConfig>(serde_json::to_value(values).unwrap())
             .map_err(|e| SinkError::Config(anyhow!(e)))
     }
@@ -153,6 +202,10 @@ impl Sink for DynamoDbSink {
     const SINK_NAME: &'static str = DYNAMO_DB_SINK;
 
     crate::impl_validate_sink_unknown_fields!();
+
+    fn validate_alter_config(config: &BTreeMap<String, String>) -> Result<()> {
+        DynamoDbConfig::from_btreemap(config).map(|_| ())
+    }
 
     async fn validate(&self) -> Result<()> {
         risingwave_common::license::Feature::DynamoDbSink
@@ -203,7 +256,7 @@ impl TryFrom<SinkParam> for DynamoDbSink {
     fn try_from(param: SinkParam) -> std::result::Result<Self, Self::Error> {
         let schema = param.schema();
         let pk_indices = param.downstream_pk_or_empty();
-        let config = DynamoDbConfig::from_btreemap(param.properties)?;
+        let config = DynamoDbConfig::from_btreemap(&param.properties)?;
 
         Ok(Self {
             config,
@@ -637,6 +690,69 @@ mod tests {
     use aws_sdk_dynamodb::types::{DeleteRequest, KeyType, PutRequest};
 
     use super::*;
+
+    fn dynamodb_options() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("table".into(), "test_table".into()),
+            ("aws.region".into(), "us-east-1".into()),
+            ("aws.credentials.access_key_id".into(), "test".into()),
+            ("aws.credentials.secret_access_key".into(), "test".into()),
+        ])
+    }
+
+    #[tokio::test]
+    async fn dynamodb_client_has_default_timeouts() {
+        let config = DynamoDbConfig::from_btreemap(&dynamodb_options()).unwrap();
+        let client = config.build_client().await.unwrap();
+        let timeouts = client.config().timeout_config().unwrap();
+        let default = Some(Duration::from_secs(10));
+        assert_eq!(timeouts.connect_timeout(), default);
+        assert_eq!(timeouts.read_timeout(), default);
+        assert_eq!(timeouts.operation_timeout(), default);
+        assert_eq!(timeouts.operation_attempt_timeout(), default);
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn dynamodb_batch_write_times_out_without_a_response() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut options = dynamodb_options();
+        options.extend([
+            (
+                "aws.endpoint_url".into(),
+                format!("http://{}", listener.local_addr().unwrap()),
+            ),
+            ("dynamodb.sdk.connect_timeout_ms".into(), "6000".into()),
+            ("dynamodb.sdk.read_timeout_ms".into(), "7000".into()),
+            (
+                "dynamodb.sdk.operation_attempt_timeout_ms".into(),
+                "8000".into(),
+            ),
+            ("dynamodb.sdk.operation_timeout_ms".into(), "500".into()),
+        ]);
+        let config = DynamoDbConfig::from_btreemap(&options).unwrap();
+        let client = config.build_client().await.unwrap();
+        let timeouts = client.config().timeout_config().unwrap();
+        assert_eq!(timeouts.connect_timeout(), Some(Duration::from_secs(6)));
+        assert_eq!(timeouts.read_timeout(), Some(Duration::from_secs(7)));
+        assert_eq!(
+            timeouts.operation_attempt_timeout(),
+            Some(Duration::from_secs(8))
+        );
+
+        let put = dynamodb_put_request([("pk", "a"), ("sk", "b")]);
+        let request = client
+            .batch_write_item()
+            .request_items(config.table, vec![put.inner]);
+        // Keep the accepted socket open without responding until the SDK times out.
+        let (connection, result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(listener.accept(), request.send())
+        })
+        .await
+        .expect("the SDK operation timeout should bound a stalled batch write");
+        connection.unwrap();
+        std::assert_matches!(result, Err(dynamodb::error::SdkError::TimeoutError(_)));
+    }
 
     fn dynamodb_put_request(
         items: impl IntoIterator<Item = (&'static str, &'static str)>,

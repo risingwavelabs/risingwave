@@ -314,6 +314,30 @@ DynamoDbConfig:
   - name: aws.msk.signer_timeout_sec
     field_type: u64
     required: false
+  - name: dynamodb.sdk.connect_timeout_ms
+    field_type: u64
+    comments: Time to establish a connection, in milliseconds.
+    required: false
+    default: '10000'
+    allow_alter_on_fly: true
+  - name: dynamodb.sdk.read_timeout_ms
+    field_type: u64
+    comments: Time to receive the first response byte, in milliseconds.
+    required: false
+    default: '10000'
+    allow_alter_on_fly: true
+  - name: dynamodb.sdk.operation_timeout_ms
+    field_type: u64
+    comments: Total time for one API call including SDK retries, in milliseconds.
+    required: false
+    default: '10000'
+    allow_alter_on_fly: true
+  - name: dynamodb.sdk.operation_attempt_timeout_ms
+    field_type: u64
+    comments: Time for a single attempt within an API call, in milliseconds.
+    required: false
+    default: '10000'
+    allow_alter_on_fly: true
   - name: dynamodb.max_batch_item_nums
     field_type: usize
     required: false
