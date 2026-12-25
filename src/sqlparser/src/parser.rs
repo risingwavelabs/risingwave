@@ -3367,10 +3367,13 @@ impl Parser<'_> {
                 AlterTableOperation::AddConstraint(constraint)
             } else {
                 let _ = self.parse_keyword(Keyword::COLUMN);
-                let _if_not_exists =
+                let if_not_exists =
                     self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
                 let column_def = self.parse_column_def()?;
-                AlterTableOperation::AddColumn { column_def }
+                AlterTableOperation::AddColumn {
+                    column_def,
+                    if_not_exists,
+                }
             }
         } else if self.parse_keywords(&[Keyword::DROP, Keyword::CONNECTOR]) {
             AlterTableOperation::DropConnector

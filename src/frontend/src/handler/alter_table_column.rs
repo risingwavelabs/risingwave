@@ -207,6 +207,7 @@ pub async fn handle_alter_table_column(
     let sql_column_strategy = match operation {
         AlterTableOperation::AddColumn {
             column_def: new_column,
+            if_not_exists,
         } => {
             // Duplicated names can actually be checked by `StreamMaterialize`. We do here for
             // better error reporting.
@@ -215,9 +216,15 @@ pub async fn handle_alter_table_column(
                 .iter()
                 .any(|c| c.name.real_value() == new_column_name)
             {
-                Err(ErrorCode::InvalidInputSyntax(format!(
+                let message = format!(
                     "column \"{new_column_name}\" of table \"{table_name}\" already exists"
-                )))?
+                );
+                if if_not_exists {
+                    return Ok(PgResponse::builder(StatementType::ALTER_TABLE)
+                        .notice(format!("{message}, skipping"))
+                        .into());
+                }
+                return Err(ErrorCode::InvalidInputSyntax(message).into());
             }
             // Otherwise the next upstream schema change would silently drop it again.
             if cdc_excluded_columns(with_options)?.contains(&new_column_name) {
@@ -468,5 +475,15 @@ mod tests {
             table.version.as_ref().unwrap().next_column_id.next(),
             altered_table.version.as_ref().unwrap().next_column_id
         );
+
+        let response = frontend
+            .run_sql("alter table t add column if not exists s text;")
+            .await
+            .unwrap();
+        assert_eq!(
+            response.notices(),
+            &["column \"s\" of table \"t\" already exists, skipping"]
+        );
+        assert_eq!(get_table().version, altered_table.version);
     }
 }
