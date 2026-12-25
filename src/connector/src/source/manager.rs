@@ -135,6 +135,7 @@ impl From<&ColumnDesc> for SourceColumnDesc {
             version: _,
             system_column: _,
             nullable: _,
+            event_metadata: _,
         }: &ColumnDesc,
     ) -> Self {
         if let Some(option) = generated_or_default_column {
@@ -199,6 +200,7 @@ impl From<&SourceColumnDesc> for ColumnDesc {
             version: ColumnDescVersion::LATEST,
             system_column: None,
             nullable: true,
+            event_metadata: false,
         }
     }
 }

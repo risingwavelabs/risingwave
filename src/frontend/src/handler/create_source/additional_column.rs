@@ -55,11 +55,18 @@ pub fn handle_addition_columns(
     mut additional_columns: IncludeOption,
     columns: &mut Vec<ColumnCatalog>,
     is_cdc_backfill_table: bool,
+    is_create_source: bool,
 ) -> Result<()> {
     let connector_name = with_properties.get_connector().unwrap(); // there must be a connector in source
 
     while let Some(item) = additional_columns.pop() {
         check_additional_column_compatibility(&item, format_encode)?;
+        if item.event && is_create_source {
+            return Err(ErrorCode::BindError(
+                "INCLUDE ... EVENT is only supported on tables".to_owned(),
+            )
+            .into());
+        }
 
         let data_type = item
             .header_inner_expect_type
@@ -72,7 +79,7 @@ pub fn handle_addition_columns(
                 ErrorCode::BindError(format!("invalid additional column data type: {dt}")).into(),
             );
         }
-        let col = build_additional_column_desc(
+        let mut col = build_additional_column_desc(
             ColumnId::placeholder(),
             connector_name.as_str(),
             item.column_type.real_value().as_str(),
@@ -82,6 +89,7 @@ pub fn handle_addition_columns(
             true,
             is_cdc_backfill_table,
         )?;
+        col.event_metadata = item.event;
         columns.push(ColumnCatalog::visible(col));
     }
 
