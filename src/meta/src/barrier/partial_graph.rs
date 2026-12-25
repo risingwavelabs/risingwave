@@ -169,28 +169,11 @@ impl PartialGraphRunningState {
     }
 }
 
-/// A DROP can release its state tables after every worker that might still use
-/// them has acknowledged either the DROP barrier or the partial-graph reset.
-#[derive(Debug, Default)]
-pub(crate) struct PendingDrop {
+/// Workers that had not collected this DROP when reset started.
+#[derive(Debug)]
+struct PendingDrop {
     required_workers: NodeToCollect,
-    pub(super) notifiers: Vec<CollectionNotifier>,
-}
-
-impl PendingDrop {
-    pub(super) fn finish(self, reset_resps: &HashMap<WorkerId, ResetPartialGraphResponse>) {
-        // Reset is broadcast to all connected workers. A disconnect only matters
-        // for DROPs that still needed an acknowledgement from that worker.
-        if self
-            .required_workers
-            .iter()
-            .all(|id| reset_resps.contains_key(id))
-        {
-            for notifier in self.notifiers {
-                notifier.notify_collected();
-            }
-        }
-    }
+    notifiers: Vec<CollectionNotifier>,
 }
 
 #[derive(Debug)]
@@ -201,20 +184,35 @@ struct ResetPartialGraphCollector {
 }
 
 impl ResetPartialGraphCollector {
-    fn collect(&mut self, worker_id: WorkerId, resp: ResetPartialGraphResponse) -> bool {
+    fn collect(&mut self, worker_id: WorkerId, resp: ResetPartialGraphResponse) {
         assert!(self.remaining_workers.remove(&worker_id));
         self.reset_resps
             .try_insert(worker_id, resp)
             .expect("non-duplicate");
-        self.remaining_workers.is_empty()
     }
 
-    fn finish(&mut self) -> HashMap<WorkerId, ResetPartialGraphResponse> {
-        assert!(self.remaining_workers.is_empty());
-        for pending_drop in self.pending_drops.drain(..) {
-            pending_drop.finish(&self.reset_resps);
+    fn try_finish(
+        &mut self,
+        waiting_for_init: impl Fn(WorkerId) -> bool,
+    ) -> Option<HashMap<WorkerId, ResetPartialGraphResponse>> {
+        if !self.remaining_workers.is_empty() {
+            return None;
         }
-        take(&mut self.reset_resps)
+        // A broken stream alone does not fence the old actors. For a missing reset
+        // response, wait for a new Init acknowledgement or removal of that worker.
+        // Other DROPs can release their tables independently.
+        for drop in self.pending_drops.extract_if(.., |drop| {
+            drop.required_workers
+                .iter()
+                .all(|id| self.reset_resps.contains_key(id) || !waiting_for_init(*id))
+        }) {
+            for notifier in drop.notifiers {
+                notifier.notify_collected();
+            }
+        }
+        self.pending_drops
+            .is_empty()
+            .then(|| take(&mut self.reset_resps))
     }
 }
 
@@ -467,7 +465,7 @@ impl PartialGraphManager {
         partial_graph_id: PartialGraphId,
         mut required_workers: NodeToCollect,
         notifier: Option<&mut NotifierStarter>,
-    ) -> PendingDrop {
+    ) {
         // A job can stop exposing its actors while the final stop barrier is still in flight.
         if let Some(PartialGraphStatus::Running { state, .. }) = self.graphs.get(&partial_graph_id)
         {
@@ -480,28 +478,43 @@ impl PartialGraphManager {
             );
         }
         self.reset_partial_graphs([partial_graph_id]);
-        PendingDrop {
-            required_workers,
-            notifiers: notifier
-                .map(NotifierStarter::add_notify)
-                .into_iter()
-                .collect(),
-        }
+        self.reset_collector(partial_graph_id)
+            .pending_drops
+            .push(PendingDrop {
+                required_workers,
+                notifiers: notifier
+                    .map(NotifierStarter::add_notify)
+                    .into_iter()
+                    .collect(),
+            });
     }
 
-    pub(super) fn defer_drop_until_reset(
+    fn reset_collector(
         &mut self,
         partial_graph_id: PartialGraphId,
-        pending_drop: PendingDrop,
-    ) {
-        let graph = self
-            .graphs
-            .get_mut(&partial_graph_id)
-            .expect("should exist");
-        let PartialGraphStatus::Resetting(collector) = graph else {
-            panic!("should be at resetting but at {:?}", graph);
+    ) -> &mut ResetPartialGraphCollector {
+        let Some(PartialGraphStatus::Resetting(collector)) = self.graphs.get_mut(&partial_graph_id)
+        else {
+            unreachable!("partial graph {partial_graph_id} should be resetting")
         };
-        collector.pending_drops.push(pending_drop);
+        collector
+    }
+
+    pub(super) fn join_independent_drop(
+        &mut self,
+        partial_graph_id: PartialGraphId,
+        notifier: &mut NotifierStarter,
+    ) {
+        let collector = self.reset_collector(partial_graph_id);
+        // A failed initial injection can also start a reset before the first DROP.
+        if let Some(drop) = collector.pending_drops.last_mut() {
+            drop.notifiers.push(notifier.add_notify());
+        } else {
+            collector.pending_drops.push(PendingDrop {
+                required_workers: HashSet::new(),
+                notifiers: vec![notifier.add_notify()],
+            });
+        }
     }
 
     pub(super) fn inject_barrier(
@@ -740,8 +753,9 @@ impl PartialGraphManager {
                     }
                 }
                 PartialGraphStatus::Resetting(collector) => {
-                    if collector.remaining_workers.is_empty() {
-                        let resps = collector.finish();
+                    if let Some(resps) =
+                        collector.try_finish(|id| self.control_stream_manager.waiting_for_init(id))
+                    {
                         self.graphs.remove(&partial_graph_id);
                         return PartialGraphManagerEvent::PartialGraph(
                             partial_graph_id,
@@ -829,8 +843,10 @@ impl PartialGraphManager {
                                     }
                                 }
                                 PartialGraphStatus::Resetting(collector) => {
-                                    if collector.collect(worker_id, resp) {
-                                        let resps = collector.finish();
+                                    collector.collect(worker_id, resp);
+                                    if let Some(resps) = collector.try_finish(|id| {
+                                        self.control_stream_manager.waiting_for_init(id)
+                                    }) {
                                         self.graphs.remove(&partial_graph_id);
                                         return PartialGraphManagerEvent::PartialGraph(
                                             partial_graph_id,
@@ -948,11 +964,20 @@ mod tests {
             reset_resps: HashMap::new(),
             pending_drops: state.into_pending_drops(),
         };
-        assert!(collector.collect(2.into(), ResetPartialGraphResponse::default()));
-        collector.finish();
-        for (receivers, success) in receivers.into_iter().zip([true, true, false]) {
-            assert_eq!(wait_collection(receivers).await.is_ok(), success);
+        collector.collect(2.into(), ResetPartialGraphResponse::default());
+        assert!(collector.try_finish(|id| id == WorkerId::new(3)).is_none());
+        let mut pending = receivers.pop().unwrap();
+        for ready in receivers {
+            wait_collection(ready).await.unwrap();
         }
+        assert!(matches!(
+            pending[0].try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        // Reinitializing or removing worker 3 makes its old actors obsolete.
+        let responses = collector.try_finish(|_| false).unwrap();
+        assert_eq!(responses.len(), 1);
+        wait_collection(pending).await.unwrap();
     }
 
     #[test]

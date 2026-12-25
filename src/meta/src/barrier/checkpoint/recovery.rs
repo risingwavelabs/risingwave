@@ -299,11 +299,8 @@ impl DatabaseStatusAction<'_, EnterReset> {
                     .drain()
                     .filter_map(|(job_id, job)| {
                         let partial_graph_id = to_partial_graph_id(self.database_id, Some(job_id));
-                        if let IndependentCheckpointJobControl::Resetting { pending_drop, .. } = job
-                        {
-                            // Recovery takes over this reset. Keep DROP waiting for its actual responses.
-                            partial_graph_manager
-                                .defer_drop_until_reset(partial_graph_id, pending_drop);
+                        if let IndependentCheckpointJobControl::Resetting { .. } = job {
+                            // The existing reset collector owns the pending DROP notifications.
                             resetting_partial_graphs.insert(partial_graph_id);
                             None
                         } else {
@@ -590,10 +587,6 @@ pub(crate) struct EnterRunning;
 impl DatabaseStatusAction<'_, EnterRunning> {
     pub(crate) fn enter(self) -> (HashSet<JobId>, Vec<Sender<()>>) {
         info!(database_id = ?self.database_id, "database enter running");
-        let event_log_manager_ref = self.control.env.event_log_manager_ref();
-        event_log_manager_ref.add_event_logs(vec![Event::Recovery(
-            EventRecovery::database_recovery_success(self.database_id.as_raw_id()),
-        )]);
         let database_status = self
             .control
             .databases

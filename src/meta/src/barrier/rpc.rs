@@ -191,6 +191,18 @@ impl ControlStreamManager {
         }
     }
 
+    /// A new stream is installed only after compute has stopped its old actors
+    /// and acknowledged Init. A failed reset send may precede the stream error.
+    pub(super) fn waiting_for_init(&self, worker_id: WorkerId) -> bool {
+        match self.workers.get(&worker_id) {
+            Some((_, WorkerNodeState::Reconnecting(_))) => true,
+            Some((_, WorkerNodeState::Connected { control_stream, .. })) => {
+                control_stream.handle.request_sender.is_closed()
+            }
+            None => false,
+        }
+    }
+
     pub(super) fn host_addr(&self, worker_id: WorkerId) -> HostAddress {
         self.workers[&worker_id].0.host.clone().unwrap()
     }

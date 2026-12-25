@@ -605,8 +605,7 @@ impl ScheduledBarriers {
         self.pre_apply_drop_cancel_scheduled(database_id)
     }
 
-    /// Mark command scheduler as blocked and abort all queued scheduled command and notify with
-    /// specific reason.
+    /// Block scheduling and abort queued commands, preserving DROP cleanup for scoped recovery.
     pub(super) fn abort_and_mark_blocked(
         &self,
         database_id: Option<DatabaseId>,
@@ -620,12 +619,19 @@ impl ScheduledBarriers {
             database_id: DatabaseId,
             queue: &mut DatabaseScheduledQueue,
             reason: &String,
+            preserve_drops: bool,
         ) {
             let reason = database_blocked_reason(database_id, reason);
             let err: MetaError = anyhow!("{}", reason).into();
             queue.mark_blocked(reason);
-            while let Some(ScheduledQueueItem { notifier, .. }) = queue.queue.pop_front() {
-                notifier.notify_start_failed(err.clone());
+            // Catalog deletion has already committed. Scoped recovery relies on
+            // pre_apply_drop_cancel to unregister these tables without a global purge.
+            for item in std::mem::take(&mut queue.queue) {
+                if preserve_drops && matches!(item.command, Command::DropStreamingJobs { .. }) {
+                    queue.queue.push_back(item);
+                } else {
+                    item.notifier.notify_start_failed(err.clone());
+                }
             }
         }
         if let Some(database_id) = database_id {
@@ -641,7 +647,7 @@ impl ScheduledBarriers {
                         }
                     }
                     info!(?database_id, "database marked as blocked");
-                    mark_blocked_and_notify_failed(database_id, queue, &reason);
+                    mark_blocked_and_notify_failed(database_id, queue, &reason, true);
                 }
                 Entry::Vacant(entry) => {
                     entry.insert(DatabaseScheduledQueue::new(QueueStatus::Blocked(
@@ -661,7 +667,7 @@ impl ScheduledBarriers {
             info!("cluster marked as blocked");
             queue.mark_blocked(reason.clone());
             for (database_id, queue) in &mut queue.queue {
-                mark_blocked_and_notify_failed(*database_id, queue, &reason);
+                mark_blocked_and_notify_failed(*database_id, queue, &reason, false);
             }
         }
     }
@@ -791,6 +797,44 @@ mod tests {
 
     use super::*;
     use crate::barrier::RescheduleContext;
+
+    #[tokio::test]
+    async fn test_scoped_recovery_preserves_queued_drop() {
+        let (_, hummock, _, _) = crate::hummock::test_utils::setup_compute_env(1234).await;
+        let (scheduler, scheduled) = BarrierScheduler::new_pair(hummock);
+        let database_id = DatabaseId::new(1);
+        let job_id = JobId::new(2);
+        let table_id = TableId::new(3);
+        let flush = scheduler
+            .schedule_command(database_id, Command::Flush)
+            .unwrap();
+        let mut dropping = Box::pin(
+            scheduler
+                .schedule_command(
+                    database_id,
+                    Command::DropStreamingJobs {
+                        streaming_job_ids: HashSet::from([job_id]),
+                        unregistered_state_table_ids: HashSet::from([table_id]),
+                        dropped_sink_fragment_by_targets: HashMap::new(),
+                    },
+                )
+                .unwrap(),
+        );
+        scheduled.abort_and_mark_blocked(Some(database_id), "test recovery");
+        assert!(flush.await.is_err());
+        assert!(dropping.as_mut().now_or_never().is_none());
+
+        let cleanup = scheduled.pre_apply_drop_cancel(Some(database_id));
+        assert_eq!(cleanup.streaming_job_ids, vec![job_id]);
+        assert_eq!(cleanup.dropped_state_table_ids, vec![table_id]);
+        dropping.await.unwrap();
+        assert!(
+            scheduled
+                .pre_apply_drop_cancel(Some(database_id))
+                .dropped_state_table_ids
+                .is_empty()
+        );
+    }
 
     fn create_test_database(
         id: u32,

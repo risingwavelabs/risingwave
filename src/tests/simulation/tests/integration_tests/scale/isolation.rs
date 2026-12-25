@@ -133,6 +133,17 @@ async fn test_adhoc_database_recovery_requires_isolation() -> Result<()> {
 #[cfg(madsim)]
 #[tokio::test]
 async fn test_adhoc_database_recovery_during_independent_drop() -> Result<()> {
+    recover_during_independent_drop(false).await
+}
+
+#[cfg(madsim)]
+#[tokio::test]
+async fn test_independent_drop_with_worker_reconnect() -> Result<()> {
+    recover_during_independent_drop(true).await
+}
+
+#[cfg(madsim)]
+async fn recover_during_independent_drop(restart_worker: bool) -> Result<()> {
     use madsim::runtime::Handle;
 
     let (mut cluster, mut session) = prepare_isolation_env().await?;
@@ -175,7 +186,19 @@ async fn test_adhoc_database_recovery_during_independent_drop() -> Result<()> {
         result = wait_until(&mut observer, "select count(*) from rw_event_logs where event_type = 'DATABASE_RECOVERY_START'", "1") => result?,
     }
     assert_eq!(observer.run(&state).await?, "1");
-    Handle::current().resume("compute-1");
+    if restart_worker {
+        cluster.simple_kill_nodes(["compute-1"]).await;
+        // The worker is still registered. A stream error must not release its tables.
+        assert!(
+            timeout(Duration::from_secs(1), &mut dropping)
+                .await
+                .is_err()
+        );
+        assert_eq!(observer.run(&state).await?, "1");
+        cluster.simple_restart_nodes(["compute-1"]).await;
+    } else {
+        Handle::current().resume("compute-1");
+    }
     timeout(Duration::from_secs(30), recovery).await??;
     timeout(Duration::from_secs(30), dropping).await??;
     assert_eq!(observer.run(&state).await?, "0");
@@ -185,6 +208,17 @@ async fn test_adhoc_database_recovery_during_independent_drop() -> Result<()> {
 #[cfg(madsim)]
 #[tokio::test]
 async fn test_adhoc_database_recovery_during_last_drop() -> Result<()> {
+    recover_during_last_drop(false).await
+}
+
+#[cfg(madsim)]
+#[tokio::test]
+async fn test_last_drop_with_worker_removal() -> Result<()> {
+    recover_during_last_drop(true).await
+}
+
+#[cfg(madsim)]
+async fn recover_during_last_drop(remove_host: bool) -> Result<()> {
     use madsim::runtime::Handle;
 
     let (mut cluster, mut session) = prepare_isolation_env().await?;
@@ -196,10 +230,13 @@ async fn test_adhoc_database_recovery_during_last_drop() -> Result<()> {
         .await?;
     let global_events_before = global_recovery_events(&mut admin).await?;
 
+    let database_id = database_id_mapping(&mut admin).await?["group1"];
     // Meta removes the last actors at injection, but the paused worker cannot collect DROP.
     Handle::current().pause("compute-1");
-    // Keep an unrelated worker in the broadcast reset until it disconnects.
-    Handle::current().pause("compute-2");
+    if !remove_host {
+        // Keep an unrelated worker in the broadcast reset until it disconnects.
+        Handle::current().pause("compute-2");
+    }
     let mut dropping = Box::pin(session.run("drop table t1"));
     tokio::select! {
         result = &mut dropping => panic!("DROP finished while the worker was paused: {result:?}"),
@@ -213,9 +250,19 @@ async fn test_adhoc_database_recovery_during_last_drop() -> Result<()> {
         result = &mut dropping => panic!("DROP finished before reset: {result:?}"),
         _ = sleep(Duration::from_secs(1)) => {}
     }
-    // Only compute-1 hosted t1. Losing compute-2 must not cancel its cleanup.
-    cluster.simple_kill_nodes(["compute-2"]).await;
-    Handle::current().resume("compute-1");
+    if remove_host {
+        // The last table needs no replacement actors. Expiry alone must allow cleanup.
+        cluster.simple_kill_nodes(["compute-1"]).await;
+        assert!(
+            timeout(Duration::from_secs(1), &mut dropping)
+                .await
+                .is_err()
+        );
+    } else {
+        // Only compute-1 hosted t1. Losing compute-2 must not cancel its cleanup.
+        cluster.simple_kill_nodes(["compute-2"]).await;
+        Handle::current().resume("compute-1");
+    }
     timeout(Duration::from_secs(30), recovery).await??;
     timeout(Duration::from_secs(30), dropping).await??;
 
@@ -231,7 +278,18 @@ async fn test_adhoc_database_recovery_during_last_drop() -> Result<()> {
             .await?,
         "0"
     );
-    session.run("create table t1 (v int)").await?;
+    assert_eq!(
+        database_recovery_events(&mut admin)
+            .await?
+            .remove(&database_id),
+        Some(vec![
+            DATABASE_RECOVERY_START.to_owned(),
+            DATABASE_RECOVERY_SUCCESS.to_owned()
+        ])
+    );
+    if !remove_host {
+        session.run("create table t1 (v int)").await?;
+    }
     Ok(())
 }
 

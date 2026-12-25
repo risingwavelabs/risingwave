@@ -434,6 +434,7 @@ impl IcebergV3JobCheckpointControl {
         ) {
             graph_adder.failed();
             entry.insert(IndependentCheckpointJobControl::resetting(
+                partial_graph_id,
                 iceberg_job.control.info.snapshot_backfill_upstream_tables,
             ));
             return Err(error);

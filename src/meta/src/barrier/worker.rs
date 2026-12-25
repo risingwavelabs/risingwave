@@ -470,6 +470,13 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
         };
         if let Err(err) = result {
             self.failure_recovery(err).await;
+        } else {
+            // A concurrent DROP can leave no jobs to initialize. Both paths finish here.
+            self.env
+                .event_log_manager_ref()
+                .add_event_logs(vec![Event::Recovery(
+                    EventRecovery::database_recovery_success(database_id.as_raw_id()),
+                )]);
         }
         for sender in waiters {
             self.checkpoint_control

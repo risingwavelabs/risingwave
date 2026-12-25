@@ -221,6 +221,7 @@ impl CreatingStreamingJobControl {
         ) {
             graph_adder.failed();
             entry.insert(IndependentCheckpointJobControl::resetting(
+                partial_graph_id,
                 job.control.info.snapshot_backfill_upstream_tables,
             ));
             return Err(e);
