@@ -40,8 +40,8 @@ use risingwave_common::util::value_encoding::DatumToProtoExt;
 use risingwave_common::{bail, bail_not_implemented};
 use risingwave_connector::source::cdc::external::ExternalCdcTableType;
 use risingwave_connector::source::cdc::{
-    CDC_COLUMN_EXCLUDE_LIST, CdcSourceExternalTableIdentifier, build_cdc_table_id,
-    parse_cdc_column_exclude_list,
+    CDC_BYPASS_PK_ORDER_VALIDATION, CDC_COLUMN_EXCLUDE_LIST, CdcSourceExternalTableIdentifier,
+    build_cdc_table_id, parse_cdc_column_exclude_list,
 };
 use risingwave_connector::{
     AUTO_SCHEMA_CHANGE_KEY, WithOptionsSecResolved, WithPropertiesExt, dispatch_cdc_source_type,
@@ -89,7 +89,9 @@ use crate::handler::privilege::ObjectCheckItem;
 use crate::handler::util::{
     LongRunningNotificationAction, SourceSchemaCompatExt, execute_with_long_running_notification,
 };
-use crate::optimizer::plan_node::generic::{SourceNodeKind, build_cdc_scan_options_with_options};
+use crate::optimizer::plan_node::generic::{
+    SourceNodeKind, build_cdc_scan_options_with_options, ignored_cdc_table_with_options,
+};
 use crate::optimizer::plan_node::{
     LogicalCdcScan, LogicalPlanRef, LogicalSource, StreamPlanRef as PlanRef,
     ensure_sync_log_store_fragment_root,
@@ -857,6 +859,7 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
     schema_id: SchemaId,
     table_id: TableId,
     engine: Engine,
+    ignored_with_options: Vec<String>,
 ) -> Result<(PlanRef, TableCatalog)> {
     let session = context.session_ctx().clone();
 
@@ -942,7 +945,6 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
         context.with_options(),
         cdc_table_desc.connect_properties.cdc_source_type(),
     )?;
-
     let logical_scan = LogicalCdcScan::create(
         external_table_name,
         Rc::new(cdc_table_desc),
@@ -988,6 +990,12 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
     table.owner = session.user_id();
     table.cdc_table_id = Some(cdc_table_id);
     table.cdc_table_type = Some(cdc_table_type);
+    if !ignored_with_options.is_empty() {
+        session.notice_to_user(format!(
+            "Unknown or unsupported options in WITH clause of CDC table will be ignored: {}",
+            ignored_with_options.iter().join(", ")
+        ));
+    }
     Ok((
         ensure_sync_log_store_fragment_root(materialize.into()),
         table,
@@ -1001,12 +1009,11 @@ fn derive_with_options_for_cdc_table(
 ) -> Result<(WithOptionsSecResolved, String)> {
     let (mut properties, external_table_name) =
         derive_connect_properties_for_cdc_table(source_with_properties, external_table_name)?;
-    if let Some(value) = table_with_options.get("bypass_pk_order_validation") {
-        value
-            .to_ascii_lowercase()
-            .parse::<bool>()
-            .map_err(|_| anyhow::anyhow!("bypass_pk_order_validation must be true or false"))?;
-        properties.insert("bypass_pk_order_validation".into(), value.clone());
+    if let Some(value) = table_with_options.get(CDC_BYPASS_PK_ORDER_VALIDATION) {
+        value.to_ascii_lowercase().parse::<bool>().map_err(|_| {
+            anyhow::anyhow!("{CDC_BYPASS_PK_ORDER_VALIDATION} must be true or false")
+        })?;
+        properties.insert(CDC_BYPASS_PK_ORDER_VALIDATION.into(), value.clone());
     }
     Ok((properties, external_table_name))
 }
@@ -1028,6 +1035,7 @@ pub(super) async fn handle_create_table_plan(
     include_column_options: IncludeOption,
     webhook_info: Option<WebhookSourceInfo>,
     engine: Engine,
+    cdc_notice_engine: Engine,
 ) -> Result<(
     PlanRef,
     Option<SourceCatalog>,
@@ -1196,6 +1204,13 @@ pub(super) async fn handle_create_table_plan(
             // (non-CDC) tables don't hit this check.
             reject_pk_filtered_by_debezium_column_filter(&pk_names, &cdc_with_options)?;
 
+            // Classify the original table options before `OptimizerContext` extracts overwrite
+            // options such as rate limits from them.
+            let ignored_with_options = ignored_cdc_table_with_options(
+                &handler_args.with_options,
+                cdc_with_options.cdc_source_type(),
+                cdc_notice_engine,
+            );
             let context: OptimizerContextRef =
                 OptimizerContext::new(handler_args, explain_options)?.into();
             let shared_source_id = source.id;
@@ -1219,6 +1234,7 @@ pub(super) async fn handle_create_table_plan(
                 schema_id,
                 TableId::placeholder(),
                 engine,
+                ignored_with_options,
             )?;
 
             (
@@ -1321,6 +1337,7 @@ pub async fn handle_create_table(
             with_version_columns,
             include_column_options,
             webhook_info,
+            engine,
             engine,
         ))
         .await?;
@@ -2049,6 +2066,7 @@ pub async fn generate_stream_graph_for_replace_table(
                 original_catalog.schema_id,
                 original_catalog.id(),
                 engine,
+                vec![],
             )?;
 
             ((plan, None, table), TableJobType::SharedCdcSource)
