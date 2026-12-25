@@ -39,7 +39,9 @@ use tokio::task::JoinHandle;
 use tonic::Status;
 use tracing::{Instrument, debug, error, info, warn};
 
-use crate::barrier::checkpoint::{CheckpointControl, CheckpointControlEvent};
+use crate::barrier::checkpoint::{
+    CheckpointControl, CheckpointControlEvent, DatabaseCheckpointControl,
+};
 use crate::barrier::complete_task::{BarrierCompleteOutput, CompletingTask};
 use crate::barrier::context::recovery::{RenderedDatabaseRuntimeInfo, render_runtime_info};
 use crate::barrier::context::{GlobalBarrierWorkerContext, GlobalBarrierWorkerContextImpl};
@@ -1401,11 +1403,19 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                 database_id
                             }).collect();
                             warn!(%worker_id, err = %err.as_report(), "worker node failure during recovery");
-                            for (failed_database_id, collector) in collecting_databases.extract_if(|database_id, collector| {
-                                !collector.is_valid_after_worker_err(worker_id) || affected_databases.contains(database_id)
-                            }) {
-                                warn!(%failed_database_id, %worker_id, "database failed to recovery in global recovery due to worker node err");
-                                let resetting_partial_graphs = collector.database.reset_partial_graphs(&mut partial_graph_manager);
+                            // A worker can fail after its database initialized but before the
+                            // other databases finish. Keep its RECOVER waiters pending too.
+                            let is_affected = |id: &DatabaseId, database: &DatabaseCheckpointControl| {
+                                affected_databases.contains(id) || !database.is_valid_after_worker_err(worker_id)
+                            };
+                            let collecting = collecting_databases
+                                .extract_if(|id, collector| is_affected(id, &collector.database))
+                                .map(|(id, collector)| (id, collector.database));
+                            let collected = collected_databases
+                                .extract_if(|id, database| is_affected(id, database));
+                            for (failed_database_id, database) in collecting.chain(collected) {
+                                warn!(%failed_database_id, %worker_id, "worker failure during global recovery, resetting database");
+                                let resetting_partial_graphs = database.reset_partial_graphs(&mut partial_graph_manager);
                                 assert!(failed_databases.insert(failed_database_id, resetting_partial_graphs).is_none());
                             }
                         }
