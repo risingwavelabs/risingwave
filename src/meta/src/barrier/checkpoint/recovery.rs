@@ -367,14 +367,18 @@ impl CheckpointControl {
     pub(crate) fn on_adhoc_recovery(
         &mut self,
         database_id: DatabaseId,
+        partial_graph_manager: &PartialGraphManager,
     ) -> Option<DatabaseStatusAction<'_, EnterReset>> {
         let DatabaseCheckpointControlStatus::Running(database) =
             self.databases.get(&database_id)?
         else {
             return None;
         };
-        // The checkpoint control can outlive the last dropped job.
-        if !database.has_running_jobs() {
+        // DROP removes the last job at injection, before its barrier is collected.
+        if !database.has_running_jobs()
+            && partial_graph_manager.pending_barrier_num(to_partial_graph_id(database_id, None))
+                == 0
+        {
             return None;
         }
         Some(self.new_database_status_action(database_id, EnterReset::Adhoc))

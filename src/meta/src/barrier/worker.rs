@@ -425,7 +425,9 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
         creating_job_error: Option<String>,
     ) -> MetaResult<()> {
         let action = match reason {
-            RecoveryReason::Adhoc => self.checkpoint_control.on_adhoc_recovery(database_id),
+            RecoveryReason::Adhoc => self
+                .checkpoint_control
+                .on_adhoc_recovery(database_id, &self.partial_graph_manager),
             RecoveryReason::Failover(_) => self
                 .checkpoint_control
                 .on_report_failure(database_id, &mut self.partial_graph_manager),

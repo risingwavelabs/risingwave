@@ -93,6 +93,55 @@ async fn test_adhoc_database_recovery() -> Result<()> {
     Ok(())
 }
 
+#[cfg(madsim)]
+#[tokio::test]
+async fn test_adhoc_database_recovery_during_last_drop() -> Result<()> {
+    use madsim::runtime::Handle;
+
+    let (mut cluster, mut session) = prepare_isolation_env().await?;
+    let mut admin = cluster.start_session();
+    session.run("use group1").await?;
+    session.run("create table t1 (v int)").await?;
+    let table_id = session
+        .run("select id from rw_tables where name = 't1'")
+        .await?;
+    let global_events_before = global_recovery_events(&mut admin).await?;
+
+    // Meta removes the last actors at injection, but the paused worker cannot collect DROP.
+    Handle::current().pause("compute-1");
+    let mut dropping = Box::pin(session.run("drop table t1"));
+    tokio::select! {
+        result = &mut dropping => panic!("DROP finished while the worker was paused: {result:?}"),
+        result = wait_until(&mut admin, "select count(*) from rw_catalog.rw_actors", "0") => result?,
+    }
+
+    let mut recovery = Box::pin(admin.run("recover group1"));
+    // Neither recovery nor the original DROP can complete until the worker resets.
+    tokio::select! {
+        result = &mut recovery => panic!("RECOVER finished before reset: {result:?}"),
+        result = &mut dropping => panic!("DROP finished before reset: {result:?}"),
+        _ = sleep(Duration::from_secs(1)) => {}
+    }
+    Handle::current().resume("compute-1");
+    timeout(Duration::from_secs(30), recovery).await??;
+    timeout(Duration::from_secs(30), dropping).await??;
+
+    assert_eq!(
+        global_recovery_events(&mut admin).await?,
+        global_events_before
+    );
+    assert_eq!(
+        admin
+            .run(format!(
+                "select count(*) from rw_hummock_snapshot where table_id = {table_id}"
+            ))
+            .await?,
+        "0"
+    );
+    session.run("create table t1 (v int)").await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_adhoc_database_recovery_waiters() -> Result<()> {
     let (mut cluster, mut session) = prepare_isolation_env().await?;

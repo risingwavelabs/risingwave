@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::collections::Bound::Unbounded;
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::mem::take;
 use std::ops::{Bound, RangeBounds};
@@ -107,6 +106,24 @@ impl PartialGraphRunningState {
             + usize::from(self.completing_epoch.is_some())
     }
 
+    fn into_drop_notifiers(self, reset_workers: &HashSet<WorkerId>) -> Vec<CollectionNotifier> {
+        let barriers = self.barrier_item_collector;
+        // A missing worker may still be using the dropped tables.
+        if !barriers
+            .iter_to_collect()
+            .all(|workers| workers.is_subset(reset_workers))
+        {
+            return vec![];
+        }
+        barriers
+            .into_infos()
+            .filter_map(|info| match info.post_collect_command {
+                PostCollectCommand::DropStreamingJobs => info.notifier,
+                _ => None,
+            })
+            .collect()
+    }
+
     fn enqueue(&mut self, node_to_collect: NodeToCollect, info: PartialGraphBarrierInfo) {
         let epoch = info.barrier_info.epoch();
         assert_ne!(info.barrier_info.kind, BarrierKind::Initial);
@@ -161,6 +178,7 @@ impl PartialGraphRunningState {
 struct ResetPartialGraphCollector {
     remaining_workers: HashSet<WorkerId>,
     reset_resps: HashMap<WorkerId, ResetPartialGraphResponse>,
+    drop_notifiers: Vec<CollectionNotifier>,
 }
 
 impl ResetPartialGraphCollector {
@@ -170,6 +188,16 @@ impl ResetPartialGraphCollector {
             .try_insert(worker_id, resp)
             .expect("non-duplicate");
         self.remaining_workers.is_empty()
+    }
+
+    fn finish(&mut self) -> HashMap<WorkerId, ResetPartialGraphResponse> {
+        assert!(self.remaining_workers.is_empty());
+        // Reset has stopped the actors just as a collected DROP would. Let the
+        // original caller run its normal state-table cleanup now.
+        for notifier in self.drop_notifiers.drain(..) {
+            notifier.notify_collected();
+        }
+        take(&mut self.reset_resps)
     }
 }
 
@@ -401,28 +429,21 @@ impl PartialGraphManager {
         let remaining_workers = self
             .control_stream_manager
             .reset_partial_graphs(partial_graph_ids.clone());
-        let new_collector = || ResetPartialGraphCollector {
-            remaining_workers: remaining_workers.clone(),
-            reset_resps: Default::default(),
-        };
         for partial_graph_id in partial_graph_ids {
-            match self.graphs.entry(partial_graph_id) {
-                Entry::Vacant(entry) => {
-                    entry.insert(PartialGraphStatus::Resetting(new_collector()));
+            let drop_notifiers = match self.graphs.remove(&partial_graph_id) {
+                Some(PartialGraphStatus::Resetting(_)) => unreachable!("should not reset again"),
+                Some(PartialGraphStatus::Running { state, .. }) => {
+                    state.into_drop_notifiers(&remaining_workers)
                 }
-                Entry::Occupied(mut entry) => {
-                    let graph = entry.get_mut();
-                    match graph {
-                        PartialGraphStatus::Resetting(_) => {
-                            unreachable!("should not reset again")
-                        }
-                        PartialGraphStatus::Running { .. }
-                        | PartialGraphStatus::Initializing { .. } => {
-                            *graph = PartialGraphStatus::Resetting(new_collector());
-                        }
-                    }
-                }
-            }
+                Some(PartialGraphStatus::Initializing { .. }) | None => vec![],
+            };
+            let collector = ResetPartialGraphCollector {
+                remaining_workers: remaining_workers.clone(),
+                reset_resps: Default::default(),
+                drop_notifiers,
+            };
+            self.graphs
+                .insert(partial_graph_id, PartialGraphStatus::Resetting(collector));
         }
     }
 
@@ -670,7 +691,7 @@ impl PartialGraphManager {
                 }
                 PartialGraphStatus::Resetting(collector) => {
                     if collector.remaining_workers.is_empty() {
-                        let resps = take(&mut collector.reset_resps);
+                        let resps = collector.finish();
                         self.graphs.remove(&partial_graph_id);
                         return PartialGraphManagerEvent::PartialGraph(
                             partial_graph_id,
@@ -759,7 +780,7 @@ impl PartialGraphManager {
                                 }
                                 PartialGraphStatus::Resetting(collector) => {
                                     if collector.collect(worker_id, resp) {
-                                        let resps = take(&mut collector.reset_resps);
+                                        let resps = collector.finish();
                                         self.graphs.remove(&partial_graph_id);
                                         return PartialGraphManagerEvent::PartialGraph(
                                             partial_graph_id,
@@ -786,7 +807,10 @@ impl PartialGraphManager {
                                     })
                                     .then_some(*partial_graph_id),
                                 PartialGraphStatus::Resetting(collector) => {
-                                    collector.remaining_workers.remove(&worker_id);
+                                    if collector.remaining_workers.remove(&worker_id) {
+                                        // A disconnect is not confirmation that the actors stopped.
+                                        collector.drop_notifiers.clear();
+                                    }
                                     None
                                 }
                                 PartialGraphStatus::Initializing {
