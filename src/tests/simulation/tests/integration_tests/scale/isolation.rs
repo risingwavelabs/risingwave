@@ -17,9 +17,11 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::Result;
+use futures::stream::FuturesUnordered;
+use futures::{StreamExt, TryStreamExt};
 use itertools::Itertools;
 use risingwave_simulation::cluster::{Cluster, Configuration, Session};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 const DATABASE_RECOVERY_START: &str = "DATABASE_RECOVERY_START";
 const DATABASE_RECOVERY_SUCCESS: &str = "DATABASE_RECOVERY_SUCCESS";
@@ -53,6 +55,8 @@ async fn test_adhoc_database_recovery() -> Result<()> {
     let group2_database_id = database_mapping["group2"];
     let global_events_before = global_recovery_events(&mut session).await?;
 
+    // An empty database has no checkpoint state to reset.
+    session.run("recover group3").await?;
     session.run("recover group1").await?;
 
     let mut database_events = database_recovery_events(&mut session).await?;
@@ -64,6 +68,7 @@ async fn test_adhoc_database_recovery() -> Result<()> {
         ])
     );
     assert!(!database_events.contains_key(&group2_database_id));
+    assert!(!database_events.contains_key(&database_mapping["group3"]));
     assert_eq!(
         global_recovery_events(&mut session).await?,
         global_events_before
@@ -74,6 +79,48 @@ async fn test_adhoc_database_recovery() -> Result<()> {
     session.run("use group2").await?;
     session.run("insert into t2 values (2)").await?;
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_adhoc_database_recovery_waiters() -> Result<()> {
+    let (mut cluster, mut session) = prepare_isolation_env().await?;
+    session.run("use group1").await?;
+    session.run("create table t1 (v int)").await?;
+    let database_id = database_id_mapping(&mut session).await?["group1"];
+
+    // Keep group1 in recovery by removing its only worker.
+    cluster.simple_kill_nodes(["compute-1"]).await;
+    wait_until(
+        &mut session,
+        "select count(*) from rw_catalog.rw_worker_nodes where host = '192.168.3.1'",
+        "0",
+    )
+    .await?;
+
+    let mut first = cluster.start_session();
+    let mut second = cluster.start_session();
+    let mut requests =
+        FuturesUnordered::from_iter([first.run("recover group1"), second.run("recover group1")]);
+    let pending = Duration::from_secs(1);
+    assert!(timeout(pending, requests.next()).await.is_err());
+
+    // Global recovery replaces checkpoint control, but group1 still has no worker.
+    session.run("recover").await?;
+    assert!(timeout(pending, requests.next()).await.is_err());
+
+    cluster.simple_restart_nodes(["compute-1"]).await;
+    timeout(Duration::from_secs(100), requests.try_collect::<Vec<_>>()).await??;
+    session.run("insert into t1 values (1)").await?;
+    assert_eq!(
+        database_recovery_events(&mut session)
+            .await?
+            .remove(&database_id),
+        Some(vec![
+            DATABASE_RECOVERY_START.to_owned(),
+            DATABASE_RECOVERY_SUCCESS.to_owned(),
+        ])
+    );
     Ok(())
 }
 
