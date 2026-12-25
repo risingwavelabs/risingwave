@@ -363,7 +363,13 @@ pub(crate) struct SyncLogStoreReadLimiter {
     fragment_id: FragmentId,
     rate: Option<u32>,
     last_deadline: Instant,
-    pending_start: Option<Instant>,
+    pending: Option<PendingRead>,
+}
+
+struct PendingRead {
+    since: Instant,
+    // Fractional rows earned before the most recent rate change.
+    earned_rows: f64,
 }
 
 impl SyncLogStoreReadLimiter {
@@ -381,9 +387,20 @@ impl SyncLogStoreReadLimiter {
             && config.rate_limit != self.rate
         {
             Self::validate(config.rate_limit)?;
+            let now = Instant::now();
+            if let (Some(old_rate), Some(_), Some(pending)) =
+                (self.rate, config.rate_limit, &mut self.pending)
+            {
+                // Settle the elapsed interval at the old rate before repricing
+                // the remaining rows. Repeated adjustments must not starve a read.
+                pending.earned_rows +=
+                    now.duration_since(pending.since).as_secs_f64() * f64::from(old_rate);
+                pending.since = now;
+            } else {
+                self.pending = None;
+            }
             self.rate = config.rate_limit;
-            self.last_deadline = Instant::now();
-            self.pending_start = None;
+            self.last_deadline = now;
         }
         Ok(())
     }
@@ -396,18 +413,20 @@ impl SyncLogStoreReadLimiter {
 
         // Carry a little timer overshoot forward for small chunks, but never bank
         // an entire idle period. A write can cancel this wait and even extend a
-        // pending spill, so retain its start and recompute the cost on each poll.
+        // pending spill, so recompute the remaining cost on each poll.
         const MAX_CREDIT: Duration = Duration::from_millis(10);
         let now = Instant::now();
-        let start = self
-            .pending_start
-            .get_or_insert_with(|| self.last_deadline.max(now - MAX_CREDIT));
-        let deadline = *start + Duration::from_secs_f64(rows as f64 / f64::from(rate));
+        let pending = self.pending.get_or_insert_with(|| PendingRead {
+            since: now - now.duration_since(self.last_deadline).min(MAX_CREDIT),
+            earned_rows: 0.0,
+        });
+        let remaining = (rows as f64 - pending.earned_rows).max(0.0);
+        let deadline = pending.since + Duration::from_secs_f64(remaining / f64::from(rate));
         if deadline > now {
             sleep_until(deadline).await;
         }
         self.last_deadline = deadline;
-        self.pending_start = None;
+        self.pending = None;
     }
 }
 
@@ -434,7 +453,7 @@ impl<S: StateStore> SyncKvLogStoreContext<S> {
             fragment_id: self.fragment_id,
             rate: self.read_rate_limit,
             last_deadline: Instant::now(),
-            pending_start: None,
+            pending: None,
         };
         limiter.apply_barrier(first_barrier)?;
         Ok(limiter)
@@ -1591,17 +1610,46 @@ mod tests {
         let (mut tx, mut output) = test_reader(MemoryStateStore::new(), 1024, false, Some(1));
         tx.push_barrier(test_epoch(1), false);
         output.expect_barrier().await;
-        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
 
         let chunk = StreamChunk::from_pretty("I T\n + 1 10\n + 2 20");
         tx.push_chunk(chunk.clone());
         let start = Instant::now();
         output.next_unwrap_pending();
-        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         // An unrelated barrier interrupts the wait without restarting it.
         tx.send_barrier(throttle(2, 0, ThrottleType::Backfill, None));
         output.expect_barrier().await;
         output.next_unwrap_pending();
+        let actual = output.expect_chunk().await;
+        assert_stream_chunk_eq!(actual, chunk);
+        assert!((1990..=2010).contains(&start.elapsed().as_millis()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sync_log_store_read_limit_changes_during_wait() {
+        let (mut tx, mut output) = test_reader(MemoryStateStore::new(), 0, false, Some(3));
+        tx.push_barrier(test_epoch(1), false);
+        output.expect_barrier().await;
+
+        let chunk = StreamChunk::from_pretty(
+            "I T\n + 1 10\n + 2 20\n + 3 30\n + 4 40\n + 5 50\n + 6 60\n + 7 70\n + 8 80",
+        );
+        tx.push_chunk(chunk.clone());
+        let start = Instant::now();
+        output.next_unwrap_pending();
+        // Four half-second intervals earn 1.5 + 2.5 + 1.5 + 2.5 rows.
+        for (epoch, rate) in [(2, 5), (3, 3), (4, 5)] {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            tx.send_barrier(throttle(
+                epoch,
+                0,
+                ThrottleType::SyncLogStoreRead,
+                Some(rate),
+            ));
+            output.expect_barrier().await;
+            output.next_unwrap_pending();
+        }
         let actual = output.expect_chunk().await;
         assert_stream_chunk_eq!(actual, chunk);
         assert!((1990..=2010).contains(&start.elapsed().as_millis()));
