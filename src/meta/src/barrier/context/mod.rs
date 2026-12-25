@@ -95,12 +95,8 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
         &self,
         recovery: RecoveryStart,
         recovery_reason: &RecoveryReason,
-    ) -> MetaResult<()>;
-    async fn mark_ready(
-        &self,
-        options: MarkReadyOptions,
-        running_job_ids: HashSet<JobId>,
-    ) -> MetaResult<()>;
+    );
+    async fn mark_ready(&self, options: MarkReadyOptions, running_job_ids: HashSet<JobId>);
     fn resolve_log_store_epoch<'a>(
         &'a self,
         upstream_table_ids: impl Iterator<Item = TableId> + Send + 'a,

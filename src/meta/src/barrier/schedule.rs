@@ -852,15 +852,11 @@ mod tests {
             &self,
             _recovery: crate::manager::sink_coordination::RecoveryStart,
             _recovery_reason: &crate::barrier::RecoveryReason,
-        ) -> MetaResult<()> {
+        ) {
             unimplemented!()
         }
 
-        async fn mark_ready(
-            &self,
-            _options: MarkReadyOptions,
-            _running_job_ids: HashSet<JobId>,
-        ) -> MetaResult<()> {
+        async fn mark_ready(&self, _options: MarkReadyOptions, _running_job_ids: HashSet<JobId>) {
             unimplemented!()
         }
 

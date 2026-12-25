@@ -15,7 +15,6 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -58,8 +57,6 @@ use crate::model::FragmentDownstreamRelation;
 use crate::serving::{fetch_serving_infos, sync_serving_table_vnode_mappings_to_hummock};
 use crate::stream::{RefreshStage, SourceChange, cleanup_dropped_streaming_jobs};
 use crate::{MetaError, MetaResult};
-
-const DRAIN_OLD_SINK_COMMITS_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 fn resolve_since_timestamp_log_store_epoch(
     table_id: TableId,
@@ -174,7 +171,7 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         &self,
         recovery: RecoveryStart,
         recovery_reason: &RecoveryReason,
-    ) -> MetaResult<()> {
+    ) {
         let (database_id, database_job_ids) = match &recovery {
             RecoveryStart::Global => (None, None),
             RecoveryStart::Database {
@@ -191,22 +188,17 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
             .abort_and_mark_blocked(database_id, "cluster is under recovering");
         self.iceberg_pk_index_sink_manager
             .start_recovery(database_job_ids.as_ref());
-        self.sink_manager.start_recovery(recovery).await?;
-        Ok(())
+        self.sink_manager.start_recovery(recovery).await;
     }
 
-    async fn mark_ready(
-        &self,
-        options: MarkReadyOptions,
-        running_job_ids: HashSet<JobId>,
-    ) -> MetaResult<()> {
+    async fn mark_ready(&self, options: MarkReadyOptions, running_job_ids: HashSet<JobId>) {
         let recovery = match &options {
             MarkReadyOptions::Database(database_id) => RecoverySucceeded::Database(*database_id),
             MarkReadyOptions::Global { failed_databases } => RecoverySucceeded::Global {
                 failed_databases: failed_databases.clone(),
             },
         };
-        self.sink_manager.recovery_succeeded(recovery).await?;
+        self.sink_manager.recovery_succeeded(recovery).await;
         let is_global = matches!(&options, MarkReadyOptions::Global { .. });
         self.scheduled_barriers.mark_ready(options);
         // Compaction reads settled coordinator state only after the queues are ready.
@@ -218,7 +210,6 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         }
         // The scheduler re-runs the cycles abandoned by the recovery.
         self.refresh_manager.notify_scheduler();
-        Ok(())
     }
 
     async fn resolve_log_store_epoch<'a>(
@@ -645,43 +636,28 @@ async fn drain_old_sink_coordinator(
     old_sink_id: SinkId,
     target_epoch: u64,
 ) -> MetaResult<()> {
-    let wait_result = tokio::time::timeout(
-        DRAIN_OLD_SINK_COMMITS_TIMEOUT,
-        barrier_manager_context
-            .sink_manager
-            .drain_and_stop_coordinator(old_sink_id, target_epoch),
-    )
-    .await;
+    let drain_result = barrier_manager_context
+        .sink_manager
+        .drain_and_stop_coordinator(old_sink_id, target_epoch)
+        .await;
     let pending_epoch_count = barrier_manager_context
         .metadata_manager
         .catalog_controller
         .count_pending_sink_epochs(old_sink_id)
         .await?;
 
-    match wait_result {
-        Ok(Ok(())) if pending_epoch_count == 0 => Ok(()),
-        Ok(Ok(())) => Err(anyhow::anyhow!(
-            "pending exactly-once sink epochs remain before replacing sink: sink_id={}, target_epoch={}, pending_epoch_count={}",
-            old_sink_id,
-            target_epoch,
-            pending_epoch_count,
+    drain_result.map_err(|err| {
+        err.context(format!(
+            "failed to drain old sink commits before replacing sink: sink_id={old_sink_id}, target_epoch={target_epoch}, pending_epoch_count={pending_epoch_count}"
+        ))
+    })?;
+    if pending_epoch_count != 0 {
+        return Err(anyhow::anyhow!(
+            "pending exactly-once sink epochs remain before replacing sink: sink_id={old_sink_id}, target_epoch={target_epoch}, pending_epoch_count={pending_epoch_count}"
         )
-        .into()),
-        Ok(Err(err)) => Err(err
-            .context(format!(
-                "failed to drain old sink commits before replacing sink: sink_id={}, target_epoch={}, pending_epoch_count={}",
-                old_sink_id, target_epoch, pending_epoch_count,
-            ))
-            .into()),
-        Err(_) => Err(anyhow::anyhow!(
-            "timed out draining old sink commits before replacing sink: sink_id={}, target_epoch={}, pending_epoch_count={}, timeout={:?}",
-            old_sink_id,
-            target_epoch,
-            pending_epoch_count,
-            DRAIN_OLD_SINK_COMMITS_TIMEOUT,
-        )
-        .into()),
+        .into());
     }
+    Ok(())
 }
 
 impl PostCollectCommand {
