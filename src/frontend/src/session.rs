@@ -69,7 +69,7 @@ use risingwave_common::util::cluster_limit::ActorCountPerParallelism;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common::util::pretty_bytes::convert;
 use risingwave_common::util::runtime::BackgroundShutdownRuntime;
-use risingwave_common::{GIT_SHA, RW_VERSION};
+use risingwave_common::{RW_VERSION, git_sha};
 use risingwave_common_heap_profiling::HeapProfiler;
 use risingwave_common_service::{MetricsManager, ObserverManager};
 use risingwave_connector::source::monitor::{GLOBAL_SOURCE_METRICS, SourceMetrics};
@@ -308,7 +308,7 @@ impl FrontendEnv {
             "> debug assertions: {}",
             if cfg!(debug_assertions) { "on" } else { "off" }
         );
-        info!("> version: {} ({})", RW_VERSION, GIT_SHA);
+        info!("> version: {} ({})", RW_VERSION, git_sha());
 
         let frontend_address: HostAddr = opts
             .advertise_addr

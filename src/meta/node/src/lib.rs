@@ -29,7 +29,7 @@ use risingwave_common::system_param::StateStoreUrl;
 use risingwave_common::util::meta_addr::MetaAddressStrategy;
 use risingwave_common::util::resource_util;
 use risingwave_common::util::tokio_util::sync::CancellationToken;
-use risingwave_common::{GIT_SHA, RW_VERSION};
+use risingwave_common::{RW_VERSION, git_sha};
 use risingwave_common_heap_profiling::HeapProfiler;
 use risingwave_meta::barrier::snapshot_backfill_max_pending_barrier_num;
 use risingwave_meta::*;
@@ -240,7 +240,7 @@ pub fn start(
         info!("> options: {:?}", opts);
         let config = load_config(&opts.config_path, &opts);
         info!("> config: {:?}", config);
-        info!("> version: {} ({})", RW_VERSION, GIT_SHA);
+        info!("> version: {} ({})", RW_VERSION, git_sha());
         let listen_addr = opts.listen_addr.parse().unwrap();
         let dashboard_addr = opts.dashboard_host.map(|x| x.parse().unwrap());
         let prometheus_addr = opts.prometheus_listener_addr.map(|x| x.parse().unwrap());
