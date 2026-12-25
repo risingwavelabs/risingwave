@@ -408,6 +408,7 @@ mod tests {
                 .await
                 .unwrap();
         }
+        second.end_session(&session);
         tx.send(3).unwrap();
         let second_table = replacement(next.await.unwrap().replace_job).table.unwrap();
         assert_eq!(second_table.version.unwrap().version, first_version + 1);
