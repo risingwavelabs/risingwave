@@ -52,13 +52,13 @@ impl Rule<Logical> for JoinProjectTransposeRule {
 
         // prepare for pull up left child.
         let new_left = if let Some(project) = left.as_logical_project()
-            && left_input_index_on_condition
-                .iter()
-                .all(|index| project.exprs()[*index].as_input_ref().is_some())
             && join_type != JoinType::RightAnti
             && join_type != JoinType::RightSemi
             && join_type != JoinType::RightOuter
             && join_type != JoinType::FullOuter
+            && left_input_index_on_condition
+                .iter()
+                .all(|index| project.exprs()[*index].as_input_ref().is_some())
         {
             let (exprs, child) = project.clone().decompose();
 
@@ -91,13 +91,13 @@ impl Rule<Logical> for JoinProjectTransposeRule {
 
         // prepare for pull up right child.
         let new_right = if let Some(project) = right.as_logical_project()
-            && right_input_index_on_condition
-                .iter()
-                .all(|index| project.exprs()[*index].as_input_ref().is_some())
             && join_type != JoinType::LeftAnti
             && join_type != JoinType::LeftSemi
             && join_type != JoinType::LeftOuter
             && join_type != JoinType::FullOuter
+            && right_input_index_on_condition
+                .iter()
+                .all(|index| project.exprs()[*index].as_input_ref().is_some())
         {
             let (exprs, child) = project.clone().decompose();
 

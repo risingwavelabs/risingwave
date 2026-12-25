@@ -139,25 +139,18 @@ impl LogicalJoin {
 
     /// Collect all input ref in the on condition. And separate them into left and right.
     pub fn input_idx_on_condition(&self) -> (Vec<usize>, Vec<usize>) {
+        let left_len = self.core.left.schema().len();
         let input_refs = self
             .core
             .on
             .as_condition_ref()
             .expect("logical join should store predicate as Condition")
-            .collect_input_refs(self.core.left.schema().len() + self.core.right.schema().len());
-        let index_group = input_refs
-            .ones()
-            .chunk_by(|i| *i < self.core.left.schema().len());
-        let left_index = index_group
-            .into_iter()
-            .next()
-            .map_or(vec![], |group| group.1.collect_vec());
-        let right_index = index_group.into_iter().next().map_or(vec![], |group| {
-            group
-                .1
-                .map(|i| i - self.core.left.schema().len())
-                .collect_vec()
-        });
+            .collect_input_refs(left_len + self.core.right.schema().len());
+        let (left_index, mut right_index): (Vec<usize>, Vec<usize>) =
+            input_refs.ones().partition(|i| *i < left_len);
+        for idx in &mut right_index {
+            *idx -= left_len;
+        }
         (left_index, right_index)
     }
 
@@ -2437,5 +2430,117 @@ mod tests {
                 .collect::<HashSet<_>>();
             assert_eq!(fd_set, expected_res);
         }
+    }
+}
+
+#[cfg(test)]
+mod input_idx_on_condition_tests {
+    use risingwave_common::catalog::{Field, Schema};
+    use risingwave_common::types::DataType;
+    use risingwave_pb::plan_common::JoinType;
+
+    use super::LogicalJoin;
+    use crate::expr::{ExprImpl, ExprType, FunctionCall, InputRef};
+    use crate::optimizer::OptimizerContext;
+    use crate::optimizer::plan_node::{
+        LogicalProject, LogicalValues, PlanTreeNodeBinary, PlanTreeNodeUnary,
+    };
+    use crate::optimizer::rule::{ApplyResult, JoinProjectTransposeRule};
+    use crate::utils::Condition;
+
+    #[test]
+    fn test_input_idx_on_condition_right_only_and_empty_left_project() {
+        let ctx = OptimizerContext::mock();
+
+        let left_values = LogicalValues::new(
+            vec![],
+            Schema::new(vec![Field::unnamed(DataType::Int32)]),
+            ctx.clone(),
+        );
+        let empty_left_project = LogicalProject::new(left_values.into(), vec![]);
+
+        let right_values = LogicalValues::new(
+            vec![],
+            Schema::new(vec![Field::unnamed(DataType::Boolean)]),
+            ctx.clone(),
+        );
+        let computed_right_expr: ExprImpl = FunctionCall::new(
+            ExprType::Not,
+            vec![InputRef::new(0, DataType::Boolean).into()],
+        )
+        .unwrap()
+        .into();
+        let right_project = LogicalProject::new(right_values.into(), vec![computed_right_expr]);
+
+        // Case 1: Empty left project (0 cols) + FULL OUTER JOIN referencing only right column (index 0)
+        let on_empty_left: ExprImpl = FunctionCall::new(
+            ExprType::Equal,
+            vec![
+                InputRef::new(0, DataType::Boolean).into(),
+                InputRef::new(0, DataType::Boolean).into(),
+            ],
+        )
+        .unwrap()
+        .into();
+        let full_join = LogicalJoin::new(
+            empty_left_project.into(),
+            right_project.clone().into(),
+            JoinType::FullOuter,
+            Condition::with_expr(on_empty_left),
+        );
+        let (left_idx, right_idx) = full_join.input_idx_on_condition();
+        assert!(
+            left_idx.is_empty(),
+            "expected empty left_idx, got {left_idx:?}"
+        );
+        assert_eq!(right_idx, vec![0]);
+
+        let rule = JoinProjectTransposeRule::create();
+        assert!(matches!(
+            rule.apply(full_join.into()),
+            ApplyResult::NotApplicable
+        ));
+
+        // Case 2: Non-empty left project (2 cols) + INNER JOIN whose ON condition references ONLY
+        // right column (combined index 2 -> right index 0).
+        let left_two_cols = LogicalProject::new(
+            LogicalValues::new(
+                vec![],
+                Schema::new(vec![
+                    Field::unnamed(DataType::Int32),
+                    Field::unnamed(DataType::Int32),
+                ]),
+                ctx,
+            )
+            .into(),
+            vec![
+                InputRef::new(0, DataType::Int32).into(),
+                InputRef::new(1, DataType::Int32).into(),
+            ],
+        );
+        let on_right_only: ExprImpl = FunctionCall::new(
+            ExprType::Equal,
+            vec![
+                InputRef::new(2, DataType::Boolean).into(),
+                InputRef::new(2, DataType::Boolean).into(),
+            ],
+        )
+        .unwrap()
+        .into();
+        let inner_join = LogicalJoin::new(
+            left_two_cols.into(),
+            right_project.into(),
+            JoinType::Inner,
+            Condition::with_expr(on_right_only),
+        );
+        let (l2, r2) = inner_join.input_idx_on_condition();
+        assert!(l2.is_empty(), "expected empty left_idx, got {l2:?}");
+        assert_eq!(r2, vec![0]);
+
+        let transposed = rule.apply(inner_join.into()).unwrap();
+        let new_proj = transposed.as_logical_project().unwrap();
+        let proj_input = new_proj.input();
+        let new_join = proj_input.as_logical_join().unwrap();
+        assert!(new_join.right().as_logical_project().is_some());
     }
 }
