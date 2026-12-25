@@ -63,6 +63,7 @@ pub struct DynamoDbConfig {
         default = "default_sdk_timeout_ms"
     )]
     #[serde_as(as = "DisplayFromStr")]
+    #[with_option(allow_alter_on_fly)]
     pub sdk_connect_timeout_ms: u64,
 
     /// Time to receive the first response byte, in milliseconds.
@@ -71,6 +72,7 @@ pub struct DynamoDbConfig {
         default = "default_sdk_timeout_ms"
     )]
     #[serde_as(as = "DisplayFromStr")]
+    #[with_option(allow_alter_on_fly)]
     pub sdk_read_timeout_ms: u64,
 
     /// Total time for one API call including SDK retries, in milliseconds.
@@ -79,6 +81,7 @@ pub struct DynamoDbConfig {
         default = "default_sdk_timeout_ms"
     )]
     #[serde_as(as = "DisplayFromStr")]
+    #[with_option(allow_alter_on_fly)]
     pub sdk_operation_timeout_ms: u64,
 
     /// Time for a single attempt within an API call, in milliseconds.
@@ -87,6 +90,7 @@ pub struct DynamoDbConfig {
         default = "default_sdk_timeout_ms"
     )]
     #[serde_as(as = "DisplayFromStr")]
+    #[with_option(allow_alter_on_fly)]
     pub sdk_operation_attempt_timeout_ms: u64,
 
     #[serde(
@@ -168,7 +172,7 @@ impl DynamoDbConfig {
         Ok(Client::from_conf(config))
     }
 
-    fn from_btreemap(values: BTreeMap<String, String>) -> Result<Self> {
+    fn from_btreemap(values: &BTreeMap<String, String>) -> Result<Self> {
         serde_json::from_value::<DynamoDbConfig>(serde_json::to_value(values).unwrap())
             .map_err(|e| SinkError::Config(anyhow!(e)))
     }
@@ -198,6 +202,10 @@ impl Sink for DynamoDbSink {
     const SINK_NAME: &'static str = DYNAMO_DB_SINK;
 
     crate::impl_validate_sink_unknown_fields!();
+
+    fn validate_alter_config(config: &BTreeMap<String, String>) -> Result<()> {
+        DynamoDbConfig::from_btreemap(config).map(|_| ())
+    }
 
     async fn validate(&self) -> Result<()> {
         risingwave_common::license::Feature::DynamoDbSink
@@ -248,7 +256,7 @@ impl TryFrom<SinkParam> for DynamoDbSink {
     fn try_from(param: SinkParam) -> std::result::Result<Self, Self::Error> {
         let schema = param.schema();
         let pk_indices = param.downstream_pk_or_empty();
-        let config = DynamoDbConfig::from_btreemap(param.properties)?;
+        let config = DynamoDbConfig::from_btreemap(&param.properties)?;
 
         Ok(Self {
             config,
@@ -694,7 +702,7 @@ mod tests {
 
     #[tokio::test]
     async fn dynamodb_client_has_default_timeouts() {
-        let config = DynamoDbConfig::from_btreemap(dynamodb_options()).unwrap();
+        let config = DynamoDbConfig::from_btreemap(&dynamodb_options()).unwrap();
         let client = config.build_client().await.unwrap();
         let timeouts = client.config().timeout_config().unwrap();
         let default = Some(Duration::from_secs(10));
@@ -722,7 +730,7 @@ mod tests {
             ),
             ("dynamodb.sdk.operation_timeout_ms".into(), "500".into()),
         ]);
-        let config = DynamoDbConfig::from_btreemap(options).unwrap();
+        let config = DynamoDbConfig::from_btreemap(&options).unwrap();
         let client = config.build_client().await.unwrap();
         let timeouts = client.config().timeout_config().unwrap();
         assert_eq!(timeouts.connect_timeout(), Some(Duration::from_secs(6)));

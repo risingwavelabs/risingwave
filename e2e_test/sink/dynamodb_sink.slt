@@ -32,6 +32,35 @@ WITH
   secret_key = 'sk'
 );
 
+# Existing sinks can raise all four deadlines without being recreated.
+statement ok
+ALTER SINK dynamodb_pk_sink CONNECTOR WITH (
+  dynamodb.sdk.connect_timeout_ms = '11000',
+  dynamodb.sdk.read_timeout_ms = '15000',
+  dynamodb.sdk.operation_attempt_timeout_ms = '20000',
+  dynamodb.sdk.operation_timeout_ms = '30000'
+);
+
+# Reject the entire update if one of the new values is invalid.
+statement error invalid digit found in string
+ALTER SINK dynamodb_pk_sink CONNECTOR WITH (
+  dynamodb.sdk.read_timeout_ms = '25000',
+  dynamodb.sdk.operation_timeout_ms = 'invalid'
+);
+
+query TTTT
+SELECT connector_props -> 'dynamodb.sdk.connect_timeout_ms' ->> 'value',
+       connector_props -> 'dynamodb.sdk.read_timeout_ms' ->> 'value',
+       connector_props -> 'dynamodb.sdk.operation_attempt_timeout_ms' ->> 'value',
+       connector_props -> 'dynamodb.sdk.operation_timeout_ms' ->> 'value'
+FROM rw_catalog.rw_sinks
+WHERE name = 'dynamodb_pk_sink';
+----
+11000 15000 20000 30000
+
+statement error Field 'table' is not allowed to be altered on the fly for sink: dynamodb
+ALTER SINK dynamodb_pk_sink CONNECTOR WITH (table = 'OtherMovies');
+
 statement error DynamoDB table Movies primary key .* must match RisingWave primary key
 CREATE SINK dyn_sink_missing_range_key
 FROM dynamodb_pk_t
