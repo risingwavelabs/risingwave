@@ -209,12 +209,11 @@ pub async fn handle_alter_table_column(
             column_def: new_column,
             if_not_exists,
         } => {
-            // Duplicated names can actually be checked by `StreamMaterialize`. We do here for
-            // better error reporting.
             let new_column_name = new_column.name.real_value();
-            if columns
+            if original_catalog
+                .columns()
                 .iter()
-                .any(|c| c.name.real_value() == new_column_name)
+                .any(|c| !c.is_hidden() && c.name() == new_column_name)
             {
                 let message = format!(
                     "column \"{new_column_name}\" of table \"{table_name}\" already exists"
