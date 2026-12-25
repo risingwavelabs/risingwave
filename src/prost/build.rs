@@ -413,6 +413,9 @@ for_all_wrapped_id_fields! (
         GetCompactionScoreResponse {
             compaction_group_id: CompactionGroupId,
         }
+        GetLastCommitsRequest.Read {
+            table_id: TableId,
+        }
         GetNewObjectIdsResponse {
             start_id: HummockRawObjectId,
             end_id: HummockRawObjectId,

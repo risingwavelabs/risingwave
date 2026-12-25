@@ -265,7 +265,7 @@ impl TryToBatchPb for BatchLookupJoin {
                 output_indices: self.core.output_indices.iter().map(|&x| x as u32).collect(),
                 null_safe: eq_join_predicate.null_safes(),
                 lookup_prefix_len: self.lookup_prefix_len as u32,
-                query_epoch: to_batch_query_epoch(&self.as_of)?,
+                query_epoch: to_batch_query_epoch(&self.as_of, &self.base.ctx())?,
                 asof_desc: self.asof_desc,
             })
         } else {
@@ -299,7 +299,7 @@ impl TryToBatchPb for BatchLookupJoin {
                 worker_nodes: vec![], // To be filled in at local.rs
                 null_safe: eq_join_predicate.null_safes(),
                 lookup_prefix_len: self.lookup_prefix_len as u32,
-                query_epoch: to_batch_query_epoch(&self.as_of)?,
+                query_epoch: to_batch_query_epoch(&self.as_of, &self.base.ctx())?,
                 asof_desc: self.asof_desc,
             })
         })

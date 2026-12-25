@@ -109,7 +109,7 @@ impl<S: StateStore> VectorIndexNearestExecutor<S> {
         let input = input.execute();
         pin_mut!(input);
 
-        let read_snapshot = self.reader.new_snapshot(query_epoch.into()).await?;
+        let read_snapshot = self.reader.new_snapshot(query_epoch.try_into()?).await?;
 
         while let Some(chunk) = input.try_next().await? {
             yield read_snapshot

@@ -53,11 +53,11 @@ pub enum HummockErrorInner {
     #[error("Time-travel version expired: table {table_id}, epoch {epoch}")]
     TimeTravelVersionExpired { table_id: TableId, epoch: u64 },
     #[error(
-        "Committed epoch mismatch: table {table_id}, committed_epoch {committed_epoch}, read_epoch {read_epoch}"
+        "Committed epoch mismatch: table {table_id}, committed_epoch {committed_epoch:?}, read_epoch {read_epoch}"
     )]
     CommittedEpochMismatch {
         table_id: TableId,
-        committed_epoch: u64,
+        committed_epoch: Option<u64>,
         read_epoch: u64,
     },
     #[error("Barrier read is unavailable for now. Likely the cluster is recovering")]
@@ -131,7 +131,7 @@ impl HummockError {
 
     pub fn committed_epoch_mismatch(
         table_id: TableId,
-        committed_epoch: u64,
+        committed_epoch: Option<u64>,
         read_epoch: u64,
     ) -> HummockError {
         HummockErrorInner::CommittedEpochMismatch {

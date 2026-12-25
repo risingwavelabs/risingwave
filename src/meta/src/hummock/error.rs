@@ -49,7 +49,7 @@ pub enum Error {
     InvalidManualCompactionOption(String),
     #[error("invalid epoch range: {start_epoch}..={end_epoch}")]
     InvalidEpochRange { start_epoch: u64, end_epoch: u64 },
-    #[error("time-travel version expired: table {table_id}, epoch {epoch}")]
+    #[error("Time-travel version expired: table {table_id}, epoch {epoch}")]
     TimeTravelVersionExpired { table_id: TableId, epoch: u64 },
     #[error("time travel")]
     TimeTravel(

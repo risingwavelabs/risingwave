@@ -18,7 +18,9 @@ use risingwave_pb::batch_plan::plan_node::NodeBody;
 
 use super::{LocalModeLocation, LocalPlan};
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
-use crate::optimizer::plan_node::generic::{PhysicalPlanRef, VectorIndexLookupJoin};
+use crate::optimizer::plan_node::generic::{
+    GenericPlanRef, PhysicalPlanRef, VectorIndexLookupJoin,
+};
 use crate::optimizer::plan_node::utils::{Distill, childless_record, to_batch_query_epoch};
 use crate::optimizer::plan_node::{
     Batch, BatchPlanRef as PlanRef, BatchPlanRef, ExprRewritable, PlanBase, PlanTreeNodeUnary,
@@ -68,7 +70,7 @@ impl TryToBatchPb for BatchVectorSearch {
         Ok(NodeBody::VectorIndexNearest(PbVectorIndexNearestNode {
             reader_desc: Some(self.core.to_reader_desc()),
             vector_column_idx: self.core.vector_column_idx as _,
-            query_epoch: to_batch_query_epoch(&self.core.as_of)?,
+            query_epoch: to_batch_query_epoch(&self.core.as_of, &self.base.ctx())?,
         }))
     }
 }

@@ -261,24 +261,27 @@ pub enum HummockReadEpoch {
     BatchQueryCommitted(HummockEpoch, HummockVersionId),
     /// We don't need to wait epoch.
     Backup(HummockEpoch),
-    TimeTravel(HummockEpoch),
     /// Resolve the local committed version and table epoch when creating a snapshot.
     /// The version ID distinguishes delayed table registration from a dropped table.
     LatestCommitted(HummockVersionId),
 }
 
-impl From<BatchQueryEpoch> for HummockReadEpoch {
-    fn from(e: BatchQueryEpoch) -> Self {
-        match e.epoch.unwrap() {
+impl TryFrom<BatchQueryEpoch> for HummockReadEpoch {
+    type Error = anyhow::Error;
+
+    fn try_from(e: BatchQueryEpoch) -> Result<Self, Self::Error> {
+        Ok(match e.epoch.unwrap() {
             batch_query_epoch::Epoch::Committed(epoch) => {
                 HummockReadEpoch::BatchQueryCommitted(epoch.epoch, epoch.hummock_version_id)
             }
             batch_query_epoch::Epoch::Backup(epoch) => HummockReadEpoch::Backup(epoch),
-            batch_query_epoch::Epoch::TimeTravel(epoch) => HummockReadEpoch::TimeTravel(epoch),
+            batch_query_epoch::Epoch::TimeTravel(_) => {
+                anyhow::bail!("the frontend must replace the time to read by a commit")
+            }
             batch_query_epoch::Epoch::LatestCommitted(epoch) => {
                 HummockReadEpoch::LatestCommitted(epoch.hummock_version_id)
             }
-        }
+        })
     }
 }
 
@@ -299,8 +302,7 @@ impl HummockReadEpoch {
         match self {
             HummockReadEpoch::Committed(epoch)
             | HummockReadEpoch::BatchQueryCommitted(epoch, _)
-            | HummockReadEpoch::Backup(epoch)
-            | HummockReadEpoch::TimeTravel(epoch) => Some(*epoch),
+            | HummockReadEpoch::Backup(epoch) => Some(*epoch),
             HummockReadEpoch::LatestCommitted(_) => None,
         }
     }
@@ -308,7 +310,6 @@ impl HummockReadEpoch {
     pub fn is_read_committed(&self) -> bool {
         match self {
             HummockReadEpoch::Committed(_)
-            | HummockReadEpoch::TimeTravel(_)
             | HummockReadEpoch::BatchQueryCommitted(_, _)
             | HummockReadEpoch::LatestCommitted(_) => true,
             HummockReadEpoch::Backup(_) => false,
@@ -505,13 +506,14 @@ mod tests {
 
     #[test]
     fn test_latest_committed_epoch() {
-        let epoch = HummockReadEpoch::from(BatchQueryEpoch {
+        let epoch = HummockReadEpoch::try_from(BatchQueryEpoch {
             epoch: Some(batch_query_epoch::Epoch::LatestCommitted(
                 risingwave_pb::common::BatchQueryLatestCommittedEpoch {
                     hummock_version_id: 123.into(),
                 },
             )),
-        });
+        })
+        .unwrap();
         assert!(
             matches!(epoch, HummockReadEpoch::LatestCommitted(version_id) if version_id == HummockVersionId::new(123))
         );

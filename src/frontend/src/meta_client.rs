@@ -21,7 +21,7 @@ use risingwave_common::system_param::reader::SystemParamsReader;
 use risingwave_common::util::cluster_limit::ClusterLimit;
 use risingwave_hummock_sdk::change_log::TableChangeLogs;
 use risingwave_hummock_sdk::version::{HummockVersion, HummockVersionDelta};
-use risingwave_hummock_sdk::{CompactionGroupId, HummockVersionId};
+use risingwave_hummock_sdk::{CompactionGroupId, HummockEpoch, HummockVersionId};
 use risingwave_pb::backup_service::{BackupJobStatus, MetaSnapshotMetadata};
 use risingwave_pb::catalog::Table;
 use risingwave_pb::common::WorkerNode;
@@ -119,6 +119,12 @@ pub trait FrontendMetaClient: Send + Sync {
     async fn list_hummock_pinned_versions(&self) -> Result<Vec<(WorkerId, HummockVersionId)>>;
 
     async fn get_hummock_current_version(&self) -> Result<HummockVersion>;
+
+    /// For each table, returns the epoch of its last commit that is not after the given epoch.
+    async fn get_hummock_last_commits(
+        &self,
+        reads: Vec<(TableId, HummockEpoch)>,
+    ) -> Result<Vec<HummockEpoch>>;
 
     async fn get_hummock_table_change_log(
         &self,
@@ -389,6 +395,13 @@ impl FrontendMetaClient for FrontendMetaClientImpl {
 
     async fn get_hummock_current_version(&self) -> Result<HummockVersion> {
         self.0.get_current_version().await
+    }
+
+    async fn get_hummock_last_commits(
+        &self,
+        reads: Vec<(TableId, HummockEpoch)>,
+    ) -> Result<Vec<HummockEpoch>> {
+        self.0.get_last_commits(reads).await
     }
 
     async fn get_hummock_table_change_log(

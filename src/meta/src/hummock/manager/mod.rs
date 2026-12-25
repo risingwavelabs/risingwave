@@ -19,7 +19,6 @@ use std::sync::atomic::AtomicBool;
 
 use anyhow::anyhow;
 use bytes::Bytes;
-use futures::FutureExt;
 use itertools::Itertools;
 use parking_lot::lock_api::RwLock;
 use risingwave_common::catalog::{TableId, TableOption};
@@ -41,7 +40,7 @@ use risingwave_pb::hummock::{
 };
 use table_write_throughput_statistic::TableWriteThroughputStatisticManager;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::{Mutex, Semaphore, oneshot};
+use tokio::sync::{Mutex, Semaphore, oneshot, watch};
 use tonic::Streaming;
 
 use crate::MetaResult;
@@ -181,7 +180,8 @@ pub struct HummockManager {
         parking_lot::RwLock<TableWriteThroughputStatisticManager>,
     table_committed_epoch_notifiers: parking_lot::Mutex<TableCommittedEpochNotifiers>,
     compaction_task_report_notifiers: parking_lot::Mutex<CompactionTaskReportNotifiers>,
-    version_stat_tx: UnboundedSender<Arc<HummockVersion>>,
+    /// The current version, which can be read here without waiting for a commit in progress.
+    current_version_tx: watch::Sender<Arc<HummockVersion>>,
 
     // for compactor
     // `compactor_streams_change_tx` is used to pass the mapping from `context_id` to event_stream
@@ -326,7 +326,7 @@ impl HummockManager {
         let version_checkpoint_path = version_checkpoint_path(state_store_dir);
         let version_archive_dir = version_archive_dir(state_store_dir);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let (version_stat_tx, mut version_stat_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (current_version_tx, mut version_stat_rx) = watch::channel(Default::default());
         let inflight_time_travel_query = env.opts.max_inflight_time_travel_query;
         let gc_manager = GcManager::new(
             object_store.clone(),
@@ -386,7 +386,7 @@ impl HummockManager {
                     txs: Default::default(),
                 },
             ),
-            version_stat_tx,
+            current_version_tx,
             compactor_streams_change_tx,
             compaction_state: CompactionState::new(),
             full_gc_state: FullGcState::new().into(),
@@ -400,10 +400,8 @@ impl HummockManager {
         let instance = Arc::new(instance);
         let version_stat_metrics = instance.metrics.clone();
         tokio::spawn(async move {
-            while let Some(mut version) = version_stat_rx.recv().await {
-                while let Some(Some(next_version)) = version_stat_rx.recv().now_or_never() {
-                    version = next_version;
-                }
+            while version_stat_rx.changed().await.is_ok() {
+                let version = version_stat_rx.borrow_and_update().clone();
                 transaction::trigger_version_stat(&version_stat_metrics, version.as_ref());
             }
         });
@@ -555,6 +553,8 @@ impl HummockManager {
             });
 
         versioning_guard.current_version = Arc::new(redo_state);
+        self.current_version_tx
+            .send_replace(versioning_guard.current_version.clone());
         versioning_guard.hummock_version_deltas = hummock_version_deltas;
         versioning_guard.table_change_log =
             risingwave_meta_model::hummock_table_change_log::Entity::find()

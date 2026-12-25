@@ -25,6 +25,9 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub table_id: i64,
     pub version_id: HummockVersionId,
+    /// The epoch of the table's previous commit, whether or not that commit has a row. `None` if it
+    /// is the first commit, or if the row was written before this column was added.
+    pub prev_committed_epoch: Option<Epoch>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

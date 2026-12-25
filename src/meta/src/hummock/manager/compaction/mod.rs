@@ -381,7 +381,7 @@ impl HummockManager {
             None,
             &self.metrics,
             &self.env.opts,
-            &self.version_stat_tx,
+            &self.current_version_tx,
         );
         // Apply stats changes.
         let mut version_stats = HummockVersionStatsTransaction::new(
@@ -917,7 +917,7 @@ impl HummockManager {
             None,
             &self.metrics,
             &self.env.opts,
-            &self.version_stat_tx,
+            &self.current_version_tx,
         );
 
         if deterministic_mode {

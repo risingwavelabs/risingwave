@@ -46,7 +46,7 @@ use crate::planner::Planner;
 use crate::scheduler::plan_fragmenter::Query;
 use crate::scheduler::{
     BatchPlanFragmenter, DistributedQueryStream, ExecutionContext, ExecutionContextRef,
-    LocalQueryExecution, LocalQueryStream, ReadSnapshot,
+    LocalQueryExecution, LocalQueryStream, ReadSnapshot, resolve_read_epochs,
 };
 use crate::session::SessionImpl;
 
@@ -653,7 +653,7 @@ async fn execute_risingwave_plan(
 
 pub async fn distribute_execute(
     session: Arc<SessionImpl>,
-    query: Query,
+    mut query: Query,
     can_timeout_cancel: bool,
     snapshot_override: Option<ReadSnapshot>,
 ) -> Result<DistributedQueryStream> {
@@ -664,12 +664,14 @@ pub async fn distribute_execute(
     } else {
         None
     };
+    resolve_read_epochs(&session, &mut query, snapshot_override, timeout).await?;
+
     let execution_context: ExecutionContextRef =
         ExecutionContext::new(session.clone(), timeout).into();
     let query_manager = session.env().query_manager().clone();
 
     query_manager
-        .schedule(execution_context, query, snapshot_override)
+        .schedule(execution_context, query)
         .await
         .map_err(|err| err.into())
 }
@@ -687,12 +689,9 @@ pub async fn local_execute(
     } else {
         None
     };
+    resolve_read_epochs(&session, &mut query, snapshot_override, timeout).await?;
+
     let front_env = session.env();
-
-    let snapshot = snapshot_override.unwrap_or_else(|| session.pinned_snapshot());
-
-    snapshot.fill_batch_query_epoch(&mut query)?;
-
     let execution = LocalQueryExecution::new(query, front_env.clone(), session, timeout);
 
     Ok(execution.stream_rows())

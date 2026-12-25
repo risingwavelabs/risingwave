@@ -11,6 +11,7 @@ repository = { workspace = true }
 test = []
 
 [dependencies]
+anyhow = "1"
 bytes = "1"
 hex = "0.4"
 itertools = { workspace = true }
