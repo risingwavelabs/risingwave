@@ -29,7 +29,7 @@ use crate::error::{ErrorCode, Result, RwError};
 // Note for future drop column:
 // 1. Dependencies of generated columns
 
-/// Handle `ALTER TABLE [ADD] COLUMN` statements.
+/// Handle `ALTER SOURCE ADD [COLUMN] [IF NOT EXISTS]` statements.
 pub async fn handle_alter_source_column(
     handler_args: HandlerArgs,
     source_name: ObjectName,
@@ -103,15 +103,24 @@ pub async fn handle_alter_source_column(
 
     let columns = &mut catalog.columns;
     match operation {
-        AlterSourceOperation::AddColumn { column_def } => {
+        AlterSourceOperation::AddColumn {
+            column_def,
+            if_not_exists,
+        } => {
             let new_column_name = column_def.name.real_value();
             if columns
                 .iter()
                 .any(|c| c.column_desc.name == new_column_name)
             {
-                Err(ErrorCode::InvalidInputSyntax(format!(
+                let message = format!(
                     "column \"{new_column_name}\" of source \"{source_name}\" already exists"
-                )))?
+                );
+                if if_not_exists {
+                    return Ok(PgResponse::builder(StatementType::ALTER_SOURCE)
+                        .notice(format!("{message}, skipping"))
+                        .into());
+                }
+                return Err(ErrorCode::InvalidInputSyntax(message).into());
             }
 
             // add column name is from user, so we still have check for reserved column name

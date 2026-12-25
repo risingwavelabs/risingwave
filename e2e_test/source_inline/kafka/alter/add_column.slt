@@ -62,8 +62,13 @@ select * from t;
 ----
 1
 
-# alter source
 statement ok
+alter source s1 add column if not exists v2 varchar;
+
+statement ok
+alter source s1 add column if not exists v2 varchar;
+
+statement error column "v2" of source "s1" already exists
 alter source s1 add column v2 varchar;
 
 # alter source with null column
@@ -160,7 +165,7 @@ table description	s1	NULL	NULL
 query TT
 show create source s1;
 ----
-public.s1 CREATE SOURCE s1 (v1 INT, v2 CHARACTER VARYING, v3 INT) WITH (connector = 'kafka', properties.bootstrap.server = 'message_queue:29092', topic = 'kafka_alter', scan.startup.mode = 'earliest') FORMAT PLAIN ENCODE JSON
+public.s1 CREATE SOURCE s1 (v1 INT, v2 CHARACTER VARYING, v3 INT) WITH (connector = 'kafka', properties.bootstrap.server = '<slt:ignore>:29092', topic = 'kafka_alter', scan.startup.mode = 'earliest') FORMAT PLAIN ENCODE JSON
 
 
 system ok
