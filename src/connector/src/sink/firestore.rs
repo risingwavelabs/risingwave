@@ -18,7 +18,7 @@ use std::time::Duration;
 use anyhow::anyhow;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use firestore::{FirestoreDb, FirestoreDbOptions};
+use firestore::{FirestoreDb, FirestoreDbOptions, gcloud_sdk};
 use futures::StreamExt;
 use gcloud_sdk::google::firestore::admin::v1::GetDatabaseRequest;
 use gcloud_sdk::google::firestore::admin::v1::database::DatabaseEdition;
@@ -134,53 +134,60 @@ impl EnforceSecret for FirestoreConfig {
 }
 
 impl FirestoreConfig {
-    pub async fn build_client(&self) -> Result<FirestoreDb> {
-        self.build_client_with_emulator(std::env::var("FIRESTORE_EMULATOR_HOST").ok())
-            .await
-    }
-
-    async fn build_client_with_emulator(
-        &self,
-        emulator_host: Option<String>,
-    ) -> Result<FirestoreDb> {
-        let mut options = if let Some(ref database_id) = self.database_id {
+    fn client_options(&self) -> FirestoreDbOptions {
+        if let Some(ref database_id) = self.database_id {
             FirestoreDbOptions::new(self.project_id.clone()).with_database_id(database_id.clone())
         } else {
             FirestoreDbOptions::new(self.project_id.clone())
-        };
-
-        if let Some(ref host) = emulator_host {
-            options.firebase_api_url = Some(format!("http://{host}"));
         }
-        let (scopes, token_source) = self.token_source(emulator_host.is_some());
-        FirestoreDb::with_options_token_source(options, scopes, token_source)
-            .await
-            .map_err(|e| {
-                SinkError::Firestore(anyhow!(e).context("failed to create Firestore client"))
-            })
     }
 
-    fn token_source(&self, emulator: bool) -> (Vec<String>, gcloud_sdk::TokenSourceType) {
-        use gcloud_sdk::{ExternalJwtFunctionSource, GCP_DEFAULT_SCOPES, Token, TokenSourceType};
-        if emulator {
-            // Neither the data client nor the metadata client should fetch ADC or
-            // forward configured cloud credentials to an emulator.
-            let source = ExternalJwtFunctionSource::new(|| async {
-                Ok(Token::new(
-                    "Bearer".to_owned(),
-                    "owner".to_owned().into(),
-                    chrono::Utc::now() + chrono::Duration::hours(1),
-                ))
-            });
-            (vec![], TokenSourceType::ExternalSource(Box::new(source)))
-        } else if let Some(ref cred) = self.credentials {
-            (
-                GCP_DEFAULT_SCOPES.clone(),
-                TokenSourceType::Json(cred.clone()),
-            )
-        } else {
-            (GCP_DEFAULT_SCOPES.clone(), TokenSourceType::Default)
+    pub async fn build_client(&self) -> Result<FirestoreDb> {
+        let options = self.client_options();
+        let client = match &self.credentials {
+            Some(credentials) => {
+                FirestoreDb::with_options_auth(options, Self::credentials(credentials)?).await
+            }
+            None => FirestoreDb::with_options(options).await,
+        };
+        client.map_err(|e| {
+            SinkError::Firestore(anyhow!(e).context("failed to create Firestore client"))
+        })
+    }
+
+    /// Credentials of the key types `firestore.credentials` accepted before gcloud-sdk 0.33
+    /// ([gcloud-sdk 0.28.4](https://docs.rs/gcloud-sdk/0.28.4/src/gcloud_sdk/token_source/credentials.rs.html#14)),
+    /// dispatched as google-cloud-auth does for ADC only
+    /// ([google-cloud-auth 1.19.0](https://docs.rs/google-cloud-auth/1.19.0/src/google_cloud_auth/credentials.rs.html#747)).
+    fn credentials(
+        credentials: &str,
+    ) -> Result<gcloud_sdk::google_cloud_auth::credentials::Credentials> {
+        use gcloud_sdk::GCP_DEFAULT_SCOPES;
+        use gcloud_sdk::google_cloud_auth::credentials::{
+            external_account, impersonated, service_account, user_account,
+        };
+        let json: JsonValue = serde_json::from_str(credentials).map_err(|e| {
+            SinkError::Config(anyhow!(e).context("firestore.credentials is not valid JSON"))
+        })?;
+        let scopes = GCP_DEFAULT_SCOPES.clone();
+        match json.get("type").and_then(JsonValue::as_str) {
+            Some("service_account") => service_account::Builder::new(json)
+                .with_access_specifier(service_account::AccessSpecifier::from_scopes(scopes))
+                .build(),
+            Some("authorized_user") => user_account::Builder::new(json).with_scopes(scopes).build(),
+            Some("external_account") => external_account::Builder::new(json)
+                .with_scopes(scopes)
+                .build(),
+            Some("impersonated_service_account") => {
+                impersonated::Builder::new(json).with_scopes(scopes).build()
+            }
+            other => {
+                return Err(SinkError::Config(anyhow!(
+                    "unsupported firestore.credentials type: {other:?}"
+                )));
+            }
         }
+        .map_err(|e| SinkError::Config(anyhow!(e).context("invalid firestore.credentials")))
     }
 
     async fn validate_decimal_mode(&self, schema: &Schema, client: &FirestoreDb) -> Result<()> {
@@ -193,7 +200,7 @@ impl FirestoreConfig {
             return Ok(());
         }
         let edition =
-            tokio::time::timeout(DATABASE_METADATA_TIMEOUT, self.database_edition(client))
+            tokio::time::timeout(DATABASE_METADATA_TIMEOUT, Self::database_edition(client))
                 .await
                 .map_err(|_| {
                     SinkError::Firestore(anyhow!("Firestore database metadata request timed out"))
@@ -212,30 +219,13 @@ impl FirestoreConfig {
         }
     }
 
-    async fn database_edition(&self, client: &FirestoreDb) -> Result<Option<i32>> {
-        let options = client.get_options();
-        let (scopes, token_source) = self.token_source(options.firebase_api_url.is_some());
-        let admin = gcloud_sdk::GoogleApi::from_function_with_token_source(
-            FirestoreAdminClient::new,
-            options
-                .firebase_api_url
-                .as_deref()
-                .unwrap_or("https://firestore.googleapis.com"),
-            Some(client.get_database_path().to_owned()),
-            scopes,
-            token_source,
-        )
-        .await
-        .map_err(|error| {
-            SinkError::Firestore(
-                anyhow!(error).context("failed to create Firestore metadata client"),
-            )
-        })?;
+    async fn database_edition(client: &FirestoreDb) -> Result<Option<i32>> {
+        let mut admin = client.client().get_with(FirestoreAdminClient::new);
         let mut request = tonic::Request::new(GetDatabaseRequest {
             name: client.get_database_path().to_owned(),
         });
         request.set_timeout(DATABASE_METADATA_TIMEOUT);
-        match admin.get().get_database(request).await {
+        match admin.get_database(request).await {
             Ok(response) => Ok(Some(response.into_inner().database_edition)),
             Err(error)
                 if matches!(
@@ -692,6 +682,7 @@ fn firestore_value_size(value: &Value) -> usize {
         ValueType::GeoPointValue(_) => 16,
         ValueType::ReferenceValue(value) => value.len() + 16,
         ValueType::FieldReferenceValue(_)
+        | ValueType::VariableReferenceValue(_)
         | ValueType::FunctionValue(_)
         | ValueType::PipelineValue(_) => {
             unreachable!("query-only Firestore values are never emitted by the row encoder")

@@ -49,7 +49,7 @@ pub mod system;
 pub mod utils;
 use std::collections::BTreeMap;
 use std::fs;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use anyhow::Context;
 use clap::ValueEnum;
@@ -72,7 +72,7 @@ use crate::for_all_params;
 pub const MAX_CONNECTION_WINDOW_SIZE: u32 = (1 << 31) - 1;
 /// Use a large value for HTTP/2 stream window size to improve the performance of remote exchange,
 /// as we don't rely on this for back-pressure.
-pub const STREAM_WINDOW_SIZE: u32 = 32 * 1024 * 1024; // 32 MB
+pub const STREAM_WINDOW_SIZE: u32 = 32 * 1024 * 1024; // 32 MiB
 
 /// [`RwConfig`] corresponds to the whole config file `risingwave.toml`. Each field corresponds to a
 /// section.
@@ -136,11 +136,37 @@ pub struct RpcClientConfig {
     /// Set to 0 to keep the previous unlimited behavior.
     #[serde(default = "default::developer::rpc_client_pool_setup_concurrency")]
     pub pool_setup_concurrency: usize,
+    /// Initial receive window, in bytes, for each HTTP/2 stream.
+    /// Valid values are 1 through 2147483647.
+    #[serde(skip, default = "default::developer::stream_window_size")]
+    pub stream_window_size: u32,
+    #[serde(skip)]
+    #[config_doc(omitted)]
+    pub keepalive: RpcKeepaliveConfig,
+}
+
+#[serde_with::apply(Option => #[serde(with = "none_as_empty_string")])]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RpcKeepaliveConfig {
+    /// Interval in seconds between HTTP/2 keepalive pings.
+    #[serde(default)]
+    pub http2_keep_alive_interval: Option<NonZeroU64>,
+    /// Time in seconds to wait for a keepalive ping acknowledgement.
+    #[serde(default)]
+    pub keep_alive_timeout: Option<NonZeroU64>,
+    /// Whether to send keepalive pings when there are no active RPCs.
+    #[serde(default)]
+    pub keep_alive_while_idle: Option<bool>,
 }
 
 pub use risingwave_common_metrics::MetricLevel;
 
 impl RwConfig {
+    /// Validate configuration constraints after loading and applying CLI overrides.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.streaming.validate()
+    }
+
     pub const fn default_connection_pool_size(&self) -> u16 {
         self.server.connection_pool_size
     }
@@ -221,6 +247,10 @@ pub mod default {
 
         pub fn stream_chunk_size() -> usize {
             256
+        }
+
+        pub fn stream_window_size() -> u32 {
+            crate::config::STREAM_WINDOW_SIZE
         }
 
         pub fn stream_exchange_initial_permits() -> usize {
@@ -552,6 +582,81 @@ pub mod tests {
         let expected = rw_config_to_markdown();
         let actual = expect_test::expect_file!["../../../config/docs.md"];
         actual.assert_eq(&expected);
+    }
+
+    #[test]
+    fn test_meta_worker_client_keepalive() {
+        let config: RwConfig = toml::from_str(
+            r#"
+            [meta.developer.compute_client_config]
+            http2_keep_alive_interval = 30
+            keep_alive_while_idle = false
+
+            [meta.developer.stream_client_config]
+            connect_timeout_secs = 7
+            keep_alive_timeout = 5
+            keep_alive_while_idle = true
+            "#,
+        )
+        .unwrap();
+        let compute = &config.meta.developer.compute_client_config.keepalive;
+        assert_eq!(compute.http2_keep_alive_interval, NonZeroU64::new(30));
+        assert_eq!(compute.keep_alive_timeout, None);
+        assert_eq!(compute.keep_alive_while_idle, Some(false));
+
+        let stream = &config.meta.developer.stream_client_config;
+        assert_eq!(stream.connect_timeout_secs, 7);
+        assert_eq!(stream.keepalive.http2_keep_alive_interval, None);
+        assert_eq!(stream.keepalive.keep_alive_timeout, NonZeroU64::new(5));
+        assert_eq!(stream.keepalive.keep_alive_while_idle, Some(true));
+    }
+
+    #[test]
+    fn test_meta_worker_client_rejects_zero_keepalive_durations() {
+        for client in ["compute_client_config", "stream_client_config"] {
+            for setting in ["http2_keep_alive_interval", "keep_alive_timeout"] {
+                let config = format!("[meta.developer.{client}]\n{setting} = 0");
+                assert!(toml::from_str::<RwConfig>(&config).is_err(), "{config}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_stream_window_size() {
+        assert_eq!(
+            RpcClientConfig::default().stream_window_size,
+            32 * 1024 * 1024
+        );
+        for (size, valid) in [
+            (0, false),
+            (1, true),
+            (1 << 20, true),
+            (i32::MAX as u32, true),
+            (1 << 31, false),
+        ] {
+            let config: RwConfig = toml::from_str(&format!(
+                r#"
+                [streaming.developer.compute_client_config]
+                stream_window_size = {size}
+                connect_timeout_secs = 17
+                pool_setup_concurrency = 3
+                "#
+            ))
+            .unwrap();
+            let client = &config.streaming.developer.compute_client_config;
+            assert_eq!(client.stream_window_size, size);
+            assert_eq!(
+                config
+                    .batch
+                    .developer
+                    .compute_client_config
+                    .stream_window_size,
+                STREAM_WINDOW_SIZE
+            );
+            assert_eq!(client.connect_timeout_secs, 17);
+            assert_eq!(client.pool_setup_concurrency, 3);
+            assert_eq!(config.validate().is_ok(), valid);
+        }
     }
 
     #[test]

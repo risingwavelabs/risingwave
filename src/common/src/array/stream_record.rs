@@ -107,8 +107,7 @@ impl<R> Record<R> {
 
     /// Map the row in the record to another row.
     pub fn map<R2>(self, f: impl Fn(R) -> R2) -> Record<R2> {
-        let Ok(record) = self.try_map::<R2, Infallible>(|row| Ok(f(row)));
-        record
+        self.try_map::<R2, Infallible>(|row| Ok(f(row))).into_ok()
     }
 }
 

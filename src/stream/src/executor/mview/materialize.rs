@@ -47,9 +47,9 @@ use crate::consistency::consistency_panic;
 use crate::executor::error::ErrorKind;
 use crate::executor::monitor::MaterializeMetrics;
 use crate::executor::mview::RefreshProgressTable;
-use crate::executor::mview::cache::{MaterializeCache, toast};
+use crate::executor::mview::cache::{MaterializeCache, placeholder};
 use crate::executor::prelude::*;
-use crate::executor::{BarrierInner, BarrierMutationType};
+use crate::executor::{BarrierInner, BarrierMutationType, LoadAction};
 use crate::task::LocalBarrierManager;
 
 #[derive(Debug, Clone)]
@@ -92,11 +92,16 @@ pub struct MaterializeExecutor<S: StateStore, SD: ValueRowSerde> {
     /// The cache for conflict handling. `None` if conflict behavior is `NoCheck`.
     materialize_cache: Option<MaterializeCache>,
 
-    /// Indices of columns that may carry a Debezium unchanged-TOAST placeholder
-    /// (PostgreSQL CDC only). Mirrors the value passed into `MaterializeCache`.
-    /// Used at runtime to prevent the `Overwrite -> NoCheck` downgrade from
-    /// bypassing the placeholder replacement path.
-    toastable_column_indices: Option<Vec<usize>>,
+    /// Indices of columns whose value Debezium may replace with its placeholder when an UPDATE
+    /// leaves them unchanged and the upstream did not log them. On conflict, a placeholder in
+    /// these columns is replaced with the stored row's value.
+    ///
+    /// PostgreSQL TOAST values are one case. Oracle LOB, XML and extended string values are
+    /// another.
+    ///
+    /// Mirrors the value passed into `MaterializeCache`. Used at runtime to prevent the
+    /// `Overwrite -> NoCheck` downgrade from bypassing the placeholder replacement path.
+    placeholder_column_indices: Option<Vec<usize>>,
 
     conflict_behavior: ConflictBehavior,
 
@@ -130,26 +135,29 @@ pub struct RefreshableMaterializeArgs<S: StateStore, SD: ValueRowSerde> {
     /// Table catalog for staging table
     pub staging_table_catalog: Table,
 
-    /// During data refresh (between `RefreshStart` and `LoadFinish`),
+    /// During data refresh (between `Load { Start }` and `LoadFinish`),
     /// data will be written to both the main table and the staging table.
     ///
     /// The staging table is PK-only.
     ///
     /// After `LoadFinish`, we will do a `DELETE FROM main_table WHERE pk NOT IN (SELECT pk FROM staging_table)`.
-    /// The commit of the `RefreshStart` barrier truncates the staging table, so every cycle loads
+    /// The commit of the `Load { Start }` barrier truncates the staging table, so every cycle loads
     /// into an empty one.
     pub staging_table: StateTableInner<S, SD>,
 
     /// Per-vnode merge progress of the current cycle; the merge resumes from it after every barrier.
     pub progress_table: RefreshProgressTable<S>,
 
-    /// `prev` epoch of the running cycle's `RefreshStart` barrier, `None` outside a cycle. The
+    /// `prev` epoch of the running cycle's `Load { Start }` barrier, `None` outside a cycle. The
     /// staging truncation is committed at that epoch, so the merge waits for it to be visible
     /// locally.
     pub refresh_start_prev_epoch: Option<u64>,
 
     /// Table ID for this refreshable materialized view
     pub table_id: TableId,
+
+    /// The table's associated source, which the loads of its refreshes are addressed to
+    pub associated_source_id: SourceId,
 }
 
 impl<S: StateStore, SD: ValueRowSerde> RefreshableMaterializeArgs<S, SD> {
@@ -164,8 +172,14 @@ impl<S: StateStore, SD: ValueRowSerde> RefreshableMaterializeArgs<S, SD> {
         staging_table_catalog: &Table,
         progress_state_table: &Table,
         vnodes: Option<Arc<Bitmap>>,
-    ) -> Self {
+    ) -> StreamExecutorResult<Self> {
         let table_id = table_catalog.id;
+        let associated_source_id = table_catalog
+            .optional_associated_source_id
+            .ok_or_else(|| {
+                anyhow::anyhow!("refreshable table {table_id} must have an associated source")
+            })?
+            .into();
 
         // staging table is pk-only, and we don't need to check value consistency
         let staging_table = StateTableInner::from_table_catalog_inconsistent_op(
@@ -188,14 +202,15 @@ impl<S: StateStore, SD: ValueRowSerde> RefreshableMaterializeArgs<S, SD> {
 
         debug_assert_eq!(staging_table.vnodes(), progress_table.vnodes());
 
-        Self {
+        Ok(Self {
             table_catalog: table_catalog.clone(),
             staging_table_catalog: staging_table_catalog.clone(),
             staging_table,
             progress_table,
             refresh_start_prev_epoch: None,
             table_id,
-        }
+            associated_source_id,
+        })
     }
 }
 
@@ -248,16 +263,18 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
             .map(|col| col.column_desc.as_ref().unwrap().into())
             .collect();
 
-        // Extract TOAST-able column indices from table columns.
-        // Only for PostgreSQL CDC tables.
-        let toastable_column_indices = if table_catalog.cdc_table_type()
-            == risingwave_pb::catalog::table::CdcTableType::Postgres
-        {
-            let toastable_indices: Vec<usize> = table_columns
+        // Extract placeholder column indices from table columns.
+        // Only for PostgreSQL and Oracle CDC tables.
+        let placeholder_column_indices = if matches!(
+            table_catalog.cdc_table_type(),
+            risingwave_pb::catalog::table::CdcTableType::Postgres
+                | risingwave_pb::catalog::table::CdcTableType::Oracle
+        ) {
+            let placeholder_column_indices: Vec<usize> = table_columns
                 .iter()
                 .enumerate()
                 .filter_map(|(index, column)| match &column.data_type {
-                    // Currently supports TOAST updates for:
+                    // Currently supports placeholders for:
                     // - jsonb (DataType::Jsonb)
                     // - varchar (DataType::Varchar)
                     // - bytea (DataType::Bytea)
@@ -265,7 +282,7 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
                     // - One-dimensional arrays of the above types (DataType::List)
                     //   Note: Some array types may not be fully supported yet, see issue  https://github.com/risingwavelabs/risingwave/issues/22916 for details.
 
-                    // For details on how TOAST values are handled, see comments in `is_debezium_unavailable_value`.
+                    // For details on how placeholders are detected, see comments in `is_debezium_placeholder`.
                     DataType::Varchar
                     | DataType::List(_)
                     | DataType::Bytea
@@ -275,10 +292,10 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
                 })
                 .collect();
 
-            if toastable_indices.is_empty() {
+            if placeholder_column_indices.is_empty() {
                 None
             } else {
-                Some(toastable_indices)
+                Some(placeholder_column_indices)
             }
         } else {
             None
@@ -353,10 +370,10 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
                 row_serde,
                 version_column_indices.clone(),
                 conflict_behavior,
-                toastable_column_indices.clone(),
+                placeholder_column_indices.clone(),
                 cache_metrics,
             ),
-            toastable_column_indices,
+            placeholder_column_indices,
             conflict_behavior,
             cleaned_by_ttl_watermark,
             version_column_indices,
@@ -439,20 +456,20 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
                                 // while outputting inconsistent changes to downstream which no one will subscribe to.
                                 // For tables with watermark TTL (indicated by `cleaned_by_ttl_watermark`), conflict check must be enabled.
                                 // TODO(ttl): differentiate between table consistency and downstream consistency.
-                                // When the table carries TOAST-able columns (PostgreSQL CDC), the
-                                // `MaterializeCache` is the only place where the Debezium
-                                // unchanged-TOAST placeholder is detected and swapped for the row's
-                                // previous value. Demoting to `NoCheck` would let the placeholder land
-                                // in state, so only demote chunks without any placeholder (e.g. the
-                                // snapshot rows of a CDC backfill).
+                                // When the table carries placeholder columns (PostgreSQL or Oracle
+                                // CDC), the `MaterializeCache` is the only place where the Debezium
+                                // placeholder is detected and swapped for the row's previous value.
+                                // Demoting to `NoCheck` would let the placeholder land in state, so
+                                // only demote chunks without any placeholder (e.g. the snapshot rows
+                                // of a CDC backfill).
                                 let optimized_conflict_behavior = if let ConflictBehavior::Overwrite =
                                     self.conflict_behavior
                                     && !self.state_table.is_consistent_op()
                                     && !self.cleaned_by_ttl_watermark
                                     && self.version_column_indices.is_empty()
-                                    && self.toastable_column_indices.as_ref().is_none_or(
+                                    && self.placeholder_column_indices.as_ref().is_none_or(
                                         |indices| {
-                                            !toast::chunk_has_unavailable_value(&chunk, indices)
+                                            !placeholder::chunk_has_placeholder(&chunk, indices)
                                         },
                                     ) {
                                     ConflictBehavior::NoCheck
@@ -530,9 +547,9 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
                                         }
                                     }
                                     ConflictBehavior::NoCheck => {
-                                        // Demoted TOAST chunks bypass the cache: write them through so a
+                                        // Demoted chunks bypass the cache: write them through so a
                                         // later placeholder is not filled from a stale cached row.
-                                        if self.toastable_column_indices.is_some()
+                                        if self.placeholder_column_indices.is_some()
                                             && let Some(cache) = &mut self.materialize_cache
                                         {
                                             cache.write_through(&chunk, &self.state_table);
@@ -759,18 +776,18 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
                     let mut wait_staging_visible = None;
                     if let Some(ref mut refresh_args) = self.refresh_args {
                         match barrier.mutation.as_deref() {
-                            Some(Mutation::RefreshStart {
-                                table_id: refresh_table_id,
-                                associated_source_id: _,
-                            }) if *refresh_table_id == refresh_args.table_id => {
+                            Some(Mutation::Load {
+                                source_id,
+                                action: LoadAction::Start,
+                            }) if *source_id == refresh_args.associated_source_id => {
                                 if refresh_args.is_refreshing() {
                                     consistency_panic!(
-                                        table_id = %refresh_table_id,
-                                        "RefreshStart received while a refresh is in progress"
+                                        table_id = %refresh_args.table_id,
+                                        "load started while a refresh is in progress"
                                     );
                                 }
                                 refresh_args.refresh_start_prev_epoch = Some(barrier.epoch.prev);
-                                tracing::info!(table_id = %refresh_table_id, "RefreshStart barrier received");
+                                tracing::info!(table_id = %refresh_args.table_id, "load started, staging the refresh");
 
                                 // Initialize progress tracking for all VNodes
                                 Self::init_refresh_progress(
@@ -781,33 +798,20 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
                             }
                             Some(Mutation::LoadFinish {
                                 associated_source_id: load_finish_source_id,
-                            }) => {
-                                // Get associated source id from table catalog
-                                let associated_source_id: SourceId = match refresh_args
-                                    .table_catalog
-                                    .optional_associated_source_id
-                                {
-                                    Some(id) => id.into(),
-                                    None => unreachable!("associated_source_id is not set"),
-                                };
-
-                                if *load_finish_source_id == associated_source_id {
-                                    if !refresh_args.is_refreshing() {
-                                        // Merging now would run against an empty staging table.
-                                        consistency_panic!(
-                                            table_id = %refresh_args.table_id,
-                                            "LoadFinish received without a refresh in progress"
-                                        );
-                                    } else {
-                                        tracing::info!(
-                                            %load_finish_source_id,
-                                            "LoadFinish received, starting data replacement"
-                                        );
-                                        *expect_next_state =
-                                            MaterializeStreamState::<_>::MergingData;
-                                        wait_staging_visible =
-                                            refresh_args.refresh_start_prev_epoch;
-                                    }
+                            }) if *load_finish_source_id == refresh_args.associated_source_id => {
+                                if !refresh_args.is_refreshing() {
+                                    // Merging now would run against an empty staging table.
+                                    consistency_panic!(
+                                        table_id = %refresh_args.table_id,
+                                        "LoadFinish received without a refresh in progress"
+                                    );
+                                } else {
+                                    tracing::info!(
+                                        %load_finish_source_id,
+                                        "LoadFinish received, starting data replacement"
+                                    );
+                                    *expect_next_state = MaterializeStreamState::<_>::MergingData;
+                                    wait_staging_visible = refresh_args.refresh_start_prev_epoch;
                                 }
                             }
                             _ => {}
@@ -1184,7 +1188,7 @@ impl<S: StateStore> MaterializeExecutor<S, BasicSerde> {
         table_id: TableId,
         keys: Vec<ColumnOrder>,
         column_ids: Vec<risingwave_common::catalog::ColumnId>,
-        toastable_column_indices: Vec<usize>,
+        placeholder_column_indices: Vec<usize>,
     ) -> Self {
         Self::for_test_inner(
             input,
@@ -1196,7 +1200,7 @@ impl<S: StateStore> MaterializeExecutor<S, BasicSerde> {
             ConflictBehavior::Overwrite,
             None,
             None,
-            Some(toastable_column_indices),
+            Some(placeholder_column_indices),
             false,
         )
         .await
@@ -1214,7 +1218,7 @@ impl<S: StateStore> MaterializeExecutor<S, BasicSerde> {
         conflict_behavior: ConflictBehavior,
         stream_key: Option<Vec<usize>>,
         ttl_column: Option<usize>,
-        toastable_column_indices: Option<Vec<usize>>,
+        placeholder_column_indices: Option<Vec<usize>>,
         may_have_downstream: bool,
     ) -> Self {
         use risingwave_common::util::iter_util::ZipEqFast;
@@ -1273,10 +1277,10 @@ impl<S: StateStore> MaterializeExecutor<S, BasicSerde> {
                 row_serde,
                 vec![],
                 conflict_behavior,
-                toastable_column_indices.clone(),
+                placeholder_column_indices.clone(),
                 cache_metrics,
             ),
-            toastable_column_indices,
+            placeholder_column_indices,
             conflict_behavior,
             cleaned_by_ttl_watermark: ttl_column.is_some(),
             version_column_indices: vec![],
@@ -1396,7 +1400,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(3_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -1414,7 +1418,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(7_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -1500,7 +1504,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(1_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -1586,7 +1590,7 @@ mod tests {
             let row = table
                 .get_row(
                     &OwnedRow::new(vec![Some(1_i32.into())]),
-                    HummockReadEpoch::NoWait(u64::MAX),
+                    HummockReadEpoch::Committed(u64::MAX),
                 )
                 .await
                 .unwrap();
@@ -1683,7 +1687,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(3_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -1695,7 +1699,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(1_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -1707,7 +1711,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(2_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -1811,7 +1815,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(8_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -1829,7 +1833,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(7_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -1842,7 +1846,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(3_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -1852,7 +1856,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(5_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -1868,7 +1872,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(1_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -1881,7 +1885,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(2_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -1894,7 +1898,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(9_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2056,7 +2060,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(3_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2068,7 +2072,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(1_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2080,7 +2084,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(2_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2176,7 +2180,7 @@ mod tests {
         let row = table
             .get_row(
                 &OwnedRow::new(vec![Some(1_i32.into())]),
-                HummockReadEpoch::NoWait(u64::MAX),
+                HummockReadEpoch::Committed(u64::MAX),
             )
             .await
             .unwrap();
@@ -2277,7 +2281,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(8_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2295,7 +2299,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(7_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2308,7 +2312,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(3_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2318,7 +2322,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(5_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2335,7 +2339,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(1_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2348,7 +2352,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(2_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2361,7 +2365,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(9_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2465,7 +2469,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(8_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2477,7 +2481,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(2_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2492,7 +2496,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(7_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2505,7 +2509,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(3_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2515,7 +2519,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(5_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2532,7 +2536,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(7_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2545,7 +2549,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(2_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();
@@ -2555,7 +2559,7 @@ mod tests {
                 let row = table
                     .get_row(
                         &OwnedRow::new(vec![Some(9_i32.into())]),
-                        HummockReadEpoch::NoWait(u64::MAX),
+                        HummockReadEpoch::Committed(u64::MAX),
                     )
                     .await
                     .unwrap();

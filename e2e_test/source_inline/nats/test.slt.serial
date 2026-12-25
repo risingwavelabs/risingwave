@@ -67,6 +67,38 @@ python3 e2e_test/source_inline/nats/operation.py validate_state "t_nats" 4
 system ok
 python3 e2e_test/source_inline/nats/operation.py ensure_all_ack "teststream" "demo1"
 
+# test begin: explicit ack policy
+# Each message is acked on its own. Successful acks must be counted as successes,
+# not as failures (#27724).
+
+statement ok
+create table t_nats_explicit ( i int ) with (
+  connector = 'nats',
+  server_url='${RISEDEV_NATS_SERVER_URL}',
+  subject='testsubject',
+  connect_mode='plain',
+  consumer.durable_name = 'demo_explicit',
+  consumer.ack_policy = 'explicit',
+  stream='teststream',
+  consumer.max_ack_pending = '100000')
+format plain encode json;
+
+query T retry 3 backoff 5s
+select count(*) >= 100 from t_nats_explicit;
+----
+t
+
+system ok
+python3 e2e_test/source_inline/nats/operation.py validate_ack_metrics "t_nats_explicit"
+
+system ok
+python3 e2e_test/source_inline/nats/operation.py ensure_all_ack "teststream" "demo_explicit"
+
+statement ok
+drop table t_nats_explicit;
+
+# test end
+
 statement ok
 alter table t_nats set PARALLELISM to 6;
 

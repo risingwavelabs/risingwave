@@ -144,6 +144,7 @@ for_all_wrapped_id_fields! (
         Subscription {
             id: SubscriptionId,
             dependent_table_id: TableId,
+            cross_db_downstream_job_id: JobId,
             schema_id: SchemaId,
             database_id: DatabaseId,
             owner: UserId,
@@ -259,6 +260,9 @@ for_all_wrapped_id_fields! (
         AlterSwapRenameRequest.ObjectNameSwapPair {
             src_object_id: ObjectId,
             dst_object_id: ObjectId,
+        }
+        AutoSchemaChangeResult {
+            table_id: TableId,
         }
         CompactIcebergTableRequest {
             sink_id: SinkId,
@@ -691,6 +695,10 @@ for_all_wrapped_id_fields! (
             fragment_id: FragmentId,
             worker_id: WorkerId,
         }
+        ListBoundedJobsResponse.BoundedJob {
+            job_id: JobId,
+            source_id: SourceId,
+        }
         ListCdcProgressResponse {
             cdc_progress: JobId,
         }
@@ -749,6 +757,7 @@ for_all_wrapped_id_fields! (
         }
         WarmUpTableCacheRequest {
             table_id: TableId,
+            user_id: UserId,
         }
         WorkerReschedule {
             worker_actor_diff: WorkerId,
@@ -838,11 +847,11 @@ for_all_wrapped_id_fields! (
             sink_id: SinkId,
             task_id: IcebergCompactionTaskId,
         }
-        ListFinishMutation {
-            associated_source_id: SourceId,
-        }
         LoadFinishMutation {
             associated_source_id: SourceId,
+        }
+        LoadId {
+            source_id: SourceId,
         }
         LookupNode {
             table_id: TableId,
@@ -853,10 +862,6 @@ for_all_wrapped_id_fields! (
         }
         MergeNode {
             upstream_fragment_id: FragmentId,
-        }
-        RefreshStartMutation {
-            table_id: TableId,
-            associated_source_id: SourceId,
         }
         SinkDesc {
             id: SinkId,
@@ -918,7 +923,7 @@ for_all_wrapped_id_fields! (
             actor_splits: ActorId,
             actor_vnode_bitmap_update: ActorId,
             actor_new_dispatchers: ActorId,
-            sink_add_columns: SinkId,
+            sink_schema_change: SinkId,
         }
         UpdateMutation.DispatcherUpdate {
             actor_id: ActorId,
@@ -948,8 +953,6 @@ for_all_wrapped_id_fields! (
             table_watermarks: TableId,
             vector_index_adds: TableId,
             worker_id: WorkerId,
-            list_finished_source_ids: SourceId,
-            load_finished_source_ids: SourceId,
             partial_graph_id: PartialGraphId,
         }
         BarrierCompleteResponse.CdcSourceOffsetUpdated {
@@ -968,15 +971,8 @@ for_all_wrapped_id_fields! (
             reporter_actor_id: ActorId,
             sink_id: SinkId,
         }
-        BarrierCompleteResponse.ListFinishedSource {
+        BarrierCompleteResponse.LoadProgress {
             reporter_actor_id: ActorId,
-            table_id: TableId,
-            associated_source_id: SourceId,
-        }
-        BarrierCompleteResponse.LoadFinishedSource {
-            reporter_actor_id: ActorId,
-            table_id: TableId,
-            associated_source_id: SourceId,
         }
         BarrierCompleteResponse.LocalSstableInfo {
             table_stats_map: TableId,

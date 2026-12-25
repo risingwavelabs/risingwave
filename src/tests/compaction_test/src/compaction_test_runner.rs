@@ -633,7 +633,7 @@ async fn open_hummock_iters(
     for &epoch in snapshots {
         let snapshot = hummock
             .new_read_snapshot(
-                HummockReadEpoch::NoWait(epoch),
+                HummockReadEpoch::Committed(epoch),
                 NewReadSnapshotOptions {
                     table_id,
                     table_option: TableOption::default(),
@@ -713,7 +713,7 @@ pub async fn create_hummock_store_with_metrics(
     };
 
     let state_store_impl = StateStoreImpl::new(
-        &opts.state_store,
+        opts.state_store.as_str().into(),
         Role::None,
         storage_opts,
         Arc::new(MonitoredHummockMetaClient::new(

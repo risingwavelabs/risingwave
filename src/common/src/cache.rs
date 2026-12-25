@@ -369,8 +369,7 @@ impl<K: LruKey, T: LruValue> LruHandleTable<K, T> {
         F: FnMut(&K, &T),
     {
         unsafe {
-            for idx in 0..self.list.len() {
-                let mut ptr = self.list[idx];
+            for mut ptr in self.list.iter().copied() {
                 while !ptr.is_null() {
                     f((*ptr).get_key(), (*ptr).get_value());
                     ptr = (*ptr).next_hash;

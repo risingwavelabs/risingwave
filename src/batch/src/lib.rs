@@ -15,7 +15,7 @@
 #![feature(trait_alias)]
 #![cfg_attr(coverage, feature(coverage_attribute))]
 #![feature(coroutines)]
-#![feature(proc_macro_hygiene, stmt_expr_attributes)]
+#![feature(stmt_expr_attributes)]
 #![recursion_limit = "256"]
 #![feature(error_generic_member_access)]
 #![feature(map_try_insert)]

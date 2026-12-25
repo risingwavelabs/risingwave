@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -39,14 +39,13 @@ use thiserror_ext::AsReport;
 use crate::TableCatalog;
 use crate::binder::{
     BoundBaseTable, BoundGapFill, BoundIcebergMetadataTable, BoundJoin, BoundMatchRecognize,
-    BoundShare, BoundShareInput, BoundSource, BoundSystemTable, BoundWatermark,
-    BoundWindowTableFunction, Relation, WindowTableFunctionKind,
+    BoundQuery, BoundShare, BoundShareInput, BoundSource, BoundSystemTable, BoundWatermark,
+    BoundWindowTableFunction, Relation, ShareId, WindowTableFunctionKind,
 };
 use crate::catalog::source_catalog::SourceCatalog;
 use crate::error::{ErrorCode, Result};
 use crate::expr::{CastContext, Expr, ExprImpl, ExprType, FunctionCall, InputRef, Literal};
 use crate::handler::cdc::derive_connect_properties_for_cdc_table;
-use crate::optimizer::IcebergSnapshotInfo;
 use crate::optimizer::plan_node::generic::{self, GenericPlanRef, SourceNodeKind};
 use crate::optimizer::plan_node::utils::to_iceberg_time_travel_as_of;
 use crate::optimizer::plan_node::{
@@ -56,6 +55,7 @@ use crate::optimizer::plan_node::{
     LogicalUnion, LogicalValues,
 };
 use crate::optimizer::property::Cardinality;
+use crate::optimizer::{IcebergSnapshotInfo, RelationCollectorVisitor};
 use crate::planner::{PlanFor, Planner};
 use crate::scheduler::ReadSnapshot;
 use crate::utils::{ColIndexMapping, Condition};
@@ -592,17 +592,16 @@ source: {:?}",
 
     pub(super) fn plan_share(&mut self, share: BoundShare) -> Result<PlanRef> {
         match share.input {
-            BoundShareInput::Query(query) => {
-                let id = share.share_id;
-                match self.share_cache.get(&id) {
-                    None => {
-                        let result = self.plan_query(query)?.into_unordered_subplan();
-                        let logical_share = LogicalShare::create(result);
-                        self.share_cache.insert(id, logical_share.clone());
-                        Ok(logical_share)
-                    }
-                    Some(result) => Ok(result.clone()),
-                }
+            BoundShareInput::Query(query) => self.plan_shared_query(share.share_id, query),
+            BoundShareInput::View { query, view_id } => {
+                let plan = self.plan_shared_query(share.share_id, query)?;
+
+                let scanned_relations =
+                    RelationCollectorVisitor::collect_with(HashSet::new(), plan.clone());
+                self.ctx
+                    .add_view_scanned_relations(view_id, scanned_relations);
+
+                Ok(plan)
             }
             BoundShareInput::ChangeLog {
                 relation,
@@ -616,6 +615,18 @@ source: {:?}",
                 self.share_cache.insert(id, logical_share.clone());
                 Ok(logical_share)
             }
+        }
+    }
+
+    fn plan_shared_query(&mut self, id: ShareId, query: BoundQuery) -> Result<PlanRef> {
+        match self.share_cache.get(&id) {
+            None => {
+                let result = self.plan_query(query)?.into_unordered_subplan();
+                let logical_share = LogicalShare::create(result);
+                self.share_cache.insert(id, logical_share.clone());
+                Ok(logical_share)
+            }
+            Some(result) => Ok(result.clone()),
         }
     }
 
@@ -984,7 +995,11 @@ source: {:?}",
             predicate = predicate.and(Condition::with_expr(epoch_predicate));
         }
 
-        let log_store_scan: PlanRef = LogicalScan::from(generic::TableScan::new(
+        // The internal log catalog does not declare a logical key. Its physical key
+        // (epoch, sequence ID, vnode) is excluded from the payload projection, so the
+        // batch constructor must keep the scan key unknown rather than infer uniqueness
+        // from the catalog's empty key or its distribution columns.
+        let log_store_scan: PlanRef = LogicalScan::from(generic::TableScan::new_for_batch(
             payload_col_idx,
             log_store_table,
             vec![],

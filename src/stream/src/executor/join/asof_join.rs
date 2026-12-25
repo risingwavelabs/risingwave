@@ -360,16 +360,18 @@ impl<S: StateStore, E: AsOfRowEncoding> AsOfJoinHashMap<S, E> {
             .memcmp_serialize(&self.pk_suffix_serializer)
     }
 
-    /// Ensure the cache entry for the given join key is populated.
-    /// Does nothing if cache is disabled or the entry is already present.
-    async fn ensure_cache_populated(&mut self, join_key: &OwnedRow) -> StreamExecutorResult<()> {
-        let needs_populate = match &self.cache {
-            Some(cache) => !cache.contains(join_key),
-            None => return Ok(()),
+    /// Return the cache entry for the given join key, loading it from the state table on a miss,
+    /// together with the data types for decoding its rows. Return `None` if cache is disabled.
+    async fn ensure_cache_populated(
+        &mut self,
+        join_key: &OwnedRow,
+    ) -> StreamExecutorResult<Option<(&AsOfJoinCacheEntry<E::Encoded>, &[DataType])>> {
+        let Some(cache) = &mut self.cache else {
+            return Ok(None);
         };
         self.metrics.inc_lookup();
-        if !needs_populate {
-            return Ok(());
+        if let Some(entry) = cache.get(join_key) {
+            return Ok(Some((entry, &self.state_all_data_types)));
         }
         self.metrics.inc_lookup_miss();
 
@@ -389,8 +391,10 @@ impl<S: StateStore, E: AsOfRowEncoding> AsOfJoinHashMap<S, E> {
                 .insert(ineq_key, pk_suffix, E::encode(&row))
                 .with_context(|| format!("row: {}", row.display()))?;
         }
-        self.cache.as_mut().unwrap().put(join_key.clone(), entry);
-        Ok(())
+        let cache = self.cache.as_mut().unwrap();
+        cache.put(join_key.clone(), entry);
+        let entry = cache.get(join_key).expect("just inserted");
+        Ok(Some((entry, &self.state_all_data_types)))
     }
 
     /// Insert a row into the state table and optionally update the cache.
@@ -484,9 +488,7 @@ impl<S: StateStore, E: AsOfRowEncoding> AsOfJoinHashMap<S, E> {
                 Bound::Excluded(r) => Bound::Excluded(self.serialize_inequal_key(r)),
                 Bound::Unbounded => Bound::Unbounded,
             };
-            self.ensure_cache_populated(&join_key_owned).await?;
-            let cache = self.cache.as_mut().unwrap();
-            if let Some(entry) = cache.get(&join_key_owned) {
+            if let Some((entry, data_types)) = self.ensure_cache_populated(&join_key_owned).await? {
                 let bound_ref = match &bound_bytes {
                     Bound::Included(b) => Bound::Included(b.as_slice()),
                     Bound::Excluded(b) => Bound::Excluded(b.as_slice()),
@@ -494,9 +496,8 @@ impl<S: StateStore, E: AsOfRowEncoding> AsOfJoinHashMap<S, E> {
                 };
                 return Ok(entry
                     .upper_bound(bound_ref)
-                    .map(|v| E::decode(v, &self.state_all_data_types)));
+                    .map(|v| E::decode(v, data_types)));
             }
-            // Not in cache (shouldn't happen after ensure_cache_populated, but fallback)
         }
         // Non-cached path: use rev_iter to find the largest inequality key within the
         // bound, then forward-scan for the smallest PK at that inequality key. This
@@ -544,9 +545,7 @@ impl<S: StateStore, E: AsOfRowEncoding> AsOfJoinHashMap<S, E> {
                 Bound::Excluded(r) => Bound::Excluded(self.serialize_inequal_key(r)),
                 Bound::Unbounded => Bound::Unbounded,
             };
-            self.ensure_cache_populated(&join_key_owned).await?;
-            let cache = self.cache.as_mut().unwrap();
-            if let Some(entry) = cache.get(&join_key_owned) {
+            if let Some((entry, data_types)) = self.ensure_cache_populated(&join_key_owned).await? {
                 let bound_ref = match &bound_bytes {
                     Bound::Included(b) => Bound::Included(b.as_slice()),
                     Bound::Excluded(b) => Bound::Excluded(b.as_slice()),
@@ -554,7 +553,7 @@ impl<S: StateStore, E: AsOfRowEncoding> AsOfJoinHashMap<S, E> {
                 };
                 return Ok(entry
                     .lower_bound(bound_ref)
-                    .map(|v| E::decode(v, &self.state_all_data_types)));
+                    .map(|v| E::decode(v, data_types)));
             }
         }
         // Non-cached path
@@ -589,12 +588,10 @@ impl<S: StateStore, E: AsOfRowEncoding> AsOfJoinHashMap<S, E> {
             let join_key_owned = join_key.to_owned_row();
             // Serialize before borrowing cache to avoid borrow conflicts.
             let ineq_key_bytes = self.serialize_inequal_key(inequality_key);
-            self.ensure_cache_populated(&join_key_owned).await?;
-            let cache = self.cache.as_mut().unwrap();
-            if let Some(entry) = cache.get(&join_key_owned) {
+            if let Some((entry, data_types)) = self.ensure_cache_populated(&join_key_owned).await? {
                 return Ok(entry
                     .first_by_inequality(&ineq_key_bytes)
-                    .map(|v| E::decode(v, &self.state_all_data_types)));
+                    .map(|v| E::decode(v, data_types)));
             }
         }
         // Non-cached path
@@ -621,13 +618,11 @@ impl<S: StateStore, E: AsOfRowEncoding> AsOfJoinHashMap<S, E> {
         if self.cache.is_some() {
             let join_key_owned = join_key.to_owned_row();
             let ineq_key_bytes = self.serialize_inequal_key(inequality_key);
-            self.ensure_cache_populated(&join_key_owned).await?;
-            let cache = self.cache.as_mut().unwrap();
-            if let Some(entry) = cache.get(&join_key_owned) {
+            if let Some((entry, data_types)) = self.ensure_cache_populated(&join_key_owned).await? {
                 let (first, second) = entry.first_two_by_inequality(&ineq_key_bytes);
                 return Ok((
-                    first.map(|v| E::decode(v, &self.state_all_data_types)),
-                    second.map(|v| E::decode(v, &self.state_all_data_types)),
+                    first.map(|v| E::decode(v, data_types)),
+                    second.map(|v| E::decode(v, data_types)),
                 ));
             }
         }
@@ -667,15 +662,12 @@ impl<S: StateStore, E: AsOfRowEncoding> AsOfJoinHashMap<S, E> {
                 Bound::Excluded(r) => Bound::Excluded(self.serialize_inequal_key(r)),
                 Bound::Unbounded => Bound::Unbounded,
             };
-            self.ensure_cache_populated(&join_key_owned).await?;
-            let cache = self.cache.as_mut().unwrap();
-            if let Some(entry) = cache.get(&join_key_owned) {
+            if let Some((entry, data_types)) = self.ensure_cache_populated(&join_key_owned).await? {
                 let range = (
                     bound_lo.as_ref().map(|b| b.as_slice()),
                     bound_hi.as_ref().map(|b| b.as_slice()),
                 );
                 // Cached: lazily decode cloned rows from cache and wrap as stream.
-                let data_types = &self.state_all_data_types;
                 return Ok(futures::future::Either::Left(futures::stream::iter(
                     entry.range(range).map(|v| Ok(E::decode(v, data_types))),
                 )));

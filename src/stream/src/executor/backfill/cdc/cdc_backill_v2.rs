@@ -29,9 +29,7 @@ use risingwave_connector::source::{CdcTableSnapshotSplit, CdcTableSnapshotSplitR
 use rw_futures_util::pausable;
 use thiserror_ext::AsReport;
 
-use crate::executor::backfill::cdc::cdc_backfill::{
-    get_cdc_json_parse_handling_from_properties, transform_upstream,
-};
+use crate::executor::backfill::cdc::cdc_backfill::transform_upstream;
 use crate::executor::backfill::cdc::state_v2::{CdcStateRecord, ParallelizedCdcBackfillState};
 use crate::executor::backfill::cdc::upstream_table::external::ExternalStorageTable;
 use crate::executor::backfill::cdc::upstream_table::reader::{
@@ -145,19 +143,14 @@ impl<S: StateStore> ParallelizedCdcBackfillExecutor<S> {
         // If user sets debezium.time.precision.mode to "connect", it means the user can guarantee
         // that the upstream data precision is MilliSecond. In this case, we don't use GuessNumberUnit
         // mode to guess precision, but use Milli mode directly, which can handle extreme timestamps.
-        let (timestamp_handling, timestamptz_handling, time_handling, bigint_unsigned_handling) =
-            get_cdc_json_parse_handling_from_properties(&self.properties);
         // Only postgres-cdc connector may trigger TOAST.
-        let handle_toast_columns: bool =
+        let handle_postgres_toast_columns: bool =
             self.external_table.table_type() == &ExternalCdcTableType::Postgres;
         let mut upstream = transform_upstream(
             upstream,
             self.output_columns.clone(),
-            timestamp_handling,
-            timestamptz_handling,
-            time_handling,
-            bigint_unsigned_handling,
-            handle_toast_columns,
+            self.properties.clone(),
+            handle_postgres_toast_columns,
         )
         .boxed();
         let mut next_reset_barrier = Some(first_barrier);
@@ -530,19 +523,8 @@ impl<S: StateStore> ParallelizedCdcBackfillExecutor<S> {
                                                 continue 'backfill_stream;
                                             }
 
-                                            // TODO(zw): re-enable
-                                            // let chunk_cdc_offset =
-                                            //     get_cdc_chunk_last_offset(&offset_parse_func, &chunk)?;
-                                            // if *self.external_table.table_type()
-                                            //     == ExternalCdcTableType::Postgres
-                                            //     && let Some(cur) = actor_cdc_offset_low.as_ref()
-                                            //     && let Some(chunk_offset) = chunk_cdc_offset
-                                            //     && chunk_offset < *cur
-                                            // {
-                                            //     continue;
-                                            // }
-
-                                            // emit chunks belonging to past splits which are processed
+                                            // A PostgreSQL transaction can write a row before the split's low LSN
+                                            // but commit after the snapshot. Route changes by split progress.
                                             let chunk = mapping_chunk(chunk, &self.output_indices);
                                             let (forwarded_chunk, buffered_chunk) = route_cdc_chunk(
                                                 chunk,
@@ -836,14 +818,6 @@ impl<S: StateStore> ParallelizedCdcBackfillExecutor<S> {
 
                         let chunk_cdc_offset =
                             get_cdc_chunk_last_offset(&offset_parse_func, &chunk)?;
-                        // // TODO(zw): re-enable
-                        // if *self.external_table.table_type() == ExternalCdcTableType::Postgres
-                        //     && let Some(cur) = actor_cdc_offset_low.as_ref()
-                        //     && let Some(ref chunk_offset) = chunk_cdc_offset
-                        //     && *chunk_offset < *cur
-                        // {
-                        //     continue;
-                        // }
 
                         // should_report_actor_backfill_done is set to true at most once.
                         if let Some(high) = actor_cdc_offset_high.as_ref() {

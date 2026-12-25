@@ -1461,6 +1461,75 @@ async fn test_manual_l0_compaction_rejects_pending_middle_sublevel() {
     }
 }
 
+#[cfg(feature = "sync_point")]
+#[tokio::test]
+async fn test_cancel_compaction_between_assignment_and_heartbeat() {
+    let (_, manager, _, worker_id) = setup_compute_env(80).await;
+    let client = MockHummockMetaClient::new(manager.clone(), worker_id as _);
+    let group_id = StaticCompactionGroupId::StateDefault;
+    register_table_ids_to_compaction_group(&manager, &[1], group_id).await;
+
+    let sst_id = get_sst_ids(&manager, 1).await[0];
+    let epoch = test_epoch(1);
+    let sst = SstableInfoInner {
+        min_epoch: epoch,
+        max_epoch: epoch,
+        ..gen_sstable_info_impl(sst_id, vec![1], epoch)
+    };
+    client
+        .commit_epoch(
+            epoch,
+            SyncResult {
+                uncommitted_ssts: vec![LocalSstableInfo::for_test(sst.into())],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let (pause, reached, resume) = sync_point::Pause::at("COMPACTION_ASSIGNMENT_PUBLISHED");
+    let select = pause.scope(manager.manual_get_compact_task(
+        worker_id,
+        group_id,
+        ManualCompactionOption {
+            level: 0,
+            sst_ids: vec![sst_id.into()],
+            ..Default::default()
+        },
+    ));
+    let cancel = async {
+        reached
+            .await
+            .expect("selection did not publish an assignment");
+        let (_, assignments) = manager.list_compaction_status().await;
+        let [assignment] = assignments.as_slice() else {
+            panic!("expected one published assignment");
+        };
+        let task_id = assignment.compact_task.as_ref().unwrap().task_id;
+        assert!(
+            manager
+                .cancel_compact_task(task_id, TaskStatus::ManualCanceled)
+                .await
+                .unwrap()
+        );
+        resume.send(()).unwrap();
+        task_id
+    };
+
+    let (selected, cancelled_task_id) =
+        Box::pin(tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(select, cancel)
+        }))
+        .await
+        .expect("selection and cancellation did not finish");
+    assert_eq!(selected.unwrap().unwrap().task_id, cancelled_task_id);
+    assert_eq!(manager.get_assigned_compact_task_num().await, 0);
+    assert!(
+        manager.compactor_manager.get_progress().is_empty(),
+        "cancelled task regained a heartbeat"
+    );
+}
+
 #[tokio::test]
 async fn test_trigger_manual_compaction() {
     let (_, hummock_manager, _, worker_id) = setup_compute_env(80).await;
@@ -4230,6 +4299,92 @@ async fn test_schedule_group_split_with_normalize_disabled() {
     assert_eq!(ranges, vec![(64, 80), (65, 81)]);
 }
 
+/// Time travel finds the SSTs of each saved epoch, also after a commit that got an error or was not
+/// saved.
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn test_failpoints_time_travel_after_interrupted_commit() {
+    use risingwave_meta_model::table;
+    use risingwave_pb::catalog::table::PbTableType;
+    use risingwave_pb::catalog::{PbHandleConflictBehavior, PbTable};
+    use sea_orm::ActiveValue::NotSet;
+    use sea_orm::ConnectionTrait;
+
+    // Each commit adds one SST. The commits of epochs 1 and 3, which would save a whole version and a
+    // delta, are interrupted. The numbers are the SSTs that time travel then finds at epochs 1 to 4.
+    for (fail_point, saved_sst_nums) in [
+        // The meta store does not commit the transaction.
+        (Some("commit_failed"), [0, 1, 1, 2]),
+        // The meta store commits the transaction, but the meta node gets an error.
+        (Some("commit_reply_lost"), [1, 2, 3, 4]),
+        // Time travel is disabled during the commit.
+        (None, [0, 2, 2, 4]),
+    ] {
+        let mut opts = MetaOpts::test(false);
+        opts.hummock_time_travel_snapshot_interval = 100;
+        let (env, hummock_manager, _, worker_id) = setup_compute_env_with_meta_opts(80, opts).await;
+        let conn = &env.meta_store_ref().conn;
+        let table_id = TableId::new(1);
+        let mut table = table::ActiveModel::from(PbTable {
+            id: table_id,
+            table_type: PbTableType::MaterializedView as i32,
+            handle_pk_conflict_behavior: PbHandleConflictBehavior::NoCheck as i32,
+            ..Default::default()
+        });
+        table.fragment_id = NotSet;
+        table::Entity::insert(table).exec(conn).await.unwrap();
+        register_table_ids_to_compaction_group(
+            &hummock_manager,
+            &[table_id],
+            StaticCompactionGroupId::StateDefault,
+        )
+        .await;
+        let meta_client = MockHummockMetaClient::new(hummock_manager.clone(), worker_id as _);
+        let commit = async |epoch| {
+            let sst_ids = get_sst_ids(&hummock_manager, 1).await;
+            let ssts = generate_test_sstables_with_table_id(test_epoch(epoch), table_id, sst_ids);
+            let sync_result = SyncResult {
+                uncommitted_ssts: to_local_sstable_info(&ssts),
+                ..Default::default()
+            };
+            meta_client.commit_epoch(epoch, sync_result).await
+        };
+        let set_retention_ms = async |retention_ms: u64| {
+            env.system_params_manager_impl_ref()
+                .set_param("time_travel_retention_ms", Some(retention_ms.to_string()))
+                .await
+                .unwrap();
+        };
+
+        set_retention_ms(600000).await;
+        for epoch in [1, 3] {
+            // A cancelled transaction may have left another delta with the next version id.
+            conn.execute_unprepared(
+                "INSERT INTO hummock_version_delta
+                     SELECT id + 1, id, 0, 0, trivial_move, full_version_delta
+                     FROM hummock_version_delta ORDER BY id DESC LIMIT 1",
+            )
+            .await
+            .unwrap();
+            match fail_point {
+                Some(fail_point) => fail::cfg(fail_point, "1*return").unwrap(),
+                None => set_retention_ms(0).await,
+            }
+            let is_failed = commit(epoch).await.is_err();
+            assert_eq!(is_failed, fail_point == Some("commit_failed"));
+            set_retention_ms(600000).await;
+            commit(epoch + 1).await.unwrap();
+        }
+
+        let mut found_sst_nums = vec![];
+        for epoch in 1..=4 {
+            let version = hummock_manager.epoch_to_version(epoch, table_id).await;
+            found_sst_nums.push(version.map_or(0, |version| version.get_sst_infos().count()));
+        }
+        assert_eq!(found_sst_nums, saved_sst_nums, "{fail_point:?}");
+    }
+}
+
 #[tokio::test]
 async fn test_time_travel_vacuum_with_cross_database_epoch_order() {
     use risingwave_meta_model::{hummock_epoch_to_version, hummock_time_travel_version};
@@ -4514,7 +4669,7 @@ async fn test_time_travel_vacuum_pins_snapshot_epoch() {
             expected
                 .into_iter()
                 .map(|id| HummockObjectId::Sstable(id.into()))
-                .collect(),
+                .collect::<HashSet<_>>(),
         );
     }
     insert_epoch_mapping(&env, table_id, 100, 2).await;

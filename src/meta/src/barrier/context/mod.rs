@@ -22,17 +22,17 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use risingwave_common::catalog::{DatabaseId, TableId};
 use risingwave_common::id::{JobId, PartialGraphId};
+use risingwave_common::util::epoch::EpochPair;
 use risingwave_meta_model::SinkId;
 use risingwave_pb::common::WorkerNode;
 use risingwave_pb::hummock::HummockVersionStats;
-use risingwave_pb::stream_service::barrier_complete_response::{
-    PbListFinishedSource, PbLoadFinishedSource, PbRefreshFinishedActor,
-};
+use risingwave_pb::stream_service::barrier_complete_response::PbRefreshFinishedActor;
 use risingwave_rpc_client::StreamingControlHandle;
 
 use crate::MetaResult;
 use crate::barrier::checkpoint::independent_job::BatchRefreshJobTriggerContext;
 use crate::barrier::command::{PostCollectCommand, SinceTimestampResolvedEpoch};
+use crate::barrier::load_progress::LoadReport;
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::schedule::{MarkReadyOptions, ScheduledBarriers};
 use crate::barrier::{
@@ -111,9 +111,12 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Run the post-collect work of `command`, carried by the barrier of `epoch`, after the
+    /// barrier has been collected and committed.
     fn post_collect_command(
         &self,
         command: PostCollectCommand,
+        epoch: EpochPair,
     ) -> impl Future<Output = MetaResult<()>> + Send + '_;
 
     fn notify_creating_job_failed(
@@ -146,14 +149,9 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
         database_id: DatabaseId,
     ) -> MetaResult<DatabaseRuntimeInfoSnapshot>;
 
-    fn handle_list_finished_source_ids(
+    fn handle_refresh_load_progress(
         &self,
-        list_finished_source_ids: Vec<PbListFinishedSource>,
-    ) -> impl Future<Output = MetaResult<()>> + Send + '_;
-
-    fn handle_load_finished_source_ids(
-        &self,
-        load_finished_source_ids: Vec<PbLoadFinishedSource>,
+        refresh_load_progress: Vec<LoadReport>,
     ) -> impl Future<Output = MetaResult<()>> + Send + '_;
 
     fn handle_refresh_finished_actors(

@@ -18,8 +18,8 @@ use risingwave_pb::batch_plan::plan_node::NodeBody;
 use super::batch::prelude::*;
 use super::utils::impl_distill_by_unit;
 use super::{
-    BatchPlanRef as PlanRef, ExprRewritable, PlanBase, PlanTreeNodeUnary, ToBatchPb,
-    ToDistributedBatch, generic,
+    BatchPlanRef as PlanRef, ExprRewritable, LocalModeLocation, LocalPlan, PlanBase,
+    PlanTreeNodeUnary, ToBatchPb, ToDistributedBatch, generic,
 };
 use crate::error::Result;
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
@@ -95,10 +95,17 @@ impl ToBatchPb for BatchDelete {
 }
 
 impl ToLocalBatch for BatchDelete {
-    fn to_local(&self) -> Result<PlanRef> {
-        let new_input = RequiredDist::single()
-            .batch_enforce_if_not_satisfies(self.input().to_local()?, &Order::any())?;
-        Ok(self.clone_with_input(new_input).into())
+    fn to_local(&self) -> Result<LocalPlan> {
+        let new_input = self.input().to_local()?.expect_compute()?;
+        if new_input.distribution() != &Distribution::Single {
+            // A gather would introduce another stage below this compute-only consumer.
+            return Err(super::local::frontend_in_compute_error());
+        }
+        let plan: PlanRef = self.clone_with_input(new_input).into();
+        Ok(LocalPlan {
+            plan,
+            location: LocalModeLocation::Compute,
+        })
     }
 }
 

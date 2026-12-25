@@ -252,6 +252,7 @@ impl RenderedIndependentJobActors {
 
             let actor_template = EnsembleActorTemplate::render_new(
                 streaming_job_model,
+                streaming_job_model.job_id,
                 worker_nodes,
                 entry_fragment_parallelism,
                 database_resource_group.to_owned(),

@@ -449,13 +449,60 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
         }
     }
 
-    async fn resolve_since_timestamp_snapshot_backfill(
+    async fn prepare_snapshot_backfill(
         context: &C,
         completing_task: &mut CompletingTask,
         checkpoint_control: &mut CheckpointControl,
         partial_graph_manager: &mut PartialGraphManager,
         new_barrier: &mut schedule::NewBarrier<'_>,
     ) -> MetaResult<bool> {
+        let has_cross_db_snapshot_backfill = matches!(
+            &new_barrier.command,
+            Some((
+                Command::CreateStreamingJob {
+                    cross_db_snapshot_backfill_info,
+                    ..
+                },
+                _,
+            )) if !cross_db_snapshot_backfill_info
+                .upstream_mv_table_id_to_backfill_epoch
+                .is_empty()
+        );
+        let has_since_timestamp_snapshot_backfill = matches!(
+            &new_barrier.command,
+            Some((
+                Command::CreateStreamingJob {
+                    job_type: CreateStreamingJobType::Independent {
+                        kind: IndependentStreamingJobType::SnapshotBackfill {
+                            since_epoch: Some(_),
+                        },
+                        ..
+                    },
+                    ..
+                },
+                _,
+            ))
+        );
+
+        if has_cross_db_snapshot_backfill || has_since_timestamp_snapshot_backfill {
+            // `run_command` returns once collection is notified, before `ack_completed` advances
+            // the cached committed epoch. For a newly created cross-database subscription, using
+            // that stale epoch can select a snapshot older than the first available change log.
+            match completing_task.wait_completing_task().await {
+                Ok(Some(output)) => {
+                    checkpoint_control.ack_completed(partial_graph_manager, output)?
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    error!(
+                        err = %err.as_report(),
+                        "failed to wait completing task before preparing snapshot backfill"
+                    );
+                    return Err(err);
+                }
+            }
+        }
+
         let Some((
             Command::CreateStreamingJob {
                 job_type:
@@ -474,20 +521,6 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
             return Ok(true);
         };
         let since_timestamp_epoch = since_epoch.provided_since_epoch;
-
-        // Complete any inflight command first so the committed upstream epoch and
-        // table changelog view used for since_timestamp resolution cannot be stale.
-        match completing_task.wait_completing_task().await {
-            Ok(Some(output)) => checkpoint_control.ack_completed(partial_graph_manager, output)?,
-            Ok(None) => {}
-            Err(err) => {
-                error!(
-                    err = %err.as_report(),
-                    "failed to wait completing task before resolving since_timestamp"
-                );
-                return Err(err);
-            }
-        }
 
         match context
             .resolve_log_store_epoch(
@@ -851,7 +884,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                     } else {
                         new_barrier
                     };
-                    match Self::resolve_since_timestamp_snapshot_backfill(
+                    match Self::prepare_snapshot_backfill(
                         &*self.context,
                         &mut self.completing_task,
                         &mut self.checkpoint_control,

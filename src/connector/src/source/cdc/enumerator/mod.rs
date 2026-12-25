@@ -31,16 +31,19 @@ use risingwave_pb::connector_service::{SourceType, ValidateSourceRequest, Valida
 use tiberius::Config;
 use tokio_postgres::types::PgLsn;
 
+use crate::connector_common::sql_server::MssqlTimeouts;
 use crate::connector_common::{SslMode, create_pg_client, pg_connection_config_from_properties};
 use crate::error::ConnectorResult;
 use crate::sink::sqlserver::SqlServerClient;
 use crate::source::cdc::external::mysql::{
     build_mariadb_connection_pool, build_mysql_connection_pool,
 };
+use crate::source::cdc::external::sql_server::SqlServerCdcTimeouts;
+use crate::source::cdc::postgres::CURRENT_LSN;
 use crate::source::cdc::split::{extract_binlog_file_seq, parse_sql_server_lsn_str};
 use crate::source::cdc::{
-    CdcProperties, CdcSourceTypeTrait, DebeziumCdcSplit, Mariadb, Mongodb, Mysql, Oracle, Postgres,
-    SqlServer, table_schema_exclude_additional_columns,
+    CdcProperties, CdcSourceType, CdcSourceTypeTrait, DebeziumCdcSplit, Mariadb, Mongodb, Mysql,
+    Oracle, Postgres, SqlServer, table_schema_exclude_additional_columns,
 };
 use crate::source::monitor::metrics::EnumeratorMetrics;
 use crate::source::{SourceEnumeratorContextRef, SplitEnumerator};
@@ -58,6 +61,7 @@ pub struct DebeziumSplitEnumerator<T: CdcSourceTypeTrait> {
     mariadb_cdc_binlog_file_seq_max: Option<LabelGuardedIntGauge>,
     sqlserver_cdc_upstream_min_lsn: Option<LabelGuardedIntGauge>,
     sqlserver_cdc_upstream_max_lsn: Option<LabelGuardedIntGauge>,
+    sqlserver_cdc_timeouts: MssqlTimeouts,
     /// Properties specified in the WITH clause by user for database connection
     properties: Arc<BTreeMap<String, String>>,
     _phantom: PhantomData<T>,
@@ -96,6 +100,12 @@ where
 
         // Create Arc once and share it
         let properties_arc = Arc::new(props.properties);
+        let sqlserver_cdc_timeouts = match T::source_type() {
+            CdcSourceType::SqlServer => {
+                SqlServerCdcTimeouts::from_properties(&properties_arc)?.timeouts()
+            }
+            _ => MssqlTimeouts::default(),
+        };
         let properties_arc_for_validation = properties_arc.clone();
         let table_schema_for_validation = props.table_schema;
 
@@ -149,6 +159,7 @@ where
             mariadb_cdc_binlog_file_seq_max: None,
             sqlserver_cdc_upstream_min_lsn: None,
             sqlserver_cdc_upstream_max_lsn: None,
+            sqlserver_cdc_timeouts,
             properties: properties_arc,
             _phantom: PhantomData,
         })
@@ -237,16 +248,17 @@ impl<T: CdcSourceTypeTrait> DebeziumSplitEnumerator<T> {
             .await
             .context("failed to create the PostgreSQL client")?;
 
-        let query = "SELECT confirmed_flush_lsn, pg_current_wal_lsn() \
-            FROM pg_replication_slots WHERE slot_name = $1";
+        let query = format!(
+            "SELECT confirmed_flush_lsn, {CURRENT_LSN} FROM pg_replication_slots WHERE slot_name = $1"
+        );
         let row = client
-            .query_opt(query, &[&slot_name])
+            .query_opt(&query, &[&slot_name])
             .await
             .context("failed to query PostgreSQL LSNs")?;
         match row {
             Some(row) => {
                 let confirmed_flush_lsn: Option<PgLsn> = row.get(0);
-                let upstream_max_lsn: PgLsn = row.get(1);
+                let upstream_max_lsn: PgLsn = row.try_get(1)?;
                 Ok(Some((
                     confirmed_flush_lsn.map(Into::into),
                     upstream_max_lsn.into(),
@@ -292,7 +304,8 @@ impl<T: CdcSourceTypeTrait> DebeziumSplitEnumerator<T> {
         config.authentication(tiberius::AuthMethod::sql_server(username, password));
         config.trust_cert();
 
-        let mut client = SqlServerClient::new_with_config(config).await?;
+        let mut client =
+            SqlServerClient::new_with_config(config, self.sqlserver_cdc_timeouts).await?;
         let row = client
             .inner_client
             .simple_query(

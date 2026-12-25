@@ -666,9 +666,9 @@ impl<R: RangeKv> RangeKvStateStore<R> {
             }
             if Some(&key.user_key) != last_user_key.as_ref() {
                 if let Some(value) = value {
-                    data.push((Bytes::from(key.encode()), value.clone()));
+                    data.push((Bytes::from(key.encode()), value));
                 }
-                last_user_key = Some(key.user_key.clone());
+                last_user_key = Some(key.user_key);
             }
             if let Some(limit) = limit
                 && data.len() >= limit
@@ -709,10 +709,6 @@ impl<R: RangeKv> StateStoreGet for RangeKvStateStoreReadSnapshot<R> {
 impl<R: RangeKv> StateStoreRead for RangeKvStateStoreReadSnapshot<R> {
     type Iter = RangeKvStateStoreIter<R>;
     type RevIter = RangeKvStateStoreRevIter<R>;
-
-    fn read_epoch(&self) -> Option<u64> {
-        Some(self.epoch)
-    }
 
     async fn iter(
         &self,

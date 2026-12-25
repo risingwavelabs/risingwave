@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod alter_op;
+mod comment;
 mod create_op;
 mod drop_op;
 mod get_op;
@@ -42,12 +43,11 @@ use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::prelude::*;
 use risingwave_meta_model::table::TableType;
 use risingwave_meta_model::{
-    ColumnCatalogArray, ConnectionId, CreateType, DatabaseId, FragmentId, I32Array, IndexId,
-    JobStatus, ObjectId, Property, SchemaId, SecretId, SinkFormatDesc, SinkId, SourceId,
-    StreamNode, StreamSourceInfo, StreamingParallelism, SubscriptionId, TableId, TableIdArray,
-    UserId, ViewId, connection, database, fragment, function, index, object, object_dependency,
-    pending_sink_state, schema, secret, sink, source, streaming_job, subscription, table,
-    user_privilege, view,
+    ConnectionId, CreateType, DatabaseId, FragmentId, I32Array, IndexId, JobStatus, ObjectId,
+    Property, SchemaId, SecretId, SinkFormatDesc, SinkId, SourceId, StreamNode, StreamSourceInfo,
+    StreamingParallelism, SubscriptionId, TableId, TableIdArray, UserId, ViewId, connection,
+    database, fragment, function, index, object, object_dependency, pending_sink_state, schema,
+    secret, sink, source, streaming_job, subscription, table, user_privilege, view,
 };
 use risingwave_pb::catalog::connection::Info as ConnectionInfo;
 use risingwave_pb::catalog::subscription::SubscriptionState;
@@ -56,6 +56,7 @@ use risingwave_pb::catalog::{
     PbComment, PbConnection, PbDatabase, PbFunction, PbIndex, PbSchema, PbSecret, PbSink, PbSource,
     PbSubscription, PbTable, PbView,
 };
+use risingwave_pb::common::ObjectType as PbObjectType;
 use risingwave_pb::meta::cancel_creating_jobs_request::PbCreatingJobInfo;
 use risingwave_pb::meta::object::PbObjectInfo;
 use risingwave_pb::meta::subscribe_response::{
@@ -63,7 +64,8 @@ use risingwave_pb::meta::subscribe_response::{
 };
 use risingwave_pb::meta::table_cache_refill_policies::PbTableCacheRefillPolicy;
 use risingwave_pb::meta::{
-    PbObject, PbObjectGroup, PbTableCacheRefillPolicies, PbTableRefillRuntimeConfig,
+    ObjectDependency as PbObjectDependency, PbObject, PbObjectGroup, PbTableCacheRefillPolicies,
+    PbTableRefillRuntimeConfig,
 };
 use risingwave_pb::telemetry::PbTelemetryEventStage;
 use risingwave_pb::user::PbUserInfo;
@@ -154,6 +156,71 @@ pub struct ReleaseContext {
 
     /// Dropped iceberg sink ids. Retire coordinator registrations and all maintenance together.
     pub(crate) removed_iceberg_sink_ids: Vec<SinkId>,
+
+    /// Internal subscriptions owned by dropped cross-database streaming jobs. Their upstream
+    /// barrier commands must be sent after the downstream jobs have stopped.
+    pub(crate) removed_cross_db_subscriptions: Vec<CrossDbSubscriptionInfo>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CrossDbSubscriptionInfo {
+    pub subscription_id: SubscriptionId,
+    pub upstream_table_id: TableId,
+    pub upstream_database_id: DatabaseId,
+}
+
+pub(crate) async fn resolve_cross_db_subscriptions(
+    txn: &DatabaseTransaction,
+    object_models: &[PbObjectInfo],
+) -> MetaResult<Vec<CrossDbSubscriptionInfo>> {
+    let subscriptions = object_models
+        .iter()
+        .filter_map(|object_info| match object_info {
+            PbObjectInfo::Subscription(subscription)
+                if subscription.cross_db_downstream_job_id.is_some() =>
+            {
+                Some(subscription)
+            }
+            _ => None,
+        })
+        .collect_vec();
+    if subscriptions.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let upstream_objects = Object::find()
+        .filter(
+            object::Column::Oid.is_in(
+                subscriptions
+                    .iter()
+                    .map(|subscription| subscription.dependent_table_id.as_object_id()),
+            ),
+        )
+        .all(txn)
+        .await?
+        .into_iter()
+        .map(|object| (object.oid, object))
+        .collect::<HashMap<_, _>>();
+
+    subscriptions
+        .into_iter()
+        .map(|subscription| {
+            let upstream_database_id = upstream_objects
+                .get(&subscription.dependent_table_id.as_object_id())
+                .and_then(|object| object.database_id)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "cannot resolve upstream database for cross-database subscription {}",
+                        subscription.id
+                    )
+                })?;
+            Ok(CrossDbSubscriptionInfo {
+                subscription_id: subscription.id,
+                upstream_table_id: subscription.dependent_table_id,
+                upstream_database_id,
+            })
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -190,6 +257,13 @@ fn explicit_cache_refill_policy(config_override: &str) -> MetaResult<Option<Cach
 }
 
 impl CatalogControllerInner {
+    pub async fn list_created_object_dependencies(&self) -> MetaResult<Vec<PbObjectDependency>> {
+        let txn = self.db.begin().await?;
+        let dependencies = list_object_dependencies(&txn, false).await?;
+        txn.commit().await?;
+        Ok(dependencies)
+    }
+
     pub(crate) async fn table_cache_refill_policies_snapshot_if_job_has_explicit_policy(
         &self,
         job_id: JobId,
@@ -341,7 +415,9 @@ impl CatalogController {
     }
 
     /// Used in `NotificationService::subscribe`.
-    /// Need to pay attention to the order of acquiring locks to prevent deadlock problems.
+    /// Acquire Hummock versioning and compaction group guards before this guard: `commit_epoch`
+    /// reads the catalog while holding those locks. Acquire synchronous snapshot guards last,
+    /// after all awaits. Subscription reads retain each guard through publishing its part marker.
     pub async fn get_inner_read_guard(&self) -> RwLockReadGuard<'_, CatalogControllerInner> {
         self.inner.read().await
     }
@@ -828,60 +904,44 @@ impl CatalogController {
     }
 
     pub async fn comment_on(&self, comment: PbComment) -> MetaResult<NotificationVersion> {
+        let object_type = PbObjectType::try_from(comment.object_type)
+            .map_err(|_| MetaError::invalid_parameter("comment object type"))?;
+        if object_type == PbObjectType::Unspecified {
+            return Err(MetaError::invalid_parameter("comment object type"));
+        }
+
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
-        ensure_object_id(ObjectType::Database, comment.database_id, &txn).await?;
-        ensure_object_id(ObjectType::Schema, comment.schema_id, &txn).await?;
-        let (table_obj, streaming_job) = Object::find_by_id(comment.table_id)
-            .find_also_related(StreamingJob)
+
+        let object_id = ObjectId::new(comment.object_id);
+        let object = Object::find_by_id(object_id)
             .one(&txn)
             .await?
-            .ok_or_else(|| MetaError::catalog_id_not_found("object", comment.table_id))?;
+            .ok_or_else(|| MetaError::catalog_id_not_found("object", object_id))?;
+        if object.obj_type != ObjectType::from(object_type) {
+            return Err(MetaError::invalid_parameter(format!(
+                "{} is not a {}",
+                object_id,
+                object_type.as_str_name().to_ascii_lowercase()
+            )));
+        }
 
-        let table = if let Some(col_idx) = comment.column_index {
-            let columns: ColumnCatalogArray = Table::find_by_id(comment.table_id)
-                .select_only()
-                .column(table::Column::Columns)
-                .into_tuple()
-                .one(&txn)
-                .await?
-                .ok_or_else(|| MetaError::catalog_id_not_found("table", comment.table_id))?;
-            let mut pb_columns = columns.to_protobuf();
-
-            let column = pb_columns
-                .get_mut(col_idx as usize)
-                .ok_or_else(|| MetaError::catalog_id_not_found("column", col_idx))?;
-            let column_desc = column.column_desc.as_mut().ok_or_else(|| {
-                anyhow!(
-                    "column desc at index {} for table id {} not found",
-                    col_idx,
-                    comment.table_id
-                )
-            })?;
-            column_desc.description = comment.description;
-            table::ActiveModel {
-                table_id: Set(comment.table_id),
-                columns: Set(pb_columns.into()),
-                ..Default::default()
+        let object_info = match object_type {
+            PbObjectType::Table | PbObjectType::Mview => {
+                Self::comment_on_table(&txn, object, object_type, comment).await?
             }
-            .update(&txn)
-            .await?
-        } else {
-            table::ActiveModel {
-                table_id: Set(comment.table_id),
-                description: Set(comment.description),
-                ..Default::default()
+            unsupported => {
+                return Err(MetaError::invalid_parameter(format!(
+                    "comment on {} is not supported yet",
+                    unsupported.as_str_name().to_ascii_lowercase()
+                )));
             }
-            .update(&txn)
-            .await?
         };
+
         txn.commit().await?;
 
         let version = self
-            .notify_frontend_relation_info(
-                NotificationOperation::Update,
-                PbObjectInfo::Table(ObjectModel(table, table_obj, streaming_job).into()),
-            )
+            .notify_frontend_relation_info(NotificationOperation::Update, object_info)
             .await;
 
         Ok(version)
@@ -966,6 +1026,8 @@ impl CatalogController {
         })
     }
 
+    /// Return the state tables of the fragment that writes each sink. The committed epoch of these
+    /// tables tells which pending epochs of the sink are dirty.
     pub async fn fetch_sink_with_state_table_ids(
         &self,
         sink_ids: HashSet<SinkId>,
@@ -978,7 +1040,11 @@ impl CatalogController {
             .filter(
                 fragment::Column::JobId
                     .is_in(sink_ids)
-                    .and(FragmentTypeMask::intersects(FragmentTypeFlag::Sink)),
+                    // The writer of an Iceberg pk-index sink does not have the `Sink` flag.
+                    .and(FragmentTypeMask::intersects_any([
+                        FragmentTypeFlag::Sink,
+                        FragmentTypeFlag::IcebergWithPkIndexWriter,
+                    ])),
             );
 
         let rows: Vec<(JobId, TableIdArray)> = query.into_tuple().all(&inner.db).await?;
@@ -1019,6 +1085,17 @@ impl CatalogController {
         let result: Vec<SinkId> = query.into_tuple().all(&inner.db).await?;
 
         Ok(result.into_iter().collect())
+    }
+
+    pub async fn count_pending_sink_epochs(&self, sink_id: SinkId) -> MetaResult<u64> {
+        let inner = self.inner.read().await;
+        let pending_epoch_count = pending_sink_state::Entity::find()
+            .filter(pending_sink_state::Column::SinkId.eq(sink_id).and(
+                pending_sink_state::Column::SinkState.eq(pending_sink_state::SinkState::Pending),
+            ))
+            .count(&inner.db)
+            .await?;
+        Ok(pending_epoch_count)
     }
 
     pub async fn abort_pending_sink_epochs(
@@ -1068,7 +1145,7 @@ impl CatalogControllerInner {
         let tables = self.list_tables().await?;
         let sources = self.list_sources().await?;
         let sinks = self.list_sinks().await?;
-        let subscriptions = self.list_subscriptions().await?;
+        let subscriptions = self.list_user_created_subscriptions().await?;
         let indexes = self.list_indexes().await?;
         let views = self.list_views().await?;
         let functions = self.list_functions().await?;
@@ -1251,11 +1328,12 @@ impl CatalogControllerInner {
             .collect())
     }
 
-    /// `list_subscriptions` return all `CREATED` subscriptions.
-    async fn list_subscriptions(&self) -> MetaResult<Vec<PbSubscription>> {
+    /// Returns all user-created subscriptions in the `CREATED` state.
+    async fn list_user_created_subscriptions(&self) -> MetaResult<Vec<PbSubscription>> {
         let subscription_objs = Subscription::find()
             .find_also_related(Object)
             .filter(subscription::Column::SubscriptionState.eq(SubscriptionState::Created as i32))
+            .filter(subscription::Column::CrossDbDownstreamJobId.is_null())
             .all(&self.db)
             .await?;
 

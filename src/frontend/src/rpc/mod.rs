@@ -14,6 +14,7 @@
 
 mod monitor_service;
 
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -177,7 +178,7 @@ async fn get_new_table_plan(
     }
 
     let session = session_mgr.create_dummy_session(req.database_id)?;
-    let _guard = scopeguard::guard((), |_| session_mgr.end_session(&session));
+    let _guard = DropGuard::new((), |_| session_mgr.end_session(&session));
     build_table_replace_plan(&session, req.table_id, req.cdc_table_change)
         .await
         .map_err(Into::into)

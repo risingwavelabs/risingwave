@@ -61,10 +61,7 @@ impl tonic::server::UnaryService<GetDatabaseRequest> for MockAdminService {
 
     fn call(&mut self, request: tonic::Request<GetDatabaseRequest>) -> Self::Future {
         let state = self.0.clone();
-        assert_eq!(
-            request.metadata().get("authorization").unwrap(),
-            "Bearer owner"
-        );
+        assert!(request.metadata().get("authorization").is_none());
         assert_eq!(
             request
                 .metadata()
@@ -205,6 +202,19 @@ impl Drop for MockServer {
     }
 }
 
+/// Each mock server listens on its own port, which the process-wide `FIRESTORE_EMULATOR_HOST`
+/// cannot name, and firestore-rs skips the credential lookup only when that variable is set.
+async fn mock_client(config: &FirestoreConfig, api_url: String) -> Result<FirestoreDb> {
+    use gcloud_sdk::google_cloud_auth::credentials::anonymous;
+    let options = FirestoreDbOptions {
+        firebase_api_url: Some(api_url),
+        ..config.client_options()
+    };
+    FirestoreDb::with_options_auth(options, anonymous::Builder::new().build())
+        .await
+        .map_err(|e| SinkError::Firestore(anyhow!(e)))
+}
+
 impl MockServer {
     async fn writer(fail: bool) -> (Self, FirestoreSinkWriter) {
         let state = Arc::new(MockState {
@@ -234,8 +244,7 @@ impl MockServer {
                 .serve_with_incoming(incoming),
         );
         let config = test_config();
-        let client = config
-            .build_client_with_emulator(Some(address))
+        let client = mock_client(&config, format!("http://{address}"))
             .await
             .unwrap();
         let writer = FirestoreSinkWriter {
@@ -270,17 +279,13 @@ async fn decimal_metadata_checks_edition_and_preserves_mode_on_unknown() -> Resu
     )]);
     let mut config = writer.config.clone();
     config.database_id = Some("named-database".to_owned());
-    config.credentials = Some("must not be used for emulator".to_owned());
-    let host = writer
+    let api_url = writer
         .client
         .get_options()
         .firebase_api_url
-        .as_ref()
-        .unwrap()
-        .strip_prefix("http://")
-        .unwrap()
-        .to_owned();
-    let client = config.build_client_with_emulator(Some(host)).await?;
+        .clone()
+        .unwrap();
+    let client = mock_client(&config, api_url).await?;
 
     for edition in [
         DatabaseEdition::Enterprise as i32,

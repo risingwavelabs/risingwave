@@ -18,6 +18,7 @@ use either::Either;
 use itertools::Itertools;
 use pgwire::pg_response::{PgResponse, StatementType};
 use risingwave_common::catalog::{FunctionId, ObjectId, SecretId};
+use risingwave_common::id::RelationId;
 use risingwave_common::license::Feature;
 use risingwave_pb::ddl_service::streaming_job_resource_type;
 use risingwave_pb::stream_plan::PbStreamFragmentGraph;
@@ -267,7 +268,7 @@ pub async fn handle_create_mv_bound(
     if_not_exists: bool,
     name: ObjectName,
     query: BoundQuery,
-    dependent_relations: HashSet<ObjectId>,
+    dependent_relations: HashSet<RelationId>,
     dependent_udfs: HashSet<FunctionId>, // TODO(rc): merge with `dependent_relations`
     dependent_secrets: HashSet<SecretId>,
     columns: Vec<Ident>,
@@ -343,7 +344,7 @@ pub(crate) fn gen_create_mv_graph(
     handler_args: HandlerArgs,
     name: ObjectName,
     query: BoundQuery,
-    dependent_relations: HashSet<ObjectId>,
+    dependent_relations: HashSet<RelationId>,
     dependent_udfs: HashSet<FunctionId>,
     dependent_secrets: HashSet<SecretId>,
     columns: Vec<Ident>,
@@ -400,6 +401,7 @@ It only indicates the physical clustering of the data, which may improve the per
     // during binding instead of visiting the optimized plan.
     let dependencies = RelationCollectorVisitor::collect_with(dependent_relations, plan.clone())
         .into_iter()
+        .map_into()
         .chain(dependent_udfs.iter().copied().map_into())
         .chain(
             dependent_secrets
@@ -431,6 +433,7 @@ pub mod tests {
     use pgwire::pg_response::StatementType::CREATE_MATERIALIZED_VIEW;
     use risingwave_common::catalog::{
         DEFAULT_DATABASE_NAME, DEFAULT_SCHEMA_NAME, ROW_ID_COLUMN_NAME, RW_TIMESTAMP_COLUMN_NAME,
+        RW_VNODE_COLUMN_NAME,
     };
     use risingwave_common::types::{DataType, StructType};
 
@@ -488,6 +491,7 @@ pub mod tests {
             // .with_ids([3, 4, 7].map(ColumnId::new))
             .into(),
             RW_TIMESTAMP_COLUMN_NAME => DataType::Timestamptz,
+            RW_VNODE_COLUMN_NAME => DataType::Int16,
         };
         assert_eq!(columns, expected_columns, "{columns:#?}");
     }

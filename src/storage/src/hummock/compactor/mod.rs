@@ -43,6 +43,7 @@ pub(super) mod task_progress;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::marker::PhantomData;
+use std::mem::DropGuard;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -1210,7 +1211,7 @@ pub fn start_compactor(
                                     let (compact_task, table_stats, object_timestamps) =
                                         compact_done(
                                             compact_task,
-                                            context.clone(),
+                                            context,
                                             vec![],
                                             TaskStatus::NoAvailCpuResourceCanceled,
                                         );
@@ -1594,7 +1595,7 @@ fn schedule_queued_tasks(
         );
 
         executor.spawn(async move {
-            let _cleanup_guard = scopeguard::guard(shutdown_map_clone, move |shutdown_map| {
+            let _cleanup_guard = DropGuard::new(shutdown_map_clone, move |shutdown_map| {
                 let mut shutdown_guard = shutdown_map.lock().unwrap();
                 shutdown_guard.remove(&task_key);
             });

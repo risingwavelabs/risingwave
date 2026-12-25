@@ -13,12 +13,15 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use risingwave_common::catalog::{DatabaseId, FragmentTypeFlag, TableId};
 use risingwave_common::id::{JobId, PartialGraphId, SinkId};
+use risingwave_common::util::epoch::EpochPair;
 use risingwave_hummock_sdk::change_log::TableChangeLogs;
 use risingwave_meta_model::ActorId;
 use risingwave_meta_model::streaming_job::BackfillOrders;
@@ -26,9 +29,7 @@ use risingwave_pb::common::WorkerNode;
 use risingwave_pb::hummock::HummockVersionStats;
 use risingwave_pb::meta::PbTableRefillRuntimeConfig;
 use risingwave_pb::meta::subscribe_response::{Info, Operation};
-use risingwave_pb::stream_service::barrier_complete_response::{
-    PbListFinishedSource, PbLoadFinishedSource, PbRefreshFinishedActor,
-};
+use risingwave_pb::stream_service::barrier_complete_response::PbRefreshFinishedActor;
 use risingwave_rpc_client::StreamingControlHandle;
 use thiserror_ext::AsReport;
 
@@ -38,6 +39,7 @@ use crate::barrier::command::{
     PostCollectCommand, ResumeBackfillTarget, SinceTimestampResolvedEpoch,
 };
 use crate::barrier::context::{GlobalBarrierWorkerContext, GlobalBarrierWorkerContextImpl};
+use crate::barrier::load_progress::{LoadProgress, LoadReport};
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::schedule::MarkReadyOptions;
 use crate::barrier::{
@@ -56,6 +58,8 @@ use crate::model::FragmentDownstreamRelation;
 use crate::serving::{fetch_serving_infos, sync_serving_table_vnode_mappings_to_hummock};
 use crate::stream::{RefreshStage, SourceChange, cleanup_dropped_streaming_jobs};
 use crate::{MetaError, MetaResult};
+
+const DRAIN_OLD_SINK_COMMITS_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 fn resolve_since_timestamp_log_store_epoch(
     table_id: TableId,
@@ -298,8 +302,12 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
     }
 
     #[await_tree::instrument("post_collect_command({command})")]
-    async fn post_collect_command(&self, command: PostCollectCommand) -> MetaResult<()> {
-        Box::pin(command.post_collect(self)).await
+    async fn post_collect_command(
+        &self,
+        command: PostCollectCommand,
+        epoch: EpochPair,
+    ) -> MetaResult<()> {
+        Box::pin(command.post_collect(self, epoch)).await
     }
 
     async fn notify_creating_job_failed(&self, database_id: Option<DatabaseId>, err: String) {
@@ -340,32 +348,34 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         self.reload_database_runtime_info_impl(database_id).await
     }
 
-    async fn handle_list_finished_source_ids(
+    async fn handle_refresh_load_progress(
         &self,
-        list_finished: Vec<PbListFinishedSource>,
+        refresh_load_progress: Vec<LoadReport>,
     ) -> MetaResult<()> {
-        for (table_id, actors) in group_reporters(
-            list_finished
-                .into_iter()
-                .map(|report| (report.table_id, report.reporter_actor_id)),
-        ) {
-            self.refresh_manager
-                .report_stage(table_id, RefreshStage::List, actors)?;
-        }
-        Ok(())
-    }
+        let mut list_finished = vec![];
+        let mut read_finished = vec![];
 
-    async fn handle_load_finished_source_ids(
-        &self,
-        load_finished: Vec<PbLoadFinishedSource>,
-    ) -> MetaResult<()> {
-        for (table_id, actors) in group_reporters(
-            load_finished
-                .into_iter()
-                .map(|report| (report.table_id, report.reporter_actor_id)),
-        ) {
-            self.refresh_manager
-                .report_stage(table_id, RefreshStage::Fetch, actors)?;
+        for report in refresh_load_progress {
+            let reporter = (report.source_id, report.actor_id);
+
+            match report.progress {
+                LoadProgress::ListFinished => list_finished.push(reporter),
+                LoadProgress::ReaderDone => read_finished.push(reporter),
+                // A refresh load retries forever, so its actors never report `Failed`.
+                LoadProgress::Failed => {
+                    tracing::warn!(?report, "ignore unexpected refresh load progress")
+                }
+            }
+        }
+
+        for (stage, reports) in [
+            (RefreshStage::List, list_finished),
+            (RefreshStage::Fetch, read_finished),
+        ] {
+            for (source_id, actors) in group_reporters(reports.into_iter()) {
+                self.refresh_manager
+                    .report_source_stage(source_id, stage, actors)?;
+            }
         }
         Ok(())
     }
@@ -630,12 +640,57 @@ impl GlobalBarrierWorkerContextImpl {
     }
 }
 
+async fn drain_old_sink_coordinator(
+    barrier_manager_context: &GlobalBarrierWorkerContextImpl,
+    old_sink_id: SinkId,
+    target_epoch: u64,
+) -> MetaResult<()> {
+    let wait_result = tokio::time::timeout(
+        DRAIN_OLD_SINK_COMMITS_TIMEOUT,
+        barrier_manager_context
+            .sink_manager
+            .drain_and_stop_coordinator(old_sink_id, target_epoch),
+    )
+    .await;
+    let pending_epoch_count = barrier_manager_context
+        .metadata_manager
+        .catalog_controller
+        .count_pending_sink_epochs(old_sink_id)
+        .await?;
+
+    match wait_result {
+        Ok(Ok(())) if pending_epoch_count == 0 => Ok(()),
+        Ok(Ok(())) => Err(anyhow::anyhow!(
+            "pending exactly-once sink epochs remain before replacing sink: sink_id={}, target_epoch={}, pending_epoch_count={}",
+            old_sink_id,
+            target_epoch,
+            pending_epoch_count,
+        )
+        .into()),
+        Ok(Err(err)) => Err(err
+            .context(format!(
+                "failed to drain old sink commits before replacing sink: sink_id={}, target_epoch={}, pending_epoch_count={}",
+                old_sink_id, target_epoch, pending_epoch_count,
+            ))
+            .into()),
+        Err(_) => Err(anyhow::anyhow!(
+            "timed out draining old sink commits before replacing sink: sink_id={}, target_epoch={}, pending_epoch_count={}, timeout={:?}",
+            old_sink_id,
+            target_epoch,
+            pending_epoch_count,
+            DRAIN_OLD_SINK_COMMITS_TIMEOUT,
+        )
+        .into()),
+    }
+}
+
 impl PostCollectCommand {
     /// Do some stuffs after barriers are collected and the new storage version is committed, for
     /// the given command.
     pub async fn post_collect(
         self,
         barrier_manager_context: &GlobalBarrierWorkerContextImpl,
+        epoch: EpochPair,
     ) -> MetaResult<()> {
         match self {
             PostCollectCommand::Command(_) => {}
@@ -830,6 +885,15 @@ impl PostCollectCommand {
                         None
                     };
 
+                if let Some(old_sink_id) = replace_sink {
+                    // Deleting the old sink object cascades `pending_sink_state`. This barrier is
+                    // the cutover and has been committed to Hummock, so let the old sink's
+                    // coordinator commit its pending epochs up to `epoch.prev` and stop, then
+                    // assert the durable state before deleting the old sink object.
+                    drain_old_sink_coordinator(barrier_manager_context, old_sink_id, epoch.prev)
+                        .await?;
+                }
+
                 let old_state_table_ids = barrier_manager_context
                     .metadata_manager
                     .catalog_controller
@@ -973,12 +1037,12 @@ impl PostCollectCommand {
     }
 }
 
-fn group_reporters(
-    reports: impl Iterator<Item = (TableId, ActorId)>,
-) -> HashMap<TableId, HashSet<ActorId>> {
-    let mut grouped: HashMap<TableId, HashSet<ActorId>> = HashMap::new();
-    for (table_id, actor_id) in reports {
-        grouped.entry(table_id).or_default().insert(actor_id);
+fn group_reporters<K: Hash + Eq>(
+    reports: impl Iterator<Item = (K, ActorId)>,
+) -> HashMap<K, HashSet<ActorId>> {
+    let mut grouped: HashMap<K, HashSet<ActorId>> = HashMap::new();
+    for (key, actor_id) in reports {
+        grouped.entry(key).or_default().insert(actor_id);
     }
     grouped
 }

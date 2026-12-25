@@ -20,6 +20,7 @@ pub mod update_state;
 
 pub mod metrics;
 use std::collections::{HashMap, HashSet};
+use std::mem::DropGuard;
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -34,8 +35,9 @@ use iceberg::table::Table;
 pub use parquet_file_handler::*;
 use phf::{Set, phf_set};
 pub use planner::{
-    IcebergIncrementalScan, IcebergScanMetricsLabels, IcebergScanPlan, IcebergScanPlanner,
-    IcebergScanProjection, IcebergScanTaskBatchMode, IcebergScanTaskPlanner, PersistedFileScanTask,
+    IcebergBoundedScan, IcebergIncrementalScan, IcebergScanMetricsLabels, IcebergScanPlan,
+    IcebergScanPlanner, IcebergScanProjection, IcebergScanTaskBatchMode, IcebergScanTaskPlanner,
+    PersistedFileScanTask,
 };
 use risingwave_common::array::arrow::IcebergArrowConvert;
 use risingwave_common::array::{
@@ -503,7 +505,7 @@ pub async fn scan_task_to_chunk_with_deletes(
     let file_start = std::time::Instant::now();
 
     let read_metrics = metrics.clone();
-    let mut read_bytes = scopeguard::guard(0u64, move |read_bytes| {
+    let mut read_bytes = DropGuard::new(0u64, move |read_bytes| {
         if let Some(metrics) = read_metrics {
             metrics.record_read_bytes(read_bytes);
         }

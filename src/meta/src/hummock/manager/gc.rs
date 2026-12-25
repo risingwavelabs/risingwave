@@ -14,6 +14,7 @@
 
 use std::cmp;
 use std::collections::{HashMap, HashSet};
+use std::mem::DropGuard;
 use std::ops::DerefMut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -238,7 +239,7 @@ impl HummockManager {
         if !self.full_gc_state.try_start() {
             return Err(anyhow::anyhow!("failed to start GC due to an ongoing process").into());
         }
-        let _guard = scopeguard::guard(self.full_gc_state.clone(), |full_gc_state| {
+        let _guard = DropGuard::new(self.full_gc_state.clone(), |full_gc_state| {
             full_gc_state.stop()
         });
         self.metrics.full_gc_trigger_count.inc();
@@ -621,6 +622,7 @@ mod retention_tests;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -654,7 +656,7 @@ mod tests {
         let (ids, count, size) = GcManager::list_objects_batch(&mut objects, 10, 2)
             .await
             .unwrap();
-        assert_eq!(ids, [HummockObjectId::Sstable(2.into())].into());
+        assert_eq!(ids, HashSet::from([HummockObjectId::Sstable(2.into())]));
         assert_eq!((count, size), (1, 2));
         let (ids, count, size) = GcManager::list_objects_batch(&mut objects, 10, 2)
             .await

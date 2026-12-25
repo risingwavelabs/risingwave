@@ -62,7 +62,7 @@ pub use relation::{
 };
 // Re-export common types
 pub use risingwave_common::gap_fill::FillStrategy;
-use risingwave_common::id::ObjectId;
+use risingwave_common::id::RelationId;
 pub use select::{BoundDistinct, BoundSelect};
 pub use set_expr::*;
 pub use statement::BoundStatement;
@@ -133,7 +133,7 @@ pub struct Binder {
     shared_views: HashMap<ViewId, ShareId>,
 
     /// The included relations while binding a query.
-    included_relations: HashSet<ObjectId>,
+    included_relations: HashSet<RelationId>,
 
     /// The included user-defined functions while binding a query.
     included_udfs: HashSet<FunctionId>,
@@ -309,7 +309,6 @@ impl Binder {
         matches!(self.bind_for, BindFor::Stream)
     }
 
-    #[expect(dead_code)]
     fn is_for_batch(&self) -> bool {
         matches!(self.bind_for, BindFor::Batch)
     }
@@ -332,7 +331,7 @@ impl Binder {
     /// After the plan is built, the referenced relations may be changed. We cannot rely on the
     /// collection result of plan, because we still need to record the dependencies that have been
     /// optimised away.
-    pub fn included_relations(&self) -> &HashSet<ObjectId> {
+    pub fn included_relations(&self) -> &HashSet<RelationId> {
         &self.included_relations
     }
 

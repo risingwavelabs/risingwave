@@ -93,7 +93,7 @@ impl JsonAccessBuilder {
         if let Some(mode) = config.bigint_unsigned_handling {
             json_parse_options.bigint_unsigned_handling = mode;
         }
-        json_parse_options.handle_toast_columns = config.handle_toast_columns;
+        json_parse_options.handle_postgres_toast_columns = config.handle_postgres_toast_columns;
         Ok(Self {
             value: None,
             payload_start_idx: if config.use_schema_registry { 5 } else { 0 },
@@ -136,10 +136,11 @@ pub async fn fetch_pulsar_json_schema_and_map_to_columns(
 ) -> ConnectorResult<Vec<Field>> {
     let client = pulsar_schema::Client::new(config)?;
     let topic = parse_partitioned_topic(get_pulsar_topic(props)?)?;
-    match client.get_schema(&topic, None).await?.parse()? {
-        PulsarSchema::Json(schema) => Ok(avro_schema_to_fields(&schema, None)?),
-        PulsarSchema::Avro(_) => bail!("expected Pulsar JSON schema, got AVRO"),
-    }
+    let raw_schema = client.get_schema(&topic, None).await?;
+    let PulsarSchema::Json(schema) = raw_schema.parse()? else {
+        bail!("expected Pulsar JSON schema, got {}", raw_schema.r#type);
+    };
+    Ok(avro_schema_to_fields(&schema, None)?)
 }
 
 #[cfg(test)]
@@ -498,6 +499,7 @@ mod tests {
             column_type: SourceColumnType::Normal,
             is_pk: true,
             is_hidden_addition_col: false,
+            default_value: None,
             additional_column: AdditionalColumn {
                 column_type: Some(AdditionalColumnType::Key(AdditionalColumnKey {})),
             },
