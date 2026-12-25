@@ -213,6 +213,15 @@ WITH (
 	topic = 'test_additional_columns')
 FORMAT PLAIN ENCODE JSON
 
+statement ok
+alter table additional_columns add column if not exists timestamp_col timestamptz;
+
+statement error column "timestamp_col" of table "additional_columns" already exists
+alter table additional_columns add column timestamp_col timestamptz;
+
+statement error column name prefixed with "_row_id"
+alter table additional_columns add column if not exists _row_id bigint;
+
 query T
 SELECT SUBSTRING(definition, 1, POSITION(' WITH' IN definition) - 1) FROM rw_sources WHERE name = 'additional_columns';
 ----
