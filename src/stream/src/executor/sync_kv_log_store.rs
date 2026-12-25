@@ -1527,6 +1527,16 @@ mod tests {
         aligned: bool,
         rate: Option<u32>,
     ) -> (MessageSender, BoxedMessageStream) {
+        test_reader_with_chunk_size(store, buffer_size, aligned, rate, 256)
+    }
+
+    fn test_reader_with_chunk_size(
+        store: MemoryStateStore,
+        buffer_size: usize,
+        aligned: bool,
+        rate: Option<u32>,
+        chunk_size: usize,
+    ) -> (MessageSender, BoxedMessageStream) {
         let pk = &KV_LOG_STORE_V2_INFO;
         let table = gen_test_log_store_table(pk);
         let schema = Schema {
@@ -1547,7 +1557,7 @@ mod tests {
             ),
             store,
             buffer_size,
-            256,
+            chunk_size,
             source.into_executor(schema, vec![0]),
             Duration::from_millis(256),
             aligned,
@@ -1603,6 +1613,46 @@ mod tests {
             assert_stream_chunk_eq!(replay, chunk);
             output.next_unwrap_pending();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_throttled_replay_checkpoint_between_updates() {
+        let store = MemoryStateStore::new();
+        // Both updates use the same vnode. With only one slot left after the
+        // first pair, replay must start a new chunk for the second pair.
+        let first = StreamChunk::from_pretty("I T\n U- 1 10\n U+ 1 20");
+        let second = StreamChunk::from_pretty("I T\n U- 1 20\n U+ 1 30");
+        let (mut tx, mut output) = test_reader(store.clone(), 1024, false, Some(1));
+        tx.push_barrier(test_epoch(1), false);
+        output.expect_barrier().await;
+        tx.push_chunk(first.clone());
+        tx.push_chunk(second.clone());
+        tx.push_barrier(test_epoch(2), false);
+        output.expect_barrier().await;
+        output.next_unwrap_pending();
+        drop(output);
+
+        let (mut tx, mut output) =
+            test_reader_with_chunk_size(store.clone(), 1024, false, Some(1), 3);
+        tx.push_barrier(test_epoch(2), false);
+        output.expect_barrier().await;
+        let replay = output.expect_chunk().await;
+        assert_stream_chunk_eq!(replay, first);
+        output.next_unwrap_pending();
+        // Checkpoint while the second update is waiting for quota.
+        tx.push_barrier(test_epoch(3), false);
+        output.expect_barrier().await;
+        output.next_unwrap_pending();
+        drop(output);
+
+        let (mut tx, mut output) = test_reader(store, 1024, false, None);
+        tx.push_barrier(test_epoch(3), false);
+        output.expect_barrier().await;
+        let replay = tokio::time::timeout(Duration::from_secs(1), output.expect_chunk())
+            .await
+            .expect("the checkpoint must retain the pending update");
+        assert_stream_chunk_eq!(replay, second);
+        output.next_unwrap_pending();
     }
 
     #[tokio::test(start_paused = true)]
