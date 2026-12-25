@@ -29,11 +29,24 @@ select node_name, rate_limit from rw_rate_limit where fragment_id = ${log_fragme
 ----
 SYNC_LOG_STORE_READ 1
 
+# Put a single row in its own epoch so it can pass the limiter before the backlog.
 statement ok
-insert into sync_throttle_source select x, x from generate_series(1, 100) as t(x);
+insert into sync_throttle_source values (1, 1);
 
 statement ok
 flush;
+
+statement ok
+insert into sync_throttle_source select x, x from generate_series(2, 100) as t(x);
+
+statement ok
+flush;
+
+# Verify both progress and throttling while the limit is still active.
+query I retry 20 backoff 1s
+select (count(*) between 1 and 99)::int from sync_throttle_target;
+----
+1
 
 statement ok
 alter fragment ${log_fragment} set rate_limit = default;

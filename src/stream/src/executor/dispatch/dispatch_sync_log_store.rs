@@ -219,7 +219,7 @@ impl ConsumerFuture {
         read_state: &LogStoreReadState<S>,
         buffer: &mut SyncedLogStoreBuffer,
         metrics: &SyncedKvLogStoreMetrics,
-        read_limiter: &SyncLogStoreReadLimiter,
+        read_limiter: &mut SyncLogStoreReadLimiter,
     ) -> StreamResult<ConsumerFutureEvent> {
         loop {
             match self.as_mut().project() {
@@ -291,7 +291,7 @@ impl<S: StateStore> StreamConsumer for SyncLogStoreDispatchExecutor<S> {
             let mut input = self.input.execute();
 
             let first_barrier = expect_first_barrier(&mut input).await?;
-            let read_limiter = log_store_config.read_limiter(&first_barrier)?;
+            let mut read_limiter = log_store_config.read_limiter(&first_barrier)?;
             let first_write_epoch = first_barrier.epoch;
 
             // Dispatch the first barrier before initializing the log store states
@@ -385,7 +385,7 @@ impl<S: StateStore> StreamConsumer for SyncLogStoreDispatchExecutor<S> {
                                 &read_state,
                                 &mut buffer,
                                 &log_store_config.metrics,
-                                &read_limiter,
+                                &mut read_limiter,
                             )
                             .await
                     };

@@ -80,7 +80,6 @@ use risingwave_common::catalog::{TableId, TableOption};
 use risingwave_common::must_match;
 use risingwave_common::util::epoch::EpochPair;
 use risingwave_common_estimate_size::EstimateSize;
-use risingwave_common_rate_limit::RateLimiter;
 use risingwave_connector::sink::log_store::{ChunkId, LogStoreResult};
 use risingwave_pb::common::ThrottleType;
 use risingwave_pb::id::FragmentId;
@@ -362,7 +361,9 @@ pub(crate) type ReadFlushedChunkFuture =
 /// truncation progress, so checkpoints cannot discard a chunk awaiting quota.
 pub(crate) struct SyncLogStoreReadLimiter {
     fragment_id: FragmentId,
-    inner: RateLimiter,
+    rate: Option<u32>,
+    last_deadline: Instant,
+    pending_start: Option<Instant>,
 }
 
 impl SyncLogStoreReadLimiter {
@@ -373,21 +374,40 @@ impl SyncLogStoreReadLimiter {
         Ok(())
     }
 
-    pub(crate) fn apply_barrier(&self, barrier: &Barrier) -> StreamExecutorResult<()> {
+    pub(crate) fn apply_barrier(&mut self, barrier: &Barrier) -> StreamExecutorResult<()> {
         if let Some(Mutation::Throttle(entries)) = barrier.mutation.as_deref()
             && let Some(config) = entries.get(&self.fragment_id)
             && config.throttle_type() == ThrottleType::SyncLogStoreRead
+            && config.rate_limit != self.rate
         {
             Self::validate(config.rate_limit)?;
-            self.inner.update(config.rate_limit.into());
+            self.rate = config.rate_limit;
+            self.last_deadline = Instant::now();
+            self.pending_start = None;
         }
         Ok(())
     }
 
-    async fn wait(&self, rows: usize) {
-        if rows != 0 {
-            self.inner.wait(rows as u64).await;
+    async fn wait(&mut self, rows: usize) {
+        let Some(rate) = self.rate else { return };
+        if rows == 0 {
+            return;
         }
+
+        // Carry a little timer overshoot forward for small chunks, but never bank
+        // an entire idle period. A write can cancel this wait and even extend a
+        // pending spill, so retain its start and recompute the cost on each poll.
+        const MAX_CREDIT: Duration = Duration::from_millis(10);
+        let now = Instant::now();
+        let start = self
+            .pending_start
+            .get_or_insert_with(|| self.last_deadline.max(now - MAX_CREDIT));
+        let deadline = *start + Duration::from_secs_f64(rows as f64 / f64::from(rate));
+        if deadline > now {
+            sleep_until(deadline).await;
+        }
+        self.last_deadline = deadline;
+        self.pending_start = None;
     }
 }
 
@@ -410,9 +430,11 @@ impl<S: StateStore> SyncKvLogStoreContext<S> {
         first_barrier: &Barrier,
     ) -> StreamExecutorResult<SyncLogStoreReadLimiter> {
         SyncLogStoreReadLimiter::validate(self.read_rate_limit)?;
-        let limiter = SyncLogStoreReadLimiter {
+        let mut limiter = SyncLogStoreReadLimiter {
             fragment_id: self.fragment_id,
-            inner: RateLimiter::new(self.read_rate_limit.into()),
+            rate: self.read_rate_limit,
+            last_deadline: Instant::now(),
+            pending_start: None,
         };
         limiter.apply_barrier(first_barrier)?;
         Ok(limiter)
@@ -658,7 +680,7 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
         mut initial_write_state: LocalLogStoreWriteState<S>,
         metrics: SyncedKvLogStoreMetrics,
         initial_write_epoch: EpochPair,
-        read_limiter: SyncLogStoreReadLimiter,
+        mut read_limiter: SyncLogStoreReadLimiter,
     ) {
         tracing::info!("aligned mode");
         // We want to realign the buffer and the stream.
@@ -820,7 +842,7 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
 
         // init first epoch + local state store
         let first_barrier = expect_first_barrier(&mut input).await?;
-        let read_limiter = self.logstore_context.read_limiter(&first_barrier)?;
+        let mut read_limiter = self.logstore_context.read_limiter(&first_barrier)?;
         let first_write_epoch = first_barrier.epoch;
         yield Message::Barrier(first_barrier.clone());
 
@@ -887,7 +909,7 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
                                 &read_state,
                                 &mut buffer,
                                 &self.logstore_context.metrics,
-                                &read_limiter,
+                                &mut read_limiter,
                             )
                             .await
                     }
@@ -1034,7 +1056,7 @@ impl<S: StateStoreRead> ReadFuture<S> {
         read_state: &LogStoreReadState<S>,
         buffer: &mut SyncedLogStoreBuffer,
         metrics: &SyncedKvLogStoreMetrics,
-        read_limiter: &SyncLogStoreReadLimiter,
+        read_limiter: &mut SyncLogStoreReadLimiter,
     ) -> StreamExecutorResult<Message> {
         match self {
             ReadFuture::ReadingPersistedStream(stream) => {
@@ -1562,6 +1584,27 @@ mod tests {
             assert_stream_chunk_eq!(replay, chunk);
             output.next_unwrap_pending();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sync_log_store_read_limit_after_idle() {
+        let (mut tx, mut output) = test_reader(MemoryStateStore::new(), 1024, false, Some(1));
+        tx.push_barrier(test_epoch(1), false);
+        output.expect_barrier().await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+
+        let chunk = StreamChunk::from_pretty("I T\n + 1 10\n + 2 20");
+        tx.push_chunk(chunk.clone());
+        let start = Instant::now();
+        output.next_unwrap_pending();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        // An unrelated barrier interrupts the wait without restarting it.
+        tx.send_barrier(throttle(2, 0, ThrottleType::Backfill, None));
+        output.expect_barrier().await;
+        output.next_unwrap_pending();
+        let actual = output.expect_chunk().await;
+        assert_stream_chunk_eq!(actual, chunk);
+        assert!((1990..=2010).contains(&start.elapsed().as_millis()));
     }
 
     #[tokio::test]

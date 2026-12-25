@@ -3904,18 +3904,29 @@ impl CatalogController {
             let mut found = Ok(false);
             match throttle_type {
                 ThrottleType::SyncLogStoreRead => {
+                    let mut count = 0;
                     visit_stream_node_mut(stream_node, |node| {
                         if let PbNodeBody::SyncLogStore(node) = node {
-                            // Plans created before the flag was introduced also support ALTER.
-                            fragment_type_mask.add(FragmentTypeFlag::SyncLogStore);
+                            count += 1;
                             node.read_rate_limit = rate_limit;
-                            found = Ok(true);
                         }
                     });
-                    if matches!(found, Ok(true)) && rate_limit == Some(0) {
-                        return Err(MetaError::invalid_parameter(
-                            "sync log store read rate limit must be greater than 0",
-                        ));
+                    // Older plans can have several log stores in one actor. Each would
+                    // get its own quota. Allow DEFAULT to clear all of them.
+                    if count > 1 && rate_limit.is_some() {
+                        return Err(MetaError::invalid_parameter(format!(
+                            "cannot set a read rate limit on fragment {fragment_id} with multiple sync log stores"
+                        )));
+                    }
+                    if count > 0 {
+                        if rate_limit == Some(0) {
+                            return Err(MetaError::invalid_parameter(
+                                "sync log store read rate limit must be greater than 0",
+                            ));
+                        }
+                        // Plans created before the flag was introduced also support ALTER.
+                        fragment_type_mask.add(FragmentTypeFlag::SyncLogStore);
+                        found = Ok(true);
                     }
                 }
                 ThrottleType::FragmentDefault => unreachable!(),

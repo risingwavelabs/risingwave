@@ -63,6 +63,19 @@ WHERE fragment_id = ${log_fragment} AND node_name = 'SYNC_LOG_STORE_READ';
 ----
 1
 
+# The first checkpoint can overtake even unlimited replay. Give the recovered
+# actors another checkpoint to publish what they read before checking the backlog.
+statement ok
+FLUSH;
+
+statement ok
+FLUSH;
+
+query I
+SELECT (count(*) < 100)::int FROM sync_rate_mv;
+----
+1
+
 statement ok
 ALTER MATERIALIZED VIEW sync_rate_mv SET PARALLELISM = 2;
 
@@ -74,6 +87,18 @@ WHERE fragment_id = ${log_fragment} AND node_name = 'SYNC_LOG_STORE_READ';
 
 statement ok
 UPDATE sync_rate_left SET v = v + 1;
+
+# Rescaled actors must also keep the backlog throttled until the reset.
+statement ok
+FLUSH;
+
+statement ok
+FLUSH;
+
+query I
+SELECT (count(*) < 100)::int FROM sync_rate_mv;
+----
+1
 
 statement ok
 ALTER FRAGMENT ${log_fragment} SET SYNC_LOG_STORE_READ_RATE_LIMIT = DEFAULT;

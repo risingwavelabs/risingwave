@@ -277,6 +277,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_sync_log_store_read_rate_limit_multiple_stores() -> MetaResult<()> {
+        use risingwave_pb::common::ThrottleType::{FragmentDefault, SyncLogStoreRead};
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let id = FragmentId::new(42);
+        insert_dirty_creating_job_with_fragment(&mgr, id, 1, FragmentTypeMask::empty()).await?;
+        let mut plan = PbStreamNode {
+            node_body: Some(PbNodeBody::SyncLogStore(Box::default())),
+            ..Default::default()
+        };
+        plan.input.push(plan.clone());
+        fragment::ActiveModel {
+            fragment_id: Set(id),
+            stream_node: Set(StreamNode::from(&plan)),
+            ..Default::default()
+        }
+        .update(&mgr.inner.read().await.db)
+        .await?;
+
+        for kind in [FragmentDefault, SyncLogStoreRead] {
+            let error = mgr
+                .update_fragment_rate_limit_by_fragment_id(id, kind, Some(10))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("multiple sync log stores"));
+        }
+        assert!(mgr.list_rate_limits().await?.is_empty());
+        let (_, updated) = mgr
+            .update_fragment_rate_limit_by_fragment_id(id, SyncLogStoreRead, None)
+            .await?;
+        assert_eq!(updated, plan);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_iceberg_update_fragment_throttle_is_not_persisted() -> MetaResult<()> {
         use risingwave_pb::common::ThrottleType;
         use risingwave_pb::stream_plan::{
