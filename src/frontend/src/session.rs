@@ -604,7 +604,7 @@ impl FrontendEnv {
     }
 
     /// Wait for the observer to apply the catalog required by a meta planning request.
-    pub async fn wait_catalog_version(&self, version: CatalogVersion) -> Result<()> {
+    pub(crate) async fn wait_catalog_version(&self, version: CatalogVersion) -> Result<()> {
         crate::catalog::catalog_service::wait_catalog_version(
             self.catalog_updated_rx.clone(),
             version,
@@ -1629,6 +1629,19 @@ impl SessionManager for SessionManagerImpl {
 }
 
 impl SessionManagerImpl {
+    #[cfg(test)]
+    pub(crate) fn mock(catalog_updated_rx: watch::Receiver<CatalogVersion>) -> Self {
+        Self {
+            env: FrontendEnv {
+                catalog_updated_rx,
+                ..FrontendEnv::mock()
+            },
+            _join_handles: vec![],
+            _shutdown_senders: vec![],
+            number: AtomicI32::new(0),
+        }
+    }
+
     pub async fn new(opts: FrontendOpts) -> Result<Self> {
         // TODO(shutdown): only save join handles that **need** to be shutdown
         let (env, join_handles, shutdown_senders) = FrontendEnv::init(opts).await?;

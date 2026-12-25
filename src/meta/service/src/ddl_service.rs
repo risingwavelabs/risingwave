@@ -15,6 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, anyhow};
 use futures::future::select;
@@ -71,6 +72,8 @@ pub struct DdlServiceImpl {
 
     metadata_manager: MetadataManager,
     ddl_controller: DdlController,
+    /// Highest catalog version returned by a successful CDC table replacement.
+    cdc_catalog_version: Arc<AtomicU64>,
     meta_metrics: Arc<MetaMetrics>,
     iceberg_compaction_manager: iceberg_compaction::IcebergCompactionManagerRef,
     barrier_scheduler: BarrierScheduler,
@@ -104,6 +107,7 @@ impl DdlServiceImpl {
             env,
             metadata_manager,
             ddl_controller,
+            cdc_catalog_version: Arc::default(),
             meta_metrics,
             iceberg_compaction_manager,
             barrier_scheduler,
@@ -1522,7 +1526,7 @@ impl DdlService for DdlServiceImpl {
                         table_id: table.id,
                         cdc_table_change: Some(table_change.clone()),
                         // A preceding replacement may still be queued in the frontend observer.
-                        catalog_version: self.env.notification_manager().current_version().await,
+                        catalog_version: self.cdc_catalog_version.load(Ordering::Relaxed),
                     })
                     .await;
 
@@ -1546,7 +1550,12 @@ impl DdlService for DdlServiceImpl {
                                 .await;
 
                             match replace_res {
-                                Ok(_) => {
+                                Ok(version) => {
+                                    // Replacements from different sources can finish out of order.
+                                    if let Some(version) = version {
+                                        self.cdc_catalog_version
+                                            .fetch_max(version.catalog_version, Ordering::Relaxed);
+                                    }
                                     tracing::info!(
                                         target: "auto_schema_change",
                                         table_id = %table.id,

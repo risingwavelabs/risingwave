@@ -14,10 +14,13 @@
 
 mod monitor_service;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use itertools::Itertools;
 pub use monitor_service::MonitorServiceImpl;
 use pgwire::pg_server::{Session, SessionManager};
-use risingwave_common::id::{DatabaseId, TableId};
+use risingwave_common::id::TableId;
 use risingwave_pb::ddl_service::{ReplaceJobPlan, TableSchemaChange, replace_job_plan};
 use risingwave_pb::frontend_service::frontend_service_server::FrontendService;
 use risingwave_pb::frontend_service::{
@@ -33,7 +36,9 @@ use crate::error::RwError;
 use crate::handler::create_source::SqlColumnStrategy;
 use crate::handler::kill_process::handle_kill_local;
 use crate::handler::{get_new_table_definition_for_cdc_table, get_replace_table_plan};
-use crate::session::{SESSION_MANAGER, SessionMapRef};
+use crate::session::{SESSION_MANAGER, SessionImpl, SessionManagerImpl, SessionMapRef};
+
+const CDC_CATALOG_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct FrontendServiceImpl {
@@ -52,15 +57,10 @@ impl FrontendService for FrontendServiceImpl {
         &self,
         request: RpcRequest<GetTableReplacePlanRequest>,
     ) -> Result<RpcResponse<GetTableReplacePlanResponse>, Status> {
-        let req = request.into_inner();
-
-        let replace_plan = Box::pin(get_new_table_plan(
-            req.table_id,
-            req.database_id,
-            req.cdc_table_change,
-            req.catalog_version,
-        ))
-        .await?;
+        let session_mgr = SESSION_MANAGER
+            .get()
+            .expect("session manager has been initialized");
+        let replace_plan = Box::pin(get_new_table_plan(session_mgr, request.into_inner())).await?;
 
         Ok(RpcResponse::new(GetTableReplacePlanResponse {
             replace_plan: Some(replace_plan),
@@ -158,28 +158,36 @@ impl FrontendService for FrontendServiceImpl {
 
 /// Rebuild the table's streaming plan, possibly with cdc column changes.
 async fn get_new_table_plan(
+    session_mgr: &SessionManagerImpl,
+    req: GetTableReplacePlanRequest,
+) -> Result<ReplaceJobPlan, Status> {
+    // A stalled observer must not block CDC ingestion indefinitely. Bound only the
+    // wait for the preceding replacement, before any catalog reads or session creation.
+    tokio::time::timeout(
+        CDC_CATALOG_WAIT_TIMEOUT,
+        session_mgr.env().wait_catalog_version(req.catalog_version),
+    )
+    .await
+    .map_err(|_| {
+        Status::deadline_exceeded(format!(
+            "timed out waiting for catalog version {} to replace table {}",
+            req.catalog_version, req.table_id
+        ))
+    })??;
+
+    let session = session_mgr.create_dummy_session(req.database_id)?;
+    let _guard = scopeguard::guard((), |_| session_mgr.end_session(&session));
+    build_table_replace_plan(&session, req.table_id, req.cdc_table_change)
+        .await
+        .map_err(Into::into)
+}
+
+async fn build_table_replace_plan(
+    session: &Arc<SessionImpl>,
     table_id: TableId,
-    database_id: DatabaseId,
     cdc_table_change: Option<TableSchemaChange>,
-    catalog_version: u64,
 ) -> Result<ReplaceJobPlan, RwError> {
     tracing::info!("get_new_table_plan for table {}", table_id);
-
-    let session_mgr = SESSION_MANAGER
-        .get()
-        .expect("session manager has been initialized");
-
-    session_mgr
-        .env()
-        .wait_catalog_version(catalog_version)
-        .await?;
-
-    // get a session object for the corresponding user and database
-    let session = session_mgr.create_dummy_session(database_id)?;
-
-    let _guard = scopeguard::guard((), |_| {
-        session_mgr.end_session(&session);
-    });
 
     let table_catalog = {
         let reader = session.env().catalog_reader().read_guard();
@@ -209,7 +217,7 @@ async fn get_new_table_plan(
     };
 
     let (mut source, mut table, graph, job_type) = Box::pin(get_replace_table_plan(
-        &session,
+        session,
         table_name,
         definition,
         &table_catalog,
@@ -234,4 +242,131 @@ async fn get_new_table_plan(
         )),
         fragment_graph: Some(graph),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::FutureExt;
+    use risingwave_common::catalog::{ColumnCatalog, ColumnDesc, ColumnId};
+    use risingwave_common::types::DataType;
+    use risingwave_pb::ddl_service::replace_job_plan::{ReplaceJob, ReplaceTable};
+    use tokio::sync::watch;
+
+    use super::*;
+
+    fn replacement(job: Option<ReplaceJob>) -> ReplaceTable {
+        let Some(ReplaceJob::ReplaceTable(table)) = job else {
+            panic!("expected a table replacement");
+        };
+        table
+    }
+
+    #[tokio::test]
+    async fn replacement_planning_on_lagging_frontend_uses_preceding_table_version() {
+        let (tx, rx) = watch::channel(1);
+        let first = SessionManagerImpl::mock(watch::channel(1).1);
+        let second = SessionManagerImpl::mock(rx);
+        let database_id = 0.into();
+        for frontend in [&first, &second] {
+            let session = frontend.create_dummy_session(database_id).unwrap();
+            session
+                .clone()
+                .run_statement("create table t (id int primary key)".into(), vec![])
+                .await
+                .unwrap();
+            frontend.end_session(&session);
+        }
+
+        let session = second.create_dummy_session(database_id).unwrap();
+        let table = session
+            .get_table_by_name("t", database_id, 1.into())
+            .unwrap();
+        let request = |catalog_version, names: &[&str]| GetTableReplacePlanRequest {
+            database_id,
+            table_id: table.id,
+            catalog_version,
+            cdc_table_change: Some(TableSchemaChange {
+                columns: names
+                    .iter()
+                    .map(|&name| {
+                        ColumnCatalog::visible(ColumnDesc::named(
+                            name,
+                            ColumnId::placeholder(),
+                            DataType::Int32,
+                        ))
+                        .to_protobuf()
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+        };
+
+        // Meta sends the next ADD to a different frontend before it observes the first ADD.
+        let plan = Box::pin(get_new_table_plan(&first, request(0, &["id", "c1"])))
+            .await
+            .unwrap();
+        let change = replacement(plan.replace_job);
+        let first_table = change.table.unwrap();
+        let first_version = first_table.version.as_ref().unwrap().version;
+
+        // With no required version, the old behavior produces the same table version twice.
+        let columns = &["id", "c1", "c2"];
+        let stale = Box::pin(get_new_table_plan(&second, request(0, columns)))
+            .await
+            .unwrap();
+        let stale_table = replacement(stale.replace_job).table.unwrap();
+        assert_eq!(stale_table.version.unwrap().version, first_version);
+
+        let mut next = Box::pin(get_new_table_plan(&second, request(3, columns)));
+        assert!(next.as_mut().now_or_never().is_none());
+        tx.send(2).unwrap();
+        assert!(next.as_mut().now_or_never().is_none());
+
+        // Apply the first plan to the lagging catalog before publishing its notification.
+        {
+            let _txn = session.txn_begin_implicit();
+            session
+                .catalog_writer()
+                .unwrap()
+                .replace_table(
+                    change.source,
+                    first_table,
+                    plan.fragment_graph.unwrap(),
+                    change.job_type.try_into().unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        tx.send(3).unwrap();
+        let second_table = replacement(next.await.unwrap().replace_job).table.unwrap();
+        assert_eq!(second_table.version.unwrap().version, first_version + 1);
+        assert_eq!(
+            second_table
+                .columns
+                .iter()
+                .filter(|col| !col.is_hidden)
+                .map(|col| col.column_desc.as_ref().unwrap().name.as_str())
+                .collect_vec(),
+            *columns
+        );
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test(start_paused = true)]
+    async fn replacement_planning_times_out_if_observer_stalls() {
+        let (_tx, rx) = watch::channel(1);
+        let frontend = SessionManagerImpl::mock(rx);
+        let request = GetTableReplacePlanRequest {
+            catalog_version: 2,
+            ..Default::default()
+        };
+        let err = tokio::time::timeout(
+            CDC_CATALOG_WAIT_TIMEOUT + Duration::from_secs(1),
+            get_new_table_plan(&frontend, request),
+        )
+        .await
+        .expect("catalog wait must time out")
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+    }
 }
