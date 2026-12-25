@@ -695,12 +695,9 @@ impl CheckpointControl {
                         if let Poll::Ready(action) = poll_result {
                             let this = this.take().expect("checked Some");
                             return Poll::Ready(match action {
-                                RecoveringStateAction::EnterInitializing(reset_workers) => {
+                                RecoveringStateAction::EnterInitializing(action) => {
                                     CheckpointControlEvent::EnteringInitializing(
-                                        this.new_database_status_action(
-                                            database_id,
-                                            EnterInitializing(reset_workers),
-                                        ),
+                                        this.new_database_status_action(database_id, action),
                                     )
                                 }
                                 RecoveringStateAction::EnterRunning => {
@@ -1250,6 +1247,14 @@ impl DatabaseCheckpointControl {
 }
 
 impl DatabaseCheckpointControl {
+    pub(super) fn has_running_jobs(&self) -> bool {
+        !self.database_info.is_empty()
+            || self
+                .independent_checkpoint_job_controls
+                .values()
+                .any(|job| job.running().is_some())
+    }
+
     /// Handle the new barrier from the scheduled queue and inject it.
     fn handle_new_barrier(
         &mut self,
@@ -1360,12 +1365,7 @@ impl DatabaseCheckpointControl {
             }
         }
 
-        if !matches!(&command, Some(Command::CreateStreamingJob { .. }))
-            && self.database_info.is_empty()
-            && self
-                .independent_checkpoint_job_controls
-                .values()
-                .all(|job| job.running().is_none())
+        if !matches!(&command, Some(Command::CreateStreamingJob { .. })) && !self.has_running_jobs()
         {
             // Drop the guard to remove the metric series of this database.
             self.last_committed_barrier_time = None;

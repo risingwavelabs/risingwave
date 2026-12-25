@@ -55,7 +55,12 @@ async fn test_adhoc_database_recovery() -> Result<()> {
     let group2_database_id = database_mapping["group2"];
     let global_events_before = global_recovery_events(&mut session).await?;
 
-    // An empty database has no checkpoint state to reset.
+    // Both a new database and one whose last job was dropped should skip recovery.
+    session.run("recover group3").await?;
+    session.run("use group3").await?;
+    session.run("create table t3 (v int)").await?;
+    session.run("drop table t3").await?;
+    session.run("flush").await?;
     session.run("recover group3").await?;
     session.run("recover group1").await?;
 
@@ -69,6 +74,12 @@ async fn test_adhoc_database_recovery() -> Result<()> {
     );
     assert!(!database_events.contains_key(&group2_database_id));
     assert!(!database_events.contains_key(&database_mapping["group3"]));
+    assert_eq!(
+        session
+            .run("select count(*) from rw_catalog.rw_event_logs where event_type = 'COLLECT_BARRIER_FAIL'")
+            .await?,
+        "0"
+    );
     assert_eq!(
         global_recovery_events(&mut session).await?,
         global_events_before

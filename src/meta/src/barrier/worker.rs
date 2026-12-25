@@ -728,16 +728,21 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                         match event {
                             CheckpointControlEvent::EnteringInitializing(entering_initializing) => {
                                 let database_id = entering_initializing.database_id();
-                                let error = merge_node_rpc_errors(&format!("database {} reset", database_id), entering_initializing.action.0.iter().filter_map(|(worker_id, resp)| {
+                                let mut errors = entering_initializing.action.reset_resps.iter().filter_map(|(worker_id, resp)| {
                                     resp.root_err.as_ref().map(|root_err| {
                                         (*worker_id, ScoredError {
                                             error: Status::internal(&root_err.err_msg),
                                             score: Score(root_err.score)
                                         })
                                     })
-                                }));
-                                Self::report_collect_failure(&self.env, &error);
-                                self.context.notify_creating_job_failed(Some(database_id), format!("{}", error.as_report())).await;
+                                }).peekable();
+                                // A manual reset alone is not evidence of a barrier collection failure.
+                                let report_failure = !entering_initializing.action.is_adhoc_reset || errors.peek().is_some();
+                                let error = merge_node_rpc_errors(&format!("database {database_id} reset"), errors);
+                                if report_failure {
+                                    Self::report_collect_failure(&self.env, &error);
+                                }
+                                self.context.notify_creating_job_failed(Some(database_id), error.to_report_string()).await;
                                 let result: MetaResult<_> = try {
                                     let runtime_info = self.context.reload_database_runtime_info(database_id).await.inspect_err(|err| {
                                         warn!(%database_id, err = %err.as_report(), "reload runtime info failed");
