@@ -126,6 +126,25 @@
   expected_outputs:
     - batch_plan
     - stream_plan
+- name: lambda references with no outer columns use positional names
+  sql: |
+    select array_transform(array[1, 2], |v| v * 2);
+  expected_outputs:
+    - logical_plan
+- name: map lambda parameters are independent of the single outer column
+  sql: |
+    create table t (m map(int, int));
+    explain select map_filter(m, |k, v| k < v) from t;
+  expected_outputs:
+    - explain_output
+- name: nested lambdas preserve their own input scopes
+  sql: |
+    create table t (m map(int, int[]));
+    select map_filter(m, |k, v| cardinality(array_transform(v, |x| x * 2)) > k) from t;
+  expected_outputs:
+    - logical_plan
+    - batch_plan
+    - stream_plan
 - name: async projection with literals does not need a separate synchronous layer
   before:
     - create_append_only_table

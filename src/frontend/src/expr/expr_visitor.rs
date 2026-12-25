@@ -60,10 +60,11 @@ pub fn default_visit_expr<V: ExprVisitor + ?Sized>(visitor: &mut V, expr: &ExprI
 ///
 /// Each method of the trait is a hook that can be overridden to customize the behavior when
 /// traversing the corresponding type of node. By default, every method recursively visits the
-/// subtree.
+/// subtree in the current input scope.
 ///
 /// Note: The default implementation for `visit_subquery` is a no-op, i.e., expressions inside
-/// subqueries are not traversed.
+/// subqueries are not traversed. Likewise, `visit_function_call_with_lambda` visits outer
+/// arguments but skips the lambda body, which has its own input scope.
 pub trait ExprVisitor {
     fn visit_expr(&mut self, expr: &ExprImpl) {
         default_visit_expr(self, expr)
@@ -75,7 +76,12 @@ pub trait ExprVisitor {
             .for_each(|expr| self.visit_expr(expr));
     }
     fn visit_function_call_with_lambda(&mut self, func_call: &FunctionCallWithLambda) {
-        self.visit_function_call(func_call.base())
+        // The lambda body has a separate input scope. Analyses that need to inspect it must
+        // override this hook rather than treat the lambda call as an ordinary function call.
+        func_call
+            .inputs()
+            .iter()
+            .for_each(|expr| self.visit_expr(expr));
     }
     fn visit_agg_call(&mut self, agg_call: &AggCall) {
         agg_call
