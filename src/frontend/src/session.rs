@@ -45,7 +45,7 @@ use risingwave_batch::worker_manager::worker_node_manager::{
     WorkerNodeManager, WorkerNodeManagerRef,
 };
 use risingwave_common::acl::AclMode;
-use risingwave_common::catalog::CatalogVersion;
+use risingwave_common::catalog::{CatalogVersion, TableVersionId};
 #[cfg(test)]
 use risingwave_common::catalog::{
     DEFAULT_DATABASE_NAME, DEFAULT_SUPER_USER, DEFAULT_SUPER_USER_ID,
@@ -603,13 +603,27 @@ impl FrontendEnv {
         &*self.catalog_writer
     }
 
-    /// Wait for the observer to apply the catalog required by a meta planning request.
-    pub(crate) async fn wait_catalog_version(&self, version: CatalogVersion) -> Result<()> {
-        crate::catalog::catalog_service::wait_catalog_version(
-            self.catalog_updated_rx.clone(),
-            version,
-        )
-        .await
+    /// Wait for this table's schema, even if other catalog notifications arrive first.
+    pub(crate) async fn wait_table_version(
+        &self,
+        table_id: TableId,
+        min_version: TableVersionId,
+    ) -> Result<()> {
+        let mut updates = self.catalog_updated_rx.clone();
+        // Mark before checking so an update racing with the read still wakes us.
+        updates.mark_unchanged();
+        loop {
+            let version = self
+                .catalog_reader
+                .read_guard()
+                .get_any_table_by_id(table_id)
+                .ok()
+                .and_then(|table| table.version_id());
+            if version.is_some_and(|v| v >= min_version) {
+                return Ok(());
+            }
+            updates.changed().await.map_err(|e| anyhow!(e))?;
+        }
     }
 
     /// Get a reference to the frontend env's catalog reader.
