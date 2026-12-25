@@ -554,7 +554,11 @@ impl<S: StateStoreRead> LogReader for KvLogStoreReader<S> {
     }
 
     async fn rewind(&mut self) -> LogStoreResult<()> {
+        // A failed rewind makes the sink executor propagate the original sink error.
+        self.rx.check_rewind_allowed()?;
         self.rewind_delay.rewind_delay(self.truncate_offset).await;
+        // The writer may have started waiting during the rewind delay.
+        self.rx.check_rewind_allowed()?;
         self.latest_offset = None;
         self.future_state = KvLogStoreReaderFutureState::Reset;
         Ok(())
