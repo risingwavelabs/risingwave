@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.vector.BaseVariableWidthVector;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.Float4Vector;
@@ -56,10 +57,12 @@ final class OracleArrowBatchWriter implements AutoCloseable {
     private static final String EXTENSION_NAME_KEY = "ARROW:extension:name";
     private static final String DECIMAL_EXTENSION = "arrowudf.decimal";
     private static final String UTC = "+00:00";
+    private static final long BATCH_BYTE_SIZE = 16 * 1024 * 1024;
 
     private final VectorSchemaRoot root;
     private final List<ColumnWriter> writers = new ArrayList<>();
     private int rowCount;
+    private long byteSize;
 
     OracleArrowBatchWriter(BufferAllocator allocator, ConnectorServiceProto.TableSchema tableSchema)
             throws SQLException {
@@ -79,11 +82,20 @@ final class OracleArrowBatchWriter implements AutoCloseable {
         for (var writer : writers) {
             writer.write(result, rowCount);
         }
+        for (var vector : root.getFieldVectors()) {
+            if (vector instanceof BaseVariableWidthVector variable) {
+                byteSize += variable.getValueLength(rowCount);
+            }
+        }
         rowCount++;
     }
 
     int rowCount() {
         return rowCount;
+    }
+
+    boolean isFull() {
+        return rowCount == OracleExternalTable.BATCH_ROW_COUNT || byteSize >= BATCH_BYTE_SIZE;
     }
 
     byte[] finishBatch() throws IOException {
@@ -97,6 +109,7 @@ final class OracleArrowBatchWriter implements AutoCloseable {
         root.getFieldVectors().forEach(FieldVector::reset);
         root.setRowCount(0);
         rowCount = 0;
+        byteSize = 0;
         return output.toByteArray();
     }
 
