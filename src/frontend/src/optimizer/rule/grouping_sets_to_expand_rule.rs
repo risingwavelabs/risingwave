@@ -18,14 +18,60 @@ use risingwave_common::util::column_index_mapping::ColIndexMapping;
 use risingwave_expr::aggregate::{AggType, PbAggKind};
 
 use super::prelude::{PlanRef, *};
-use crate::expr::{Expr, ExprImpl, ExprType, FunctionCall, InputRef};
-use crate::optimizer::plan_node::generic::{Agg, GenericPlanNode, GenericPlanRef};
+use crate::expr::{ExprImpl, ExprType, FunctionCall, InputRef};
+use crate::optimizer::plan_node::generic::{Agg, GenericPlanNode, GenericPlanRef, Project};
 use crate::optimizer::plan_node::*;
+use crate::utils::Condition;
+
 pub struct GroupingSetsToExpandRule {}
 
 impl GroupingSetsToExpandRule {
     pub fn create() -> BoxedRule {
         Box::new(Self {})
+    }
+
+    /// Add a placeholder for each empty grouping set to preserve it on empty input.
+    ///
+    /// Example for `GROUPING SETS ((k), ())`
+    /// ```text
+    /// expanded     | original     | flag | is_input_row
+    /// (k, NULL)    | (k, v)       | 0    | true
+    /// (NULL, NULL) | (k, v)       | 1    | true
+    /// (NULL, NULL) | (NULL, NULL) | 1    | false
+    /// ```
+    fn seed_empty_sets(expand: PlanRef, subsets: &[Vec<usize>]) -> (PlanRef, Option<ExprImpl>) {
+        let mut empty_set_indices = subsets.iter().positions(Vec::is_empty).peekable();
+        if empty_set_indices.peek().is_none() {
+            return (expand, None);
+        }
+
+        let marker_idx = expand.schema().len();
+        let exprs = Project::out_col_idx_exprs(&expand, 0..marker_idx)
+            .chain([ExprImpl::literal_bool(true)])
+            .collect();
+        let marked_rows = LogicalProject::create(expand, exprs);
+
+        let flag_idx = marker_idx - 1;
+        let nulls = marked_rows.schema().fields()[..flag_idx]
+            .iter()
+            .map(|field| ExprImpl::literal_null(field.data_type()))
+            .collect_vec();
+        let placeholder_row = empty_set_indices
+            .map(|flag| {
+                let mut row = nulls.clone();
+                row.push(ExprImpl::literal_bigint(flag as i64));
+                row.push(ExprImpl::literal_bool(false));
+                row
+            })
+            .collect();
+        let placeholder_rows = LogicalValues::create(
+            placeholder_row,
+            marked_rows.schema().clone(),
+            marked_rows.ctx(),
+        );
+        let input = LogicalUnion::create(true, vec![marked_rows, placeholder_rows]);
+        let marker_ref = InputRef::new(marker_idx, DataType::Boolean).into();
+        (input, Some(marker_ref))
     }
 }
 
@@ -35,6 +81,20 @@ impl Rule<Logical> for GroupingSetsToExpandRule {
         if agg.grouping_sets().is_empty() {
             return None;
         }
+
+        if agg.group_key().is_empty() {
+            let num_sets = agg.grouping_sets().len();
+            let global_agg: PlanRef = agg.core().clone().with_grouping_sets(vec![]).into();
+            if num_sets == 1 {
+                return Some(global_agg);
+            }
+
+            let width = global_agg.schema().len();
+            let expand = LogicalExpand::create(global_agg, vec![vec![]; num_sets]);
+            // Keep only the original aggregate columns between the NULL-filled columns and the flag.
+            return Some(LogicalProject::with_out_col_idx(expand, width..2 * width).into());
+        }
+
         let (old_agg_calls, old_group_keys, grouping_sets, input, enable_two_phase) =
             agg.clone().decompose();
 
@@ -56,8 +116,9 @@ impl Rule<Logical> for GroupingSetsToExpandRule {
 
         // Map from old input ref to expanded input (`LogicalExpand` prepends the same number of fields
         // as expanded ones with NULLs before the real input fields).
-        let mut input_col_change =
+        let input_col_change =
             ColIndexMapping::with_shift_offset(old_input_schema_len, old_input_schema_len as isize);
+        let (agg_input, marker_ref) = Self::seed_empty_sets(expand, &column_subset);
 
         // Grouping agg calls need to be transformed into a project expression, and other agg calls
         // need to shift their `input_ref`.
@@ -110,16 +171,24 @@ impl Rule<Logical> for GroupingSetsToExpandRule {
                 project_agg_call_exprs.push(case_expr);
             } else {
                 let mut new_agg_call = agg_call;
-                // Shift agg_call to the original input columns
-                new_agg_call.inputs.iter_mut().for_each(|i| {
-                    let new_i = input_col_change.map(i.index());
-                    assert_eq!(expand.schema()[new_i].data_type(), i.return_type());
-                    *i = InputRef::new(new_i, i.return_type());
-                });
-                new_agg_call.order_by.iter_mut().for_each(|o| {
-                    o.column_index = input_col_change.map(o.column_index);
-                });
-                new_agg_call.filter = new_agg_call.filter.rewrite_expr(&mut input_col_change);
+                new_agg_call.rewrite_input_index(input_col_change.clone());
+                if let Some(marker_ref) = &marker_ref {
+                    let filter = if new_agg_call.filter.always_true() {
+                        marker_ref.clone()
+                    } else {
+                        FunctionCall::new_unchecked(
+                            ExprType::Case,
+                            vec![
+                                marker_ref.clone(),
+                                new_agg_call.filter.into(),
+                                ExprImpl::literal_bool(false),
+                            ],
+                            DataType::Boolean,
+                        )
+                        .into()
+                    };
+                    new_agg_call.filter = Condition::with_expr(filter);
+                }
                 project_agg_call_exprs.push(ExprImpl::InputRef(
                     InputRef::new(
                         new_group_keys.len() + new_agg_calls.len(),
@@ -131,8 +200,8 @@ impl Rule<Logical> for GroupingSetsToExpandRule {
             }
         }
 
-        let new_agg =
-            Agg::new(new_agg_calls, new_group_keys, expand).with_enable_two_phase(enable_two_phase);
+        let new_agg = Agg::new(new_agg_calls, new_group_keys, agg_input)
+            .with_enable_two_phase(enable_two_phase);
         let project_exprs = (0..old_group_keys.len())
             .map(|i| ExprImpl::InputRef(InputRef::new(i, new_agg.schema()[i].data_type()).into()))
             .chain(project_agg_call_exprs)
