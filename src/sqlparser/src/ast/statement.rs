@@ -682,7 +682,7 @@ impl fmt::Display for CreateSubscriptionStatement {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DeclareCursor {
     Query(Box<Query>),
-    Subscription(ObjectName, Since),
+    Subscription(ObjectName, Since, bool),
 }
 
 impl fmt::Display for DeclareCursor {
@@ -690,9 +690,11 @@ impl fmt::Display for DeclareCursor {
         let mut v: Vec<String> = vec![];
         match self {
             DeclareCursor::Query(query) => v.push(format!("{}", query.as_ref())),
-            DeclareCursor::Subscription(name, since) => {
-                v.push(format!("{}", name));
-                v.push(format!("{:?}", since));
+            DeclareCursor::Subscription(name, since, resume_metadata) => {
+                v.push(format!("{name}{since}"));
+                if *resume_metadata {
+                    v.push("WITH (resume_metadata = true)".to_owned());
+                }
             }
         }
         v.iter().join(" ").fmt(f)
@@ -727,7 +729,24 @@ impl ParseTo for DeclareCursorStatement {
             p.expect_keyword(Keyword::FOR)?;
             let cursor_for_name = p.parse_object_name()?;
             let rw_timestamp = p.parse_since()?;
-            DeclareCursor::Subscription(cursor_for_name, rw_timestamp)
+            let resume_metadata = if p.parse_keyword(Keyword::WITH) {
+                p.expect_token(&Token::LParen)?;
+                if !p.parse_word("RESUME_METADATA") {
+                    return p.expected("resume_metadata");
+                }
+                p.expect_token(&Token::Eq)?;
+                let enabled = if p.parse_keyword(Keyword::TRUE) {
+                    true
+                } else {
+                    p.expect_keyword(Keyword::FALSE)?;
+                    false
+                };
+                p.expect_token(&Token::RParen)?;
+                enabled
+            } else {
+                false
+            };
+            DeclareCursor::Subscription(cursor_for_name, rw_timestamp, resume_metadata)
         };
 
         Ok(Self {
@@ -932,6 +951,7 @@ impl fmt::Display for WithProperties {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Since {
     TimestampMsNum(u64),
+    Token(String),
     ProcessTime,
     Begin,
     Full,
@@ -942,6 +962,10 @@ impl fmt::Display for Since {
         use Since::*;
         match self {
             TimestampMsNum(ts) => write!(f, " SINCE {}", ts),
+            Token(_) if SQL_OPTION_REDACTION.try_with(|_| ()).is_ok() => {
+                write!(f, " SINCE TOKEN '[REDACTED]'")
+            }
+            Token(token) => write!(f, " SINCE TOKEN '{}'", escape_single_quote_string(token)),
             ProcessTime => write!(f, " SINCE PROCTIME()"),
             Begin => write!(f, " SINCE BEGIN()"),
             Full => write!(f, " FULL"),
@@ -1331,5 +1355,37 @@ impl fmt::Display for DropMode {
             DropMode::Cascade => "CASCADE",
             DropMode::Restrict => "RESTRICT",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::Statement;
+
+    #[test]
+    fn subscription_cursor_resume_round_trips() {
+        for sql in [
+            "DECLARE c SUBSCRIPTION CURSOR FOR sub SINCE BEGIN() WITH (resume_metadata = true)",
+            "DECLARE c SUBSCRIPTION CURSOR FOR sub SINCE TOKEN 'rws1_aB-d_e'",
+        ] {
+            let statements = Parser::parse_sql(sql).unwrap();
+            let Statement::DeclareCursor { stmt } = &statements[0] else {
+                panic!("expected DECLARE");
+            };
+            let DeclareCursor::Subscription(_, since, resume_metadata) = &stmt.declare_cursor
+            else {
+                panic!("expected subscription cursor");
+            };
+            match since {
+                Since::Begin => assert!(*resume_metadata),
+                Since::Token(token) => assert_eq!(token, "rws1_aB-d_e"),
+                since => panic!("unexpected starting position: {since:?}"),
+            }
+            assert_eq!(
+                Parser::parse_sql(&statements[0].to_string()).unwrap(),
+                statements
+            );
+        }
     }
 }

@@ -243,6 +243,8 @@ pub struct NextEpochOptions {
 #[derive(Clone)]
 pub struct ReadLogOptions {
     pub table_id: TableId,
+    /// Fail if the changelog does not contain the requested end epoch.
+    pub require_end_epoch: bool,
 }
 
 pub trait StateStoreReadChangeLogIter = StateStoreIter<StateStoreReadLogItem> + Send + 'static;

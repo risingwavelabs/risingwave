@@ -108,7 +108,7 @@ impl Binder {
                         .into(),
                     ))
                 }
-                DeclareCursor::Subscription(subscription_name, rw_timestamp) => {
+                DeclareCursor::Subscription(subscription_name, rw_timestamp, _) => {
                     Ok(BoundStatement::DeclareSubscriptionCursor(
                         BoundDeclareSubscriptionCursor {
                             cursor_name: stmt.cursor_name,
