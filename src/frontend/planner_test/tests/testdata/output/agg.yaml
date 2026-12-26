@@ -2249,9 +2249,28 @@
     SET RW_FORCE_TWO_PHASE_AGG=true;
     create table t (v1 int, grp_col int);
     select approx_percentile(0.5, 0.01) WITHIN GROUP (order by v1) from t group by grp_col;
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchProject { exprs: [approx_percentile($expr1)] }
+      └─BatchHashAgg { group_key: [t.grp_col], aggs: [approx_percentile($expr1)] }
+        └─BatchExchange { order: [], dist: HashShard(t.grp_col) }
+          └─BatchProject { exprs: [t.grp_col, t.v1::Float64 as $expr1] }
+            └─BatchScan { table: t, columns: [t.v1, t.grp_col], distribution: SomeShard }
   stream_error: |-
     Feature is not yet implemented: two-phase streaming approx percentile aggregation with group key, please use single phase aggregation instead
     No tracking issue yet. Feel free to submit a feature request at https://github.com/risingwavelabs/risingwave/issues/new?labels=type%2Ffeature&template=feature_request.yml
+- name: forced two-phase batch hash agg falls back for mixed aggregates with approx_percentile
+  sql: |
+    SET RW_FORCE_TWO_PHASE_AGG=true;
+    CREATE TABLE t(k int, v int);
+    SELECT k, sum(v), approx_percentile(0.5, 0.01) WITHIN GROUP (ORDER BY v)
+    FROM t GROUP BY k;
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchHashAgg { group_key: [t.k], aggs: [sum(t.v), approx_percentile($expr1)] }
+      └─BatchExchange { order: [], dist: HashShard(t.k) }
+        └─BatchProject { exprs: [t.k, t.v, t.v::Float64 as $expr1] }
+          └─BatchScan { table: t, columns: [t.k, t.v], distribution: SomeShard }
 - name: test approx percentile with default relative_error
   sql: |
     CREATE TABLE t (v1 int);

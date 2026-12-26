@@ -114,7 +114,7 @@ impl PlanTreeNodeUnary<Batch> for BatchHashAgg {
 impl_plan_tree_node_for_unary! { Batch, BatchHashAgg }
 impl ToDistributedBatch for BatchHashAgg {
     fn to_distributed(&self) -> Result<PlanRef> {
-        if self.core.must_try_two_phase_agg() {
+        if self.core.must_try_two_phase_batch_agg() {
             let input = self.input().to_distributed()?;
             let input_dist = input.distribution();
             if !self.core.hash_agg_dist_satisfied_by_input_dist(input_dist)
