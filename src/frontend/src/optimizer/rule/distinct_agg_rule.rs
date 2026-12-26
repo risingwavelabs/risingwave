@@ -50,17 +50,13 @@ impl Rule<Logical> for DistinctAggRule {
         }
 
         if !agg_calls.iter().all(|c| {
-            assert!(
-                !matches!(c.agg_type, agg_types::rewritten!()),
-                "We shouldn't see agg kind {} here",
-                c.agg_type
-            );
-            let agg_type_ok = !matches!(c.agg_type, agg_types::simply_cannot_two_phase!());
-            let order_ok = matches!(
-                c.agg_type,
-                agg_types::result_unaffected_by_order_by!()
-                    | AggType::Builtin(PbAggKind::ApproxPercentile)
-            ) || c.order_by.is_empty();
+            let agg_type_ok = if c.distinct {
+                !matches!(c.agg_type, agg_types::simply_cannot_two_phase!())
+            } else {
+                c.agg_type.partial_to_total().is_some()
+            };
+            let order_ok = c.order_by.is_empty()
+                || matches!(c.agg_type, agg_types::result_unaffected_by_order_by!());
             agg_type_ok && order_ok
         }) {
             tracing::warn!("DistinctAggRule: unsupported agg kind, fallback to backend impl");

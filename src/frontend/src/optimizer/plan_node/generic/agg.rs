@@ -213,6 +213,18 @@ impl<PlanRef: GenericPlanRef> Agg<PlanRef> {
 }
 
 impl Agg<BatchPlanRef> {
+    pub(crate) fn can_two_phase_batch_agg(&self) -> bool {
+        self.can_two_phase_agg()
+            && self
+                .agg_calls
+                .iter()
+                .all(|call| call.agg_type.partial_to_total().is_some())
+    }
+
+    pub(crate) fn must_try_two_phase_batch_agg(&self) -> bool {
+        self.two_phase_agg_forced() && self.can_two_phase_batch_agg()
+    }
+
     // Check if the input is already sorted on group keys.
     pub(crate) fn input_provides_order_on_group_keys(&self) -> bool {
         let mut input_order_prefix = IndexSet::empty();
