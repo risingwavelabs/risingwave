@@ -106,3 +106,17 @@
   expected_outputs:
     - batch_plan
     - stream_plan
+- name: mixed grouping sets keep the original flags and evaluate the input once
+  sql: |
+    create table t(k int, v int);
+    SELECT k, grouping(k), count(*), sum(v) FILTER (WHERE k IS NULL)
+    FROM t WHERE random() < 0.5 GROUP BY GROUPING SETS ((), (k), ());
+  expected_outputs:
+    - batch_plan
+- name: mixed grouping sets keep duplicate totals after retractions
+  sql: |
+    create table t(k int, v int);
+    SELECT k, grouping(k), count(*), sum(v) FILTER (WHERE k IS NULL)
+    FROM t GROUP BY GROUPING SETS ((), (k), ());
+  expected_outputs:
+    - stream_plan
