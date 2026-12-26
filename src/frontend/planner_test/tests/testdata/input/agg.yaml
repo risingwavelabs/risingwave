@@ -486,6 +486,24 @@
   - optimized_logical_plan_for_batch
   - stream_plan
   - batch_plan
+- name: distinct count with approx_percentile keeps a single aggregate
+  sql: |
+    CREATE TABLE t(v int);
+    SELECT count(DISTINCT v), approx_percentile(0.5, 0.01) WITHIN GROUP (ORDER BY v)
+    FROM t;
+  expected_outputs:
+  - batch_plan
+  - stream_plan
+- name: grouped distinct count with approx_percentile skips forced aggregation splits
+  sql: |
+    SET RW_FORCE_TWO_PHASE_AGG=true;
+    SET RW_FORCE_SPLIT_DISTINCT_AGG=true;
+    CREATE TABLE t(k int, v int);
+    SELECT k, count(DISTINCT v), approx_percentile(0.5, 0.01) WITHIN GROUP (ORDER BY v)
+    FROM t GROUP BY k;
+  expected_outputs:
+  - batch_plan
+  - stream_plan
 - name: distinct & string_agg
   sql: |
     create table t(x int, y varchar);
