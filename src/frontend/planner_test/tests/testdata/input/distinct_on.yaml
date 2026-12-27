@@ -128,3 +128,132 @@
     select distinct on(x) count(*) from t;
   expected_outputs:
     - planner_error
+- sql: |
+    select distinct on ((exists (select 1))) (exists (select 1)) as res;
+  expected_outputs:
+    - batch_plan
+- sql: |
+    create table t0 (f1 boolean);
+    select distinct on ((q0.f1 <= (false or exists (select 1 from t0 as q1 where q1.f1 = q0.f1))))
+           (q0.f1 <= (false or exists (select 1 from t0 as q1 where q1.f1 = q0.f1))) as f1
+    from t0 as q0;
+  expected_outputs:
+    - batch_plan
+- sql: |
+    select distinct on (exists (select 1)) exists (select 1) as res order by (exists (select 1));
+  expected_outputs:
+    - batch_plan
+- sql: |
+    select distinct on (exists (select 1)) exists (select 1) as res order by (exists (select 2));
+  expected_outputs:
+    - planner_error
+- sql: |
+    select distinct on (exists (select 1)) exists (select 1) as res order by 1;
+  expected_outputs:
+    - batch_plan
+- name: distinct on uses a subquery outside the select list
+  sql: |
+    create table t (x int, y int);
+    select distinct on (exists (select 1)) x from t;
+  expected_outputs:
+    - batch_plan
+- name: distinct on and order by share an extra subquery column
+  sql: |
+    create table t (x int, y int);
+    select distinct on (exists (select 1)) x from t
+    order by exists (select 1), y desc limit 1;
+  expected_outputs:
+    - batch_plan
+- name: preserve the extra order column when trimming a distinct-only subquery
+  sql: |
+    create table t (x int, y int);
+    select distinct on (x, exists (select 1)) y from t
+    order by x limit 1;
+  expected_outputs:
+    - logical_plan
+    - batch_plan
+- name: repeated non-projected keys require only one order by match
+  sql: |
+    create table t (x int, y int);
+    select distinct on (x, x) y from t order by x, y desc;
+  expected_outputs:
+    - batch_plan
+- name: repeated subquery keys share one order by column
+  sql: |
+    create table t (x int, y int);
+    select distinct on (exists (select 1), exists (select 1)) y
+    from t order by exists (select 1), y desc;
+  expected_outputs:
+    - batch_plan
+- name: preserve subquery identity after wildcard expansion
+  sql: |
+    create table t (x int, y int);
+    select distinct on (exists (select 1)) *, exists (select 1) as res
+    from t order by 3, y desc;
+  expected_outputs:
+    - batch_plan
+# Preserve the previous RisingWave restriction on table functions in DISTINCT ON queries.
+- name: reject a table function before project set shifts the distinct key
+  sql: |
+    create table t (x int, y int);
+    select distinct on (x) x, generate_series(1, 2, 1) from t;
+  expected_outputs:
+    - planner_error
+- name: preserve both aliased keys when ordering by the second alias first
+  sql: |
+    create table t (x int, y int);
+    select distinct on (a, b) x as a, x as b from t order by b, a;
+  expected_outputs:
+    - batch_plan
+- name: an intervening sort column cannot precede the second aliased key
+  sql: |
+    create table t (x int, y int);
+    select distinct on (a, b) x as a, x as b from t order by a, y, b;
+  expected_outputs:
+    - planner_error
+- name: matching an input column must not overwrite both alias indices
+  sql: |
+    create table t (x int, y int);
+    select distinct on (a, b) x as a, x as b from t order by x, y;
+  expected_outputs:
+    - planner_error
+- name: a subquery after wildcard except uses the remaining column count
+  sql: |
+    create table t (v1 int, v2 int, v3 int);
+    select distinct on (exists (select 1)) * except (v2), exists (select 1) as flag
+    from t order by 3, v1 desc;
+  expected_outputs:
+    - batch_plan
+- name: match the first resolved column after qualified wildcard except
+  sql: |
+    create table t (v1 int, v2 int, v3 int);
+    select distinct on (t.v3) t.* except (t.v2), t.v3 as z
+    from t order by 2, v1 desc;
+  expected_outputs:
+    - batch_plan
+- name: a duplicate column alias keeps its own ordinal after wildcard except
+  sql: |
+    create table t (v1 int, v2 int, v3 int);
+    select distinct on (z) t.* except (t.v2), t.v3 as z
+    from t order by 3, v1 desc;
+  expected_outputs:
+    - batch_plan
+- name: an explicit alias cannot redirect ordering on the first matching column
+  sql: |
+    create table t (v1 int, v2 int, v3 int);
+    select distinct on (z) t.* except (t.v2), t.v3 as z
+    from t order by t.v3, v1 desc;
+  expected_outputs:
+    - planner_error
+- name: an ordinal can select the second of two identical subquery projections
+  sql: |
+    select distinct on (b) exists (select 1) as a, exists (select 1) as b
+    order by 2;
+  expected_outputs:
+    - batch_plan
+- name: a subquery sort expression matches the first projection even when the key names the second
+  sql: |
+    select distinct on (b) exists (select 1) as a, exists (select 1) as b
+    order by exists (select 1);
+  expected_outputs:
+    - planner_error
