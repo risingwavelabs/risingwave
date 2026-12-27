@@ -275,3 +275,22 @@
     select count(*), (select distinct on (exists (select 1 where t.x = 1)) 1) from t;
   expected_outputs:
     - planner_error
+- name: distinct on keeps its original key when a set operation casts the column
+  sql: |
+    create table t (x bigint);
+    select distinct on (x) x from t union all select 0::double precision;
+  expected_outputs:
+    - logical_plan
+    - batch_plan
+- name: distinct on keeps its original key on the right side of a set operation
+  sql: |
+    create table t (x bigint);
+    select 0::double precision as x union all select distinct on (1) x from t;
+  expected_outputs:
+    - logical_plan
+- name: distinct on still shares the column when a set operation needs no cast
+  sql: |
+    create table t (x bigint);
+    select distinct on (x) x from t union all select 0::bigint;
+  expected_outputs:
+    - logical_plan

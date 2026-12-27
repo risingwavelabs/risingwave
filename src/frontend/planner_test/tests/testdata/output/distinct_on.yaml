@@ -543,3 +543,46 @@
   planner_error: |-
     Feature is not yet implemented: correlated subquery in HAVING or SELECT with agg
     Tracking issue: https://github.com/risingwavelabs/risingwave/issues/2275
+- name: distinct on keeps its original key when a set operation casts the column
+  sql: |
+    create table t (x bigint);
+    select distinct on (x) x from t union all select 0::double precision;
+  logical_plan: |-
+    LogicalUnion { all: true }
+    ├─LogicalProject { exprs: [t.x::Float64 as $expr1] }
+    │ └─LogicalDedup { dedup_cols: [t.x] }
+    │   └─LogicalProject { exprs: [t.x] }
+    │     └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
+    └─LogicalProject { exprs: [0:Int32::Float64 as $expr2] }
+      └─LogicalValues { rows: [[]], schema: Schema { fields: [] } }
+  batch_plan: |-
+    BatchUnion { all: true }
+    ├─BatchExchange { order: [], dist: Single }
+    │ └─BatchProject { exprs: [t.x::Float64 as $expr1] }
+    │   └─BatchGroupTopN { order: [], limit: 1, offset: 0, group_key: [t.x] }
+    │     └─BatchExchange { order: [], dist: HashShard(t.x) }
+    │       └─BatchScan { table: t, columns: [t.x], distribution: SomeShard }
+    └─BatchValues { rows: [[0:Float64]] }
+- name: distinct on keeps its original key on the right side of a set operation
+  sql: |
+    create table t (x bigint);
+    select 0::double precision as x union all select distinct on (1) x from t;
+  logical_plan: |-
+    LogicalUnion { all: true }
+    ├─LogicalProject { exprs: [0:Int32::Float64 as $expr1] }
+    │ └─LogicalValues { rows: [[]], schema: Schema { fields: [] } }
+    └─LogicalProject { exprs: [t.x::Float64 as $expr2] }
+      └─LogicalDedup { dedup_cols: [t.x] }
+        └─LogicalProject { exprs: [t.x] }
+          └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
+- name: distinct on still shares the column when a set operation needs no cast
+  sql: |
+    create table t (x bigint);
+    select distinct on (x) x from t union all select 0::bigint;
+  logical_plan: |-
+    LogicalUnion { all: true }
+    ├─LogicalDedup { dedup_cols: [t.x] }
+    │ └─LogicalProject { exprs: [t.x] }
+    │   └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
+    └─LogicalProject { exprs: [0:Int32::Int64 as $expr1] }
+      └─LogicalValues { rows: [[]], schema: Schema { fields: [] } }

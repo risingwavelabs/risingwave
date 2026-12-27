@@ -65,6 +65,7 @@ impl Planner {
         }
         select_items.extend(extra_order_exprs);
         let keep_len = select_items.len();
+        let mut deferred_casts = Vec::new();
         let distinct_on_indices: Vec<usize> = match &distinct {
             BoundDistinct::DistinctOn(entries) => {
                 let mut hidden_index = keep_len;
@@ -73,6 +74,14 @@ impl Planner {
                     // Alias and ordinal references retain their output positions, even
                     // when different select items have the same source expression.
                     if let Some(index) = entry.column_index {
+                        if let ExprImpl::FunctionCall(cast) = &select_items[index]
+                            && cast.func_type() == ExprType::Cast
+                            && !entry.expr.is_untyped()
+                            && cast.return_type() != entry.expr.return_type()
+                        {
+                            deferred_casts.push((index, cast.return_type()));
+                            select_items[index] = cast.inputs()[0].clone();
+                        }
                         indices.push(index);
                         continue;
                     }
@@ -207,8 +216,14 @@ impl Planner {
             };
         }
 
-        if need_restore_select_items {
-            root = LogicalProject::with_core(Project::with_out_col_idx(root, 0..keep_len)).into();
+        if need_restore_select_items || !deferred_casts.is_empty() {
+            let mut exprs = Project::out_col_idx_exprs(&root, 0..keep_len).collect_vec();
+            for (index, target) in deferred_casts {
+                exprs[index]
+                    .cast_implicit_mut(&target)
+                    .map_err(ErrorCode::from)?;
+            }
+            root = LogicalProject::create(root, exprs);
         }
 
         if let BoundDistinct::Distinct = distinct {
