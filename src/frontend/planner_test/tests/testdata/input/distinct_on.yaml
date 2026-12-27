@@ -257,3 +257,21 @@
     order by exists (select 1);
   expected_outputs:
     - planner_error
+- name: distinct on and order by share a volatile key
+  sql: |
+    select distinct on (random()) 1 as x order by random();
+  expected_outputs:
+    - batch_plan
+- name: distinct on reuses a projected volatile expression
+  sql: |
+    create table t (x int);
+    select distinct on (floor(random() * 2)) floor(random() * 2) as r from t;
+  expected_outputs:
+    - logical_plan
+    - batch_plan
+- name: a correlation only in a distinct key is detected under an aggregate
+  sql: |
+    create table t (a int, x int);
+    select count(*), (select distinct on (exists (select 1 where t.x = 1)) 1) from t;
+  expected_outputs:
+    - planner_error

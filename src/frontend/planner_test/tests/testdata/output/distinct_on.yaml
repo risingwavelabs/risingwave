@@ -511,3 +511,35 @@
     select distinct on (b) exists (select 1) as a, exists (select 1) as b
     order by exists (select 1);
   planner_error: 'Invalid input syntax: the SELECT DISTINCT ON expressions must match the leftmost ORDER BY expressions'
+- name: distinct on and order by share a volatile key
+  sql: |
+    select distinct on (random()) 1 as x order by random();
+  batch_plan: |-
+    BatchProject { exprs: [1:Int32] }
+    └─BatchExchange { order: [$expr1 ASC], dist: Single }
+      └─BatchSort { order: [$expr1 ASC] }
+        └─BatchGroupTopN { order: [$expr1 ASC], limit: 1, offset: 0, group_key: [$expr1] }
+          └─BatchExchange { order: [], dist: HashShard($expr1) }
+            └─BatchProject { exprs: [1:Int32, Random as $expr1] }
+              └─BatchValues { rows: [[]] }
+- name: distinct on reuses a projected volatile expression
+  sql: |
+    create table t (x int);
+    select distinct on (floor(random() * 2)) floor(random() * 2) as r from t;
+  logical_plan: |-
+    LogicalDedup { dedup_cols: [$expr1] }
+    └─LogicalProject { exprs: [Floor((Random * 2:Int32::Float64)) as $expr1] }
+      └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchGroupTopN { order: [], limit: 1, offset: 0, group_key: [$expr1] }
+      └─BatchExchange { order: [], dist: HashShard($expr1) }
+        └─BatchProject { exprs: [Floor((Random * 2:Float64)) as $expr1] }
+          └─BatchScan { table: t, columns: [], distribution: SomeShard }
+- name: a correlation only in a distinct key is detected under an aggregate
+  sql: |
+    create table t (a int, x int);
+    select count(*), (select distinct on (exists (select 1 where t.x = 1)) 1) from t;
+  planner_error: |-
+    Feature is not yet implemented: correlated subquery in HAVING or SELECT with agg
+    Tracking issue: https://github.com/risingwavelabs/risingwave/issues/2275

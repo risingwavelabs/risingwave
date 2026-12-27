@@ -114,19 +114,29 @@ impl BoundSelect {
     }
 
     pub fn exprs(&self) -> impl Iterator<Item = &ExprImpl> {
+        let distinct_on = match &self.distinct {
+            BoundDistinct::DistinctOn(entries) => entries.as_slice(),
+            _ => &[],
+        };
         self.select_items
             .iter()
             .chain(self.group_by.iter())
             .chain(self.where_clause.iter())
             .chain(self.having.iter())
+            .chain(distinct_on.iter().map(|entry| &entry.expr))
     }
 
     pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut ExprImpl> {
+        let distinct_on = match &mut self.distinct {
+            BoundDistinct::DistinctOn(entries) => entries.as_mut_slice(),
+            _ => &mut [],
+        };
         self.select_items
             .iter_mut()
             .chain(self.group_by.iter_mut())
             .chain(self.where_clause.iter_mut())
             .chain(self.having.iter_mut())
+            .chain(distinct_on.iter_mut().map(|entry| &mut entry.expr))
     }
 
     pub fn is_correlated_by_scope(&self, scope: ScopeId) -> bool {
@@ -158,15 +168,6 @@ impl BoundSelect {
                 expr.collect_correlated_indices_by_scope_and_assign_id(scope, correlated_id)
             })
             .collect_vec();
-        if let BoundDistinct::DistinctOn(entries) = &mut self.distinct {
-            for entry in entries {
-                correlated_indices.extend(
-                    entry
-                        .expr
-                        .collect_correlated_indices_by_scope_and_assign_id(scope, correlated_id),
-                );
-            }
-        }
 
         if let Some(relation) = self.from.as_mut() {
             correlated_indices.extend(
@@ -191,7 +192,9 @@ pub struct BoundDistinctOnExpr {
 
 impl BoundDistinctOnExpr {
     /// Compare resolved expressions when possible, including columns introduced by a
-    /// wildcard. Subqueries cannot be compared before unnesting, so retain their syntax.
+    /// wildcard. A matching DISTINCT ON key must share its value with the projection
+    /// or sort key even for volatile expressions. Subqueries cannot be compared before
+    /// unnesting, so retain their syntax.
     pub(crate) fn matches(&self, expr: &ExprImpl, source: Option<&Expr>) -> bool {
         fn unwrap_nested(expr: &Expr) -> &Expr {
             match expr {
@@ -201,7 +204,7 @@ impl BoundDistinctOnExpr {
         }
 
         match (self.expr.has_subquery(), expr.has_subquery()) {
-            (false, false) => return self.expr.is_pure() && expr.is_pure() && &self.expr == expr,
+            (false, false) => return &self.expr == expr,
             (true, true) => {}
             _ => return false,
         }
