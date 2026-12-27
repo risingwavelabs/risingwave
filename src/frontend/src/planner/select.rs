@@ -74,13 +74,12 @@ impl Planner {
                     // Alias and ordinal references retain their output positions, even
                     // when different select items have the same source expression.
                     if let Some(index) = entry.column_index {
-                        if let ExprImpl::FunctionCall(cast) = &select_items[index]
-                            && cast.func_type() == ExprType::Cast
-                            && !entry.expr.is_untyped()
-                            && cast.return_type() != entry.expr.return_type()
-                        {
-                            deferred_casts.push((index, cast.return_type()));
-                            select_items[index] = cast.inputs()[0].clone();
+                        // Set operations can coerce ROW fields in place. Deduplicate on the
+                        // original expression and cast its result without evaluating it twice.
+                        let target = select_items[index].return_type();
+                        if !entry.expr.is_untyped() && target != entry.expr.return_type() {
+                            deferred_casts.push((index, target));
+                            select_items[index] = entry.expr.clone();
                         }
                         indices.push(index);
                         continue;

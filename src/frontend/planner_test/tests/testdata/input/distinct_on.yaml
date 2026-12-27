@@ -294,3 +294,17 @@
     select distinct on (x) x from t union all select 0::bigint;
   expected_outputs:
     - logical_plan
+- name: distinct on deduplicates row fields before set operation coercion
+  sql: |
+    create table t (x bigint);
+    select distinct on (row(x)) row(x) from t union all select row(0::double precision);
+  expected_outputs:
+    - logical_plan
+    - batch_plan
+- name: a coerced row used as a distinct key evaluates its volatile field once
+  sql: |
+    select row(0::double precision)
+    union all select distinct on (1) row(floor(random() * 2)::bigint);
+  expected_outputs:
+    - logical_plan
+    - batch_plan
