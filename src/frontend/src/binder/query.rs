@@ -28,7 +28,7 @@ use super::BoundValues;
 use super::bind_context::BindingCteState;
 use super::statement::RewriteExprsRecursive;
 use crate::binder::bind_context::BindingCte;
-use crate::binder::{Binder, BoundSetExpr};
+use crate::binder::{Binder, BoundDistinct, BoundSetExpr};
 use crate::error::{ErrorCode, Result, RwError};
 use crate::expr::{CorrelatedId, ExprImpl, ExprRewriter, ScopeId};
 
@@ -238,10 +238,11 @@ impl Binder {
         if let Some(with) = with {
             self.bind_with(with)?;
         }
-        let body = self.bind_set_expr(body)?;
+        let mut body = self.bind_set_expr(body)?;
         let name_to_index =
             Self::build_name_to_index(body.schema().fields().iter().map(|f| f.name.clone()));
         let mut extra_order_exprs = vec![];
+        let mut distinct_on_order_columns = HashMap::new();
         let visible_output_num = body.schema().len();
         let order = order_by
             .iter()
@@ -251,10 +252,18 @@ impl Binder {
                     &body,
                     &name_to_index,
                     &mut extra_order_exprs,
+                    &mut distinct_on_order_columns,
                     visible_output_num,
                 )
             })
             .collect::<Result<_>>()?;
+        if let BoundSetExpr::Select(select) = &mut body
+            && let BoundDistinct::DistinctOn(entries) = &mut select.distinct
+        {
+            for (entry_index, column_index) in distinct_on_order_columns {
+                entries[entry_index].column_index = Some(column_index);
+            }
+        }
         Ok(BoundQuery {
             body,
             order,
@@ -299,6 +308,7 @@ impl Binder {
         body: &BoundSetExpr,
         name_to_index: &HashMap<String, usize>,
         extra_order_exprs: &mut Vec<ExprImpl>,
+        distinct_on_order_columns: &mut HashMap<usize, usize>,
         visible_output_num: usize,
     ) -> Result<ColumnOrder> {
         let order_type = OrderType::from_bools(*asc, *nulls_first);
@@ -337,11 +347,54 @@ impl Binder {
                 }
             },
             expr => {
+                fn unwrap_nested(expr: &Expr) -> &Expr {
+                    match expr {
+                        Expr::Nested(inner) => unwrap_nested(inner),
+                        _ => expr,
+                    }
+                }
+                let distinct_entries = match body {
+                    BoundSetExpr::Select(select) => match &select.distinct {
+                        BoundDistinct::DistinctOn(entries) => entries.clone(),
+                        _ => vec![],
+                    },
+                    _ => vec![],
+                };
                 let bound_expr = self.bind_expr(expr)?;
-
-                // Subqueries are unnested later, and comparing expressions that still contain
-                // subqueries is intentionally unsupported.
-                if bound_expr.is_pure()
+                let distinct_matches: Vec<usize> = distinct_entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| {
+                        entry.source_expr.as_ref().is_some_and(|source| {
+                            unwrap_nested(source) == unwrap_nested(expr)
+                        }) || (bound_expr.is_pure()
+                            && !bound_expr.has_subquery()
+                            && entry.expr.is_pure()
+                            && !entry.expr.has_subquery()
+                            && entry.expr == bound_expr)
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                if !distinct_matches.is_empty() {
+                    let column_index = distinct_matches
+                        .iter()
+                        .find_map(|index| distinct_entries[*index].column_index)
+                        .or_else(|| {
+                            distinct_matches
+                                .iter()
+                                .find_map(|index| distinct_on_order_columns.get(index).copied())
+                        })
+                        .unwrap_or_else(|| {
+                            extra_order_exprs.push(bound_expr.clone());
+                            visible_output_num + extra_order_exprs.len() - 1
+                        });
+                    for index in distinct_matches {
+                        if distinct_entries[index].column_index.is_none() {
+                            distinct_on_order_columns.insert(index, column_index);
+                        }
+                    }
+                    column_index
+                } else if bound_expr.is_pure()
                     && !bound_expr.has_subquery()
                     && let Some(select_items) = select_items_for_match
                     && let Some(existing_idx) = select_items.iter().position(|e| e == &bound_expr)
