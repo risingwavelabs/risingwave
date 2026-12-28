@@ -300,23 +300,46 @@ impl TranslateApplyRule {
         &self,
         join: &LogicalJoin,
         required_col_idx: Vec<usize>,
-        mut offset: usize,
+        offset: usize,
         index_mapping: &mut ColIndexMapping,
         data_types: &mut HashMap<usize, DataType>,
         index: &mut usize,
     ) -> Option<PlanRef> {
         // TODO: Do we need to take the `on` into account?
         let left_len = join.left().schema().len();
+        // The internal columns of a right semi/anti join are the right input's only. Shift them
+        // so that they can be told apart from the left input's like in other join types.
+        let internal_offset = match join.join_type() {
+            JoinType::RightSemi | JoinType::RightAnti => left_len,
+            _ => 0,
+        };
+        // `required_col_idx` are positions in the join's output, which can differ from the
+        // positions in its inputs. Keep both: (output position, position in `left ++ right`).
         let (left_idxs, right_idxs): (Vec<_>, Vec<_>) = required_col_idx
             .into_iter()
-            .partition(|idx| *idx < left_len);
+            .map(|idx| (idx, join.output_indices()[idx] + internal_offset))
+            .partition(|(_, internal_idx)| *internal_idx < left_len);
         let mut rewrite =
-            |plan: PlanRef, mut indices: Vec<usize>, is_right: bool| -> Option<PlanRef> {
-                if is_right {
-                    indices.iter_mut().for_each(|index| *index -= left_len);
-                    offset += left_len;
+            |plan: PlanRef, indices: Vec<(usize, usize)>, is_right: bool| -> Option<PlanRef> {
+                let input_offset = if is_right { left_len } else { 0 };
+                let (output_indices, input_indices): (Vec<_>, Vec<_>) = indices
+                    .into_iter()
+                    .map(|(output_idx, internal_idx)| (output_idx, internal_idx - input_offset))
+                    .unzip();
+                let mut input_mapping =
+                    ColIndexMapping::empty(plan.schema().len(), index_mapping.target_size());
+                let rewritten = self.rewrite(
+                    &plan,
+                    input_indices.clone(),
+                    0,
+                    &mut input_mapping,
+                    data_types,
+                    index,
+                )?;
+                for (output, input) in output_indices.into_iter().zip_eq_fast(input_indices) {
+                    index_mapping.put(output + offset, Some(input_mapping.map(input)));
                 }
-                self.rewrite(&plan, indices, offset, index_mapping, data_types, index)
+                Some(rewritten)
             };
         match (left_idxs.is_empty(), right_idxs.is_empty()) {
             (true, false) => {
@@ -349,6 +372,11 @@ impl TranslateApplyRule {
                 }
             }
             (false, false) => {
+                // The domain would be a cross join of the two sides, which streaming can't run.
+                // Fall back to sharing the whole left side of the apply instead.
+                if self.enable_share_plan {
+                    return None;
+                }
                 // Only accept join which doesn't generate null columns.
                 match join.join_type() {
                     JoinType::Inner

@@ -1306,3 +1306,375 @@
     select array_transform(a, |x| (select 1)) from t;
   batch_error: 'internal error: Subquery is not supported in this context.'
   stream_error: 'internal error: Subquery is not supported in this context.'
+- name: correlated columns from both sides of a join that does not output all columns (#28590)
+  sql: |
+    CREATE TABLE orders (id INT PRIMARY KEY, customer INT, amount INT);
+    CREATE TABLE customers (id INT PRIMARY KEY, credit INT);
+    CREATE VIEW g AS SELECT o.id, o.amount, c.id AS customer FROM orders o JOIN customers c ON o.customer = c.id;
+    SELECT g.id, (SELECT COUNT(*) FROM customers z WHERE z.id = g.customer AND z.credit < g.amount) AS n FROM g;
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchHashJoin { type: LeftOuter, predicate: orders.amount IS NOT DISTINCT FROM orders.amount AND customers.id IS NOT DISTINCT FROM customers.id, output: [orders.id, count(1:Int32)] }
+      ├─BatchExchange { order: [], dist: HashShard(orders.amount, customers.id) }
+      │ └─BatchLookupJoin { type: Inner, predicate: orders.customer = customers.id, output: [orders.id, orders.amount, customers.id], lookup table: customers }
+      │   └─BatchExchange { order: [], dist: UpstreamHashShard(orders.customer) }
+      │     └─BatchScan { table: orders, columns: [orders.id, orders.customer, orders.amount], distribution: UpstreamHashShard(orders.id) }
+      └─BatchHashAgg { group_key: [orders.amount, customers.id], aggs: [count(1:Int32)] }
+        └─BatchHashJoin { type: LeftOuter, predicate: orders.amount IS NOT DISTINCT FROM orders.amount AND customers.id IS NOT DISTINCT FROM customers.id, output: [orders.amount, customers.id, 1:Int32] }
+          ├─BatchHashAgg { group_key: [orders.amount, customers.id], aggs: [] }
+          │ └─BatchExchange { order: [], dist: HashShard(orders.amount, customers.id) }
+          │   └─BatchNestedLoopJoin { type: Inner, predicate: true, output: all }
+          │     ├─BatchExchange { order: [], dist: Single }
+          │     │ └─BatchScan { table: orders, columns: [orders.amount], distribution: SomeShard }
+          │     └─BatchExchange { order: [], dist: Single }
+          │       └─BatchScan { table: customers, columns: [customers.id], distribution: UpstreamHashShard(customers.id) }
+          └─BatchExchange { order: [], dist: HashShard(orders.amount, customers.id) }
+            └─BatchProject { exprs: [orders.amount, customers.id, 1:Int32] }
+              └─BatchLookupJoin { type: Inner, predicate: customers.id = customers.id AND (customers.credit < orders.amount), output: [orders.amount, customers.id], lookup table: customers }
+                └─BatchExchange { order: [], dist: UpstreamHashShard(customers.id) }
+                  └─BatchHashAgg { group_key: [orders.amount, customers.id], aggs: [] }
+                    └─BatchExchange { order: [], dist: HashShard(orders.amount, customers.id) }
+                      └─BatchNestedLoopJoin { type: Inner, predicate: true, output: all }
+                        ├─BatchExchange { order: [], dist: Single }
+                        │ └─BatchScan { table: orders, columns: [orders.amount], distribution: SomeShard }
+                        └─BatchExchange { order: [], dist: Single }
+                          └─BatchScan { table: customers, columns: [customers.id], distribution: UpstreamHashShard(customers.id) }
+  stream_plan: |-
+    StreamMaterialize { columns: [id, n, orders.customer(hidden), orders.amount(hidden), customers.id(hidden), orders.amount#1(hidden), customers.id#1(hidden)], stream_key: [id, orders.customer, orders.amount, customers.id], pk_columns: [id, orders.customer, orders.amount, customers.id], pk_conflict: NoCheck }
+    └─StreamExchange { dist: HashShard(orders.id, orders.customer, orders.amount, customers.id) }
+      └─StreamHashJoin { type: LeftOuter, predicate: orders.amount IS NOT DISTINCT FROM orders.amount AND customers.id IS NOT DISTINCT FROM customers.id, output: [orders.id, count(1:Int32), orders.customer, orders.amount, customers.id, orders.amount, customers.id] }
+        ├─StreamExchange { dist: HashShard(customers.id) }
+        │ └─StreamShare { id: 4 }
+        │   └─StreamHashJoin { type: Inner, predicate: orders.customer = customers.id, output: [orders.id, orders.amount, customers.id, orders.customer] }
+        │     ├─StreamExchange { dist: HashShard(orders.customer) }
+        │     │ └─StreamTableScan { table: orders, columns: [orders.id, orders.customer, orders.amount], stream_scan_type: SnapshotBackfill, stream_key: [orders.id], pk: [id], dist: UpstreamHashShard(orders.id) }
+        │     └─StreamExchange { dist: HashShard(customers.id) }
+        │       └─StreamTableScan { table: customers, columns: [customers.id], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+        └─StreamProject { exprs: [orders.amount, customers.id, count(1:Int32)] }
+          └─StreamHashAgg { group_key: [orders.amount, customers.id], aggs: [count(1:Int32), count] }
+            └─StreamHashJoin { type: LeftOuter, predicate: orders.amount IS NOT DISTINCT FROM orders.amount AND customers.id IS NOT DISTINCT FROM customers.id, output: [orders.amount, customers.id, 1:Int32, orders.amount, customers.id] }
+              ├─StreamExchange { dist: HashShard(customers.id) }
+              │ └─StreamProject { exprs: [orders.amount, customers.id], noop_update_hint: true }
+              │   └─StreamHashAgg { group_key: [orders.amount, customers.id], aggs: [count] }
+              │     └─StreamExchange { dist: HashShard(orders.amount, customers.id) }
+              │       └─StreamShare { id: 4 }
+              │         └─StreamHashJoin { type: Inner, predicate: orders.customer = customers.id, output: [orders.id, orders.amount, customers.id, orders.customer] }
+              │           ├─StreamExchange { dist: HashShard(orders.customer) }
+              │           │ └─StreamTableScan { table: orders, columns: [orders.id, orders.customer, orders.amount], stream_scan_type: SnapshotBackfill, stream_key: [orders.id], pk: [id], dist: UpstreamHashShard(orders.id) }
+              │           └─StreamExchange { dist: HashShard(customers.id) }
+              │             └─StreamTableScan { table: customers, columns: [customers.id], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+              └─StreamProject { exprs: [orders.amount, customers.id, 1:Int32] }
+                └─StreamFilter { predicate: (customers.credit < orders.amount) }
+                  └─StreamHashJoin { type: Inner, predicate: customers.id = customers.id, output: all }
+                    ├─StreamExchange { dist: HashShard(customers.id) }
+                    │ └─StreamProject { exprs: [orders.amount, customers.id], noop_update_hint: true }
+                    │   └─StreamHashAgg { group_key: [orders.amount, customers.id], aggs: [count] }
+                    │     └─StreamExchange { dist: HashShard(orders.amount, customers.id) }
+                    │       └─StreamShare { id: 4 }
+                    │         └─StreamHashJoin { type: Inner, predicate: orders.customer = customers.id, output: [orders.id, orders.amount, customers.id, orders.customer] }
+                    │           ├─StreamExchange { dist: HashShard(orders.customer) }
+                    │           │ └─StreamTableScan { table: orders, columns: [orders.id, orders.customer, orders.amount], stream_scan_type: SnapshotBackfill, stream_key: [orders.id], pk: [id], dist: UpstreamHashShard(orders.id) }
+                    │           └─StreamExchange { dist: HashShard(customers.id) }
+                    │             └─StreamTableScan { table: customers, columns: [customers.id], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+                    └─StreamExchange { dist: HashShard(customers.id) }
+                      └─StreamTableScan { table: customers, columns: [customers.id, customers.credit], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+- name: correlated timestamp and int from both sides of a join (#28590)
+  sql: |
+    CREATE TABLE orders (id INT PRIMARY KEY, customer INT, ts TIMESTAMP);
+    CREATE TABLE customers (id INT PRIMARY KEY, since TIMESTAMP);
+    CREATE VIEW g AS SELECT o.id, o.ts, c.id AS customer FROM orders o JOIN customers c ON o.customer = c.id;
+    SELECT g.id, (SELECT COUNT(*) FROM customers z WHERE z.id = g.customer AND z.since < g.ts) AS n FROM g;
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchHashJoin { type: LeftOuter, predicate: orders.ts IS NOT DISTINCT FROM orders.ts AND customers.id IS NOT DISTINCT FROM customers.id, output: [orders.id, count(1:Int32)] }
+      ├─BatchExchange { order: [], dist: HashShard(orders.ts, customers.id) }
+      │ └─BatchLookupJoin { type: Inner, predicate: orders.customer = customers.id, output: [orders.id, orders.ts, customers.id], lookup table: customers }
+      │   └─BatchExchange { order: [], dist: UpstreamHashShard(orders.customer) }
+      │     └─BatchScan { table: orders, columns: [orders.id, orders.customer, orders.ts], distribution: UpstreamHashShard(orders.id) }
+      └─BatchHashAgg { group_key: [orders.ts, customers.id], aggs: [count(1:Int32)] }
+        └─BatchHashJoin { type: LeftOuter, predicate: orders.ts IS NOT DISTINCT FROM orders.ts AND customers.id IS NOT DISTINCT FROM customers.id, output: [orders.ts, customers.id, 1:Int32] }
+          ├─BatchHashAgg { group_key: [orders.ts, customers.id], aggs: [] }
+          │ └─BatchExchange { order: [], dist: HashShard(orders.ts, customers.id) }
+          │   └─BatchNestedLoopJoin { type: Inner, predicate: true, output: all }
+          │     ├─BatchExchange { order: [], dist: Single }
+          │     │ └─BatchScan { table: orders, columns: [orders.ts], distribution: SomeShard }
+          │     └─BatchExchange { order: [], dist: Single }
+          │       └─BatchScan { table: customers, columns: [customers.id], distribution: UpstreamHashShard(customers.id) }
+          └─BatchExchange { order: [], dist: HashShard(orders.ts, customers.id) }
+            └─BatchProject { exprs: [orders.ts, customers.id, 1:Int32] }
+              └─BatchLookupJoin { type: Inner, predicate: customers.id = customers.id AND (customers.since < orders.ts), output: [orders.ts, customers.id], lookup table: customers }
+                └─BatchExchange { order: [], dist: UpstreamHashShard(customers.id) }
+                  └─BatchHashAgg { group_key: [orders.ts, customers.id], aggs: [] }
+                    └─BatchExchange { order: [], dist: HashShard(orders.ts, customers.id) }
+                      └─BatchNestedLoopJoin { type: Inner, predicate: true, output: all }
+                        ├─BatchExchange { order: [], dist: Single }
+                        │ └─BatchScan { table: orders, columns: [orders.ts], distribution: SomeShard }
+                        └─BatchExchange { order: [], dist: Single }
+                          └─BatchScan { table: customers, columns: [customers.id], distribution: UpstreamHashShard(customers.id) }
+  stream_plan: |-
+    StreamMaterialize { columns: [id, n, orders.customer(hidden), orders.ts(hidden), customers.id(hidden), orders.ts#1(hidden), customers.id#1(hidden)], stream_key: [id, orders.customer, orders.ts, customers.id], pk_columns: [id, orders.customer, orders.ts, customers.id], pk_conflict: NoCheck }
+    └─StreamExchange { dist: HashShard(orders.id, orders.customer, orders.ts, customers.id) }
+      └─StreamHashJoin { type: LeftOuter, predicate: orders.ts IS NOT DISTINCT FROM orders.ts AND customers.id IS NOT DISTINCT FROM customers.id, output: [orders.id, count(1:Int32), orders.customer, orders.ts, customers.id, orders.ts, customers.id] }
+        ├─StreamExchange { dist: HashShard(customers.id) }
+        │ └─StreamShare { id: 4 }
+        │   └─StreamHashJoin { type: Inner, predicate: orders.customer = customers.id, output: [orders.id, orders.ts, customers.id, orders.customer] }
+        │     ├─StreamExchange { dist: HashShard(orders.customer) }
+        │     │ └─StreamTableScan { table: orders, columns: [orders.id, orders.customer, orders.ts], stream_scan_type: SnapshotBackfill, stream_key: [orders.id], pk: [id], dist: UpstreamHashShard(orders.id) }
+        │     └─StreamExchange { dist: HashShard(customers.id) }
+        │       └─StreamTableScan { table: customers, columns: [customers.id], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+        └─StreamProject { exprs: [orders.ts, customers.id, count(1:Int32)] }
+          └─StreamHashAgg { group_key: [orders.ts, customers.id], aggs: [count(1:Int32), count] }
+            └─StreamHashJoin { type: LeftOuter, predicate: orders.ts IS NOT DISTINCT FROM orders.ts AND customers.id IS NOT DISTINCT FROM customers.id, output: [orders.ts, customers.id, 1:Int32, orders.ts, customers.id] }
+              ├─StreamExchange { dist: HashShard(customers.id) }
+              │ └─StreamProject { exprs: [orders.ts, customers.id], noop_update_hint: true }
+              │   └─StreamHashAgg { group_key: [orders.ts, customers.id], aggs: [count] }
+              │     └─StreamExchange { dist: HashShard(orders.ts, customers.id) }
+              │       └─StreamShare { id: 4 }
+              │         └─StreamHashJoin { type: Inner, predicate: orders.customer = customers.id, output: [orders.id, orders.ts, customers.id, orders.customer] }
+              │           ├─StreamExchange { dist: HashShard(orders.customer) }
+              │           │ └─StreamTableScan { table: orders, columns: [orders.id, orders.customer, orders.ts], stream_scan_type: SnapshotBackfill, stream_key: [orders.id], pk: [id], dist: UpstreamHashShard(orders.id) }
+              │           └─StreamExchange { dist: HashShard(customers.id) }
+              │             └─StreamTableScan { table: customers, columns: [customers.id], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+              └─StreamProject { exprs: [orders.ts, customers.id, 1:Int32] }
+                └─StreamFilter { predicate: (customers.since < orders.ts) }
+                  └─StreamHashJoin { type: Inner, predicate: customers.id = customers.id, output: all }
+                    ├─StreamExchange { dist: HashShard(customers.id) }
+                    │ └─StreamProject { exprs: [orders.ts, customers.id], noop_update_hint: true }
+                    │   └─StreamHashAgg { group_key: [orders.ts, customers.id], aggs: [count] }
+                    │     └─StreamExchange { dist: HashShard(orders.ts, customers.id) }
+                    │       └─StreamShare { id: 4 }
+                    │         └─StreamHashJoin { type: Inner, predicate: orders.customer = customers.id, output: [orders.id, orders.ts, customers.id, orders.customer] }
+                    │           ├─StreamExchange { dist: HashShard(orders.customer) }
+                    │           │ └─StreamTableScan { table: orders, columns: [orders.id, orders.customer, orders.ts], stream_scan_type: SnapshotBackfill, stream_key: [orders.id], pk: [id], dist: UpstreamHashShard(orders.id) }
+                    │           └─StreamExchange { dist: HashShard(customers.id) }
+                    │             └─StreamTableScan { table: customers, columns: [customers.id], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+                    └─StreamExchange { dist: HashShard(customers.id) }
+                      └─StreamTableScan { table: customers, columns: [customers.id, customers.since], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+- name: correlated columns from the left side of a join that reorders them (#28590)
+  sql: |
+    CREATE TABLE orders (id INT PRIMARY KEY, customer INT, amount INT);
+    CREATE TABLE customers (id INT PRIMARY KEY, credit INT);
+    CREATE VIEW g AS SELECT o.amount, o.customer FROM orders o JOIN customers c ON o.customer = c.id;
+    SELECT g.amount, (SELECT COUNT(*) FROM customers z WHERE z.id = g.customer AND z.credit < g.amount) AS n FROM g;
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchHashJoin { type: LeftOuter, predicate: orders.amount IS NOT DISTINCT FROM orders.amount AND orders.customer IS NOT DISTINCT FROM orders.customer, output: [orders.amount, count(1:Int32)] }
+      ├─BatchExchange { order: [], dist: HashShard(orders.amount, orders.customer) }
+      │ └─BatchLookupJoin { type: Inner, predicate: orders.customer = customers.id, output: [orders.amount, orders.customer], lookup table: customers }
+      │   └─BatchExchange { order: [], dist: UpstreamHashShard(orders.customer) }
+      │     └─BatchScan { table: orders, columns: [orders.customer, orders.amount], distribution: SomeShard }
+      └─BatchHashAgg { group_key: [orders.amount, orders.customer], aggs: [count(1:Int32)] }
+        └─BatchHashJoin { type: LeftOuter, predicate: orders.amount IS NOT DISTINCT FROM orders.amount AND orders.customer IS NOT DISTINCT FROM orders.customer, output: [orders.amount, orders.customer, 1:Int32] }
+          ├─BatchHashAgg { group_key: [orders.amount, orders.customer], aggs: [] }
+          │ └─BatchExchange { order: [], dist: HashShard(orders.amount, orders.customer) }
+          │   └─BatchScan { table: orders, columns: [orders.amount, orders.customer], distribution: SomeShard }
+          └─BatchExchange { order: [], dist: HashShard(orders.amount, orders.customer) }
+            └─BatchProject { exprs: [orders.amount, orders.customer, 1:Int32] }
+              └─BatchLookupJoin { type: Inner, predicate: orders.customer = customers.id AND (customers.credit < orders.amount), output: [orders.amount, orders.customer], lookup table: customers }
+                └─BatchExchange { order: [], dist: UpstreamHashShard(orders.customer) }
+                  └─BatchHashAgg { group_key: [orders.amount, orders.customer], aggs: [] }
+                    └─BatchExchange { order: [], dist: HashShard(orders.amount, orders.customer) }
+                      └─BatchScan { table: orders, columns: [orders.amount, orders.customer], distribution: SomeShard }
+  stream_plan: |-
+    StreamMaterialize { columns: [amount, n, orders.id(hidden), orders.customer(hidden), orders.amount(hidden), orders.customer#1(hidden)], stream_key: [orders.id, orders.customer, amount], pk_columns: [orders.id, orders.customer, amount], pk_conflict: NoCheck }
+    └─StreamExchange { dist: HashShard(orders.amount, orders.id, orders.customer) }
+      └─StreamHashJoin { type: LeftOuter, predicate: orders.amount IS NOT DISTINCT FROM orders.amount AND orders.customer IS NOT DISTINCT FROM orders.customer, output: [orders.amount, count(1:Int32), orders.id, orders.customer, orders.amount, orders.customer] }
+        ├─StreamHashJoin { type: Inner, predicate: orders.customer = customers.id, output: [orders.amount, orders.customer, orders.id, customers.id] }
+        │ ├─StreamExchange { dist: HashShard(orders.customer) }
+        │ │ └─StreamTableScan { table: orders, columns: [orders.customer, orders.amount, orders.id], stream_scan_type: SnapshotBackfill, stream_key: [orders.id], pk: [id], dist: UpstreamHashShard(orders.id) }
+        │ └─StreamExchange { dist: HashShard(customers.id) }
+        │   └─StreamTableScan { table: customers, columns: [customers.id], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+        └─StreamProject { exprs: [orders.amount, orders.customer, count(1:Int32)] }
+          └─StreamHashAgg { group_key: [orders.amount, orders.customer], aggs: [count(1:Int32), count] }
+            └─StreamHashJoin { type: LeftOuter, predicate: orders.amount IS NOT DISTINCT FROM orders.amount AND orders.customer IS NOT DISTINCT FROM orders.customer, output: [orders.amount, orders.customer, 1:Int32, orders.amount, orders.customer] }
+              ├─StreamExchange { dist: HashShard(orders.customer) }
+              │ └─StreamProject { exprs: [orders.amount, orders.customer], noop_update_hint: true }
+              │   └─StreamHashAgg { group_key: [orders.amount, orders.customer], aggs: [count] }
+              │     └─StreamExchange { dist: HashShard(orders.amount, orders.customer) }
+              │       └─StreamTableScan { table: orders, columns: [orders.amount, orders.customer, orders.id], stream_scan_type: SnapshotBackfill, stream_key: [orders.id], pk: [id], dist: UpstreamHashShard(orders.id) }
+              └─StreamProject { exprs: [orders.amount, orders.customer, 1:Int32] }
+                └─StreamFilter { predicate: (customers.credit < orders.amount) }
+                  └─StreamHashJoin { type: Inner, predicate: orders.customer = customers.id, output: all }
+                    ├─StreamExchange { dist: HashShard(orders.customer) }
+                    │ └─StreamProject { exprs: [orders.amount, orders.customer], noop_update_hint: true }
+                    │   └─StreamHashAgg { group_key: [orders.amount, orders.customer], aggs: [count] }
+                    │     └─StreamExchange { dist: HashShard(orders.amount, orders.customer) }
+                    │       └─StreamTableScan { table: orders, columns: [orders.amount, orders.customer, orders.id], stream_scan_type: SnapshotBackfill, stream_key: [orders.id], pk: [id], dist: UpstreamHashShard(orders.id) }
+                    └─StreamExchange { dist: HashShard(customers.id) }
+                      └─StreamTableScan { table: customers, columns: [customers.id, customers.credit], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+- name: correlated columns from the right side of a join that does not output all columns (#28590)
+  sql: |
+    CREATE TABLE orders (id INT PRIMARY KEY, customer INT, amount INT);
+    CREATE TABLE customers (id INT PRIMARY KEY, credit INT);
+    CREATE VIEW g AS SELECT c.id AS customer, c.credit, o.id FROM orders o JOIN customers c ON o.customer = c.id;
+    SELECT g.id, (SELECT COUNT(*) FROM customers z WHERE z.id = g.customer AND z.credit < g.credit) AS n FROM g;
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchHashJoin { type: LeftOuter, predicate: customers.id IS NOT DISTINCT FROM customers.id AND customers.credit IS NOT DISTINCT FROM internal_last_seen_value(customers.credit), output: [orders.id, count(1:Int32)] }
+      ├─BatchExchange { order: [], dist: HashShard(customers.id, customers.credit) }
+      │ └─BatchLookupJoin { type: Inner, predicate: orders.customer = customers.id, output: [customers.id, customers.credit, orders.id], lookup table: customers }
+      │   └─BatchExchange { order: [], dist: UpstreamHashShard(orders.customer) }
+      │     └─BatchScan { table: orders, columns: [orders.id, orders.customer], distribution: UpstreamHashShard(orders.id) }
+      └─BatchHashAgg { group_key: [customers.id, internal_last_seen_value(customers.credit)], aggs: [count(1:Int32)] }
+        └─BatchHashJoin { type: LeftOuter, predicate: customers.id IS NOT DISTINCT FROM customers.id AND internal_last_seen_value(customers.credit) IS NOT DISTINCT FROM internal_last_seen_value(customers.credit), output: [customers.id, internal_last_seen_value(customers.credit), 1:Int32] }
+          ├─BatchExchange { order: [], dist: HashShard(customers.id, internal_last_seen_value(customers.credit)) }
+          │ └─BatchSortAgg { group_key: [customers.id], aggs: [internal_last_seen_value(customers.credit)] }
+          │   └─BatchScan { table: customers, columns: [customers.id, customers.credit], distribution: UpstreamHashShard(customers.id) }
+          └─BatchExchange { order: [], dist: HashShard(customers.id, internal_last_seen_value(customers.credit)) }
+            └─BatchProject { exprs: [customers.id, internal_last_seen_value(customers.credit), 1:Int32] }
+              └─BatchLookupJoin { type: Inner, predicate: customers.id = customers.id AND (customers.credit < internal_last_seen_value(customers.credit)), output: [customers.id, internal_last_seen_value(customers.credit)], lookup table: customers }
+                └─BatchSortAgg { group_key: [customers.id], aggs: [internal_last_seen_value(customers.credit)] }
+                  └─BatchScan { table: customers, columns: [customers.id, customers.credit], distribution: UpstreamHashShard(customers.id) }
+  stream_plan: |-
+    StreamMaterialize { columns: [id, n, orders.customer(hidden), customers.id(hidden), customers.credit(hidden), customers.id#1(hidden), customers.credit#1(hidden)], stream_key: [id, orders.customer, customers.id, customers.credit], pk_columns: [id, orders.customer, customers.id, customers.credit], pk_conflict: NoCheck }
+    └─StreamExchange { dist: HashShard(orders.id, orders.customer, customers.id, customers.credit) }
+      └─StreamHashJoin { type: LeftOuter, predicate: customers.id IS NOT DISTINCT FROM customers.id AND customers.credit IS NOT DISTINCT FROM customers.credit, output: [orders.id, count(1:Int32), orders.customer, customers.id, customers.credit, customers.id, customers.credit] }
+        ├─StreamExchange { dist: HashShard(customers.id) }
+        │ └─StreamHashJoin { type: Inner, predicate: orders.customer = customers.id, output: [customers.id, customers.credit, orders.id, orders.customer] }
+        │   ├─StreamExchange { dist: HashShard(orders.customer) }
+        │   │ └─StreamTableScan { table: orders, columns: [orders.id, orders.customer], stream_scan_type: SnapshotBackfill, stream_key: [orders.id], pk: [id], dist: UpstreamHashShard(orders.id) }
+        │   └─StreamExchange { dist: HashShard(customers.id) }
+        │     └─StreamTableScan { table: customers, columns: [customers.id, customers.credit], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+        └─StreamProject { exprs: [customers.id, customers.credit, count(1:Int32)] }
+          └─StreamHashAgg { group_key: [customers.id, customers.credit], aggs: [count(1:Int32), count] }
+            └─StreamHashJoin { type: LeftOuter, predicate: customers.id IS NOT DISTINCT FROM customers.id AND customers.credit IS NOT DISTINCT FROM customers.credit, output: [customers.id, customers.credit, 1:Int32, customers.id, customers.credit] }
+              ├─StreamExchange { dist: HashShard(customers.id) }
+              │ └─StreamProject { exprs: [customers.id, customers.credit], noop_update_hint: true }
+              │   └─StreamHashAgg { group_key: [customers.id, customers.credit], aggs: [count] }
+              │     └─StreamTableScan { table: customers, columns: [customers.id, customers.credit], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+              └─StreamProject { exprs: [customers.id, customers.credit, 1:Int32] }
+                └─StreamFilter { predicate: (customers.credit < customers.credit) }
+                  └─StreamHashJoin { type: Inner, predicate: customers.id = customers.id, output: all }
+                    ├─StreamExchange { dist: HashShard(customers.id) }
+                    │ └─StreamProject { exprs: [customers.id, customers.credit], noop_update_hint: true }
+                    │   └─StreamHashAgg { group_key: [customers.id, customers.credit], aggs: [count] }
+                    │     └─StreamTableScan { table: customers, columns: [customers.id, customers.credit], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+                    └─StreamExchange { dist: HashShard(customers.id) }
+                      └─StreamTableScan { table: customers, columns: [customers.id, customers.credit], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+- name: correlated columns from a semi join that does not output all columns (#28590)
+  sql: |
+    CREATE TABLE orders (id INT PRIMARY KEY, customer INT, amount INT);
+    CREATE TABLE customers (id INT PRIMARY KEY, credit INT);
+    CREATE VIEW g AS SELECT o.amount, o.customer FROM orders o WHERE o.customer IN (SELECT id FROM customers);
+    SELECT g.amount, (SELECT COUNT(*) FROM customers z WHERE z.id = g.customer AND z.credit < g.amount) AS n FROM g;
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchHashJoin { type: LeftOuter, predicate: orders.amount IS NOT DISTINCT FROM orders.amount AND orders.customer IS NOT DISTINCT FROM orders.customer, output: [orders.amount, count(1:Int32)] }
+      ├─BatchExchange { order: [], dist: HashShard(orders.amount, orders.customer) }
+      │ └─BatchLookupJoin { type: LeftSemi, predicate: orders.customer = customers.id, output: [orders.amount, orders.customer], lookup table: customers }
+      │   └─BatchExchange { order: [], dist: UpstreamHashShard(orders.customer) }
+      │     └─BatchScan { table: orders, columns: [orders.customer, orders.amount], distribution: SomeShard }
+      └─BatchHashAgg { group_key: [orders.amount, orders.customer], aggs: [count(1:Int32)] }
+        └─BatchHashJoin { type: LeftOuter, predicate: orders.amount IS NOT DISTINCT FROM orders.amount AND orders.customer IS NOT DISTINCT FROM orders.customer, output: [orders.amount, orders.customer, 1:Int32] }
+          ├─BatchHashAgg { group_key: [orders.amount, orders.customer], aggs: [] }
+          │ └─BatchExchange { order: [], dist: HashShard(orders.amount, orders.customer) }
+          │   └─BatchScan { table: orders, columns: [orders.amount, orders.customer], distribution: SomeShard }
+          └─BatchExchange { order: [], dist: HashShard(orders.amount, orders.customer) }
+            └─BatchProject { exprs: [orders.amount, orders.customer, 1:Int32] }
+              └─BatchLookupJoin { type: Inner, predicate: orders.customer = customers.id AND (customers.credit < orders.amount), output: [orders.amount, orders.customer], lookup table: customers }
+                └─BatchExchange { order: [], dist: UpstreamHashShard(orders.customer) }
+                  └─BatchHashAgg { group_key: [orders.amount, orders.customer], aggs: [] }
+                    └─BatchExchange { order: [], dist: HashShard(orders.amount, orders.customer) }
+                      └─BatchScan { table: orders, columns: [orders.amount, orders.customer], distribution: SomeShard }
+  stream_plan: |-
+    StreamMaterialize { columns: [amount, n, orders.id(hidden), orders.customer(hidden), orders.amount(hidden), orders.customer#1(hidden)], stream_key: [orders.id, orders.customer, amount], pk_columns: [orders.id, orders.customer, amount], pk_conflict: NoCheck }
+    └─StreamExchange { dist: HashShard(orders.amount, orders.id, orders.customer) }
+      └─StreamHashJoin { type: LeftOuter, predicate: orders.amount IS NOT DISTINCT FROM orders.amount AND orders.customer IS NOT DISTINCT FROM orders.customer, output: [orders.amount, count(1:Int32), orders.id, orders.customer, orders.amount, orders.customer] }
+        ├─StreamShare { id: 4 }
+        │ └─StreamHashJoin { type: LeftSemi, predicate: orders.customer = customers.id, output: [orders.amount, orders.customer, orders.id] }
+        │   ├─StreamExchange { dist: HashShard(orders.customer) }
+        │   │ └─StreamTableScan { table: orders, columns: [orders.customer, orders.amount, orders.id], stream_scan_type: SnapshotBackfill, stream_key: [orders.id], pk: [id], dist: UpstreamHashShard(orders.id) }
+        │   └─StreamExchange { dist: HashShard(customers.id) }
+        │     └─StreamTableScan { table: customers, columns: [customers.id], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+        └─StreamProject { exprs: [orders.amount, orders.customer, count(1:Int32)] }
+          └─StreamHashAgg { group_key: [orders.amount, orders.customer], aggs: [count(1:Int32), count] }
+            └─StreamHashJoin { type: LeftOuter, predicate: orders.amount IS NOT DISTINCT FROM orders.amount AND orders.customer IS NOT DISTINCT FROM orders.customer, output: [orders.amount, orders.customer, 1:Int32, orders.amount, orders.customer] }
+              ├─StreamProject { exprs: [orders.amount, orders.customer], noop_update_hint: true }
+              │ └─StreamHashAgg { group_key: [orders.amount, orders.customer], aggs: [count] }
+              │   └─StreamShare { id: 4 }
+              │     └─StreamHashJoin { type: LeftSemi, predicate: orders.customer = customers.id, output: [orders.amount, orders.customer, orders.id] }
+              │       ├─StreamExchange { dist: HashShard(orders.customer) }
+              │       │ └─StreamTableScan { table: orders, columns: [orders.customer, orders.amount, orders.id], stream_scan_type: SnapshotBackfill, stream_key: [orders.id], pk: [id], dist: UpstreamHashShard(orders.id) }
+              │       └─StreamExchange { dist: HashShard(customers.id) }
+              │         └─StreamTableScan { table: customers, columns: [customers.id], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+              └─StreamProject { exprs: [orders.amount, orders.customer, 1:Int32] }
+                └─StreamFilter { predicate: (customers.credit < orders.amount) }
+                  └─StreamHashJoin { type: Inner, predicate: orders.customer = customers.id, output: all }
+                    ├─StreamProject { exprs: [orders.amount, orders.customer], noop_update_hint: true }
+                    │ └─StreamHashAgg { group_key: [orders.amount, orders.customer], aggs: [count] }
+                    │   └─StreamShare { id: 4 }
+                    │     └─StreamHashJoin { type: LeftSemi, predicate: orders.customer = customers.id, output: [orders.amount, orders.customer, orders.id] }
+                    │       ├─StreamExchange { dist: HashShard(orders.customer) }
+                    │       │ └─StreamTableScan { table: orders, columns: [orders.customer, orders.amount, orders.id], stream_scan_type: SnapshotBackfill, stream_key: [orders.id], pk: [id], dist: UpstreamHashShard(orders.id) }
+                    │       └─StreamExchange { dist: HashShard(customers.id) }
+                    │         └─StreamTableScan { table: customers, columns: [customers.id], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+                    └─StreamExchange { dist: HashShard(customers.id) }
+                      └─StreamTableScan { table: customers, columns: [customers.id, customers.credit], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+- name: correlated columns from the null-supplying side of an outer join (#28590)
+  sql: |
+    CREATE TABLE orders (id INT PRIMARY KEY, customer INT, amount INT);
+    CREATE TABLE customers (id INT PRIMARY KEY, credit INT);
+    CREATE VIEW g AS SELECT c.id AS customer, c.credit, o.id FROM orders o LEFT JOIN customers c ON o.customer = c.id;
+    SELECT g.id, (SELECT COUNT(*) FROM customers z WHERE z.id = g.customer AND z.credit < g.credit) AS n FROM g;
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchHashJoin { type: LeftOuter, predicate: customers.id IS NOT DISTINCT FROM customers.id AND customers.credit IS NOT DISTINCT FROM customers.credit, output: [orders.id, count(1:Int32)] }
+      ├─BatchExchange { order: [], dist: HashShard(customers.id, customers.credit) }
+      │ └─BatchLookupJoin { type: LeftOuter, predicate: orders.customer = customers.id, output: [customers.id, customers.credit, orders.id], lookup table: customers }
+      │   └─BatchExchange { order: [], dist: UpstreamHashShard(orders.customer) }
+      │     └─BatchScan { table: orders, columns: [orders.id, orders.customer], distribution: UpstreamHashShard(orders.id) }
+      └─BatchHashAgg { group_key: [customers.id, customers.credit], aggs: [count(1:Int32)] }
+        └─BatchHashJoin { type: LeftOuter, predicate: customers.id IS NOT DISTINCT FROM customers.id AND customers.credit IS NOT DISTINCT FROM customers.credit, output: [customers.id, customers.credit, 1:Int32] }
+          ├─BatchHashAgg { group_key: [customers.id, customers.credit], aggs: [] }
+          │ └─BatchExchange { order: [], dist: HashShard(customers.id, customers.credit) }
+          │   └─BatchLookupJoin { type: LeftOuter, predicate: orders.customer = customers.id, output: [customers.id, customers.credit], lookup table: customers }
+          │     └─BatchExchange { order: [], dist: UpstreamHashShard(orders.customer) }
+          │       └─BatchScan { table: orders, columns: [orders.customer], distribution: SomeShard }
+          └─BatchExchange { order: [], dist: HashShard(customers.id, customers.credit) }
+            └─BatchProject { exprs: [customers.id, customers.credit, 1:Int32] }
+              └─BatchLookupJoin { type: Inner, predicate: customers.id = customers.id AND (customers.credit < customers.credit), output: [customers.id, customers.credit], lookup table: customers }
+                └─BatchExchange { order: [], dist: UpstreamHashShard(customers.id) }
+                  └─BatchHashAgg { group_key: [customers.id, customers.credit], aggs: [] }
+                    └─BatchExchange { order: [], dist: HashShard(customers.id, customers.credit) }
+                      └─BatchLookupJoin { type: LeftOuter, predicate: orders.customer = customers.id, output: [customers.id, customers.credit], lookup table: customers }
+                        └─BatchExchange { order: [], dist: UpstreamHashShard(orders.customer) }
+                          └─BatchScan { table: orders, columns: [orders.customer], distribution: SomeShard }
+  stream_plan: |-
+    StreamMaterialize { columns: [id, n, orders.customer(hidden), customers.id(hidden), customers.credit(hidden), customers.id#1(hidden), customers.credit#1(hidden)], stream_key: [id, orders.customer, customers.id, customers.credit], pk_columns: [id, orders.customer, customers.id, customers.credit], pk_conflict: NoCheck }
+    └─StreamExchange { dist: HashShard(orders.id, orders.customer, customers.id, customers.credit) }
+      └─StreamHashJoin { type: LeftOuter, predicate: customers.id IS NOT DISTINCT FROM customers.id AND customers.credit IS NOT DISTINCT FROM customers.credit, output: [orders.id, count(1:Int32), orders.customer, customers.id, customers.credit, customers.id, customers.credit] }
+        ├─StreamExchange { dist: HashShard(customers.id) }
+        │ └─StreamShare { id: 4 }
+        │   └─StreamHashJoin { type: LeftOuter, predicate: orders.customer = customers.id, output: [customers.id, customers.credit, orders.id, orders.customer] }
+        │     ├─StreamExchange { dist: HashShard(orders.customer) }
+        │     │ └─StreamTableScan { table: orders, columns: [orders.id, orders.customer], stream_scan_type: SnapshotBackfill, stream_key: [orders.id], pk: [id], dist: UpstreamHashShard(orders.id) }
+        │     └─StreamExchange { dist: HashShard(customers.id) }
+        │       └─StreamTableScan { table: customers, columns: [customers.id, customers.credit], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+        └─StreamProject { exprs: [customers.id, customers.credit, count(1:Int32)] }
+          └─StreamHashAgg { group_key: [customers.id, customers.credit], aggs: [count(1:Int32), count] }
+            └─StreamHashJoin { type: LeftOuter, predicate: customers.id IS NOT DISTINCT FROM customers.id AND customers.credit IS NOT DISTINCT FROM customers.credit, output: [customers.id, customers.credit, 1:Int32, customers.id, customers.credit] }
+              ├─StreamExchange { dist: HashShard(customers.id) }
+              │ └─StreamProject { exprs: [customers.id, customers.credit], noop_update_hint: true }
+              │   └─StreamHashAgg { group_key: [customers.id, customers.credit], aggs: [count] }
+              │     └─StreamExchange { dist: HashShard(customers.id, customers.credit) }
+              │       └─StreamShare { id: 4 }
+              │         └─StreamHashJoin { type: LeftOuter, predicate: orders.customer = customers.id, output: [customers.id, customers.credit, orders.id, orders.customer] }
+              │           ├─StreamExchange { dist: HashShard(orders.customer) }
+              │           │ └─StreamTableScan { table: orders, columns: [orders.id, orders.customer], stream_scan_type: SnapshotBackfill, stream_key: [orders.id], pk: [id], dist: UpstreamHashShard(orders.id) }
+              │           └─StreamExchange { dist: HashShard(customers.id) }
+              │             └─StreamTableScan { table: customers, columns: [customers.id, customers.credit], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+              └─StreamProject { exprs: [customers.id, customers.credit, 1:Int32] }
+                └─StreamFilter { predicate: (customers.credit < customers.credit) }
+                  └─StreamHashJoin { type: Inner, predicate: customers.id = customers.id, output: all }
+                    ├─StreamExchange { dist: HashShard(customers.id) }
+                    │ └─StreamProject { exprs: [customers.id, customers.credit], noop_update_hint: true }
+                    │   └─StreamHashAgg { group_key: [customers.id, customers.credit], aggs: [count] }
+                    │     └─StreamExchange { dist: HashShard(customers.id, customers.credit) }
+                    │       └─StreamShare { id: 4 }
+                    │         └─StreamHashJoin { type: LeftOuter, predicate: orders.customer = customers.id, output: [customers.id, customers.credit, orders.id, orders.customer] }
+                    │           ├─StreamExchange { dist: HashShard(orders.customer) }
+                    │           │ └─StreamTableScan { table: orders, columns: [orders.id, orders.customer], stream_scan_type: SnapshotBackfill, stream_key: [orders.id], pk: [id], dist: UpstreamHashShard(orders.id) }
+                    │           └─StreamExchange { dist: HashShard(customers.id) }
+                    │             └─StreamTableScan { table: customers, columns: [customers.id, customers.credit], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
+                    └─StreamExchange { dist: HashShard(customers.id) }
+                      └─StreamTableScan { table: customers, columns: [customers.id, customers.credit], stream_scan_type: SnapshotBackfill, stream_key: [customers.id], pk: [id], dist: UpstreamHashShard(customers.id) }
