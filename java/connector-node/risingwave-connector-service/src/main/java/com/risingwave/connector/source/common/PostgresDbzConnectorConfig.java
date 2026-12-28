@@ -92,7 +92,6 @@ public class PostgresDbzConnectorConfig extends DbzConnectorConfig {
         props.setProperty("user", getUser());
         props.setProperty("password", getPassword());
         props.setProperty("loginTimeout", "10");
-        props.setProperty("socketTimeout", "30");
         props.setProperty("sslmode", dbzProps.getProperty("database.sslmode"));
         if (dbzProps.containsKey("database.sslrootcert")) {
             props.setProperty("sslrootcert", dbzProps.getProperty("database.sslrootcert"));
@@ -104,6 +103,7 @@ public class PostgresDbzConnectorConfig extends DbzConnectorConfig {
     public Properties prepareForStreaming() {
         // Recheck the endpoint on every start, even when publication creation is disabled.
         try (var connection = openJdbcConnection()) {
+            connection.setNetworkTimeout(Runnable::run, 30_000);
             var publication = PostgresCdcSource.checkPublication(connection, getPubName());
             if (!publication.exists() && isPubAutoCreate()) {
                 PostgresCdcSource.createPublication(connection, this);
