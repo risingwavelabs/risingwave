@@ -82,7 +82,7 @@ select * from t_lakekeeper_basic for system_time as of '2222-12-10 11:48:06';
 3 charlie 300
 
 statement ok
-DROP TABLE t_lakekeeper_basic;
+DROP TABLE t_lakekeeper_basic PURGE;
 
 # Test complex data types with lakekeeper
 statement ok
@@ -127,7 +127,7 @@ select max(v_decimal) from t_lakekeeper_complex;
 678.9000000000
 
 statement ok
-DROP TABLE t_lakekeeper_complex;
+DROP TABLE t_lakekeeper_complex PURGE;
 
 # Test table without primary key (uses hidden _row_id)
 statement ok
@@ -154,7 +154,7 @@ select count(_row_id) from t_lakekeeper_no_pk;
 3
 
 statement ok
-DROP TABLE t_lakekeeper_no_pk;
+DROP TABLE t_lakekeeper_no_pk PURGE;
 
 # Test partition tables with lakekeeper
 statement ok
@@ -192,7 +192,7 @@ select * from t_lakekeeper_partition where c1 = 1 order by c2;
 1 20 b
 
 statement ok
-DROP TABLE t_lakekeeper_partition;
+DROP TABLE t_lakekeeper_partition PURGE;
 
 # Cleanup connection
 statement ok

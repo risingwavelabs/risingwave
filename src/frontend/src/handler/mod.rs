@@ -116,6 +116,7 @@ pub mod handle_privilege;
 pub mod kill_process;
 mod prepared_statement;
 pub mod privilege;
+pub mod purge_iceberg_table;
 pub mod query;
 mod recover;
 mod refresh;
@@ -558,7 +559,11 @@ pub async fn handle(
             object_name,
             if_exists,
             drop_mode,
+            purge,
         }) => {
+            if purge && !matches!(object_type, ObjectType::Table | ObjectType::Sink) {
+                bail_not_implemented!("DROP {} ... PURGE", object_type);
+            }
             let cascade = if let AstOption::Some(DropMode::Cascade) = drop_mode {
                 match object_type {
                     ObjectType::MaterializedView
@@ -580,8 +585,14 @@ pub async fn handle(
             };
             match object_type {
                 ObjectType::Table => {
-                    drop_table::handle_drop_table(handler_args, object_name, if_exists, cascade)
-                        .await
+                    drop_table::handle_drop_table(
+                        handler_args,
+                        object_name,
+                        if_exists,
+                        cascade,
+                        purge,
+                    )
+                    .await
                 }
                 ObjectType::MaterializedView => {
                     drop_mv::handle_drop_mv(handler_args, object_name, if_exists, cascade).await
@@ -595,7 +606,14 @@ pub async fn handle(
                         .await
                 }
                 ObjectType::Sink => {
-                    drop_sink::handle_drop_sink(handler_args, object_name, if_exists, cascade).await
+                    drop_sink::handle_drop_sink(
+                        handler_args,
+                        object_name,
+                        if_exists,
+                        cascade,
+                        purge,
+                    )
+                    .await
                 }
                 ObjectType::Subscription => {
                     drop_subscription::handle_drop_subscription(
@@ -1689,6 +1707,19 @@ pub async fn handle(
         }
         Statement::Vacuum { object_name, mode } => {
             vacuum::handle_vacuum(handler_args, object_name, mode).await
+        }
+        Statement::PurgeIcebergTable {
+            if_exists,
+            table_name,
+            with_options,
+        } => {
+            purge_iceberg_table::handle_purge_iceberg_table(
+                handler_args,
+                if_exists,
+                table_name,
+                with_options,
+            )
+            .await
         }
         Statement::Refresh { table_name } => {
             refresh::handle_refresh(handler_args, table_name).await

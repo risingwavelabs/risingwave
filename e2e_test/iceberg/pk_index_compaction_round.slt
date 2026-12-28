@@ -2,7 +2,7 @@
 # PK-index compaction can otherwise combine multiple groups in one commit.
 
 statement ok
-DROP TABLE IF EXISTS pk_compaction_round;
+DROP TABLE IF EXISTS pk_compaction_round PURGE;
 
 statement ok
 DROP CONNECTION IF EXISTS pk_compaction_round_conn;
@@ -314,7 +314,7 @@ system ok
 ./risedev mc mirror --overwrite hummock-minio/hummock001/pk_compaction_round/ hummock-minio/hummock001/pk_compaction_round_saved/
 
 statement ok
-DROP TABLE pk_compaction_round;
+DROP TABLE pk_compaction_round PURGE;
 
 system ok
 ./risedev mc mirror --overwrite hummock-minio/hummock001/pk_compaction_round_saved/ hummock-minio/hummock001/pk_compaction_round/
@@ -361,7 +361,7 @@ SELECT count(*), sum(id), sum(v) FROM pk_compaction_round;
 5 15 15001
 
 statement ok
-DROP TABLE pk_compaction_round;
+DROP TABLE pk_compaction_round PURGE;
 
 statement ok
 DROP CONNECTION pk_compaction_round_conn;

@@ -2,7 +2,7 @@ control substitution on
 
 # Cleanup any previous test data
 statement ok
-DROP TABLE IF EXISTS t_compaction_delete;
+DROP TABLE IF EXISTS t_compaction_delete PURGE;
 
 statement ok
 DROP CONNECTION IF EXISTS lakekeeper_catalog_conn;
@@ -233,7 +233,7 @@ and content = 'Data';
 
 # Cleanup
 statement ok
-DROP TABLE t_compaction_delete;
+DROP TABLE t_compaction_delete PURGE;
 
 statement ok
 DROP CONNECTION lakekeeper_catalog_conn;

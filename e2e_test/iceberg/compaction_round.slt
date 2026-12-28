@@ -3,7 +3,7 @@
 # unless its files have moved beyond the round's fixed file-sequence boundary.
 
 statement ok
-DROP TABLE IF EXISTS iceberg_round;
+DROP TABLE IF EXISTS iceberg_round PURGE;
 
 statement ok
 DROP CONNECTION IF EXISTS iceberg_round_conn;
@@ -112,7 +112,7 @@ SELECT count(*), sum(id) FROM iceberg_round;
 6 21
 
 statement ok
-DROP TABLE iceberg_round;
+DROP TABLE iceberg_round PURGE;
 
 statement ok
 DROP CONNECTION iceberg_round_conn;

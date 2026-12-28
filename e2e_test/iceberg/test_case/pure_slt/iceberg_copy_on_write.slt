@@ -165,7 +165,7 @@ and content in ('PositionDeletes', 'EqualityDeletes');
 0
 
 statement ok
-DROP TABLE t_cow_auto_small_files;
+DROP TABLE t_cow_auto_small_files PURGE;
 
 # COW compaction must keep data files that cannot match an equality delete.
 statement ok
@@ -470,13 +470,13 @@ and content in ('PositionDeletes', 'EqualityDeletes');
 0
 
 statement ok
-DROP TABLE t_cow_partitioned;
+DROP TABLE t_cow_partitioned PURGE;
 
 statement ok
-DROP TABLE t_cow_incremental;
+DROP TABLE t_cow_incremental PURGE;
 
 statement ok
-DROP TABLE t_cow;
+DROP TABLE t_cow PURGE;
 
 statement ok
 DROP CONNECTION lakekeeper_catalog_conn;

@@ -67,7 +67,7 @@ charlie 30
 dave NULL
 
 statement ok
-DROP TABLE t_distinct;
+DROP TABLE t_distinct PURGE;
 
 # ==================== LogicalExpand Tests ====================
 
@@ -130,7 +130,7 @@ FROM t_expand;
 1 2 30
 
 statement ok
-DROP TABLE t_expand;
+DROP TABLE t_expand PURGE;
 
 # ==================== Grouping Sets Tests ====================
 
@@ -200,7 +200,7 @@ NULL 20 15
 NULL NULL 45
 
 statement ok
-DROP TABLE t_grouping_sets;
+DROP TABLE t_grouping_sets PURGE;
 
 # ==================== Scalar Function Tests ====================
 
@@ -231,7 +231,7 @@ SELECT coalesce(val1, val2, 0) FROM t_scalar ORDER BY id;
 0
 
 statement ok
-DROP TABLE t_scalar;
+DROP TABLE t_scalar PURGE;
 
 statement ok
 DROP CONNECTION my_conn;

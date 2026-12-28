@@ -155,7 +155,7 @@ select * from t_vacuum_test;
 
 # Cleanup
 statement ok
-DROP TABLE t_vacuum_test;
+DROP TABLE t_vacuum_test PURGE;
 
 statement ok
 DROP CONNECTION lakekeeper_catalog_conn;

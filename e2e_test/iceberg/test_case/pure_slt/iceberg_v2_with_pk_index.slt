@@ -101,7 +101,7 @@ where schema_name = 'public'
 t
 
 statement ok
-DROP TABLE t_v2;
+DROP TABLE t_v2 PURGE;
 
 statement ok
 DROP CONNECTION hosted_catalog_conn;
@@ -155,7 +155,7 @@ select * from t_v2_storage;
 2 bob
 
 statement ok
-DROP TABLE t_v2_storage;
+DROP TABLE t_v2_storage PURGE;
 
 statement ok
 DROP CONNECTION storage_catalog_conn;

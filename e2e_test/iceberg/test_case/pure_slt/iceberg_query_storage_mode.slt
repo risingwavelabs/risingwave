@@ -194,7 +194,7 @@ statement ok
 set iceberg_query_storage_mode = 'iceberg';
 
 statement ok
-DROP TABLE t_mode;
+DROP TABLE t_mode PURGE;
 
 statement ok
 DROP CONNECTION my_conn;

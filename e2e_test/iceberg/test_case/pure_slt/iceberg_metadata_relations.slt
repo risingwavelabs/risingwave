@@ -250,7 +250,7 @@ statement ok
 DROP TABLE iceberg_metadata_relations_source_t;
 
 statement ok
-DROP TABLE iceberg_metadata_relations_engine_t;
+DROP TABLE iceberg_metadata_relations_engine_t PURGE;
 
 statement ok
 DROP CONNECTION iceberg_metadata_relations_conn;

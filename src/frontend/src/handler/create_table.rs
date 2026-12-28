@@ -86,6 +86,7 @@ use crate::handler::create_source::{
     handle_addition_columns,
 };
 use crate::handler::privilege::ObjectCheckItem;
+use crate::handler::purge_iceberg_table::{is_hosted_namespace_owner, uses_hosted_catalog};
 use crate::handler::util::{
     LongRunningNotificationAction, SourceSchemaCompatExt, execute_with_long_running_notification,
 };
@@ -1491,6 +1492,80 @@ fn build_iceberg_engine_sink_options(
     Ok(sink_options)
 }
 
+/// Returns the catalog options of the Iceberg catalog hosted in the meta store, which Iceberg
+/// connections with `hosted_catalog = true` use. `iceberg_catalog_name` is the RisingWave database
+/// name.
+pub(crate) async fn hosted_iceberg_catalog_options(
+    session: &SessionImpl,
+    iceberg_catalog_name: String,
+) -> Result<BTreeMap<String, String>> {
+    let meta_client = session.env().meta_client();
+    let meta_store_endpoint = meta_client.get_meta_store_endpoint().await?;
+
+    let meta_store_endpoint = url::Url::parse(&meta_store_endpoint).map_err(|_| {
+        ErrorCode::InternalError("failed to parse the meta store endpoint".to_owned())
+    })?;
+    let meta_store_backend = meta_store_endpoint.scheme().to_owned();
+    let meta_store_user = meta_store_endpoint.username().to_owned();
+    let meta_store_password = match meta_store_endpoint.password() {
+        Some(password) => percent_decode_str(password)
+            .decode_utf8()
+            .map_err(|_| {
+                ErrorCode::InternalError(
+                    "failed to parse password from meta store endpoint".to_owned(),
+                )
+            })?
+            .into_owned(),
+        None => "".to_owned(),
+    };
+    let meta_store_host = meta_store_endpoint
+        .host_str()
+        .ok_or_else(|| {
+            ErrorCode::InternalError("failed to parse host from meta store endpoint".to_owned())
+        })?
+        .to_owned();
+    let meta_store_port = meta_store_endpoint.port().ok_or_else(|| {
+        ErrorCode::InternalError("failed to parse port from meta store endpoint".to_owned())
+    })?;
+    let meta_store_database = meta_store_endpoint
+        .path()
+        .trim_start_matches('/')
+        .to_owned();
+
+    let Ok(meta_backend) = MetaBackend::from_str(&meta_store_backend, true) else {
+        bail!("failed to parse meta backend: {}", meta_store_backend);
+    };
+
+    let catalog_uri = match meta_backend {
+        MetaBackend::Postgres => {
+            format!(
+                "jdbc:postgresql://{}:{}/{}",
+                meta_store_host, meta_store_port, meta_store_database
+            )
+        }
+        MetaBackend::Mysql => {
+            format!(
+                "jdbc:mysql://{}:{}/{}",
+                meta_store_host, meta_store_port, meta_store_database
+            )
+        }
+        MetaBackend::Sqlite | MetaBackend::Sql | MetaBackend::Mem => {
+            bail!(
+                "Unsupported meta backend for iceberg engine table: {}",
+                meta_store_backend
+            );
+        }
+    };
+
+    Ok(BTreeMap::from([
+        ("catalog.type".to_owned(), "jdbc".to_owned()),
+        ("catalog.uri".to_owned(), catalog_uri),
+        ("catalog.jdbc.user".to_owned(), meta_store_user),
+        ("catalog.jdbc.password".to_owned(), meta_store_password),
+        ("catalog.name".to_owned(), iceberg_catalog_name),
+    ]))
+}
+
 /// Iceberg table engine is composed of hummock table, iceberg sink and iceberg source.
 ///
 /// 1. fetch iceberg engine options from the meta node. Or use iceberg engine connection provided by users.
@@ -1568,76 +1643,9 @@ pub async fn create_iceberg_engine_table(
                     .map(|s| s.eq_ignore_ascii_case("true"))
                     .unwrap_or(false);
                 if hosted_catalog {
-                    let meta_client = session.env().meta_client();
-                    let meta_store_endpoint = meta_client.get_meta_store_endpoint().await?;
-
-                    let meta_store_endpoint =
-                        url::Url::parse(&meta_store_endpoint).map_err(|_| {
-                            ErrorCode::InternalError(
-                                "failed to parse the meta store endpoint".to_owned(),
-                            )
-                        })?;
-                    let meta_store_backend = meta_store_endpoint.scheme().to_owned();
-                    let meta_store_user = meta_store_endpoint.username().to_owned();
-                    let meta_store_password = match meta_store_endpoint.password() {
-                        Some(password) => percent_decode_str(password)
-                            .decode_utf8()
-                            .map_err(|_| {
-                                ErrorCode::InternalError(
-                                    "failed to parse password from meta store endpoint".to_owned(),
-                                )
-                            })?
-                            .into_owned(),
-                        None => "".to_owned(),
-                    };
-                    let meta_store_host = meta_store_endpoint
-                        .host_str()
-                        .ok_or_else(|| {
-                            ErrorCode::InternalError(
-                                "failed to parse host from meta store endpoint".to_owned(),
-                            )
-                        })?
-                        .to_owned();
-                    let meta_store_port = meta_store_endpoint.port().ok_or_else(|| {
-                        ErrorCode::InternalError(
-                            "failed to parse port from meta store endpoint".to_owned(),
-                        )
-                    })?;
-                    let meta_store_database = meta_store_endpoint
-                        .path()
-                        .trim_start_matches('/')
-                        .to_owned();
-
-                    let Ok(meta_backend) = MetaBackend::from_str(&meta_store_backend, true) else {
-                        bail!("failed to parse meta backend: {}", meta_store_backend);
-                    };
-
-                    let catalog_uri = match meta_backend {
-                        MetaBackend::Postgres => {
-                            format!(
-                                "jdbc:postgresql://{}:{}/{}",
-                                meta_store_host, meta_store_port, meta_store_database
-                            )
-                        }
-                        MetaBackend::Mysql => {
-                            format!(
-                                "jdbc:mysql://{}:{}/{}",
-                                meta_store_host, meta_store_port, meta_store_database
-                            )
-                        }
-                        MetaBackend::Sqlite | MetaBackend::Sql | MetaBackend::Mem => {
-                            bail!(
-                                "Unsupported meta backend for iceberg engine table: {}",
-                                meta_store_backend
-                            );
-                        }
-                    };
-
-                    with_common.insert("catalog.type".to_owned(), "jdbc".to_owned());
-                    with_common.insert("catalog.uri".to_owned(), catalog_uri);
-                    with_common.insert("catalog.jdbc.user".to_owned(), meta_store_user);
-                    with_common.insert("catalog.jdbc.password".to_owned(), meta_store_password);
-                    with_common.insert("catalog.name".to_owned(), iceberg_catalog_name);
+                    with_common.extend(
+                        hosted_iceberg_catalog_options(&session, iceberg_catalog_name).await?,
+                    );
                 }
 
                 with_common
@@ -1768,6 +1776,19 @@ pub async fn create_iceberg_engine_table(
         (iceberg_catalog, table_identifier, table_created)
     };
 
+    // Dropping an Iceberg engine table keeps its Iceberg table. Creating an engine table on it gives
+    // access to the existing data, so it requires the same privilege as purging it. Any user who can
+    // create a connection can reach the hosted catalog, while others need their own credentials.
+    if !table_created
+        && uses_hosted_catalog(&sink_catalog.properties)
+        && !is_hosted_namespace_owner(&session, table_identifier.namespace())
+    {
+        return Err(ErrorCode::PermissionDenied(format!(
+            "Iceberg table \"{table_identifier}\" already exists in the hosted catalog. Only the schema owner and superuser can create an Iceberg engine table on it."
+        ))
+        .into());
+    }
+
     let create_source_type = CreateSourceType::for_newly_created(&session, &*with_properties);
     let (columns_from_resolve_source, source_info) = bind_columns_from_source(
         &session,
@@ -1833,7 +1854,7 @@ pub async fn create_iceberg_engine_table(
         // external table must survive a failed CREATE.
         if table_created {
             let _ = iceberg_catalog
-                .drop_table(&table_identifier)
+                .purge_table(&table_identifier)
                 .await
                 .inspect_err(|err| {
                     tracing::error!(

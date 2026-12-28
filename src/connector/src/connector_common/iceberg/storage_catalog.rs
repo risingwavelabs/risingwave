@@ -361,11 +361,20 @@ impl Catalog for StorageCatalog {
 
     /// Drop a table from the catalog.
     async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
-        let table = self.load_table(table).await?;
-        table
-            .file_io()
-            .delete_prefix(table.metadata().location())
-            .await
+        let table_path = self.table_path(table);
+        let loaded = self.load_table(table).await?;
+        let location = loaded.metadata().location();
+        // The location can be anywhere if the table was not created by this catalog, e.g. a copied
+        // table still points to the original one. Do not delete the files of other tables.
+        if normalize_location(location) != normalize_location(&table_path) {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                format!(
+                    "cannot drop table {table}: its location {location} is not its path {table_path} in the storage catalog"
+                ),
+            ));
+        }
+        self.file_io.delete_prefix(&table_path).await
     }
 
     async fn purge_table(&self, table: &TableIdent) -> iceberg::Result<()> {
@@ -423,6 +432,15 @@ impl Catalog for StorageCatalog {
             ErrorKind::Unexpected,
             "register_table is not supported in storage catalog",
         ))
+    }
+}
+
+/// Ignores the differences between equivalent locations: the S3 scheme aliases and trailing slashes.
+fn normalize_location(location: &str) -> String {
+    let location = location.trim_end_matches('/');
+    match location.split_once("://") {
+        Some(("s3a" | "s3n", path)) => format!("s3://{path}"),
+        _ => location.to_owned(),
     }
 }
 
@@ -486,5 +504,45 @@ mod tests {
                 .await
                 .is_empty()
         );
+    }
+
+    #[cfg_attr(madsim, ignore = "requires Iceberg's native Tokio runtime")]
+    #[tokio::test]
+    async fn test_purge_table_only_deletes_own_directory() {
+        let catalog = StorageCatalog {
+            warehouse: "memory:/warehouse/".to_owned(),
+            file_io: FileIOBuilder::new(Arc::new(OpenDalStorageFactory::memory())).build(),
+        };
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .unwrap();
+        let db = NamespaceIdent::new("db".to_owned());
+        let ident = |name: &str| TableIdent::new(db.clone(), name.to_owned());
+        // `copied` still has the location of `t`.
+        for (name, location) in [("t", "t"), ("t2", "t2"), ("copied", "t")] {
+            let creation = TableCreation::builder()
+                .name(name.to_owned())
+                .location(catalog.table_path(&ident(location)))
+                .schema(schema.clone())
+                .build();
+            catalog.create_table(&db, creation).await.unwrap();
+        }
+
+        catalog.purge_table(&ident("copied")).await.unwrap_err();
+        assert!(catalog.table_exists(&ident("t")).await.unwrap());
+
+        catalog.purge_table(&ident("t")).await.unwrap();
+        assert!(!catalog.table_exists(&ident("t")).await.unwrap());
+        assert!(catalog.table_exists(&ident("t2")).await.unwrap());
+    }
+
+    #[test]
+    fn test_normalize_location() {
+        assert_eq!(normalize_location("s3a://b/ns/t/"), "s3://b/ns/t");
+        assert_eq!(normalize_location("s3://b/ns/t"), "s3://b/ns/t");
+        assert_eq!(normalize_location("gs://b/ns/t"), "gs://b/ns/t");
     }
 }

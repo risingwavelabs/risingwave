@@ -20,6 +20,7 @@ use risingwave_frontend_macro::system_catalog;
 use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::system_catalog::SysCatalogReaderImpl;
 use crate::error::Result;
+use crate::handler::purge_iceberg_table::uses_hosted_catalog;
 
 // JDBC/SQL catalog integration docs: https://iceberg.apache.org/docs/latest/jdbc/#configurations
 // `iceberg_tables` definition in iceberg java sdk https://github.com/apache/iceberg/blob/4850b622c778deb4b234880bfd7643070e0a5458/core/src/main/java/org/apache/iceberg/jdbc/JdbcUtil.java#L125-L146
@@ -57,17 +58,31 @@ async fn read(reader: &SysCatalogReaderImpl) -> Result<Vec<IcebergTables>> {
             previous_metadata_location: row.previous_metadata_location,
             iceberg_type: row.iceberg_type,
         };
+        // Dropping an Iceberg engine table keeps its Iceberg table, so the RisingWave table may not
+        // exist anymore, or be an unrelated one with the same name. Only superusers can see such
+        // Iceberg tables, since there is no owner to check.
         let table = catalog_reader
             .get_created_table_by_name(
                 &record.catalog_name,
                 SchemaPath::Name(&record.table_namespace),
                 &record.table_name,
-            )?
-            .0;
+            )
+            .ok()
+            .map(|(table, _)| table)
+            .filter(|table| {
+                table.iceberg_sink_name().is_some_and(|sink_name| {
+                    catalog_reader
+                        .get_schema_by_name(&record.catalog_name, &record.table_namespace)
+                        .ok()
+                        .and_then(|schema| schema.get_any_sink_by_name(&sink_name))
+                        .is_some_and(|sink| uses_hosted_catalog(&sink.properties))
+                })
+            });
 
         if user.is_super
-            || table.owner == user.id
-            || user.has_privilege(table.id(), AclMode::Select)
+            || table.is_some_and(|table| {
+                table.owner == user.id || user.has_privilege(table.id(), AclMode::Select)
+            })
         {
             res.push(record);
         }

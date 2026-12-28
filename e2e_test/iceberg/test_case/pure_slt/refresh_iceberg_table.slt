@@ -159,7 +159,7 @@ statement ok
 drop table iceberg_batch_table;
 
 statement ok
-drop table t_refresh;
+drop table t_refresh purge;
 
 # ==== Composite primary key refresh table
 
@@ -300,7 +300,7 @@ statement ok
 drop table iceberg_batch_table_composite_pk;
 
 statement ok
-drop table t_refresh_composite_pk;
+drop table t_refresh_composite_pk purge;
 
 statement ok
 drop connection my_conn;

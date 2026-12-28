@@ -70,6 +70,7 @@ use crate::handler::alter_table_column::fetch_table_catalog_for_alter;
 use crate::handler::create_mv::{
     extract_streaming_job_resource_options, parse_column_names, resolve_streaming_job_resource_type,
 };
+use crate::handler::purge_iceberg_table::uses_hosted_catalog;
 use crate::handler::util::{
     LongRunningNotificationAction, check_connector_match_connection_type,
     ensure_connection_type_allowed, ensure_local_fs_connector_allowed,
@@ -213,6 +214,15 @@ pub async fn gen_sink_plan(
             ))));
         };
         check_connector_match_connection_type(connector.as_str(), &connection_type)?;
+    }
+
+    if !is_iceberg_engine_internal
+        && uses_hosted_catalog(&resolved_with_options)
+        && !resolved_with_options.contains_key("catalog.type")
+    {
+        session.notice_to_user(
+            "`hosted_catalog` only applies to Iceberg engine tables and is ignored by this sink, which writes to the storage catalog. Set `catalog.type` to use another catalog.",
+        );
     }
 
     let partition_info = get_partition_compute_info(&resolved_with_options).await?;

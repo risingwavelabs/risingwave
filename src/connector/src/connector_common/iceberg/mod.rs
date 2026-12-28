@@ -20,7 +20,7 @@ pub mod mock_catalog;
 mod mock_catalog;
 mod storage_catalog;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock};
 
 use ::iceberg::io::{
@@ -492,6 +492,48 @@ impl<'a> ResolvedIcebergCatalogConfig<'a> {
         let table = catalog.load_table(&table_id).await?;
         Ok(rebuild_table_with_shared_cache(table).await)
     }
+}
+
+/// Creates an Iceberg catalog from catalog-level options, such as the properties of an Iceberg
+/// connection. Options that do not configure the catalog are ignored.
+pub async fn create_catalog_from_options(
+    options: &BTreeMap<String, String>,
+) -> ConnectorResult<Arc<dyn Catalog>> {
+    let common: IcebergCommon = serde_json::from_value(serde_json::to_value(options)?)
+        .context("invalid Iceberg catalog options")?;
+    let java_catalog_props = iceberg_java_catalog_props_from_options(
+        options.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    );
+    common
+        .resolve_catalog_config(java_catalog_props)?
+        .create_catalog()
+        .await
+}
+
+/// Checks that the sensitive ones among the catalog-level options are given as secrets, with the
+/// same rules as for Iceberg sinks. `plaintext_keys` are the options that are not secrets.
+pub fn enforce_secret_catalog_options<'a>(
+    plaintext_keys: impl Iterator<Item = &'a str>,
+) -> ConnectorResult<()> {
+    IcebergCommon::enforce_secret(plaintext_keys)
+}
+
+/// Whether the option configures the Iceberg catalog or its storage, rather than a sink or source.
+pub fn is_iceberg_catalog_option(key: &str) -> bool {
+    const PREFIXES: [&str; 7] = [
+        "catalog.",
+        "warehouse.",
+        "s3.",
+        "glue.",
+        "gcs.",
+        "azblob.",
+        "adlsgen2.",
+    ];
+    PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+        || matches!(
+            key,
+            "enable_config_load" | "vended_credentials" | "gcp.auth.scopes"
+        )
 }
 
 pub fn iceberg_java_catalog_props_from_options<'a>(

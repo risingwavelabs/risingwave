@@ -326,10 +326,10 @@ SELECT count(v_date), count(*) FROM t_datetime;
 # ==================== Cleanup ====================
 
 statement ok
-DROP TABLE t_datetime;
+DROP TABLE t_datetime PURGE;
 
 statement ok
-DROP TABLE t_events;
+DROP TABLE t_events PURGE;
 
 statement ok
 DROP CONNECTION my_conn;

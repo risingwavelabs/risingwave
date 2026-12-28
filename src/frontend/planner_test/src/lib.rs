@@ -568,6 +568,7 @@ impl TestCase {
                         drop_statement.object_name,
                         drop_statement.if_exists,
                         matches!(drop_statement.drop_mode, AstOption::Some(DropMode::Cascade)),
+                        drop_statement.purge,
                     )
                     .await?;
                 }

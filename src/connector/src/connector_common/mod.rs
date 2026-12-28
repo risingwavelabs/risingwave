@@ -44,7 +44,8 @@ pub mod postgres;
 pub mod sql_server;
 pub use iceberg::{
     IcebergCatalogKind, IcebergCatalogRuntime, IcebergCommon, IcebergTableIdentifier,
-    ResolvedIcebergCatalogConfig, iceberg_java_catalog_props_from_options,
+    ResolvedIcebergCatalogConfig, create_catalog_from_options, enforce_secret_catalog_options,
+    iceberg_java_catalog_props_from_options, is_iceberg_catalog_option,
 };
 pub use postgres::{
     PgConnectionConfig, PostgresExternalTable, SslMode, create_pg_client,

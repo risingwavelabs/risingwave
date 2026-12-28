@@ -99,7 +99,7 @@ SELECT id, row((v_struct).a * 2, (v_struct).b * 2) FROM struct_t WHERE (v_struct
 2 (60,80)
 
 statement ok
-DROP TABLE struct_t;
+DROP TABLE struct_t PURGE;
 
 statement ok
 DROP CONNECTION my_conn;

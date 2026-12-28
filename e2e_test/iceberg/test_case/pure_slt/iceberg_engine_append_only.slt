@@ -66,7 +66,7 @@ SELECT * FROM t_realtime;
 1 pending
 
 statement ok
-DROP TABLE t_realtime;
+DROP TABLE t_realtime PURGE;
 
 statement ok
 create table t(id int primary key, name varchar) APPEND ONLY
@@ -99,7 +99,7 @@ select * from t for system_time as of '2222-12-10 11:48:06';
 1 xxx
 
 statement ok
-DROP TABLE t;
+DROP TABLE t PURGE;
 
 statement ok
 CREATE TABLE full_type_t (
@@ -143,7 +143,7 @@ select * from full_type_t
 4 4 4 4000 4.4 4.44 4-4 f 2022-03-14 2022-03-14 04:00:00+00:00 2022-03-14 04:00:00 -Infinity NULL NULL NULL true (4,4,4,4000,4.4,4.44,4-4,f,2022-03-14,"2022-03-14 04:00:00+00:00","2022-03-14 04:00:00",-Infinity,true) NULL
 
 statement ok
-DROP TABLE full_type_t;
+DROP TABLE full_type_t PURGE;
 
 
 # test connector
@@ -193,7 +193,7 @@ select min(id), count(id) from datagen_t;
 1	1000
 
 statement ok
-DROP TABLE datagen_t
+DROP TABLE datagen_t PURGE
 
 # test hidden _row_id column for iceberg engine table
 statement ok
@@ -220,7 +220,7 @@ select count(_row_id) from t_without_pk;
 1
 
 statement ok
-DROP TABLE t_without_pk
+DROP TABLE t_without_pk PURGE
 
 # test materialized view on append only iceberg table with jsonb column
 statement ok
@@ -271,7 +271,7 @@ statement ok
 DROP MATERIALIZED VIEW avg_dframes;
 
 statement ok
-DROP TABLE events;
+DROP TABLE events PURGE;
 
 # test predicate pushdown, fix https://github.com/risingwavelabs/risingwave/issues/20462
 statement ok
@@ -305,7 +305,7 @@ SELECT id, price, date FROM price WHERE price < 180.20
 3 150.2500000000 2025-02-10
 
 statement ok
-DROP TABLE price;
+DROP TABLE price PURGE;
 
 statement ok
 CREATE TABLE t_order_key_append_only (
@@ -325,7 +325,7 @@ statement ok
 FLUSH;
 
 statement ok
-DROP TABLE t_order_key_append_only;
+DROP TABLE t_order_key_append_only PURGE;
 
 statement ok
 DROP CONNECTION my_conn;
@@ -373,7 +373,7 @@ SELECT table_namespace FROM iceberg_tables WHERE catalog_name = 'dev' AND (table
 public
 
 statement ok
-DROP TABLE t_hosted_catalog;
+DROP TABLE t_hosted_catalog PURGE;
 
 query ?
 select count(*) from rw_catalog.iceberg_tables;

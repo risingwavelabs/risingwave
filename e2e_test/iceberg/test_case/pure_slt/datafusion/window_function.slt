@@ -240,7 +240,7 @@ West 9 400 400
 West 10 1250 825
 
 statement ok
-DROP TABLE sales;
+DROP TABLE sales PURGE;
 
 statement ok
 DROP CONNECTION my_conn;

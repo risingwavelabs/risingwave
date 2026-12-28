@@ -1,5 +1,5 @@
 statement ok
-DROP TABLE IF EXISTS t_pk_index_compact;
+DROP TABLE IF EXISTS t_pk_index_compact PURGE;
 
 statement ok
 DROP CONNECTION IF EXISTS pk_index_compaction_conn;
@@ -179,7 +179,7 @@ select * from t_pk_index_compact;
 7 grace 700
 
 statement ok
-DROP TABLE t_pk_index_compact;
+DROP TABLE t_pk_index_compact PURGE;
 
 statement ok
 DROP CONNECTION pk_index_compaction_conn;

@@ -20,6 +20,7 @@ use crate::binder::Binder;
 use crate::catalog::OwnedByUserCatalog;
 use crate::error::{ErrorCode, Result};
 use crate::handler::HandlerArgs;
+use crate::handler::purge_iceberg_table::iceberg_engine_tables_kept_notice;
 
 pub async fn handle_drop_database(
     handler_args: HandlerArgs,
@@ -79,7 +80,18 @@ pub async fn handle_drop_database(
 
     let catalog_writer = session.catalog_writer()?;
     catalog_writer.drop_database(database.id()).await?;
-    Ok(PgResponse::empty_result(StatementType::DROP_DATABASE))
+
+    let mut builder = RwPgResponse::builder(StatementType::DROP_DATABASE);
+    if let Some(notice) = iceberg_engine_tables_kept_notice(
+        database
+            .iter_schemas()
+            .flat_map(|schema| schema.iter_user_table()),
+    ) {
+        builder = builder.notice(format!(
+            "{notice} Tables in a hosted catalog can only be purged from a database with the same name, so recreate the database \"{database_name}\" and the connection first."
+        ));
+    }
+    Ok(builder.into())
 }
 
 #[cfg(test)]

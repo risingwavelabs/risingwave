@@ -196,7 +196,7 @@ SELECT id FROM t ORDER BY score DESC LIMIT 3;
 4
 
 statement ok
-DROP TABLE t;
+DROP TABLE t PURGE;
 
 statement ok
 DROP CONNECTION my_conn;

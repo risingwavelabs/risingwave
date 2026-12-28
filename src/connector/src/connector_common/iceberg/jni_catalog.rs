@@ -428,37 +428,14 @@ impl Catalog for JniCatalog {
         })?
     }
 
-    /// Drop a table from the catalog.
+    /// Drop a table from the catalog, keeping its data and metadata files.
     async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
-        let inner = self.inner.clone();
-        let table = table.to_owned();
-        execute_blocking_jni(move || {
-            execute_with_jni_env(inner.jvm, |env| {
-                let table_name_str = table.to_string();
-
-                let table_name_jstr = env.new_string(&table_name_str).unwrap();
-
-                call_method!(env, inner.java_catalog.as_obj(), {boolean dropTable(String)},
-                &table_name_jstr)
-                .with_context(|| format!("Failed to drop iceberg table: {table_name_str}"))?;
-
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|e| {
-            iceberg::Error::new(
-                iceberg::ErrorKind::Unexpected,
-                "Failed to drop iceberg table.",
-            )
-            .with_source(e)
-        })
+        self.drop_table_inner(table, false).await
     }
 
+    /// Drop a table from the catalog and delete its data and metadata files.
     async fn purge_table(&self, table: &TableIdent) -> iceberg::Result<()> {
-        let table_info = self.load_table(table).await?;
-        self.drop_table(table).await?;
-        iceberg::drop_table_data(&table_info).await
+        self.drop_table_inner(table, true).await
     }
 
     async fn register_table(
@@ -647,5 +624,55 @@ impl JniCatalog {
         })
         .await?;
         Ok(Arc::new(catalog) as Arc<dyn Catalog>)
+    }
+
+    /// Drops a table through the Java catalog. With `purge`, the Java catalog also deletes the
+    /// table's data and metadata files, e.g. by sending `purgeRequested` to a REST catalog.
+    async fn drop_table_inner(&self, table: &TableIdent, purge: bool) -> iceberg::Result<()> {
+        // The Java side parses the dot-separated identifier, so a dot inside a part would make it
+        // drop another table.
+        if table
+            .namespace()
+            .iter()
+            .chain(std::iter::once(&table.name))
+            .any(|part| part.contains('.'))
+        {
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::DataInvalid,
+                format!(
+                    "cannot drop Iceberg table {table}: names containing dots are not supported"
+                ),
+            ));
+        }
+
+        let inner = self.inner.clone();
+        let table_name_str = table.to_string();
+        let dropped = execute_blocking_jni(move || {
+            execute_with_jni_env(inner.jvm, |env| {
+                let table_name_jstr = env.new_string(&table_name_str).unwrap();
+
+                let dropped = call_method!(env, inner.java_catalog.as_obj(), {boolean dropTable(String, boolean)},
+                &table_name_jstr, purge)
+                .with_context(|| format!("Failed to drop iceberg table: {table_name_str}"))?;
+
+                Ok(dropped)
+            })
+        })
+        .await
+        .map_err(|e| {
+            iceberg::Error::new(
+                iceberg::ErrorKind::Unexpected,
+                "Failed to drop iceberg table.",
+            )
+            .with_source(e)
+        })?;
+
+        if !dropped {
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::TableNotFound,
+                format!("Iceberg table {table} does not exist"),
+            ));
+        }
+        Ok(())
     }
 }

@@ -1,0 +1,331 @@
+# `DROP TABLE` on an Iceberg engine table keeps the Iceberg table and its data.
+# `DROP TABLE ... PURGE` and `PURGE ICEBERG TABLE` delete them.
+#
+# A recreated Iceberg engine table with the same name uses the existing Iceberg table, so it shows
+# whether the Iceberg table was kept.
+
+statement ok
+SET enable_datafusion_engine = 'false';
+
+statement ok
+CREATE SECRET iceberg_drop_purge_secret WITH (
+  backend = 'meta'
+) AS 'hummockadmin';
+
+statement ok
+CREATE CONNECTION iceberg_drop_purge_conn WITH (
+  type = 'iceberg',
+  warehouse.path = 's3://hummock001/iceberg_engine_drop_purge',
+  s3.access.key = SECRET iceberg_drop_purge_secret,
+  s3.secret.key = SECRET iceberg_drop_purge_secret,
+  s3.endpoint = 'http://127.0.0.1:9301',
+  s3.region = 'us-west-2',
+  catalog.type = 'storage'
+);
+
+statement ok
+SET iceberg_engine_connection = 'public.iceberg_drop_purge_conn';
+
+# Clean up Iceberg tables left by a previous failed run.
+statement ok
+PURGE ICEBERG TABLE IF EXISTS public.t_drop_purge;
+
+statement ok
+PURGE ICEBERG TABLE IF EXISTS public.t_drop_purge_later;
+
+# ---------- DROP TABLE keeps the Iceberg table ----------
+
+statement ok
+CREATE TABLE t_drop_purge (id INT PRIMARY KEY, v VARCHAR)
+WITH (commit_checkpoint_interval = 1) ENGINE = ICEBERG;
+
+statement ok
+INSERT INTO t_drop_purge VALUES (1, 'kept');
+
+statement ok
+FLUSH;
+
+query IT retry 6 backoff 1s
+SELECT * FROM t_drop_purge;
+----
+1 kept
+
+statement ok
+DROP TABLE t_drop_purge;
+
+statement ok
+CREATE TABLE t_drop_purge (id INT PRIMARY KEY, v VARCHAR)
+WITH (commit_checkpoint_interval = 1) ENGINE = ICEBERG;
+
+query IT retry 6 backoff 1s
+SELECT * FROM t_drop_purge;
+----
+1 kept
+
+# ---------- DROP TABLE ... PURGE deletes the Iceberg table ----------
+
+statement ok
+DROP TABLE t_drop_purge PURGE;
+
+statement error does not exist
+PURGE ICEBERG TABLE public.t_drop_purge;
+
+statement ok
+PURGE ICEBERG TABLE IF EXISTS public.t_drop_purge;
+
+statement ok
+CREATE TABLE t_drop_purge (id INT PRIMARY KEY, v VARCHAR)
+WITH (commit_checkpoint_interval = 1) ENGINE = ICEBERG;
+
+query IT
+SELECT * FROM t_drop_purge;
+----
+
+statement ok
+DROP TABLE t_drop_purge PURGE;
+
+# ---------- PURGE ICEBERG TABLE deletes a kept Iceberg table ----------
+
+statement ok
+CREATE TABLE t_drop_purge_later (id INT PRIMARY KEY, v VARCHAR)
+WITH (commit_checkpoint_interval = 1) ENGINE = ICEBERG;
+
+statement ok
+INSERT INTO t_drop_purge_later VALUES (1, 'purged later');
+
+statement ok
+FLUSH;
+
+query IT retry 6 backoff 1s
+SELECT * FROM t_drop_purge_later;
+----
+1 purged later
+
+# The Iceberg table of an existing Iceberg engine table can only be purged together with it.
+statement error use `DROP TABLE public.t_drop_purge_later PURGE`
+PURGE ICEBERG TABLE public.t_drop_purge_later;
+
+# An option that the catalog ignores makes no difference.
+statement error use `DROP TABLE public.t_drop_purge_later PURGE`
+PURGE ICEBERG TABLE public.t_drop_purge_later WITH (connection = public.iceberg_drop_purge_conn, catalog.uri = 'unused');
+
+statement ok
+DROP TABLE t_drop_purge_later;
+
+statement ok
+PURGE ICEBERG TABLE public.t_drop_purge_later WITH (connection = public.iceberg_drop_purge_conn);
+
+statement ok
+CREATE TABLE t_drop_purge_later (id INT PRIMARY KEY, v VARCHAR)
+WITH (commit_checkpoint_interval = 1) ENGINE = ICEBERG;
+
+query IT
+SELECT * FROM t_drop_purge_later;
+----
+
+statement ok
+DROP TABLE t_drop_purge_later PURGE;
+
+# ---------- DROP SINK keeps the Iceberg table unless PURGE is given ----------
+
+statement ok
+PURGE ICEBERG TABLE IF EXISTS public.t_drop_purge_sink;
+
+statement ok
+CREATE TABLE t_drop_purge_sink_src (id INT PRIMARY KEY, v VARCHAR);
+
+statement ok
+CREATE SINK s_drop_purge FROM t_drop_purge_sink_src WITH (
+  connector = 'iceberg',
+  type = 'upsert',
+  primary_key = 'id',
+  connection = iceberg_drop_purge_conn,
+  database.name = 'public',
+  table.name = 't_drop_purge_sink',
+  commit_checkpoint_interval = 1,
+  create_table_if_not_exists = 'true'
+);
+
+# The notice contains the statement that deletes the Iceberg table.
+system ok
+bash -c 'set -euo pipefail; out=$(psql -h "$SLT_HOST" -p "$SLT_PORT" -U root -d "$SLT_DB" -c "DROP SINK s_drop_purge" 2>&1); grep -qF "PURGE ICEBERG TABLE public.t_drop_purge_sink WITH (connection = public.iceberg_drop_purge_conn)" <<<"$out"'
+
+# Succeeds only if `DROP SINK` kept the Iceberg table.
+statement ok
+PURGE ICEBERG TABLE public.t_drop_purge_sink;
+
+statement ok
+CREATE SINK s_drop_purge FROM t_drop_purge_sink_src WITH (
+  connector = 'iceberg',
+  type = 'upsert',
+  primary_key = 'id',
+  connection = iceberg_drop_purge_conn,
+  database.name = 'public',
+  table.name = 't_drop_purge_sink',
+  commit_checkpoint_interval = 1,
+  create_table_if_not_exists = 'true'
+);
+
+statement ok
+DROP SINK s_drop_purge PURGE;
+
+statement error does not exist
+PURGE ICEBERG TABLE public.t_drop_purge_sink;
+
+statement ok
+DROP TABLE t_drop_purge_sink_src;
+
+# ---------- Invalid usages ----------
+
+statement ok
+CREATE TABLE t_drop_purge_hummock (id INT PRIMARY KEY);
+
+statement error only supported for Iceberg engine tables
+DROP TABLE t_drop_purge_hummock PURGE;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_drop_purge AS SELECT * FROM t_drop_purge_hummock;
+
+statement error PURGE
+DROP MATERIALIZED VIEW mv_drop_purge PURGE;
+
+statement ok
+DROP MATERIALIZED VIEW mv_drop_purge;
+
+statement ok
+DROP TABLE t_drop_purge_hummock;
+
+statement error must be qualified with its namespace
+PURGE ICEBERG TABLE t_drop_purge;
+
+# The hosted catalog is only available through a connection.
+statement error use an Iceberg connection
+PURGE ICEBERG TABLE public.t_drop_purge WITH (hosted_catalog = 'true', warehouse.path = 's3://hummock001/iceberg_engine_drop_purge');
+
+statement ok
+DROP CONNECTION iceberg_drop_purge_conn;
+
+statement ok
+DROP SECRET iceberg_drop_purge_secret;
+
+statement ok
+SET iceberg_engine_connection TO DEFAULT;
+
+statement error iceberg_engine_connection
+PURGE ICEBERG TABLE public.t_drop_purge;
+
+# The hosted catalog still lists an Iceberg table whose RisingWave table is dropped.
+statement ok
+CREATE CONNECTION drop_purge_hosted_conn WITH (
+    type = 'iceberg',
+    hosted_catalog = 'true',
+    warehouse.path = 's3://hummock001/iceberg_engine_drop_purge_hosted',
+    s3.endpoint = 'http://127.0.0.1:9301',
+    s3.region = 'us-east-1',
+    s3.path.style.access = 'true',
+    s3.access.key = 'hummockadmin',
+    s3.secret.key = 'hummockadmin'
+);
+
+statement ok
+SET iceberg_engine_connection = 'public.drop_purge_hosted_conn';
+
+statement ok
+CREATE TABLE t_drop_purge_hosted (id INT PRIMARY KEY) WITH (commit_checkpoint_interval = 1) ENGINE = iceberg;
+
+statement ok
+WAIT;
+
+# A user cannot purge the table of another user through their own hosted catalog connection.
+statement ok
+CREATE USER drop_purge_user WITH PASSWORD 'password';
+
+statement ok
+CREATE SCHEMA drop_purge_user_schema;
+
+statement ok
+GRANT USAGE, CREATE ON SCHEMA drop_purge_user_schema TO drop_purge_user;
+
+system ok
+bash -c 'set -euo pipefail; psql -h "$SLT_HOST" -p "$SLT_PORT" -U root -d "$SLT_DB" -c "GRANT CONNECT ON DATABASE \"$SLT_DB\" TO drop_purge_user"'
+
+system ok
+bash -c 'set -euo pipefail; PGPASSWORD=password psql -v ON_ERROR_STOP=1 -h "$SLT_HOST" -p "$SLT_PORT" -U drop_purge_user -d "$SLT_DB" -c "CREATE CONNECTION drop_purge_user_schema.user_conn WITH (type = '\''iceberg'\'', hosted_catalog = '\''true'\'', warehouse.path = '\''s3://hummock001/iceberg_engine_drop_purge_hosted'\'', s3.endpoint = '\''http://127.0.0.1:9301'\'', s3.region = '\''us-east-1'\'', s3.path.style.access = '\''true'\'', s3.access.key = '\''hummockadmin'\'', s3.secret.key = '\''hummockadmin'\'')"'
+
+system ok
+bash -c 'set -euo pipefail; out=$(PGPASSWORD=password psql -h "$SLT_HOST" -p "$SLT_PORT" -U drop_purge_user -d "$SLT_DB" -c "PURGE ICEBERG TABLE public.t_drop_purge_hosted WITH (connection = drop_purge_user_schema.user_conn)" 2>&1 || true); grep -q "is used by an Iceberg engine table" <<<"$out"'
+
+statement ok
+DROP TABLE t_drop_purge_hosted;
+
+# The user cannot purge it after the drop either.
+system ok
+bash -c 'set -euo pipefail; out=$(PGPASSWORD=password psql -h "$SLT_HOST" -p "$SLT_PORT" -U drop_purge_user -d "$SLT_DB" -c "PURGE ICEBERG TABLE public.t_drop_purge_hosted WITH (connection = drop_purge_user_schema.user_conn)" 2>&1 || true); grep -q "Only the schema owner and superuser can purge" <<<"$out"'
+
+# Nor can the user access its data by creating an Iceberg engine table on it.
+statement ok
+GRANT USAGE, CREATE ON SCHEMA public TO drop_purge_user;
+
+# A table with the same name does not make the kept Iceberg table visible to its owner.
+system ok
+bash -c 'set -euo pipefail; out=$(PGPASSWORD=password psql -v ON_ERROR_STOP=1 -h "$SLT_HOST" -p "$SLT_PORT" -U drop_purge_user -d "$SLT_DB" -Atq -c "CREATE TABLE public.t_drop_purge_hosted (id INT)" -c "SELECT * FROM iceberg_tables" -c "DROP TABLE public.t_drop_purge_hosted"); [ -z "$out" ]'
+
+system ok
+bash -c 'set -euo pipefail; out=$(PGPASSWORD=password psql -h "$SLT_HOST" -p "$SLT_PORT" -U drop_purge_user -d "$SLT_DB" -c "SET iceberg_engine_connection = '\''drop_purge_user_schema.user_conn'\''" -c "CREATE TABLE public.t_drop_purge_hosted (id INT PRIMARY KEY) WITH (commit_checkpoint_interval = 1) ENGINE = iceberg" 2>&1 || true); grep -q "Only the schema owner and superuser can create an Iceberg engine table on it" <<<"$out"'
+
+statement error not found
+DROP TABLE t_drop_purge_hosted;
+
+statement ok
+REVOKE USAGE, CREATE ON SCHEMA public FROM drop_purge_user;
+
+statement ok
+DROP CONNECTION drop_purge_user_schema.user_conn;
+
+statement ok
+DROP SCHEMA drop_purge_user_schema;
+
+system ok
+bash -c 'set -euo pipefail; psql -h "$SLT_HOST" -p "$SLT_PORT" -U root -d "$SLT_DB" -c "REVOKE CONNECT ON DATABASE \"$SLT_DB\" FROM drop_purge_user"'
+
+statement ok
+DROP USER drop_purge_user;
+
+query T
+SELECT table_name FROM iceberg_tables WHERE catalog_name = current_database() AND table_name = 't_drop_purge_hosted';
+----
+t_drop_purge_hosted
+
+statement ok
+PURGE ICEBERG TABLE public.t_drop_purge_hosted;
+
+query T
+SELECT table_name FROM iceberg_tables WHERE catalog_name = current_database() AND table_name = 't_drop_purge_hosted';
+----
+
+# Sinks ignore `hosted_catalog`, so the notice does not suggest the connection for `PURGE`.
+statement ok
+CREATE TABLE t_drop_purge_hosted_src (id INT PRIMARY KEY);
+
+system ok
+bash -c 'set -euo pipefail; out=$(psql -h "$SLT_HOST" -p "$SLT_PORT" -U root -d "$SLT_DB" -c "CREATE SINK s_drop_purge_hosted FROM t_drop_purge_hosted_src WITH (connector = '\''iceberg'\'', type = '\''upsert'\'', primary_key = '\''id'\'', connection = drop_purge_hosted_conn, database.name = '\''public'\'', table.name = '\''t_drop_purge_hosted_sink'\'', create_table_if_not_exists = '\''true'\'')" 2>&1); grep -q "is ignored by this sink" <<<"$out"'
+
+system ok
+bash -c 'set -euo pipefail; out=$(psql -h "$SLT_HOST" -p "$SLT_PORT" -U root -d "$SLT_DB" -c "DROP SINK s_drop_purge_hosted" 2>&1); grep -q "PURGE ICEBERG TABLE public.t_drop_purge_hosted_sink WITH (s3.access.key = .*, warehouse.path = " <<<"$out"; ! grep -q hummockadmin <<<"$out"'
+
+statement ok
+PURGE ICEBERG TABLE public.t_drop_purge_hosted_sink WITH (
+    catalog.type = 'storage',
+    warehouse.path = 's3://hummock001/iceberg_engine_drop_purge_hosted',
+    s3.endpoint = 'http://127.0.0.1:9301',
+    s3.region = 'us-east-1',
+    s3.path.style.access = 'true',
+    s3.access.key = 'hummockadmin',
+    s3.secret.key = 'hummockadmin'
+);
+
+statement ok
+DROP TABLE t_drop_purge_hosted_src;
+
+statement ok
+DROP CONNECTION drop_purge_hosted_conn;

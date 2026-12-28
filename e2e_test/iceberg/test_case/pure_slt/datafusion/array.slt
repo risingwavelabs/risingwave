@@ -361,7 +361,7 @@ SELECT arr_int FROM t_array WHERE id IN (1, 5, 7);
 # ==================== Cleanup ====================
 
 statement ok
-DROP TABLE t_array;
+DROP TABLE t_array PURGE;
 
 statement ok
 DROP CONNECTION my_conn;

@@ -70,7 +70,7 @@ select count(*) from (select id from t_count_star_dv order by id) x;
 5
 
 statement ok
-drop table t_count_star_dv;
+drop table t_count_star_dv purge;
 
 # ---- Case 2 (sanity): equality deletes read via anti-join, never folded ----
 
@@ -104,7 +104,7 @@ select count(id) from t_count_star_eq;
 5
 
 statement ok
-drop table t_count_star_eq;
+drop table t_count_star_eq purge;
 
 statement ok
 drop connection count_star_conn;

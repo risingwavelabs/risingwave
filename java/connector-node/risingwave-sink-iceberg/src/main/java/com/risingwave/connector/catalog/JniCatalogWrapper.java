@@ -148,11 +148,12 @@ public class JniCatalogWrapper {
      * Drop a table from the catalog.
      *
      * @param tableIdentifier The identifier of the table to drop.
+     * @param purge Whether to also delete the table's data and metadata files.
      * @return true if the table was dropped, false otherwise.
      */
-    public boolean dropTable(String tableIdentifier) {
+    public boolean dropTable(String tableIdentifier, boolean purge) {
         TableIdentifier id = TableIdentifier.parse(tableIdentifier);
-        return catalog.dropTable(id, true);
+        return catalog.dropTable(id, purge);
     }
 
     /**

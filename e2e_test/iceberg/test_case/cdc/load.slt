@@ -123,7 +123,7 @@ statement ok
 drop sink s1;
 
 statement ok
-drop table products_iceberg;
+drop table products_iceberg purge;
 
 statement ok
 drop table products;

@@ -114,7 +114,7 @@ SELECT COUNT(*) FROM t;
 6
 
 statement ok
-DROP TABLE t;
+DROP TABLE t PURGE;
 
 # ==================== DataFusion Native Aggregate Functions ====================
 
@@ -377,7 +377,7 @@ WHERE grp = 999;
 NULL NULL NULL NULL 0
 
 statement ok
-DROP TABLE agg_test;
+DROP TABLE agg_test PURGE;
 
 statement ok
 DROP CONNECTION my_conn;

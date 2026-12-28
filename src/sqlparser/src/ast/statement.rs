@@ -1272,6 +1272,9 @@ pub struct DropStatement {
     /// Whether `CASCADE` was specified. This will be `false` when
     /// `RESTRICT` or no drop behavior at all was specified.
     pub drop_mode: AstOption<DropMode>,
+    /// Whether `PURGE` was specified. For Iceberg tables and sinks, it also deletes the Iceberg
+    /// table and its data.
+    pub purge: bool,
 }
 
 // sql_grammar!(DropStatement {
@@ -1279,6 +1282,7 @@ pub struct DropStatement {
 //     if_exists => [Keyword::IF, Keyword::EXISTS],
 //     name: ObjectName,
 //     drop_mode: AstOption<DropMode>,
+//     purge => [Keyword::PURGE],
 // });
 impl ParseTo for DropStatement {
     fn parse_to(p: &mut Parser<'_>) -> ModalResult<Self> {
@@ -1286,11 +1290,13 @@ impl ParseTo for DropStatement {
         impl_parse_to!(if_exists => [Keyword::IF, Keyword::EXISTS], p);
         let object_name = p.parse_object_name()?;
         impl_parse_to!(drop_mode: AstOption<DropMode>, p);
+        impl_parse_to!(purge => [Keyword::PURGE], p);
         Ok(Self {
             object_type,
             if_exists,
             object_name,
             drop_mode,
+            purge,
         })
     }
 }
@@ -1302,6 +1308,7 @@ impl fmt::Display for DropStatement {
         impl_fmt_display!(if_exists => [Keyword::IF, Keyword::EXISTS], v, self);
         impl_fmt_display!(object_name, v, self);
         impl_fmt_display!(drop_mode, v, self);
+        impl_fmt_display!(purge => [Keyword::PURGE], v, self);
         v.iter().join(" ").fmt(f)
     }
 }

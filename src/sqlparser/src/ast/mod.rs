@@ -1758,6 +1758,15 @@ pub enum Statement {
         object_name: ObjectName,
         mode: VacuumMode,
     },
+    /// `PURGE ICEBERG TABLE [IF EXISTS] namespace.table [WITH (...)]`
+    ///
+    /// Note: this is a RisingWave specific statement that deletes an Iceberg table and its data
+    /// from an Iceberg catalog, whether or not RisingWave created the table.
+    PurgeIcebergTable {
+        if_exists: bool,
+        table_name: ObjectName,
+        with_options: Vec<SqlOption>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2573,6 +2582,21 @@ impl Statement {
                 VacuumMode::Full => write!(f, "VACUUM FULL {}", object_name),
                 VacuumMode::OrphanFiles => write!(f, "VACUUM ORPHAN {}", object_name),
             },
+            Statement::PurgeIcebergTable {
+                if_exists,
+                table_name,
+                with_options,
+            } => {
+                write!(
+                    f,
+                    "PURGE ICEBERG TABLE {if_exists}{table_name}",
+                    if_exists = if *if_exists { "IF EXISTS " } else { "" },
+                )?;
+                if !with_options.is_empty() {
+                    write!(f, " WITH ({})", display_comma_separated(with_options))?;
+                }
+                Ok(())
+            }
             Statement::AlterFragment {
                 fragment_ids,
                 operation,

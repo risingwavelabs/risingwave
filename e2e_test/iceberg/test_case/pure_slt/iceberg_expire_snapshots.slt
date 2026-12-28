@@ -89,7 +89,7 @@ select count(*) from rw_iceberg_snapshots where schema_name = 'public' and sourc
 
 # Cleanup
 statement ok
-DROP TABLE t_vacuum_test;
+DROP TABLE t_vacuum_test PURGE;
 
 statement ok
 DROP CONNECTION lakekeeper_catalog_conn;

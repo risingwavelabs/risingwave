@@ -67,7 +67,7 @@ SELECT * FROM iceberg_set_schema_target.iceberg_set_schema_table;
 1 moved
 
 statement ok
-DROP TABLE iceberg_set_schema_target.iceberg_set_schema_table;
+DROP TABLE iceberg_set_schema_target.iceberg_set_schema_table PURGE;
 
 statement ok
 DROP SCHEMA iceberg_set_schema_target;

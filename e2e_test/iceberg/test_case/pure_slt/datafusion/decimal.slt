@@ -57,7 +57,7 @@ SELECT * FROM decimal_basic ORDER BY id;
 7 -0.0000000001
 
 statement ok
-DROP TABLE decimal_basic;
+DROP TABLE decimal_basic PURGE;
 
 # ============================================
 # Test 2: Special values (infinity, NaN)
@@ -92,7 +92,7 @@ SELECT * FROM decimal_special;
 5 -Infinity
 
 statement ok
-DROP TABLE decimal_special;
+DROP TABLE decimal_special PURGE;
 
 # ============================================
 # Test 3: Large precision values (near max)
@@ -134,7 +134,7 @@ SELECT * FROM decimal_precision;
 9 -9999999999999999999999999999
 
 statement ok
-DROP TABLE decimal_precision;
+DROP TABLE decimal_precision PURGE;
 
 # ============================================
 # Test 4: Basic arithmetic operations
@@ -170,7 +170,7 @@ SELECT id, a, b, a + b, a - b, a * b, a / b, a % b FROM decimal_arithmetic ORDER
 5 1.0000000000 3.0000000000 4.0000000000 -2.0000000000 3.00000000000000000000 0.33333333333333 1.0000000000
 
 statement ok
-DROP TABLE decimal_arithmetic;
+DROP TABLE decimal_arithmetic PURGE;
 
 # ============================================
 # Test 5: Division edge cases
@@ -204,7 +204,7 @@ SELECT id, a, b, a / b FROM decimal_division ORDER BY id;
 4 22.0000000000 7.0000000000 3.14285714285714
 
 statement ok
-DROP TABLE decimal_division;
+DROP TABLE decimal_division PURGE;
 
 # ============================================
 # Test 6: Negation and absolute value
@@ -247,7 +247,7 @@ SELECT id, val, abs(val) FROM decimal_unary ORDER BY id;
 5 -0.0000000001 0.0000000001
 
 statement ok
-DROP TABLE decimal_unary;
+DROP TABLE decimal_unary PURGE;
 
 # ============================================
 # Test 7: Comparison operations
@@ -304,7 +304,7 @@ SELECT id, a, b, a < b FROM decimal_compare ORDER BY id;
 6 100.0000000000 99.9999999999 f
 
 statement ok
-DROP TABLE decimal_compare;
+DROP TABLE decimal_compare PURGE;
 
 # ============================================
 # Test 8: Rounding functions
@@ -390,7 +390,7 @@ SELECT id, val, trunc(val) FROM decimal_rounding ORDER BY id;
 10 -0.5000000000 -0
 
 statement ok
-DROP TABLE decimal_rounding;
+DROP TABLE decimal_rounding PURGE;
 
 # ============================================
 # Test 9: Round with precision
@@ -431,7 +431,7 @@ SELECT id, val, round(val, -1), round(val, -2) FROM decimal_round_precision ORDE
 4 999.9999999000 1000.0000000000 1000.0000000000
 
 statement ok
-DROP TABLE decimal_round_precision;
+DROP TABLE decimal_round_precision PURGE;
 
 # ============================================
 # Test 10: Power and square root
@@ -467,7 +467,7 @@ SELECT id, base, exp, pow(base::float8, exp::float8) FROM decimal_power ORDER BY
 5 1.0000000000 1000000.0000000000 1
 
 statement ok
-DROP TABLE decimal_power;
+DROP TABLE decimal_power PURGE;
 
 # ============================================
 # Test 11: Square root corner cases
@@ -505,7 +505,7 @@ SELECT id, val, sqrt(val) FROM decimal_sqrt ORDER BY id;
 7 0.0001000000 0.01
 
 statement ok
-DROP TABLE decimal_sqrt;
+DROP TABLE decimal_sqrt PURGE;
 
 # ============================================
 # Test 12: Aggregation functions with decimal
@@ -546,7 +546,7 @@ SELECT min(val), max(val) FROM decimal_agg;
 0.0001000000 200.7500000000
 
 statement ok
-DROP TABLE decimal_agg;
+DROP TABLE decimal_agg PURGE;
 
 # ============================================
 # Test 13: Mixed type arithmetic
@@ -595,7 +595,7 @@ SELECT id, d_val, d_val / i_val FROM decimal_mixed ORDER BY id;
 3 -50.2500000000 10.05000000000000
 
 statement ok
-DROP TABLE decimal_mixed;
+DROP TABLE decimal_mixed PURGE;
 
 # ============================================
 # Test 14: CASE expression with decimal
@@ -630,7 +630,7 @@ FROM decimal_case ORDER BY id;
 5 -100.0000000000 negative
 
 statement ok
-DROP TABLE decimal_case;
+DROP TABLE decimal_case PURGE;
 
 # ============================================
 # Test 15: NULL handling with decimal
@@ -671,7 +671,7 @@ SELECT id, a, b, COALESCE(a, 0) + COALESCE(b, 0) FROM decimal_null ORDER BY id;
 4 0.0000000000 0.0000000000 0.0000000000
 
 statement ok
-DROP TABLE decimal_null;
+DROP TABLE decimal_null PURGE;
 
 # ============================================
 # Test 16: Complex expressions
@@ -728,7 +728,7 @@ SELECT id, a, b, sqrt(a) + pow(b::float8, c::float8) FROM decimal_complex ORDER 
 3 5.0000000000 5.0000000000 3127.2360679774997
 
 statement ok
-DROP TABLE decimal_complex;
+DROP TABLE decimal_complex PURGE;
 
 # ============================================
 # Test 17: Boundary values for decimal
@@ -765,7 +765,7 @@ SELECT * FROM decimal_boundary;
 6 -12345678901234.5678901234
 
 statement ok
-DROP TABLE decimal_boundary;
+DROP TABLE decimal_boundary PURGE;
 
 # ============================================
 # Cleanup

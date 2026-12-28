@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use pgwire::pg_response::{PgResponse, StatementType};
+use pgwire::pg_response::StatementType;
 use risingwave_common::catalog::ICEBERG_SINK_PREFIX;
 use risingwave_sqlparser::ast::ObjectName;
 
@@ -21,14 +21,16 @@ use super::util::{LongRunningNotificationAction, execute_with_long_running_notif
 use crate::binder::Binder;
 use crate::catalog::RelationKind;
 use crate::catalog::root_catalog::SchemaPath;
-use crate::error::Result;
+use crate::error::{ErrorCode, Result};
 use crate::handler::HandlerArgs;
+use crate::handler::purge_iceberg_table::IcebergSinkTarget;
 
 pub async fn handle_drop_sink(
     handler_args: HandlerArgs,
     sink_name: ObjectName,
     if_exists: bool,
     cascade: bool,
+    purge: bool,
 ) -> Result<RwPgResponse> {
     let session = handler_args.session.clone();
     let db_name = &session.database();
@@ -74,6 +76,15 @@ pub async fn handle_drop_sink(
         .into());
     }
 
+    let iceberg_target = IcebergSinkTarget::resolve_for_drop(&session, &sink, purge)?;
+    if purge && iceberg_target.is_none() {
+        return Err(ErrorCode::InvalidInputSyntax(format!(
+            "DROP SINK ... PURGE is only supported for Iceberg sinks, but sink \"{}\" is not",
+            sink_name
+        ))
+        .into());
+    }
+
     let sink_id = sink.id;
 
     let catalog_writer = session.catalog_writer()?;
@@ -85,7 +96,13 @@ pub async fn handle_drop_sink(
     )
     .await?;
 
-    Ok(PgResponse::empty_result(StatementType::DROP_SINK))
+    let mut builder = RwPgResponse::builder(StatementType::DROP_SINK);
+    if let Some(target) = iceberg_target
+        && let Some(notice) = target.finish_drop(purge).await
+    {
+        builder = builder.notice(notice);
+    }
+    Ok(builder.into())
 }
 
 #[cfg(test)]
@@ -114,5 +131,23 @@ mod tests {
         let sink =
             catalog_reader.get_created_table_by_name(DEFAULT_DATABASE_NAME, schema_path, "snk");
         assert!(sink.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_drop_sink_purge_requires_iceberg() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        frontend
+            .run_sql("create table t (v1 int primary key);")
+            .await
+            .unwrap();
+
+        frontend
+            .run_sql("create sink snk from t with (connector = 'blackhole')")
+            .await
+            .unwrap();
+        let err = frontend.run_sql("drop sink snk purge;").await.unwrap_err();
+        assert!(err.to_string().contains("only supported for Iceberg sinks"));
+        let response = frontend.run_sql("drop sink snk;").await.unwrap();
+        assert!(response.notices().is_empty());
     }
 }

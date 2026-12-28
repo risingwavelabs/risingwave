@@ -387,7 +387,7 @@ SELECT right('你好世界', 2);
 # ==================== Cleanup ====================
 
 statement ok
-DROP TABLE t_string;
+DROP TABLE t_string PURGE;
 
 statement ok
 DROP CONNECTION my_conn;

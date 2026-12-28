@@ -154,10 +154,10 @@ select id, x from array_t, unnest(arr) as u(x);
 2 5
 
 statement ok
-DROP TABLE array_t;
+DROP TABLE array_t PURGE;
 
 statement ok
-DROP TABLE t;
+DROP TABLE t PURGE;
 
 statement ok
 DROP CONNECTION my_conn;

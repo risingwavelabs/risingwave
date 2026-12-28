@@ -20,6 +20,7 @@ use super::RwPgResponse;
 use crate::binder::Binder;
 use crate::error::{ErrorCode, Result};
 use crate::handler::HandlerArgs;
+use crate::handler::purge_iceberg_table::iceberg_engine_tables_kept_notice;
 
 pub async fn handle_drop_schema(
     handler_args: HandlerArgs,
@@ -66,5 +67,10 @@ pub async fn handle_drop_schema(
 
     let catalog_writer = session.catalog_writer()?;
     catalog_writer.drop_schema(schema.id(), cascade).await?;
-    Ok(PgResponse::empty_result(StatementType::DROP_SCHEMA))
+
+    let mut builder = RwPgResponse::builder(StatementType::DROP_SCHEMA);
+    if let Some(notice) = iceberg_engine_tables_kept_notice(schema.iter_user_table()) {
+        builder = builder.notice(notice);
+    }
+    Ok(builder.into())
 }

@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use pgwire::pg_response::{PgResponse, StatementType};
+use pgwire::pg_response::StatementType;
+use risingwave_common::bail;
 use risingwave_sqlparser::ast::ObjectName;
 
 use super::RwPgResponse;
@@ -21,14 +22,16 @@ use crate::binder::Binder;
 use crate::catalog::RelationKind;
 use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::table_catalog::TableType;
-use crate::error::Result;
+use crate::error::{ErrorCode, Result};
 use crate::handler::HandlerArgs;
+use crate::handler::purge_iceberg_table::IcebergSinkTarget;
 
 pub async fn handle_drop_table(
     handler_args: HandlerArgs,
     table_name: ObjectName,
     if_exists: bool,
     cascade: bool,
+    purge: bool,
 ) -> Result<RwPgResponse> {
     let session = handler_args.session.clone();
     let db_name = &session.database();
@@ -38,7 +41,7 @@ pub async fn handle_drop_table(
 
     let schema_path = SchemaPath::new(schema_name.as_deref(), &search_path, user_name);
 
-    let (source_id, table_id) = {
+    let (source_id, table_id, iceberg_sink) = {
         let reader = session.env().catalog_reader().read_guard();
         let (table, schema_name) =
             match reader.get_created_table_by_name(db_name, schema_path, &table_name) {
@@ -67,7 +70,34 @@ pub async fn handle_drop_table(
         if table.table_type() != TableType::Table {
             return Err(table.bad_drop_error());
         }
-        (table.associated_source_id(), table.id())
+
+        if purge && !table.is_iceberg_engine_table() {
+            return Err(ErrorCode::InvalidInputSyntax(format!(
+                "DROP TABLE ... PURGE is only supported for Iceberg engine tables, but table \"{}\" is not",
+                table_name
+            ))
+            .into());
+        }
+
+        // The internal sink through which an Iceberg engine table writes to its Iceberg table.
+        let iceberg_sink = table.iceberg_sink_name().and_then(|sink_name| {
+            reader
+                .get_schema_by_name(db_name, schema_name)
+                .ok()?
+                .get_any_sink_by_name(&sink_name)
+                .cloned()
+        });
+
+        (table.associated_source_id(), table.id(), iceberg_sink)
+    };
+
+    let iceberg_target = match iceberg_sink {
+        Some(sink) => IcebergSinkTarget::resolve_for_drop(&session, &sink, purge)?,
+        None if purge => bail!(
+            "cannot find the Iceberg sink of Iceberg engine table \"{}\"",
+            table_name
+        ),
+        None => None,
     };
 
     let catalog_writer = session.catalog_writer()?;
@@ -79,7 +109,13 @@ pub async fn handle_drop_table(
     )
     .await?;
 
-    Ok(PgResponse::empty_result(StatementType::DROP_TABLE))
+    let mut builder = RwPgResponse::builder(StatementType::DROP_TABLE);
+    if let Some(target) = iceberg_target
+        && let Some(notice) = target.finish_drop(purge).await
+    {
+        builder = builder.notice(notice);
+    }
+    Ok(builder.into())
 }
 
 #[cfg(test)]
@@ -107,5 +143,21 @@ mod tests {
         let table =
             catalog_reader.get_created_table_by_name(DEFAULT_DATABASE_NAME, schema_path, "t");
         assert!(table.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_drop_table_purge_requires_iceberg_engine() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        frontend.run_sql("create table t (v1 int);").await.unwrap();
+
+        let err = frontend.run_sql("drop table t purge;").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("only supported for Iceberg engine tables"),
+            "{err}"
+        );
+
+        // The table is not dropped when `PURGE` is rejected.
+        frontend.run_sql("drop table t;").await.unwrap();
     }
 }

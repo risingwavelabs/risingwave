@@ -47,7 +47,7 @@ select id, name, tmp from t_alter order by id;
 3 c x
 
 statement ok
-DROP TABLE t_alter;
+DROP TABLE t_alter PURGE;
 
 statement ok
 DROP CONNECTION my_conn;

@@ -71,7 +71,7 @@ statement ok
 close df_protocol_cur;
 
 statement ok
-drop table df_protocol_t;
+drop table df_protocol_t purge;
 
 statement ok
 drop connection df_protocol_conn;

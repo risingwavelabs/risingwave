@@ -123,6 +123,7 @@ pub enum StatementType {
     PREPARE,
     DEALLOCATE,
     VACUUM,
+    PURGE_ICEBERG_TABLE,
 }
 
 impl std::fmt::Display for StatementType {
@@ -342,6 +343,7 @@ impl StatementType {
             Statement::Recover => Ok(StatementType::RECOVER),
             Statement::Use { .. } => Ok(StatementType::USE),
             Statement::Vacuum { .. } => Ok(StatementType::VACUUM),
+            Statement::PurgeIcebergTable { .. } => Ok(StatementType::PURGE_ICEBERG_TABLE),
             _ => Err("unsupported statement type".to_owned()),
         }
     }

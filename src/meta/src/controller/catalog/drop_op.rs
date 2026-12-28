@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use risingwave_common::catalog::ICEBERG_SINK_PREFIX;
 use risingwave_pb::catalog::subscription::PbSubscriptionState;
 use risingwave_pb::telemetry::PbTelemetryDatabaseObject;
 use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, ModelTrait, QueryFilter};
@@ -168,18 +167,7 @@ impl CatalogController {
             .filter(|obj| obj.obj_type == ObjectType::Table || obj.obj_type == ObjectType::Index)
             .map(|obj| obj.oid.as_table_id());
 
-        let removed_iceberg_table_sinks: Vec<PbSink> = removed_catalog_models
-            .iter()
-            .filter_map(|object_info| match object_info {
-                PbObjectInfo::Sink(sink) if sink.name.starts_with(ICEBERG_SINK_PREFIX) => {
-                    Some(sink.clone())
-                }
-                _ => None,
-            })
-            .collect();
-
-        // Iceberg sinks can be user-created with arbitrary
-        // names, so unlike the iceberg-table cleanup above, identify them by
+        // Iceberg sinks can be user-created with arbitrary names, so identify them by
         // inspecting properties rather than by name prefix.
         let mut removed_iceberg_sink_ids: Vec<SinkId> = Vec::new();
         for object_info in &removed_catalog_models {
@@ -354,7 +342,6 @@ impl CatalogController {
                 removed_source_fragments,
                 removed_fragments,
                 removed_sink_fragment_by_targets,
-                removed_iceberg_table_sinks,
                 removed_iceberg_sink_ids,
                 removed_cross_db_subscriptions,
             },

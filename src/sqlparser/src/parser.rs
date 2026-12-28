@@ -351,6 +351,7 @@ impl Parser<'_> {
                 Keyword::RECOVER => Ok(Statement::Recover),
                 Keyword::USE => Ok(self.parse_use()?),
                 Keyword::VACUUM => Ok(self.parse_vacuum()?),
+                Keyword::PURGE => Ok(self.parse_purge()?),
                 _ => self.expected_at(checkpoint, "statement"),
             },
             Token::LParen => {
@@ -390,6 +391,23 @@ impl Parser<'_> {
         let object_name = self.parse_object_name()?;
 
         Ok(Statement::Vacuum { object_name, mode })
+    }
+
+    /// ```sql
+    /// PURGE ICEBERG TABLE [ IF EXISTS ] namespace.table [ WITH ( ... ) ]
+    /// ```
+    pub fn parse_purge(&mut self) -> ModalResult<Statement> {
+        // Not a keyword, so that `iceberg` stays usable as an identifier everywhere.
+        self.expect_word("ICEBERG")?;
+        self.expect_keyword(Keyword::TABLE)?;
+        let if_exists = self.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+        let table_name = self.parse_object_name()?;
+        let with_options = self.parse_with_properties()?;
+        Ok(Statement::PurgeIcebergTable {
+            if_exists,
+            table_name,
+            with_options,
+        })
     }
 
     /// Tries to parse a wildcard expression. If it is not a wildcard, parses an expression.

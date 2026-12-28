@@ -113,7 +113,7 @@ select * from t_v3;
 3 charlie 300
 
 statement ok
-DROP TABLE t_v3;
+DROP TABLE t_v3 PURGE;
 
 statement ok
 DROP CONNECTION hosted_catalog_conn;
@@ -154,7 +154,7 @@ select * from t_v3_storage;
 2 bob
 
 statement ok
-DROP TABLE t_v3_storage;
+DROP TABLE t_v3_storage PURGE;
 
 statement ok
 DROP CONNECTION storage_catalog_conn;
