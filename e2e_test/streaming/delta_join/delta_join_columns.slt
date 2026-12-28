@@ -1,0 +1,116 @@
+# The lookups of a delta join need a table that is distributed by the join key and ordered by it first.
+# The tables here differ in that, and in where the columns of their primary keys are.
+
+statement ok
+set rw_implicit_flush = true;
+
+statement ok
+set streaming_use_snapshot_backfill = false;
+
+statement ok
+create table t (k int, id int primary key, ts int);
+
+statement ok
+insert into t select g % 200, g, g % 7 + 100 from generate_series(1, 2000) g;
+
+statement ok
+create table r (k int primary key, x int);
+
+statement ok
+insert into r select g, g from generate_series(0, 249) g;
+
+# An update of `ts` moves the row in the index.
+statement ok
+create index i_t on t(k, ts);
+
+# Ordered by (k, id)
+statement ok
+create materialized view top as
+select k, id, ts from (select *, row_number() over (partition by k order by ts desc, id) as rn from t) where rn <= 3;
+
+statement ok
+create index i_top on top(k, ts);
+
+# Ordered by (k, ts, k, id), which has `k` twice, and `k` is not the first column.
+statement ok
+create materialized view top_2 as
+select id, ts, k from (select *, row_number() over (partition by k order by ts, id) as rn from t) where rn <= 2
+order by k, ts, k;
+
+# Distributed by `k`, but ordered by `max_ts` first.
+statement ok
+create materialized view agg as select max(ts) as max_ts, k from t group by k order by max_ts;
+
+statement ok
+set rw_streaming_enable_delta_join = true;
+
+# `i_top` can not be used, because its column `ts` is not selected.
+statement ok
+create materialized view v1 as select top.id, r.x from top join r on top.k = r.k;
+
+statement ok
+create materialized view v2 as select a.id as id1, b.id as id2, a.ts - b.ts as d from top a join top_2 b on a.k = b.k;
+
+statement ok
+create materialized view v3 as select agg.k, r.x from agg join r on agg.k = r.k;
+
+# An aggregation and a join by the join key on top of the delta join
+statement ok
+create materialized view v4 as
+select t.k, t.id, count(*) over (partition by t.k) as c from t join r on t.k = r.k;
+
+statement ok
+update t set ts = ts - 1 where id % 3 = 0;
+
+statement ok
+update r set x = x + 1000 where k % 2 = 0;
+
+statement ok
+update t set ts = ts + 2 where id % 5 = 0;
+
+statement ok
+delete from r where k % 7 = 0;
+
+statement ok
+update t set k = (k + 1) % 200, ts = ts - 3 where id % 11 = 0;
+
+statement ok
+update t set ts = ts - 4 where id % 2 = 0;
+
+statement ok
+insert into r select g, g from generate_series(0, 199) g where g % 7 = 0;
+
+query I
+select count(*) from v1 full join (select top.id, r.x from top join r on top.k = r.k) e
+  on v1.id = e.id and v1.x = e.x where v1.id is null or e.id is null;
+----
+0
+
+query I
+select count(*) from v2 full join (select a.id as id1, b.id as id2, a.ts - b.ts as d from top a join top_2 b on a.k = b.k) e
+  on v2.id1 = e.id1 and v2.id2 = e.id2 and v2.d = e.d where v2.id1 is null or e.id1 is null;
+----
+0
+
+query I
+select count(*) from v3 full join (select agg.k, r.x from agg join r on agg.k = r.k) e
+  on v3.k = e.k and v3.x = e.x where v3.k is null or e.k is null;
+----
+0
+
+query I
+select count(*) from v4 full join (select t.k, t.id, count(*) over (partition by t.k) as c from t join r on t.k = r.k) e
+  on v4.k = e.k and v4.id = e.id and v4.c = e.c where v4.k is null or e.k is null;
+----
+0
+
+query IIII
+select (select count(*) from v1), (select count(*) from v2), (select count(*) from v3), (select count(*) from v4);
+----
+600 1200 200 2000
+
+statement ok
+drop table t cascade;
+
+statement ok
+drop table r cascade;

@@ -31,8 +31,8 @@
 
     Fragment 1
     Union
-    ├── StreamExchange Hash([2, 3, 5]) from 4
-    └── StreamExchange Hash([2, 3, 5]) from 5
+    ├── StreamExchange Hash([2]) from 4
+    └── StreamExchange Hash([2]) from 5
 
     Fragment 2
     StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) } { tables: [ StreamScan: 0 ] }
@@ -89,8 +89,8 @@
 
     Fragment 1
     Union
-    ├── StreamExchange Hash([2, 3, 5]) from 4
-    └── StreamExchange Hash([2, 3, 5]) from 5
+    ├── StreamExchange Hash([2]) from 4
+    └── StreamExchange Hash([2]) from 5
 
     Fragment 2
     StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) } { tables: [ StreamScan: 0 ] }
@@ -147,8 +147,8 @@
 
     Fragment 1
     Union
-    ├── StreamExchange Hash([2, 3, 5]) from 4
-    └── StreamExchange Hash([2, 3, 5]) from 5
+    ├── StreamExchange Hash([2]) from 4
+    └── StreamExchange Hash([2]) from 5
 
     Fragment 2
     StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) } { tables: [ StreamScan: 0 ] }
@@ -205,8 +205,8 @@
 
     Fragment 1
     Union
-    ├── StreamExchange Hash([2, 3, 5]) from 4
-    └── StreamExchange Hash([2, 3, 5]) from 5
+    ├── StreamExchange Hash([2]) from 4
+    └── StreamExchange Hash([2]) from 5
 
     Fragment 2
     StreamTableScan { table: ak1, columns: [ak1.k1, ak1.v, ak1.a._row_id], stream_scan_type: ArrangementBackfill, stream_key: [ak1.k1, ak1.a._row_id], pk: [k1, a._row_id], dist: UpstreamHashShard(ak1.k1) } { tables: [ StreamScan: 0 ] }

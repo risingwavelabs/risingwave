@@ -13,11 +13,13 @@
 // limitations under the License.
 
 use async_trait::async_trait;
+use risingwave_pb::stream_plan::lookup_node::ReceiveFirst;
 use risingwave_storage::row_serde::value_serde::ValueRowSerde;
 
 mod cache;
+mod join;
 mod sides;
-use self::cache::LookupCache;
+use self::join::StreamJoinSide;
 use self::sides::*;
 mod impl_;
 
@@ -37,9 +39,6 @@ mod tests;
 pub struct LookupExecutor<S: StateStore, SD: ValueRowSerde> {
     ctx: ActorContextRef,
 
-    /// the data types of the produced data chunk inside lookup (before reordering)
-    chunk_data_types: Vec<DataType>,
-
     /// The join side of the arrangement
     arrangement: ArrangeJoinSide<S, SD>,
 
@@ -52,28 +51,8 @@ pub struct LookupExecutor<S: StateStore, SD: ValueRowSerde> {
     /// The executor for stream.
     stream_executor: Option<Executor>,
 
-    /// Information of column reordering
-    column_mapping: Vec<usize>,
-
-    /// When we receive a row from the stream side, we will first convert it to join key, and then
-    /// map it to arrange side. For example, if we receive `[a, b, c]` from the stream side, where:
-    /// `stream_join_key = [1, 2]`, `arrange_join_key = [3, 2]` with order rules [2 ascending, 3
-    /// ascending].
-    ///
-    /// * We will first extract join key `[b, c]`,
-    /// * then map it to the order of arrangement join key `[c, b]`.
-    ///
-    /// This vector records such mapping.
-    key_indices_mapping: Vec<usize>,
-
-    /// The join key columns on the stream side that never match a null. A stream row with a null
-    /// in any of them joins with nothing.
-    null_unsafe_stream_key_indices: Vec<usize>,
-
-    /// The cache for arrangement side.
-    lookup_cache: LookupCache,
-    /// The maximum size of the chunk produced by executor at a time.
-    chunk_size: usize,
+    /// The inputs to receive up to the barrier before any row of the epoch is looked up.
+    receive_first: ReceiveFirst,
 }
 
 #[async_trait]

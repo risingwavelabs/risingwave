@@ -15,6 +15,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
 use assert_matches::assert_matches;
 use futures::StreamExt;
@@ -22,11 +23,13 @@ use itertools::Itertools;
 use risingwave_common::array::StreamChunk;
 use risingwave_common::array::stream_chunk::StreamChunkTestExt;
 use risingwave_common::catalog::{ColumnDesc, ConflictBehavior, Field, Schema, TableId};
+use risingwave_common::row::Row;
 use risingwave_common::types::DataType;
 use risingwave_common::util::epoch::test_epoch;
 use risingwave_common::util::sort_util::{ColumnOrder, OrderType};
 use risingwave_common::util::value_encoding::BasicSerde;
 use risingwave_hummock_test::test_utils::prepare_hummock_test_env;
+use risingwave_pb::stream_plan::lookup_node::ReceiveFirst;
 use risingwave_storage::StateStore;
 use risingwave_storage::hummock::HummockStorage;
 
@@ -278,6 +281,7 @@ async fn test_lookup_this_epoch() {
         arrangement_col_descs: arrangement_col_descs(),
         arrangement_order_rules: arrangement_col_arrange_rules_join_key(),
         use_current_epoch: true,
+        receive_first: ReceiveFirst::Both,
         stream_join_key_indices: vec![0],
         arrange_join_key_indices: vec![1],
         null_safe: vec![false],
@@ -344,6 +348,7 @@ async fn test_lookup_last_epoch() {
         arrangement_col_descs: arrangement_col_descs(),
         arrangement_order_rules: arrangement_col_arrange_rules_join_key(),
         use_current_epoch: false,
+        receive_first: ReceiveFirst::None,
         stream_join_key_indices: vec![0],
         arrange_join_key_indices: vec![1],
         null_safe: vec![false],
@@ -416,6 +421,7 @@ async fn test_lookup_update_matches_multiple_rows() {
         arrangement_col_descs: arrangement_col_descs(),
         arrangement_order_rules: arrangement_col_arrange_rules_join_key(),
         use_current_epoch: true,
+        receive_first: ReceiveFirst::Both,
         stream_join_key_indices: vec![0],
         arrange_join_key_indices: vec![1],
         null_safe: vec![false],
@@ -445,4 +451,147 @@ async fn test_lookup_update_matches_multiple_rows() {
         + 2335 6 6 2",
     );
     check_chunk_eq(chunk2, &expected_chunk2);
+}
+
+/// Creates a lookup with the output schema `| rowid, join | join, rowid |` of the arrangement and the
+/// stream, whose inputs are sent by the test.
+async fn create_lookup(
+    use_current_epoch: bool,
+    receive_first: ReceiveFirst,
+) -> (MessageSender, MessageSender, BoxedMessageStream) {
+    let table_id = TableId::new(1);
+    let store = prepare_hummock_store(table_id).await;
+    let field = |name| Field::with_name(DataType::Int64, name);
+    let (tx_stream, stream) = MockSource::channel();
+    let (tx_arrangement, arrangement) = MockSource::channel();
+    let lookup = Box::new(LookupExecutor::new(LookupExecutorParams {
+        ctx: ActorContext::for_test(0),
+        info: ExecutorInfo::for_test(
+            Schema::new(vec![
+                field("rowid_column"),
+                field("join_column"),
+                field("join_column"),
+                field("rowid_column"),
+            ]),
+            vec![0, 3],
+            "LookupExecutor".to_owned(),
+            0,
+        ),
+        arrangement: arrangement.stop_on_finish(false).into_executor(
+            Schema::new(vec![field("rowid_column"), field("join_column")]),
+            vec![0],
+        ),
+        stream: stream.stop_on_finish(false).into_executor(
+            Schema::new(vec![field("join_column"), field("rowid_column")]),
+            vec![1],
+        ),
+        arrangement_col_descs: arrangement_col_descs(),
+        arrangement_order_rules: arrangement_col_arrange_rules_join_key(),
+        use_current_epoch,
+        receive_first,
+        stream_join_key_indices: vec![0],
+        arrange_join_key_indices: vec![1],
+        null_safe: vec![false],
+        column_mapping: vec![2, 3, 0, 1],
+        state_table: create_replicated_state_table(store, table_id).await,
+        watermark_epoch: Arc::new(AtomicU64::new(0)),
+        chunk_size: 1024,
+    }));
+    (tx_stream, tx_arrangement, lookup.execute())
+}
+
+#[tokio::test]
+async fn test_receive_first() {
+    for (use_current_epoch, receive_first) in [
+        (false, ReceiveFirst::None),
+        (false, ReceiveFirst::Both),
+        (true, ReceiveFirst::Both),
+    ] {
+        let (mut stream, mut arrangement, mut lookup) =
+            create_lookup(use_current_epoch, receive_first).await;
+        arrangement.push_barrier(test_epoch(2), false);
+        stream.push_barrier(test_epoch(2), false);
+        assert!(lookup.next().await.unwrap().unwrap().is_barrier());
+        arrangement.push_chunk(StreamChunk::from_pretty("I I\n + 11 6"));
+        arrangement.push_barrier(test_epoch(3), false);
+        stream.push_barrier(test_epoch(3), false);
+        assert!(lookup.next().await.unwrap().unwrap().is_barrier());
+
+        // The arrangement has finished the epoch, but the stream side may still send rows.
+        arrangement.push_chunk(StreamChunk::from_pretty("I I\n + 12 6"));
+        arrangement.push_barrier(test_epoch(4), false);
+        stream.push_chunk(StreamChunk::from_pretty("I I\n + 6 1"));
+        if receive_first == ReceiveFirst::Both {
+            let waiting = tokio::time::timeout(Duration::from_millis(100), lookup.next()).await;
+            assert!(waiting.is_err(), "{waiting:?}");
+            stream.push_barrier(test_epoch(4), false);
+        }
+        check_chunk_eq(
+            lookup.next().await.unwrap().unwrap().as_chunk().unwrap(),
+            &StreamChunk::from_pretty(if use_current_epoch {
+                "I I I I\n + 11 6 6 1\n + 12 6 6 1"
+            } else {
+                "I I I I\n + 11 6 6 1"
+            }),
+        );
+        if receive_first == ReceiveFirst::None {
+            stream.push_barrier(test_epoch(4), false);
+        }
+        assert!(lookup.next().await.unwrap().unwrap().is_barrier());
+
+        // It should throw an error instead of panic, when the input of a recovering actor ends.
+        drop(arrangement);
+        stream.push_barrier(test_epoch(5), false);
+        lookup.next().await.unwrap().unwrap_err();
+    }
+}
+
+/// The arrangement is loaded for several chunks at the same time, but the output is in the order of the
+/// stream.
+#[tokio::test]
+async fn test_lookup_many_chunks() {
+    // The arrangement has `key` rows for each key, and the row ids are `key * 1000 + n`.
+    const KEYS: [i64; 5] = [0, 1, 3, 128, 300];
+    let (mut stream, mut arrangement, mut lookup) = create_lookup(false, ReceiveFirst::None).await;
+    arrangement.push_barrier(test_epoch(2), false);
+    stream.push_barrier(test_epoch(2), false);
+    for key in KEYS.into_iter().filter(|key| *key > 0) {
+        let rows = (0..key).map(|n| format!("\n + {} {key}", key * 1000 + n));
+        arrangement.push_chunk(StreamChunk::from_pretty(&format!("I I{}", rows.format(""))));
+    }
+    arrangement.push_barrier(test_epoch(3), false);
+    stream.push_barrier(test_epoch(3), false);
+
+    let stream_keys = (0..100)
+        .map(|n| KEYS[n * 7 % 11 % KEYS.len()])
+        .collect_vec();
+    for (n, keys) in stream_keys.chunks(3).enumerate() {
+        let rows = (keys.iter().enumerate()).map(|(i, key)| format!("\n + {key} {}", n * 3 + i));
+        stream.push_chunk(StreamChunk::from_pretty(&format!("I I{}", rows.format(""))));
+    }
+    arrangement.push_barrier(test_epoch(4), false);
+    stream.push_barrier(test_epoch(4), false);
+
+    let mut barriers = 0;
+    let mut output = vec![];
+    while barriers < 3 {
+        match lookup.next().await.unwrap().unwrap() {
+            Message::Barrier(_) => barriers += 1,
+            Message::Chunk(chunk) => {
+                output.extend(chunk.rows().map(|(_, row)| {
+                    let int = |idx| row.datum_at(idx).unwrap().into_int64();
+                    (int(3), int(2), int(0))
+                }));
+            }
+            Message::Watermark(_) => unreachable!(),
+        }
+    }
+    let expected = stream_keys
+        .iter()
+        .enumerate()
+        .flat_map(|(n, key)| (0..*key).map(move |i| (n as i64, *key, key * 1000 + i)))
+        .collect_vec();
+    assert!(output.is_sorted_by_key(|(stream_row_id, ..)| *stream_row_id));
+    output.sort();
+    assert_eq!(output, expected);
 }

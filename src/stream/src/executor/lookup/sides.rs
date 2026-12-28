@@ -12,46 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::pin::pin;
+use std::collections::VecDeque;
+use std::ops::Bound;
+use std::pin::Pin;
 
 use anyhow::Context;
 use either::Either;
 use futures::future::select;
-use futures::{StreamExt, future};
+use futures::{Stream, StreamExt, future};
 use futures_async_stream::try_stream;
 use risingwave_common::array::StreamChunk;
 use risingwave_common::bail;
 use risingwave_common::catalog::ColumnDesc;
+use risingwave_common::row::OwnedRow;
 use risingwave_common::types::DataType;
 use risingwave_common::util::sort_util::ColumnOrder;
+use risingwave_pb::stream_plan::lookup_node::ReceiveFirst;
 use risingwave_storage::StateStore;
 use risingwave_storage::row_serde::value_serde::ValueRowSerde;
+use risingwave_storage::store::PrefetchOptions;
 
-use crate::common::table::state_table::ReplicatedStateTable;
+use crate::common::table::state_table::{ReplicatedStateTable, RowStream};
 use crate::executor::error::StreamExecutorError;
-use crate::executor::{Barrier, BoxedMessageStream, Message, MessageStream};
-
-/// Join side of Lookup Executor's stream
-pub(crate) struct StreamJoinSide {
-    /// Indices of the join key columns
-    pub key_indices: Vec<usize>,
-
-    /// The primary key indices of this side, used for state store
-    pub pk_indices: Vec<usize>,
-
-    /// The date type of each columns to join on
-    pub col_types: Vec<DataType>,
-}
-
-impl std::fmt::Debug for StreamJoinSide {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ArrangeJoinSide")
-            .field("key_indices", &self.key_indices)
-            .field("pk_indices", &self.pk_indices)
-            .field("col_types", &self.col_types)
-            .finish()
-    }
-}
+use crate::executor::{Barrier, BoxedMessageStream, Message, MessageStream, StreamExecutorResult};
 
 /// Join side of Arrange Executor's stream
 pub(crate) struct ArrangeJoinSide<S: StateStore, SD: ValueRowSerde> {
@@ -68,10 +51,7 @@ pub(crate) struct ArrangeJoinSide<S: StateStore, SD: ValueRowSerde> {
     /// for lookup)
     pub order_rules: Vec<ColumnOrder>,
 
-    /// Key indices for the join
-    ///
-    /// The key indices of the arrange side won't be used for the lookup process, but we still
-    /// record it here in case anyone would use it in the future.
+    /// The columns of the join key, in the order of `order_rules`.
     pub key_indices: Vec<usize>,
 
     /// Whether to join with the arrangement of the current epoch
@@ -80,19 +60,17 @@ pub(crate) struct ArrangeJoinSide<S: StateStore, SD: ValueRowSerde> {
     pub state_table: ReplicatedStateTable<S, SD>,
 }
 
-/// Message from the `arrange_join_stream`.
-#[derive(Debug)]
-pub enum ArrangeMessage {
-    /// Arrangement sides' update in this epoch. There will be only one arrange batch message
-    /// within epoch. Once the executor receives an arrange batch message, it can start doing
-    /// joins.
-    ArrangeReady(Vec<StreamChunk>, Barrier),
-
-    /// There's a message from stream side.
-    Stream(StreamChunk),
-
-    /// Barrier (once every epoch).
-    Barrier(Barrier),
+impl<S: StateStore, SD: ValueRowSerde> ArrangeJoinSide<S, SD> {
+    /// The rows of the arrangement for a join key.
+    pub async fn rows(&self, key: &OwnedRow) -> StreamExecutorResult<impl RowStream<'_>> {
+        self.state_table
+            .iter_with_prefix(
+                key,
+                &(Bound::<OwnedRow>::Unbounded, Bound::<OwnedRow>::Unbounded),
+                PrefetchOptions::default(),
+            )
+            .await
+    }
 }
 
 pub type BarrierAlignedMessage = Either<Message, Message>;
@@ -197,203 +175,55 @@ pub async fn align_barrier(mut left: BoxedMessageStream, mut right: BoxedMessage
     }
 }
 
-/// Join the stream with the previous stable snapshot of the arrangement.
-///
-/// For example, the executor will receive the following message sequence from
-/// `stream_lookup_arrange_prev_epoch`:
-///
-/// * `[Msg`] Barrier (prev = `[1`], current = `[2`])
-/// * `[Msg`] Stream (key = a)
-/// * `[Do`] lookup `a` in arrangement of epoch `[1`] (prev epoch)
-/// * `[Msg`] Arrangement (batch)
-/// * `[Msg`] Stream (key = b)
-/// * `[Do`] lookup `b` in arrangement of epoch `[1`] (prev epoch)
-/// * `[Do`] update cache with epoch `[2`]
-/// * Barrier (prev = `[2`], current = `[3`])
-/// * `[Msg`] Arrangement (batch)
-#[try_stream(ok = ArrangeMessage, error = StreamExecutorError)]
-pub async fn stream_lookup_arrange_prev_epoch(
-    stream: BoxedMessageStream,
-    arrangement: BoxedMessageStream,
-) {
-    let mut input = pin!(align_barrier(stream, arrangement));
-    let mut arrange_buf = vec![];
-    let mut stream_side_end = false;
-
-    loop {
-        let mut arrange_barrier = None;
-
-        while let Some(item) = input.next().await {
-            match item? {
-                Either::Left(Message::Chunk(msg)) => {
-                    // As prev epoch is already available, we can directly forward messages from the
-                    // stream side.
-                    yield ArrangeMessage::Stream(msg);
-                }
-                Either::Right(Message::Chunk(chunk)) => {
-                    // For message from the arrangement side, put it in a buf
-                    arrange_buf.push(chunk);
-                }
-                Either::Left(Message::Barrier(barrier)) => {
-                    yield ArrangeMessage::Barrier(barrier);
-                    stream_side_end = true;
-                }
-                Either::Right(Message::Barrier(barrier)) => {
-                    if stream_side_end {
-                        yield ArrangeMessage::ArrangeReady(
-                            std::mem::take(&mut arrange_buf),
-                            barrier,
-                        );
-                        stream_side_end = false;
-                    } else {
-                        arrange_barrier = Some(barrier);
-                        break;
-                    }
-                }
-                Either::Left(Message::Watermark(_)) => {
-                    // TODO: https://github.com/risingwavelabs/risingwave/issues/6042
-                }
-                Either::Right(Message::Watermark(_)) => {
-                    // TODO: https://github.com/risingwavelabs/risingwave/issues/6042
-                }
-            }
-        }
-
-        loop {
-            match input
-                .next()
-                .await
-                .context("unexpected close of barrier aligner")??
-            {
-                Either::Left(Message::Watermark(_)) => {
-                    // TODO: https://github.com/risingwavelabs/risingwave/issues/6042
-                }
-                Either::Left(Message::Chunk(msg)) => yield ArrangeMessage::Stream(msg),
-                Either::Left(Message::Barrier(b)) => {
-                    yield ArrangeMessage::Barrier(b);
-                    break;
-                }
-                Either::Right(_) => unreachable!(),
-            }
-        }
-
-        yield ArrangeMessage::ArrangeReady(
-            std::mem::take(&mut arrange_buf),
-            arrange_barrier.take().unwrap(),
-        );
-    }
+/// What a lookup has received of an epoch, and not processed yet.
+#[derive(Default)]
+pub struct EpochInput {
+    pub stream_chunks: VecDeque<StreamChunk>,
+    pub arrangement_chunks: Vec<StreamChunk>,
+    stream_barrier: Option<Barrier>,
+    arrangement_barrier: Option<Barrier>,
 }
 
-/// Join the stream with the current state of the arrangement.
-///
-/// For example, the executor will receive the following message sequence from
-/// `stream_lookup_arrange_this_epoch`:
-///
-/// * `[Msg`] Barrier (prev = `[1`], current = `[2`])
-/// * `[Msg`] Arrangement (batch)
-/// * `[Do`] update cache with epoch `[2`]
-/// * `[Msg`] Stream (key = a)
-/// * `[Do`] lookup `a` in arrangement of epoch `[2`] (current epoch)
-/// * Barrier (prev = `[2`], current = `[3`])
-#[try_stream(ok = ArrangeMessage, error = StreamExecutorError)]
-pub async fn stream_lookup_arrange_this_epoch(
-    stream: BoxedMessageStream,
-    arrangement: BoxedMessageStream,
-) {
-    let mut input = pin!(align_barrier(stream, arrangement));
-    let mut stream_buf = vec![];
-    let mut arrange_buf = vec![];
-
-    enum Status {
-        ArrangeReady,
-        StreamReady(Barrier),
+impl EpochInput {
+    /// Receives the next message. Cancellation safe.
+    pub async fn receive(
+        &mut self,
+        mut input: Pin<&mut impl Stream<Item = StreamExecutorResult<BarrierAlignedMessage>>>,
+    ) -> StreamExecutorResult<()> {
+        match input
+            .next()
+            .await
+            .context("unexpected close of barrier aligner")??
+        {
+            Either::Left(Message::Chunk(chunk)) => self.stream_chunks.push_back(chunk),
+            Either::Right(Message::Chunk(chunk)) => self.arrangement_chunks.push(chunk),
+            Either::Left(Message::Barrier(barrier)) => self.stream_barrier = Some(barrier),
+            Either::Right(Message::Barrier(barrier)) => self.arrangement_barrier = Some(barrier),
+            Either::Left(Message::Watermark(_)) | Either::Right(Message::Watermark(_)) => {
+                // TODO: https://github.com/risingwavelabs/risingwave/issues/6042
+            }
+        }
+        Ok(())
     }
 
-    loop {
-        let status = 'inner: loop {
-            match input
-                .next()
-                .await
-                .context("unexpected close of barrier aligner")??
-            {
-                Either::Left(Message::Chunk(msg)) => {
-                    // Should wait until arrangement from this epoch is available.
-                    stream_buf.push(msg);
-                }
-                Either::Right(Message::Chunk(chunk)) => {
-                    // For message from the arrangement side, put it in buf.
-                    arrange_buf.push(chunk);
-                }
-                Either::Left(Message::Barrier(barrier)) => {
-                    break 'inner Status::StreamReady(barrier);
-                }
-                Either::Right(Message::Barrier(barrier)) => {
-                    yield ArrangeMessage::ArrangeReady(std::mem::take(&mut arrange_buf), barrier);
-                    for msg in std::mem::take(&mut stream_buf) {
-                        yield ArrangeMessage::Stream(msg);
-                    }
-                    break 'inner Status::ArrangeReady;
-                }
-                Either::Left(Message::Watermark(_)) => {
-                    // TODO: https://github.com/risingwavelabs/risingwave/issues/6042
-                }
-                Either::Right(Message::Watermark(_)) => {
-                    // TODO: https://github.com/risingwavelabs/risingwave/issues/6042
-                }
-            }
-        };
-        match status {
-            // Arrangement is ready, but still stream message in this epoch -- we directly forward
-            // message from the stream side.
-            Status::ArrangeReady => loop {
-                match input
-                    .next()
-                    .await
-                    .context("unexpected close of barrier aligner")??
-                {
-                    Either::Left(Message::Chunk(msg)) => yield ArrangeMessage::Stream(msg),
-                    Either::Left(Message::Barrier(b)) => {
-                        yield ArrangeMessage::Barrier(b);
-                        break;
-                    }
-                    Either::Left(Message::Watermark(_)) => {
-                        // TODO: https://github.com/risingwavelabs/risingwave/issues/6042
-                    }
-                    Either::Right(Message::Watermark(_)) => {
-                        // TODO: https://github.com/risingwavelabs/risingwave/issues/6042
-                    }
-                    Either::Right(_) => unreachable!(),
-                }
-            },
-            // Stream is done in this epoch, but arrangement is not ready -- we wait for the
-            // arrangement ready and pipe out all buffered stream messages.
-            Status::StreamReady(stream_barrier) => loop {
-                match input
-                    .next()
-                    .await
-                    .context("unexpected close of barrier aligner")??
-                {
-                    Either::Left(_) => unreachable!(),
-                    Either::Right(Message::Chunk(chunk)) => {
-                        arrange_buf.push(chunk);
-                    }
-                    Either::Right(Message::Barrier(barrier)) => {
-                        yield ArrangeMessage::ArrangeReady(
-                            std::mem::take(&mut arrange_buf),
-                            barrier,
-                        );
-                        for msg in std::mem::take(&mut stream_buf) {
-                            yield ArrangeMessage::Stream(msg);
-                        }
-                        yield ArrangeMessage::Barrier(stream_barrier);
-                        break;
-                    }
-                    Either::Right(Message::Watermark(_)) => {
-                        // TODO: https://github.com/risingwavelabs/risingwave/issues/6042
-                    }
-                }
-            },
+    /// Whether the inputs in `receive_first` have finished the epoch. No row is joined before.
+    ///
+    /// The output of a lookup can be blocked until other lookups with the same inputs have finished
+    /// the epoch, so a lookup that stopped receiving meanwhile would make them wait forever.
+    pub fn has_received(&self, receive_first: ReceiveFirst) -> bool {
+        match receive_first {
+            ReceiveFirst::None => true,
+            ReceiveFirst::Both | ReceiveFirst::Unspecified => self.is_finished(),
         }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.stream_barrier.is_some() && self.arrangement_barrier.is_some()
+    }
+
+    /// The barrier that ends the epoch.
+    pub fn into_barrier(self) -> Barrier {
+        self.stream_barrier.expect("should have finished the epoch")
     }
 }
 
@@ -406,56 +236,5 @@ impl<S: StateStore, SD: ValueRowSerde> std::fmt::Debug for ArrangeJoinSide<S, SD
             .field("order_rules", &self.order_rules)
             .field("use_current_epoch", &self.use_current_epoch)
             .finish()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use futures::StreamExt;
-    use risingwave_common::array::{StreamChunk, StreamChunkTestExt};
-    use risingwave_common::catalog::{Field, Schema};
-    use risingwave_common::types::DataType;
-    use risingwave_common::util::epoch::test_epoch;
-
-    use crate::executor::StreamExecutorResult;
-    use crate::executor::lookup::sides::stream_lookup_arrange_this_epoch;
-    use crate::executor::test_utils::MockSource;
-
-    #[tokio::test]
-    async fn test_stream_lookup_arrange_this_epoch() -> StreamExecutorResult<()> {
-        let chunk_l1 = StreamChunk::from_pretty(
-            "  I I
-             + 1 1",
-        );
-
-        let schema = Schema {
-            fields: vec![
-                Field::unnamed(DataType::Int64), // join key
-                Field::unnamed(DataType::Int64),
-            ],
-        };
-        let (mut tx_l, source_l) = MockSource::channel();
-        let source_l = source_l
-            .stop_on_finish(false)
-            .into_executor(schema.clone(), vec![1]);
-        let (tx_r, source_r) = MockSource::channel();
-        let source_r = source_r
-            .stop_on_finish(false)
-            .into_executor(schema, vec![1]);
-
-        let mut stream =
-            stream_lookup_arrange_this_epoch(source_l.execute(), source_r.execute()).boxed();
-
-        // Simulate recovery test
-        drop(tx_r);
-
-        tx_l.push_barrier(test_epoch(1), false);
-
-        tx_l.push_chunk(chunk_l1);
-
-        // It should throw an error instead of panic.
-        stream.next().await.unwrap().unwrap_err();
-
-        Ok(())
     }
 }

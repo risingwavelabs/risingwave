@@ -33,7 +33,7 @@ use super::utils::{
 };
 use super::{
     ExprRewritable, PlanBase, PlanTreeNodeBinary, StreamDeltaJoin, StreamPlanRef as PlanRef,
-    TryToStreamPb, generic,
+    StreamTableScan, TryToStreamPb, generic,
 };
 use crate::TableCatalog;
 use crate::expr::{Expr, ExprDisplay, ExprRewriter, ExprType, ExprVisitor, InequalityInputPair};
@@ -240,9 +240,13 @@ impl StreamHashJoin {
             .expect("StreamHashJoin should store predicate as EqJoinPredicate")
     }
 
-    /// Convert this hash join to a delta join plan
-    pub fn into_delta_join(self) -> StreamDeltaJoin {
-        StreamDeltaJoin::new(self.core).unwrap()
+    /// Replaces this hash join with a delta join of the two scans. The operators on top rely on the
+    /// distribution of the hash join.
+    pub fn to_delta_join(&self, left: StreamTableScan, right: StreamTableScan) -> StreamDeltaJoin {
+        let mut core = self.core.clone();
+        core.left = left.into();
+        core.right = right.into();
+        StreamDeltaJoin::new(core, self.distribution().clone()).unwrap()
     }
 
     pub fn derive_dist_key_in_join_key(&self) -> Vec<usize> {
