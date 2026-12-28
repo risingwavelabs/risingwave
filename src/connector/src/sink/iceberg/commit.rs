@@ -707,7 +707,7 @@ impl IcebergSinkCommitter {
         self.table = commit_retry::reload_table(
             self.catalog.as_ref(),
             self.table.identifier(),
-            expect_schema_id,
+            commit_retry::SchemaIdCheck::Current(expect_schema_id),
             expect_partition_spec_id,
             None,
         )
@@ -753,7 +753,7 @@ impl IcebergSinkCommitter {
         let table = commit_retry::run_with_retry(
             catalog.clone(),
             table_ident.clone(),
-            expect_schema_id,
+            commit_retry::SchemaIdCheck::Current(expect_schema_id),
             expect_partition_spec_id,
             None,
             self.commit_retry_num as usize,

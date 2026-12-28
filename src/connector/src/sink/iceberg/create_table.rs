@@ -67,15 +67,17 @@ pub async fn create_and_validate_table_impl(
     param: &SinkParam,
 ) -> Result<Table> {
     let table = create_and_load_table_impl(config, param).await?;
+    validate_table_schema(&table, &param.schema())?;
+    Ok(table)
+}
 
-    let sink_schema = param.schema();
+/// Checks that the current schema of `table` matches the sink schema.
+pub fn validate_table_schema(table: &Table, sink_schema: &Schema) -> Result<()> {
     let iceberg_arrow_schema = schema_to_arrow_schema(table.metadata().current_schema())
         .map_err(|err| SinkError::Iceberg(anyhow!(err)))?;
 
-    try_matches_arrow_schema(&sink_schema, &iceberg_arrow_schema)
-        .map_err(|err| SinkError::Iceberg(anyhow!(err)))?;
-
-    Ok(table)
+    try_matches_arrow_schema(sink_schema, &iceberg_arrow_schema)
+        .map_err(|err| SinkError::Iceberg(anyhow!(err)))
 }
 
 /// Creates the table if configured, loads it, and checks table properties that do not depend on

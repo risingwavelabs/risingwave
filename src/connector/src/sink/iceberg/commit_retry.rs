@@ -85,14 +85,25 @@ pub enum CommitError {
     Commit(anyhow::Error),
 }
 
-/// Reload the iceberg table from the catalog and assert that its current
-/// `schema_id` and `default_partition_spec_id` still match the values the
-/// caller computed against. Schema, partition, or requested format evolution mid-commit is
-/// surfaced as a non-retriable error by the call sites.
+/// How a commit checks the table's schema against the schema id the caller wrote its files with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchemaIdCheck {
+    /// The table's current schema must still be this one: schema evolution aborts the commit.
+    Current(i32),
+    /// This must be one of the table's schemas, current or historical. For writers whose files
+    /// stay valid across schema evolution: Iceberg reads every data file by field id, ignoring
+    /// fields the read schema lacks and reading NULL for fields the file lacks.
+    Known(i32),
+}
+
+/// Reload the iceberg table from the catalog and assert that its schema (see [`SchemaIdCheck`])
+/// and `default_partition_spec_id` still match the values the caller computed against. Schema,
+/// partition, or requested format evolution mid-commit is surfaced as a non-retriable error by the
+/// call sites.
 pub async fn reload_table(
     catalog: &dyn Catalog,
     table_ident: &TableIdent,
-    schema_id: i32,
+    schema_check: SchemaIdCheck,
     partition_spec_id: i32,
     format_version: Option<FormatVersion>,
 ) -> Result<Table> {
@@ -100,22 +111,34 @@ pub async fn reload_table(
         .load_table(table_ident)
         .await
         .map_err(|e| anyhow!(e).context("reload iceberg table"))?;
-    validate_table_metadata(&table, schema_id, partition_spec_id, format_version)?;
+    validate_table_metadata(&table, schema_check, partition_spec_id, format_version)?;
     Ok(table)
 }
 
 fn validate_table_metadata(
     table: &Table,
-    schema_id: i32,
+    schema_check: SchemaIdCheck,
     partition_spec_id: i32,
     format_version: Option<FormatVersion>,
 ) -> Result<()> {
-    if table.metadata().current_schema_id() != schema_id {
-        bail!(
-            "iceberg sink: schema evolution not supported; expect schema id {}, got {}",
-            schema_id,
-            table.metadata().current_schema_id(),
-        );
+    match schema_check {
+        SchemaIdCheck::Current(schema_id) => {
+            if table.metadata().current_schema_id() != schema_id {
+                bail!(
+                    "iceberg sink: schema evolution not supported; expect schema id {}, got {}",
+                    schema_id,
+                    table.metadata().current_schema_id(),
+                );
+            }
+        }
+        SchemaIdCheck::Known(schema_id) => {
+            if table.metadata().schema_by_id(schema_id).is_none() {
+                bail!(
+                    "iceberg sink: schema id {} is not a schema of the table",
+                    schema_id
+                );
+            }
+        }
     }
     if table.metadata().default_partition_spec_id() != partition_spec_id {
         bail!(
@@ -145,7 +168,7 @@ fn validate_table_metadata(
 pub async fn run_with_retry<F, Fut, Out>(
     catalog: Arc<dyn Catalog>,
     table_ident: TableIdent,
-    schema_id: i32,
+    schema_check: SchemaIdCheck,
     partition_spec_id: i32,
     format_version: Option<FormatVersion>,
     retry_num: usize,
@@ -160,7 +183,7 @@ where
         None,
         catalog,
         table_ident,
-        schema_id,
+        schema_check,
         partition_spec_id,
         format_version,
         retry_num,
@@ -178,7 +201,7 @@ pub async fn run_with_retry_from_table<F, Fut, Out>(
     initial_table: Option<Table>,
     catalog: Arc<dyn Catalog>,
     table_ident: TableIdent,
-    schema_id: i32,
+    schema_check: SchemaIdCheck,
     partition_spec_id: i32,
     format_version: Option<FormatVersion>,
     retry_num: usize,
@@ -216,7 +239,7 @@ where
                     Some(table) => {
                         validate_table_metadata(
                             &table,
-                            schema_id,
+                            schema_check,
                             partition_spec_id,
                             format_version,
                         )
@@ -226,7 +249,7 @@ where
                     None => reload_table(
                         catalog.as_ref(),
                         &table_ident,
-                        schema_id,
+                        schema_check,
                         partition_spec_id,
                         format_version,
                     )
@@ -246,7 +269,7 @@ where
                     snapshot_id = ?log_context.snapshot_id,
                     table = %log_context.table,
                     branch = %log_context.branch,
-                    schema_id,
+                    ?schema_check,
                     partition_spec_id,
                     error = %e.as_report(),
                     "iceberg_commit_retryable_error",
@@ -262,7 +285,7 @@ where
                     snapshot_id = ?log_context.snapshot_id,
                     table = %log_context.table,
                     branch = %log_context.branch,
-                    schema_id,
+                    ?schema_check,
                     partition_spec_id,
                     error = %e.as_report(),
                     "iceberg_commit_reload_table_non_retryable_error",
@@ -446,7 +469,7 @@ pub(super) mod tests {
             Some(table),
             catalog.clone(),
             table_ident,
-            0,
+            SchemaIdCheck::Current(0),
             0,
             Some(FormatVersion::V2),
             3,
@@ -484,10 +507,10 @@ pub(super) mod tests {
         });
 
         let error = run_with_retry_from_table(
-            Some(table),
+            Some(table.clone()),
             catalog.clone(),
-            table_ident,
-            7,
+            table_ident.clone(),
+            SchemaIdCheck::Current(7),
             0,
             None,
             3,
@@ -499,6 +522,74 @@ pub(super) mod tests {
 
         assert!(error.to_string().contains("schema evolution not supported"));
         assert_eq!(catalog.loads.load(Ordering::SeqCst), 0);
+
+        let error = run_with_retry_from_table(
+            Some(table),
+            catalog.clone(),
+            table_ident,
+            SchemaIdCheck::Known(7),
+            0,
+            None,
+            3,
+            log_context(),
+            |_table| async { Ok::<_, CommitError>(()) },
+        )
+        .await
+        .expect_err("an unknown schema must fail");
+
+        assert!(error.to_string().contains("is not a schema of the table"));
+        assert_eq!(catalog.loads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn known_schema_check_accepts_historical_schema() {
+        let table = test_table();
+        let schema_id = table.metadata().current_schema_id();
+        // Evolve the schema, so the files written with `schema_id` predate the current schema.
+        let evolved_schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                NestedField::optional(2, "v", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .unwrap();
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_current_schema(evolved_schema)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        assert_ne!(metadata.current_schema_id(), schema_id);
+        let table = Table::builder()
+            .identifier(table.identifier().clone())
+            .file_io(table.file_io().clone())
+            .runtime(Runtime::try_current().unwrap())
+            .metadata(metadata)
+            .build()
+            .unwrap();
+        let table_ident = table.identifier().clone();
+        let catalog = Arc::new(CountingCatalog {
+            table: table.clone(),
+            loads: AtomicUsize::new(0),
+            stall_after_first_load: false,
+        });
+
+        run_with_retry_from_table(
+            Some(table),
+            catalog,
+            table_ident,
+            SchemaIdCheck::Known(schema_id),
+            0,
+            None,
+            3,
+            log_context(),
+            |_table| async { Ok::<_, CommitError>(()) },
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -515,7 +606,7 @@ pub(super) mod tests {
             Some(table),
             catalog.clone(),
             TableIdent::new(NamespaceIdent::new("db".to_owned()), "other".to_owned()),
-            0,
+            SchemaIdCheck::Current(0),
             0,
             None,
             3,

@@ -87,7 +87,10 @@ pub struct CompactionResolverExecutor {
     ctx: ActorContextRef,
     sink_id: SinkId,
     iceberg_config: IcebergConfig,
-    pk_indices: Vec<usize>,
+    /// Names of the primary-key columns, in downstream PK order. They are resolved to Iceberg
+    /// field ids for each task: data files written under different schemas of the table place
+    /// the same column at different positions, but always under the same field id.
+    pk_column_names: Vec<String>,
     pk_data_types: Vec<DataType>,
     chunk_size: usize,
     local_barrier_manager: LocalBarrierManager,
@@ -154,7 +157,7 @@ impl CompactionResolverExecutor {
         ctx: ActorContextRef,
         sink_id: SinkId,
         iceberg_config: IcebergConfig,
-        pk_indices: Vec<usize>,
+        pk_column_names: Vec<String>,
         pk_data_types: Vec<DataType>,
         chunk_size: usize,
         local_barrier_manager: LocalBarrierManager,
@@ -165,7 +168,7 @@ impl CompactionResolverExecutor {
             ctx,
             sink_id,
             iceberg_config,
-            pk_indices,
+            pk_column_names,
             pk_data_types,
             chunk_size,
             local_barrier_manager,
@@ -210,6 +213,18 @@ impl CompactionResolverExecutor {
             .metadata()
             .current_snapshot()
             .context("table has no current snapshot to resolve compaction against")?;
+        // Primary-key columns are never added or dropped, so their field ids are stable across
+        // every schema the input and output files may have been written with.
+        let current_schema = table.metadata().current_schema();
+        let pk_field_ids = self
+            .pk_column_names
+            .iter()
+            .map(|name| {
+                current_schema.field_id_by_name(name).with_context(|| {
+                    format!("primary-key column `{name}` is missing in the Iceberg table")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         // The primary keys deleted during the compaction window, recovered from the input data files.
         // Without a commit after R, nothing was deleted during the window.
@@ -222,7 +237,7 @@ impl CompactionResolverExecutor {
                 snapshot_r,
                 snapshot_n,
                 &task_input.input_data_file_paths,
-                &self.pk_indices,
+                &pk_field_ids,
             )
             .instrument_await("compaction_resolver_collect_delete_diff")
             .await?
@@ -249,6 +264,7 @@ impl CompactionResolverExecutor {
             file_io,
             data_file_locator.as_ref(),
             &task_input.output_data_file_paths,
+            &pk_field_ids,
             Arc::new(delete_diff_pk_set),
             &mut conflicts,
         ) {
@@ -281,6 +297,7 @@ impl CompactionResolverExecutor {
         file_io: &'a FileIO,
         data_file_locator: Option<&'a PkIndexDataFileLocator>,
         output_data_file_paths: &'a [String],
+        pk_field_ids: &'a [i32],
         delete_diff_pk_set: Arc<HashSet<CompactionPk>>,
         conflicts: &'a mut HashMap<String, DeleteVector>,
     ) {
@@ -303,7 +320,7 @@ impl CompactionResolverExecutor {
             "compaction resolver planned output scan"
         );
 
-        let pk_indices: Arc<[usize]> = self.pk_indices.as_slice().into();
+        let pk_field_ids: Arc<[i32]> = pk_field_ids.into();
         let (chunk_tx, mut chunk_rx) = mpsc::channel(OUTPUT_SCAN_CHANNEL_CAPACITY);
         let permits = Arc::new(Semaphore::new(OUTPUT_SCAN_CONCURRENCY));
         let split_paths: Vec<Arc<str>> = splits.iter().map(|split| split.path.clone()).collect();
@@ -314,7 +331,7 @@ impl CompactionResolverExecutor {
                     let scan = scan_output_split(
                         file_io.clone(),
                         split,
-                        pk_indices.clone(),
+                        pk_field_ids.clone(),
                         self.chunk_size,
                         delete_diff_pk_set.clone(),
                         chunk_tx.clone(),
@@ -444,7 +461,7 @@ async fn collect_delete_diff_pks(
     snapshot_r: &SnapshotRef,
     snapshot_n: &SnapshotRef,
     input_data_file_paths: &[String],
-    pk_indices: &[usize],
+    pk_field_ids: &[i32],
 ) -> Result<HashSet<CompactionPk>, SinkError> {
     let file_io = table.file_io();
     let input_paths: HashSet<&str> = input_data_file_paths.iter().map(String::as_str).collect();
@@ -484,7 +501,7 @@ async fn collect_delete_diff_pks(
             if diff.is_empty() {
                 return Ok(Vec::new());
             }
-            scan_input_pks_at_positions(file_io, input_path, pk_indices, &diff).await
+            scan_input_pks_at_positions(file_io, input_path, pk_field_ids, &diff).await
         },
     ))
     .buffer_unordered(DELETE_DIFF_CONCURRENCY)
@@ -569,35 +586,44 @@ async fn collect_input_delete_files(
     Ok(map)
 }
 
-/// Builds a projection for PK root columns and maps the projected physical order back to the
-/// downstream PK order.
+/// Builds a projection for the PK root columns, found by their Iceberg field ids, and maps the
+/// projected physical order back to the downstream PK order.
 fn pk_projection(
     parquet_schema: &SchemaDescriptor,
-    pk_indices: &[usize],
+    pk_field_ids: &[i32],
 ) -> Result<(ProjectionMask, Vec<usize>), SinkError> {
-    let root_count = parquet_schema.root_schema().get_fields().len();
-    let mut physical_indices = Vec::with_capacity(pk_indices.len());
-    let mut seen = HashSet::with_capacity(pk_indices.len());
+    let roots = parquet_schema.root_schema().get_fields();
+    let mut physical_indices = Vec::with_capacity(pk_field_ids.len());
+    let mut seen = HashSet::with_capacity(pk_field_ids.len());
 
-    for &pk_index in pk_indices {
-        if pk_index >= root_count {
+    for &field_id in pk_field_ids {
+        if !seen.insert(field_id) {
             return Err(SinkError::Iceberg(anyhow!(
-                "pk index {pk_index} is out of range for parquet schema with {root_count} root columns"
+                "duplicate pk field id {field_id}"
             )));
         }
-        if !seen.insert(pk_index) {
-            return Err(SinkError::Iceberg(anyhow!("duplicate pk index {pk_index}")));
-        }
-        physical_indices.push(pk_index);
+        let root_index = roots
+            .iter()
+            .position(|root| {
+                let info = root.get_basic_info();
+                info.has_id() && info.id() == field_id
+            })
+            .ok_or_else(|| {
+                SinkError::Iceberg(anyhow!(
+                    "pk field id {field_id} is missing in the parquet schema"
+                ))
+            })?;
+        physical_indices.push(root_index);
     }
 
+    let pk_physical_indices = physical_indices.clone();
     physical_indices.sort_unstable();
-    let pk_order = pk_indices
+    let pk_order = pk_physical_indices
         .iter()
-        .map(|pk_index| {
+        .map(|root_index| {
             physical_indices
-                .binary_search(pk_index)
-                .expect("validated pk index must be projected")
+                .binary_search(root_index)
+                .expect("pk root column must be projected")
         })
         .collect();
     let projection = ProjectionMask::roots(parquet_schema, physical_indices);
@@ -608,7 +634,7 @@ fn pk_projection(
 async fn scan_input_pks_at_positions(
     file_io: &FileIO,
     path: &str,
-    pk_indices: &[usize],
+    pk_field_ids: &[i32],
     want_positions: &DeleteVector,
 ) -> Result<Vec<OwnedRow>, SinkError> {
     let mut results = Vec::new();
@@ -618,7 +644,7 @@ async fn scan_input_pks_at_positions(
     let builder = ParquetRecordBatchStreamBuilder::new(ParquetFileReader::new(metadata, reader))
         .await
         .map_err(|e| anyhow!(e).context(format!("open parquet reader for {path}")))?;
-    let (projection, pk_order) = pk_projection(builder.parquet_schema(), pk_indices)?;
+    let (projection, pk_order) = pk_projection(builder.parquet_schema(), pk_field_ids)?;
     let mut stream = builder
         .with_projection(projection)
         .build()
@@ -783,7 +809,7 @@ async fn plan_output_file_splits(
 async fn scan_output_split(
     file_io: FileIO,
     split: OutputScanSplit,
-    pk_indices: Arc<[usize]>,
+    pk_field_ids: Arc<[i32]>,
     chunk_size: usize,
     delete_diff_pk_set: Arc<HashSet<CompactionPk>>,
     chunk_tx: OutputChunkSender,
@@ -791,7 +817,7 @@ async fn scan_output_split(
     match scan_output_split_inner(
         &file_io,
         split,
-        &pk_indices,
+        &pk_field_ids,
         chunk_size,
         &delete_diff_pk_set,
         &chunk_tx,
@@ -810,7 +836,7 @@ async fn scan_output_split(
 async fn scan_output_split_inner(
     file_io: &FileIO,
     split: OutputScanSplit,
-    pk_indices: &[usize],
+    pk_field_ids: &[i32],
     chunk_size: usize,
     delete_diff_pk_set: &HashSet<CompactionPk>,
     chunk_tx: &OutputChunkSender,
@@ -823,7 +849,7 @@ async fn scan_output_split_inner(
         file_io.new_input(path)?.reader().await?,
     );
     let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, split.reader_metadata);
-    let (projection, pk_order) = pk_projection(builder.parquet_schema(), pk_indices)?;
+    let (projection, pk_order) = pk_projection(builder.parquet_schema(), pk_field_ids)?;
     let mut stream = builder
         .with_projection(projection)
         .with_row_groups(vec![split.row_group])
@@ -992,9 +1018,11 @@ mod tests {
                 .with_fields(
                     ["column_0", "column_1", "column_2", "column_3", "column_4"]
                         .into_iter()
-                        .map(|name| {
+                        .enumerate()
+                        .map(|(i, name)| {
                             Arc::new(
                                 Type::primitive_type_builder(name, PhysicalType::INT32)
+                                    .with_id(Some(10 + i as i32))
                                     .build()
                                     .unwrap(),
                             )
@@ -1010,11 +1038,14 @@ mod tests {
     fn test_pk_projection_restores_downstream_pk_order() {
         let parquet_schema = test_parquet_schema();
 
-        let (_, order) = pk_projection(&parquet_schema, &[2, 0, 1]).unwrap();
+        let (_, order) = pk_projection(&parquet_schema, &[12, 10, 11]).unwrap();
         assert_eq!(order, vec![2, 0, 1]);
 
-        let (_, order) = pk_projection(&parquet_schema, &[4, 1, 3]).unwrap();
+        let (_, order) = pk_projection(&parquet_schema, &[14, 11, 13]).unwrap();
         assert_eq!(order, vec![2, 0, 1]);
+
+        pk_projection(&parquet_schema, &[15]).unwrap_err();
+        pk_projection(&parquet_schema, &[10, 10]).unwrap_err();
     }
 
     #[test]
@@ -1353,10 +1384,15 @@ mod tests {
              5
              6",
         );
+        // The resolver projects pk columns by Iceberg field id, carried in the parquet schema.
         let schema = Arc::new(arrow_schema::Schema::new(vec![
             IcebergArrowConvert
                 .to_arrow_field("id", &DataType::Int32)
-                .unwrap(),
+                .unwrap()
+                .with_metadata(std::collections::HashMap::from([(
+                    parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_owned(),
+                    "1".to_owned(),
+                )])),
         ]));
         let batch = IcebergArrowConvert
             .to_record_batch(schema.clone(), &pk_chunk)
@@ -1402,7 +1438,7 @@ mod tests {
             if let Some(dv) = scan_output_split(
                 file_io.clone(),
                 split,
-                Arc::from([0]),
+                Arc::from([1]),
                 1,
                 deleted.clone(),
                 tx.clone(),

@@ -72,6 +72,14 @@ pub enum WriterInputMode {
 /// and tracking row positions. Commit is handled by the executor, not the writer.
 #[async_trait::async_trait]
 pub trait IcebergWriter: Send + 'static {
+    /// Loads the Iceberg table once meta has committed through `wait_epoch`, and prepares to
+    /// write. Called once, after the executor yields its first barrier and before any other
+    /// method. Returns the locator of data files if the PK index stores file uuids.
+    async fn init(
+        &mut self,
+        wait_epoch: u64,
+    ) -> StreamExecutorResult<Option<PkIndexDataFileLocator>>;
+
     /// Write a batch of insert rows. Returns the position of each row in the chunk (in order).
     async fn write_chunk(
         &mut self,
@@ -113,7 +121,7 @@ where
     /// The Iceberg data file writer.
     writer: W,
     /// Rebuilds data file paths from the uuids stored in the PK index. `None` for the legacy
-    /// layout, where the PK index stores full paths.
+    /// layout, where the PK index stores full paths. Set by [`IcebergWriter::init`].
     data_file_locator: Option<PkIndexDataFileLocator>,
     /// Buffer for accumulating delete position messages before the next barrier flush.
     delete_position_buffer: Option<DataChunkBuilder>,
@@ -140,7 +148,6 @@ where
         pk_indices: Vec<usize>,
         pk_index_state_table: StateTable<S>,
         writer: W,
-        data_file_locator: Option<PkIndexDataFileLocator>,
         chunk_size: usize,
         lookup_concurrency: usize,
         max_batch_rows: usize,
@@ -154,7 +161,7 @@ where
             pk_indices,
             pk_index_state_table,
             writer,
-            data_file_locator,
+            data_file_locator: None,
             delete_position_buffer: None,
             mode: WriterInputMode::Normal,
             chunk_size,
@@ -451,6 +458,12 @@ where
         let first_epoch = barrier.epoch;
         yield Message::Barrier(barrier);
         self.pk_index_state_table.init_epoch(first_epoch).await?;
+
+        // A schema change starts new writers at its switch barrier, and meta changes the Iceberg
+        // schema when it commits the epoch before that barrier. Load the table only after that
+        // commit, so its schema is the one this writer writes. The first barrier must be yielded
+        // before waiting, otherwise it could never be collected and the epoch never committed.
+        self.data_file_locator = self.writer.init(first_epoch.prev).await?;
 
         loop {
             let mode = std::mem::replace(&mut self.mode, WriterInputMode::Normal);

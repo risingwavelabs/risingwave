@@ -436,7 +436,9 @@ message IcebergWithPkIndexPositionDeleteMergerNode {
 // fields were never persisted as part of an actor definition.
 message CompactionResolverNode {
   message PkColumn {
-    // Column position in the Iceberg data-file row.
+    // Deprecated: unused. The resolver finds primary-key columns in data files by their Iceberg
+    // field ids, resolved from `column_desc.name`, because data files written under different
+    // schemas of the table place the same column at different positions.
     uint32 data_file_index = 1;
     // Type and identity of the corresponding primary-key column.
     plan_common.ColumnDesc column_desc = 2;
