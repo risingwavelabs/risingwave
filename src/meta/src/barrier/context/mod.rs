@@ -91,6 +91,8 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
     ) -> impl Future<Output = MetaResult<HummockVersionStats>> + Send + '_;
 
     async fn next_scheduled(&self) -> Scheduled;
+    async fn next_buffered_drop(&self, databases: &[DatabaseId]) -> DatabaseId;
+    async fn apply_buffered_drops(&self, database_id: DatabaseId) -> MetaResult<()>;
     fn abort_and_mark_blocked(
         &self,
         database_id: Option<DatabaseId>,

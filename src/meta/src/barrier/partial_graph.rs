@@ -195,10 +195,10 @@ impl ResetPartialGraphCollector {
             .expect("non-duplicate");
     }
 
-    fn try_finish(
+    fn poll_reset(
         &mut self,
         waiting_for_init: impl Fn(WorkerId) -> bool,
-    ) -> Option<HashMap<WorkerId, ResetPartialGraphResponse>> {
+    ) -> Option<PartialGraphEvent<'static>> {
         // A broken stream alone does not fence old actors. A worker that missed reset
         // must acknowledge a new Init or leave the cluster before its tables are released.
         let worker_done = |id: &WorkerId| {
@@ -211,10 +211,18 @@ impl ResetPartialGraphCollector {
         {
             drop.notifier.notify_collected();
         }
-        (self.remaining_workers.is_empty()
-            && self.pending_drops.is_empty()
-            && self.required_workers.iter().all(worker_done))
-        .then(|| take(&mut self.reset_resps))
+        let had_actors = !self.required_workers.is_empty();
+        self.required_workers.retain(|id| !worker_done(id));
+        if !self.required_workers.is_empty() {
+            return None;
+        }
+        if self.remaining_workers.is_empty() && self.pending_drops.is_empty() {
+            Some(PartialGraphEvent::Reset(take(&mut self.reset_resps)))
+        } else if had_actors {
+            Some(PartialGraphEvent::ActorsStopped)
+        } else {
+            None
+        }
     }
 }
 
@@ -283,6 +291,8 @@ pub(super) struct CollectedBarrier<'a> {
 
 pub(super) enum PartialGraphEvent<'a> {
     BarrierCollected(CollectedBarrier<'a>),
+    /// Recheck buffered DROPs while other workers are still acknowledging the reset.
+    ActorsStopped,
     Reset(HashMap<WorkerId, ResetPartialGraphResponse>),
     Initialized,
     Error(WorkerId),
@@ -474,6 +484,13 @@ impl PartialGraphManager {
             self.graphs
                 .insert(partial_graph_id, PartialGraphStatus::Resetting(collector));
         }
+    }
+
+    pub(super) fn actors_stopped(&self, id: PartialGraphId) -> bool {
+        let PartialGraphStatus::Resetting(collector) = &self.graphs[&id] else {
+            unreachable!("expected resetting graph {id}")
+        };
+        collector.required_workers.is_empty()
     }
 
     pub(super) fn join_independent_drop(
@@ -731,14 +748,13 @@ impl PartialGraphManager {
                     }
                 }
                 PartialGraphStatus::Resetting(collector) => {
-                    if let Some(resps) =
-                        collector.try_finish(|id| self.control_stream_manager.waiting_for_init(id))
+                    if let Some(event) =
+                        collector.poll_reset(|id| self.control_stream_manager.waiting_for_init(id))
                     {
-                        self.graphs.remove(&partial_graph_id);
-                        return PartialGraphManagerEvent::PartialGraph(
-                            partial_graph_id,
-                            PartialGraphEvent::Reset(resps),
-                        );
+                        if matches!(event, PartialGraphEvent::Reset(_)) {
+                            self.graphs.remove(&partial_graph_id);
+                        }
+                        return PartialGraphManagerEvent::PartialGraph(partial_graph_id, event);
                     }
                 }
                 PartialGraphStatus::Initializing {
@@ -822,13 +838,15 @@ impl PartialGraphManager {
                                 }
                                 PartialGraphStatus::Resetting(collector) => {
                                     collector.collect(worker_id, resp);
-                                    if let Some(resps) = collector.try_finish(|id| {
+                                    if let Some(event) = collector.poll_reset(|id| {
                                         self.control_stream_manager.waiting_for_init(id)
                                     }) {
-                                        self.graphs.remove(&partial_graph_id);
+                                        if matches!(event, PartialGraphEvent::Reset(_)) {
+                                            self.graphs.remove(&partial_graph_id);
+                                        }
                                         return PartialGraphManagerEvent::PartialGraph(
                                             partial_graph_id,
-                                            PartialGraphEvent::Reset(resps),
+                                            event,
                                         );
                                     }
                                 }
@@ -919,8 +937,11 @@ mod tests {
             pending_drops: vec![],
         };
         // The scheduler can buffer a DROP at any point before runtime reload.
-        assert!(collector.try_finish(|id| id == WorkerId::new(1)).is_none());
-        assert!(collector.try_finish(|_| false).is_some());
+        assert!(collector.poll_reset(|id| id == WorkerId::new(1)).is_none());
+        assert!(matches!(
+            collector.poll_reset(|_| false),
+            Some(PartialGraphEvent::Reset(_))
+        ));
     }
 
     #[tokio::test]
@@ -960,13 +981,13 @@ mod tests {
             pending_drops: state.into_pending_drops(),
         };
         // An open stream is not an acknowledgement while worker 2 is still pending.
-        assert!(collector.try_finish(|id| id == WorkerId::new(3)).is_none());
+        assert!(collector.poll_reset(|id| id == WorkerId::new(3)).is_none());
         assert!(matches!(
             receivers[1][0].try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
         collector.collect(2.into(), ResetPartialGraphResponse::default());
-        assert!(collector.try_finish(|id| id == WorkerId::new(3)).is_none());
+        assert!(collector.poll_reset(|id| id == WorkerId::new(3)).is_none());
         let mut pending = receivers.pop().unwrap();
         for ready in receivers {
             wait_collection(ready).await.unwrap();
@@ -976,11 +997,17 @@ mod tests {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
         // Reinitializing or removing worker 3 makes its old actors obsolete.
-        assert!(collector.try_finish(|_| false).is_none());
+        assert!(matches!(
+            collector.poll_reset(|_| false),
+            Some(PartialGraphEvent::ActorsStopped)
+        ));
+        assert!(collector.poll_reset(|_| false).is_none());
         wait_collection(pending).await.unwrap();
         // The unrelated worker only delays reuse of the graph ID.
         collector.collect(4.into(), ResetPartialGraphResponse::default());
-        let responses = collector.try_finish(|_| false).unwrap();
+        let Some(PartialGraphEvent::Reset(responses)) = collector.poll_reset(|_| false) else {
+            panic!("expected reset completion");
+        };
         assert_eq!(responses.len(), 2);
     }
 

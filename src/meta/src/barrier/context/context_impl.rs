@@ -170,6 +170,16 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         self.scheduled_barriers.next_scheduled().await
     }
 
+    async fn next_buffered_drop(&self, databases: &[DatabaseId]) -> DatabaseId {
+        self.scheduled_barriers.next_buffered_drop(databases).await
+    }
+
+    async fn apply_buffered_drops(&self, database_id: DatabaseId) -> MetaResult<()> {
+        self.apply_pre_applied_drop_cancel(Some(database_id))
+            .await?;
+        Ok(())
+    }
+
     fn abort_and_mark_blocked(
         &self,
         database_id: Option<DatabaseId>,

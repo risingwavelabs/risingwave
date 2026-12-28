@@ -584,6 +584,26 @@ impl PeriodicBarriers {
 }
 
 impl ScheduledBarriers {
+    /// Only observe the queue here. The worker applies cleanup outside select!
+    /// so cancellation cannot interrupt it between unregistering and notifying.
+    pub(super) async fn next_buffered_drop(&self, databases: &[DatabaseId]) -> DatabaseId {
+        let mut rx = self.inner.changed_tx.subscribe();
+        loop {
+            {
+                let queue = self.inner.queue.lock();
+                for &id in databases {
+                    if let Some(db) = queue.queue.get(&id)
+                        && db.status.is_blocked()
+                        && !db.queue.is_empty()
+                    {
+                        return id;
+                    }
+                }
+            }
+            rx.changed().await.unwrap();
+        }
+    }
+
     pub(super) async fn next_scheduled(&self) -> Scheduled {
         'outer: loop {
             let mut rx = self.inner.changed_tx.subscribe();
@@ -933,6 +953,14 @@ mod tests {
             _commit_info: crate::hummock::CommitEpochInfo,
         ) -> MetaResult<risingwave_pb::hummock::HummockVersionStats> {
             unimplemented!()
+        }
+
+        async fn next_buffered_drop(&self, _databases: &[DatabaseId]) -> DatabaseId {
+            std::future::pending().await
+        }
+
+        async fn apply_buffered_drops(&self, _database_id: DatabaseId) -> MetaResult<()> {
+            unreachable!()
         }
 
         fn abort_and_mark_blocked(

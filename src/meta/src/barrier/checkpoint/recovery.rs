@@ -84,6 +84,8 @@ pub(crate) struct DatabaseRecoveringState {
     stage: DatabaseRecoveringStage,
     /// Only the initial manual reset can complete without a preceding failure.
     is_adhoc_reset: bool,
+    /// After a cleanup error, let the normal reload retry with backoff.
+    defer_drop_cleanup: bool,
     retry_backoff_strategy: RetryBackoffStrategy,
     metrics: DatabaseRecoveryMetrics,
     /// Explicit RECOVER requests stay pending across reset and initialization retries.
@@ -133,6 +135,7 @@ impl DatabaseRecoveringState {
                 backoff_future: Some(backoff_future),
             },
             is_adhoc_reset: false,
+            defer_drop_cleanup: false,
             retry_backoff_strategy,
             metrics,
             waiters: vec![],
@@ -305,6 +308,7 @@ impl DatabaseStatusAction<'_, EnterReset> {
                             reset_resps: vec![],
                             backoff_future: None,
                         },
+                        defer_drop_cleanup: false,
                         is_adhoc_reset: matches!(self.action, EnterReset::Adhoc),
                         retry_backoff_strategy: get_retry_backoff_strategy(),
                         metrics,
@@ -361,6 +365,43 @@ impl CheckpointControl {
         Some(self.new_database_status_action(database_id, EnterReset::Adhoc))
     }
 
+    /// A buffered DROP can affect any job in the database. Wait for all its old
+    /// actors, including independent graphs, before releasing state.
+    pub(crate) fn databases_ready_for_drop(&self, graphs: &PartialGraphManager) -> Vec<DatabaseId> {
+        self.databases
+            .iter()
+            .filter_map(|(&id, status)| {
+                let DatabaseCheckpointControlStatus::Recovering(DatabaseRecoveringState {
+                    stage:
+                        DatabaseRecoveringStage::Resetting {
+                            resetting_partial_graphs,
+                            ..
+                        },
+                    defer_drop_cleanup: false,
+                    ..
+                }) = status
+                else {
+                    return None;
+                };
+                // Once reset finishes, runtime reload handles the queue as usual.
+                (!resetting_partial_graphs.is_empty()
+                    && resetting_partial_graphs
+                        .iter()
+                        .all(|&graph| graphs.actors_stopped(graph)))
+                .then_some(id)
+            })
+            .collect()
+    }
+
+    pub(crate) fn defer_drop_cleanup(&mut self, database_id: DatabaseId) {
+        let Some(DatabaseCheckpointControlStatus::Recovering(state)) =
+            self.databases.get_mut(&database_id)
+        else {
+            unreachable!("only recovering databases pre-apply DROPs")
+        };
+        state.defer_drop_cleanup = true;
+    }
+
     /// Global recovery replaces checkpoint control, but a database may still be
     /// recovering afterwards. Keep its callers until the new state is known.
     pub(crate) fn take_recovery_waiters(&mut self) -> Vec<(Option<DatabaseId>, Sender<()>)> {
@@ -381,7 +422,10 @@ impl CheckpointControl {
         if let Some(DatabaseCheckpointControlStatus::Recovering(state)) =
             database_id.and_then(|id| self.databases.get_mut(&id))
         {
-            state.waiters.push(sender);
+            state.waiters.retain(|tx| !tx.is_closed());
+            if !sender.is_closed() {
+                state.waiters.push(sender);
+            }
         } else if sender.send(()).is_err() {
             warn!(?database_id, "failed to notify finish of adhoc recovery");
         }
@@ -620,5 +664,45 @@ impl DatabaseStatusAction<'_, EnterRunning> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::manager::MetaSrvEnv;
+
+    #[tokio::test]
+    async fn test_cancelled_recovery_waiters_are_pruned() {
+        let id = DatabaseId::new(1);
+        let mut control = CheckpointControl::new(MetaSrvEnv::for_test().await);
+        control.databases.insert(
+            id,
+            DatabaseCheckpointControlStatus::Recovering(DatabaseRecoveringState::new_resetting(
+                id,
+                HashSet::new(),
+            )),
+        );
+        let (tx, first) = oneshot::channel();
+        control.notify_or_defer_recovery(Some(id), tx);
+        let (tx, cancelled) = oneshot::channel();
+        control.notify_or_defer_recovery(Some(id), tx);
+        drop(cancelled);
+        let (tx, second) = oneshot::channel();
+        control.notify_or_defer_recovery(Some(id), tx);
+        let (tx, closed) = oneshot::channel();
+        drop(closed);
+        control.notify_or_defer_recovery(Some(id), tx);
+
+        let waiters = control.take_recovery_waiters();
+        assert_eq!(waiters.len(), 2);
+        for (database_id, tx) in waiters {
+            assert_eq!(database_id, Some(id));
+            tx.send(()).unwrap();
+        }
+        first.await.unwrap();
+        second.await.unwrap();
     }
 }

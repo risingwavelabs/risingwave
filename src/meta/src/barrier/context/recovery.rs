@@ -464,7 +464,7 @@ impl GlobalBarrierWorkerContextImpl {
         Ok(())
     }
 
-    async fn apply_pre_applied_drop_cancel(
+    pub(super) async fn apply_pre_applied_drop_cancel(
         &self,
         database_id: Option<DatabaseId>,
     ) -> MetaResult<bool> {

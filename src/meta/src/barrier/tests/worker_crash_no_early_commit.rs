@@ -86,6 +86,14 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
         pending().await
     }
 
+    async fn next_buffered_drop(&self, _databases: &[DatabaseId]) -> DatabaseId {
+        std::future::pending().await
+    }
+
+    async fn apply_buffered_drops(&self, _database_id: DatabaseId) -> MetaResult<()> {
+        unreachable!()
+    }
+
     fn abort_and_mark_blocked(
         &self,
         _database_id: Option<DatabaseId>,

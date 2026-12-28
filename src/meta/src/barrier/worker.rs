@@ -610,6 +610,9 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
 
         // Start the event loop.
         loop {
+            let ready_for_drop = self
+                .checkpoint_control
+                .databases_ready_for_drop(&self.partial_graph_manager);
             tokio::select! {
                 biased;
 
@@ -816,6 +819,12 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                         self.failure_recovery(e).await;
                     }
                 }
+                database_id = self.context.next_buffered_drop(&ready_for_drop), if !ready_for_drop.is_empty() => {
+                    if let Err(err) = self.context.apply_buffered_drops(database_id).await {
+                        warn!(%database_id, error = %err.as_report(), "buffered DROP cleanup failed, retry during runtime reload");
+                        self.checkpoint_control.defer_drop_cleanup(database_id);
+                    }
+                }
                 event = self.partial_graph_manager.next_event(&self.context) => {
                     let result: MetaResult<()> = try {
                         match event {
@@ -876,6 +885,8 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                             None,
                                         ).await?;
                                     }
+                                    // Re-evaluate ready_for_drop on the next iteration.
+                                    PartialGraphEvent::ActorsStopped => {}
                                     PartialGraphEvent::Reset(reset_resps) => {
                                         self.checkpoint_control.on_partial_graph_reset(partial_graph_id, reset_resps);
                                     }
@@ -1426,6 +1437,8 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                 PartialGraphEvent::BarrierCollected(_) => {
                                     unreachable!("no barrier collected event on initializing")
                                 }
+                                // Global recovery pre-applies buffered DROPs during runtime reload.
+                                PartialGraphEvent::ActorsStopped => {}
                                 PartialGraphEvent::Reset(_) => {
                                     // Reset responses only carry diagnostic root errors. Recovery
                                     // itself only needs to track the partial graphs still resetting.
@@ -1574,7 +1587,10 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                             let _ = tx.send(Err(anyhow!("cluster under recovery[{}]", recovery_reason).into()));
                         }
                         BarrierManagerRequest::AdhocRecovery { database_id, sender } => {
-                            recover_txs.push((database_id, sender));
+                            recover_txs.retain(|(_, tx)| !tx.is_closed());
+                            if !sender.is_closed() {
+                                recover_txs.push((database_id, sender));
+                            }
                         }
                         BarrierManagerRequest::UpdateDatabaseBarrier(request) => {
                             update_barrier_requests.push(request);

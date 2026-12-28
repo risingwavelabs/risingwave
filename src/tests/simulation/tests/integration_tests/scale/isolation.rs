@@ -257,6 +257,51 @@ async fn test_drop_queued_during_database_reset() -> Result<()> {
 
 #[cfg(madsim)]
 #[tokio::test]
+async fn test_buffered_drop_does_not_wait_for_unrelated_worker() -> Result<()> {
+    use madsim::runtime::Handle;
+
+    let (mut cluster, mut session) = prepare_isolation_env().await?;
+    let mut admin = cluster.start_session();
+    let mut other = cluster.start_session();
+    let mut observer = cluster.start_session();
+    session.run("use group1").await?;
+    session.run("create table t1 (v int)").await?;
+    session.run("create table t2 (v int)").await?;
+    other.run("use group3").await?;
+    other.run("create table t3 (v int)").await?;
+
+    // Keep graph reuse blocked on compute-2 after the only actor host has reset.
+    Handle::current().pause("compute-2");
+    let mut recovery = Box::pin(admin.run("recover group1"));
+    tokio::select! {
+        result = &mut recovery => panic!("RECOVER finished before reset: {result:?}"),
+        result = wait_until(&mut observer, "select count(*) from rw_event_logs where event_type = 'DATABASE_RECOVERY_START'", "1") => result?,
+    }
+    // A buffered DROP holds the source tick lock, which other databases also need.
+    let mut dropping = Box::pin(session.run("drop table t1"));
+    assert!(
+        timeout(Duration::from_secs(1), &mut dropping)
+            .await
+            .is_err()
+    );
+    timeout(Duration::from_secs(5), other.run("drop table t3")).await??;
+    timeout(Duration::from_secs(1), dropping).await??;
+
+    // A later DROP must also wake the worker after all actor hosts have already reset.
+    timeout(Duration::from_secs(1), session.run("drop table t2")).await??;
+    // Graph reuse still needs the unrelated worker to acknowledge the reset.
+    assert!(
+        timeout(Duration::from_millis(100), &mut recovery)
+            .await
+            .is_err()
+    );
+    Handle::current().resume("compute-2");
+    timeout(Duration::from_secs(10), recovery).await??;
+    Ok(())
+}
+
+#[cfg(madsim)]
+#[tokio::test]
 async fn test_adhoc_database_recovery_during_last_drop() -> Result<()> {
     recover_during_last_drop(false).await
 }
