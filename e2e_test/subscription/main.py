@@ -577,9 +577,91 @@ def test_explain_cursor():
     execute_query("fetch next from cur",conn)
     drop_table_subscription()
 
+
+def test_cursor_resume(query_mode):
+    print(f"test_cursor_resume ({query_mode})")
+    connection_args = dict(host="localhost", port="4566", user="root", database="dev")
+    conn = psycopg2.connect(**connection_args)
+    resumed = psycopg2.connect(**connection_args)
+    try:
+        execute_insert("create table resume_t (id int primary key, payload int)", conn)
+        execute_insert("insert into resume_t values (10, 100), (20, 200)", conn)
+        execute_insert("create subscription resume_sub from resume_t with (retention = '1D')", conn)
+        execute_insert("create subscription other_sub from resume_t with (retention = '1D')", conn)
+        execute_insert("flush", conn)
+        execute_insert(f"set query_mode = {query_mode}", conn)
+        execute_insert(f"set query_mode = {query_mode}", resumed)
+        execute_insert(
+            "declare cur subscription cursor for resume_sub since begin() with (resume_metadata = true)",
+            conn,
+        )
+        execute_insert("update resume_t set payload = payload + 1", conn)
+        execute_insert("flush", conn)
+        execute_insert("insert into resume_t values (30, 300)", conn)
+        execute_insert("flush", conn)
+
+        (old,) = execute_query("fetch 1 from cur", conn)
+        while old[2] == "Insert":
+            (old,) = execute_query("fetch 1 from cur", conn)
+        assert old[:3] == (10, 100, "UpdateDelete"), old
+        (expected_vnode,) = execute_query("select _rw_vnode from resume_t where id = 10", conn)
+        assert len(old) == 6 and old[4] == expected_vnode[0], old
+        token = old[5]
+        assert token.startswith("rws1_"), token
+        conn.close()
+
+        try:
+            execute_insert(
+                f"declare wrong subscription cursor for other_sub since token '{token}'", resumed
+            )
+        except psycopg2.Error as error:
+            assert "different subscription or table layout" in str(error), error
+            resumed.rollback()
+        else:
+            raise AssertionError("resume token from another subscription was accepted")
+
+        execute_insert(
+            f"declare cur subscription cursor for resume_sub since token '{token}'", resumed
+        )
+        new, = execute_query("fetch 1 from cur", resumed)
+        assert new[:3] == (10, 101, "UpdateInsert"), new
+        assert new[3:5] == old[3:5] and new[5] != token, (old, new)
+
+        # A second key in the same epoch must still be read after resuming mid-update.
+        old_next, = execute_query("fetch 1 from cur", resumed)
+        new_next, = execute_query("fetch 1 from cur", resumed)
+        assert old_next[:3] == (20, 200, "UpdateDelete"), old_next
+        assert new_next[:3] == (20, 201, "UpdateInsert"), new_next
+
+        # Resume after the final operation in an epoch, then read the next epoch.
+        execute_insert("close cur", resumed)
+        execute_insert(
+            f"declare cur subscription cursor for resume_sub since token '{new_next[5]}'",
+            resumed,
+        )
+        latest, = execute_query("fetch 1 from cur", resumed)
+        assert latest[:3] == (30, 300, "Insert"), latest
+        assert execute_query("fetch 1 from cur", resumed) == []
+
+        execute_insert("declare legacy subscription cursor for resume_sub full", resumed)
+        (legacy,) = execute_query("fetch 1 from legacy", resumed)
+        assert len(legacy) == 4, legacy
+    finally:
+        conn.close()
+        resumed.rollback()
+        try:
+            execute_insert("drop subscription if exists other_sub", resumed)
+            execute_insert("drop subscription if exists resume_sub", resumed)
+            execute_insert("drop table if exists resume_t", resumed)
+        finally:
+            resumed.close()
+
+
 if __name__ == "__main__":
     test_cursor_snapshot()
     test_cursor_op()
+    test_cursor_resume("local")
+    test_cursor_resume("distributed")
     test_cursor_snapshot_log_store()
     test_cursor_since_rw_timestamp()
     test_cursor_since_now()

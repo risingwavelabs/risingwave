@@ -1498,7 +1498,10 @@ async fn test_iter_log() {
                         .iter_log(
                             (min_epoch, max_epoch),
                             key_range.clone(),
-                            ReadLogOptions { table_id },
+                            ReadLogOptions {
+                                table_id,
+                                require_end_epoch: false,
+                            },
                         )
                         .await
                         .unwrap();

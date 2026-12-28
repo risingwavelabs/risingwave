@@ -208,6 +208,11 @@ message LogRowSeqScanNode {
   common.BatchQueryEpoch new_epoch = 5;
   bool ordered = 6;
   ScanRange scan_range = 7;
+  // Append the vnode, operation ordinal and encoded storage PK as internal metadata.
+  bool emit_resume_metadata = 8;
+  // Inclusive encoded PK bound, without the vnode prefix.
+  optional bytes resume_pk = 9;
+  uint32 resume_after_op = 10;
 }
 
 message InsertNode {

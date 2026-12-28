@@ -3190,13 +3190,15 @@ impl Parser<'_> {
                         self.expect_token(&Token::LParen)?;
                         self.expect_token(&Token::RParen)?;
                         Ok(Since::ProcessTime)
+                    } else if ident.real_value() == "token" {
+                        Ok(Since::Token(self.parse_literal_string()?))
                     } else if ident.real_value() == "begin" {
                         self.expect_token(&Token::LParen)?;
                         self.expect_token(&Token::RParen)?;
                         Ok(Since::Begin)
                     } else {
                         parser_err!(
-                            "Expected proctime(), begin() or now(), found: {}",
+                            "Expected proctime(), begin(), now() or TOKEN, found: {}",
                             ident.real_value()
                         )
                     }
