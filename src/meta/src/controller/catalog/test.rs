@@ -1020,6 +1020,8 @@ mod tests {
             schema_id: TEST_SCHEMA_ID,
             database_id: TEST_DATABASE_ID,
             name: "creating_shared_source".to_owned(),
+            definition: "CREATE SOURCE creating_shared_source WITH (connector = 'postgres-cdc')"
+                .to_owned(),
             owner: TEST_OWNER_ID as _,
             info: Some(StreamSourceInfo {
                 cdc_source_job: true,
@@ -1100,6 +1102,13 @@ mod tests {
 
         drop(inner);
 
+        // SHOW JOBS includes INITIAL jobs, but recovery only tracks CREATING jobs.
+        let initial = mgr.list_creating_jobs(true, None).await?;
+        assert!(initial.iter().any(|(id, definition, ..)| {
+            *id == source_job_id && definition == "CREATE SOURCE creating_shared_source"
+        }));
+        assert!(mgr.list_creating_jobs(false, None).await?.is_empty());
+
         let downstreams = FragmentDownstreamRelation::new();
         let mut add_notifications = vec![];
         for creating_job_id in [job_id, index_job_id, source_job_id, sink_job_id] {
@@ -1118,6 +1127,21 @@ mod tests {
             };
             add_notifications.push(object_group);
         }
+
+        // Global and per-database recovery must include the shared source exactly once.
+        for database_id in [None, Some(TEST_DATABASE_ID)] {
+            let jobs = mgr.list_creating_jobs(false, database_id).await?;
+            assert_eq!(jobs.len(), 4);
+            assert_eq!(
+                jobs.into_iter().map(|job| job.0).collect::<HashSet<_>>(),
+                HashSet::from([job_id, index_job_id, source_job_id, sink_job_id])
+            );
+        }
+        assert!(
+            mgr.list_creating_jobs(false, Some(DatabaseId::new(999)))
+                .await?
+                .is_empty()
+        );
 
         assert!(add_notifications[0].objects.iter().any(|object| matches!(
             &object.object_info,
@@ -1182,6 +1206,8 @@ mod tests {
         let (operation, _, _, _) = mgr.finish_streaming_job_inner(&txn, sink_job_id).await?;
         assert_eq!(operation, NotificationOperation::Update);
         txn.commit().await?;
+        drop(inner);
+        assert!(mgr.list_creating_jobs(true, None).await?.is_empty());
 
         Ok(())
     }

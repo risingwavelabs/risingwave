@@ -15,6 +15,7 @@
 use risingwave_common::catalog::FragmentTypeMask;
 use risingwave_common::id::JobId;
 use risingwave_meta_model::refresh_job::{self, RefreshState};
+use risingwave_sqlparser::ast::Ident;
 use sea_orm::prelude::DateTime;
 
 use super::*;
@@ -136,7 +137,7 @@ impl CatalogController {
             streaming_job::Column::CreateType,
             streaming_job::Column::IsServerlessBackfill,
         ];
-        let mut table_info: Vec<(JobId, String, DateTime, CreateType, bool)> = Table::find()
+        let mut jobs: Vec<(JobId, String, DateTime, CreateType, bool)> = Table::find()
             .select_only()
             .columns([table::Column::TableId, table::Column::Definition])
             .columns(object_columns)
@@ -154,14 +155,30 @@ impl CatalogController {
             .columns(streaming_job_columns)
             .join(JoinType::LeftJoin, sink::Relation::Object.def())
             .join(JoinType::LeftJoin, object::Relation::StreamingJob.def())
+            .filter(filter_cond.clone())
+            .into_tuple()
+            .all(&inner.db)
+            .await?;
+        // Only standalone source jobs have a streaming_job row of their own. Use the name
+        // for SHOW JOBS so that connector options in the source definition stay private.
+        let source_info: Vec<(JobId, String, DateTime, CreateType, bool)> = Source::find()
+            .select_only()
+            .columns([source::Column::SourceId, source::Column::Name])
+            .columns(object_columns)
+            .columns(streaming_job_columns)
+            .join(JoinType::InnerJoin, source::Relation::Object.def())
+            .join(JoinType::InnerJoin, object::Relation::StreamingJob.def())
             .filter(filter_cond)
             .into_tuple()
             .all(&inner.db)
             .await?;
 
-        table_info.extend(sink_info);
-
-        Ok(table_info)
+        jobs.extend(sink_info);
+        for (id, name, init_at, create_type, serverless) in source_info {
+            let statement = format!("CREATE SOURCE {}", Ident::from_real_value(&name));
+            jobs.push((id, statement, init_at, create_type, serverless));
+        }
+        Ok(jobs)
     }
 
     pub async fn list_databases(&self) -> MetaResult<Vec<PbDatabase>> {
