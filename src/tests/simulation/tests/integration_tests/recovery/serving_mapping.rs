@@ -19,6 +19,36 @@ use anyhow::Result;
 use risingwave_simulation::cluster::{Cluster, Configuration};
 use tokio::time::sleep;
 
+fn split_role_config() -> Configuration {
+    let mut config = Configuration::for_background_ddl();
+    config.compute_nodes = 2;
+    config.compute_node_roles =
+        HashMap::from([(1, "streaming".to_owned()), (2, "serving".to_owned())]);
+    config
+}
+
+#[tokio::test]
+async fn test_insert_from_singleton_scan_with_split_roles() -> Result<()> {
+    let mut cluster = Cluster::start(split_role_config()).await?;
+    let mut session = cluster.start_session();
+    session.run("CREATE TABLE src (v bigint)").await?;
+    session
+        .run("CREATE MATERIALIZED VIEW singleton_mv AS SELECT count(*) AS c FROM src")
+        .await?;
+    session.run("CREATE TABLE dst (c bigint)").await?;
+    session.run("INSERT INTO src VALUES (10), (20)").await?;
+    session.flush().await?;
+
+    // With distributed DML disabled, the singleton scan and writer share a task.
+    // Only the streaming worker has a DML reader for dst.
+    session
+        .run("INSERT INTO dst SELECT c FROM singleton_mv")
+        .await?;
+    session.flush().await?;
+    assert_eq!(session.run("SELECT c FROM dst").await?, "2");
+    Ok(())
+}
+
 /// Test that the serving vnode mapping is available to the frontend even before
 /// the barrier manager finishes recovery.
 ///
@@ -47,15 +77,7 @@ use tokio::time::sleep;
 /// (recovery never completed — the streaming CN is still down).
 #[tokio::test]
 async fn test_serving_mapping_available_before_recovery() -> Result<()> {
-    let config = {
-        let mut c = Configuration::for_background_ddl();
-        // Two compute nodes: streaming-only + serving-only.
-        c.compute_nodes = 2;
-        c.compute_node_roles =
-            HashMap::from([(1, "streaming".to_owned()), (2, "serving".to_owned())]);
-        c
-    };
-    let mut cluster = Cluster::start(config).await?;
+    let mut cluster = Cluster::start(split_role_config()).await?;
     let mut session = cluster.start_session();
 
     // Step 1: Create a table and insert data.
