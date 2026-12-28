@@ -955,6 +955,13 @@ mod tests {
             unimplemented!()
         }
 
+        async fn finish_iceberg_pk_index_sink_schema_changes(
+            &self,
+            _sink_ids: Vec<risingwave_meta_model::SinkId>,
+        ) -> MetaResult<()> {
+            unimplemented!()
+        }
+
         fn advance_iceberg_pk_index_sink_committed_epochs(
             &self,
             _epochs: impl IntoIterator<Item = (PartialGraphId, u64)>,

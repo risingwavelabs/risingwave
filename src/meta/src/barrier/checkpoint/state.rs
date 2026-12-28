@@ -1334,6 +1334,22 @@ impl DatabaseCheckpointControl {
             }
 
             Some(Command::ReplaceStreamJob(plan)) => {
+                // Iceberg pk-index sinks following the table switch to their new plans when they
+                // reach this barrier in their own partial graphs.
+                for change in &plan.pk_index_sink_schema_changes {
+                    let Some(IndependentCheckpointJob::IcebergV3(job)) = self
+                        .independent_checkpoint_job_controls
+                        .get_mut(&change.sink_id.as_job_id())
+                        .and_then(IndependentCheckpointJobControl::running_mut)
+                    else {
+                        return Err(anyhow::anyhow!(
+                            "Iceberg V3 independent job for sink {} is not running",
+                            change.sink_id
+                        )
+                        .into());
+                    };
+                    job.queue_schema_switch(&barrier_info, change.clone());
+                }
                 let ensembles = resolve_no_shuffle_ensembles(
                     &plan.new_fragments,
                     &plan.upstream_fragment_downstreams,
@@ -2042,6 +2058,16 @@ impl DatabaseCheckpointControl {
                         .map(|mutation| (mutation, notifier.as_mut()))
                 };
                 job.on_new_upstream_barrier(partial_graph_manager, &barrier_info, job_mutation)?;
+            }
+            if let IndependentCheckpointJob::IcebergV3(job) = job
+                && job.take_applied_schema_switch()
+            {
+                self.database_info.shared_actor_infos.upsert(
+                    self.database_id,
+                    job.fragment_infos()
+                        .values()
+                        .map(|fragment| (fragment, *job_id)),
+                );
             }
         }
         debug_assert!(independent_job_throttle_mutations.is_empty());

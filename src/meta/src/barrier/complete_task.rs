@@ -105,13 +105,21 @@ impl CompleteBarrierTask {
                 .barrier_wait_commit_latency
                 .start_timer();
 
-            // Iceberg pk-index sink metadata is handled in four steps around Hummock `commit_epoch`:
+            // Iceberg pk-index sink metadata is handled in five steps around Hummock `commit_epoch`:
             //   1. pre_commit: aggregate ordinary reports, or compaction metadata with resolver
             //      reports in a compaction End epoch, and persist one pending row per sink under
             //      `pending_sink_state`.
             //   2. commit_epoch: advance hummock.
             //   3. commit: drive iceberg overwrite_files for queued epochs.
-            //   4. advance_committed_epochs: advance the per-partial-graph committed epoch cursor.
+            //   4. finish_schema_changes: replace the plans in the catalog for the schema changes
+            //      committed in step 3.
+            //   5. advance_committed_epochs: advance the per-partial-graph committed epoch cursor.
+            let schema_changed_sink_ids: Vec<_> = self
+                .iceberg_pk_index_pre_commit_metadata
+                .iter()
+                .filter(|metadata| metadata.schema_change.is_some())
+                .map(|metadata| metadata.sink_id)
+                .collect();
             let mut iceberg_pk_index_commit_sink_ids = Vec::new();
             if !self.iceberg_pk_index_pre_commit_metadata.is_empty() {
                 let res = context
@@ -127,6 +135,11 @@ impl CompleteBarrierTask {
             if !iceberg_pk_index_commit_sink_ids.is_empty() {
                 context
                     .commit_iceberg_pk_index_sink_metadata(iceberg_pk_index_commit_sink_ids)
+                    .await?;
+            }
+            if !schema_changed_sink_ids.is_empty() {
+                context
+                    .finish_iceberg_pk_index_sink_schema_changes(schema_changed_sink_ids)
                     .await?;
             }
             let epochs = self

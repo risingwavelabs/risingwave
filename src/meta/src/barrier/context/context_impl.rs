@@ -455,6 +455,20 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         Ok(())
     }
 
+    #[await_tree::instrument]
+    async fn finish_iceberg_pk_index_sink_schema_changes(
+        &self,
+        sink_ids: Vec<SinkId>,
+    ) -> MetaResult<()> {
+        for sink_id in sink_ids {
+            self.metadata_manager
+                .catalog_controller
+                .finish_pending_sink_schema_change(sink_id)
+                .await?;
+        }
+        Ok(())
+    }
+
     fn advance_iceberg_pk_index_sink_committed_epochs(
         &self,
         epochs: impl IntoIterator<Item = (PartialGraphId, u64)>,

@@ -42,7 +42,7 @@ use crate::stream::{GlobalRefreshManager, GlobalStreamManager, ScaleController, 
 
 type StopRequests = UnboundedReceiver<(Vec<JobId>, Notifier)>;
 
-async fn test_manager() -> (Arc<GlobalStreamManager>, ScheduledBarriers, StopRequests) {
+pub(super) async fn test_manager() -> (Arc<GlobalStreamManager>, ScheduledBarriers, StopRequests) {
     let (env, hummock_manager, _, _) = setup_compute_env(1234).await;
     let metadata_manager = hummock_manager.metadata_manager().clone();
     let (barrier_scheduler, scheduled) = BarrierScheduler::new_pair(hummock_manager.clone());
@@ -100,7 +100,7 @@ async fn test_manager() -> (Arc<GlobalStreamManager>, ScheduledBarriers, StopReq
     (Arc::new(manager), scheduled, stop_requests)
 }
 
-async fn insert_sink(manager: &GlobalStreamManager, status: JobStatus) -> SinkId {
+pub(super) async fn insert_sink(manager: &GlobalStreamManager, status: JobStatus) -> SinkId {
     let catalog = manager
         .metadata_manager
         .catalog_controller
