@@ -91,6 +91,8 @@ public class PostgresDbzConnectorConfig extends DbzConnectorConfig {
         var props = new Properties();
         props.setProperty("user", getUser());
         props.setProperty("password", getPassword());
+        props.setProperty("loginTimeout", "10");
+        props.setProperty("socketTimeout", "30");
         props.setProperty("sslmode", dbzProps.getProperty("database.sslmode"));
         if (dbzProps.containsKey("database.sslrootcert")) {
             props.setProperty("sslrootcert", dbzProps.getProperty("database.sslrootcert"));
