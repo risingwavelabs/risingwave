@@ -94,6 +94,35 @@ async fn test_adhoc_database_recovery() -> Result<()> {
     Ok(())
 }
 
+#[cfg(madsim)]
+#[tokio::test]
+async fn test_adhoc_database_recovery_preserves_pause() -> Result<()> {
+    let (mut cluster, mut session) = prepare_isolation_env().await?;
+    session.run("use group1").await?;
+    session.run("create table t1 (v int)").await?;
+    // Keep an independent snapshot backfill active during the reset.
+    session.run("insert into t1 values (0)").await?;
+    session
+        .run("set streaming_use_snapshot_backfill = true")
+        .await?;
+    session.run("set background_ddl = true").await?;
+    session.run("set backfill_rate_limit = 0").await?;
+    session
+        .run("create materialized view mv as select * from t1")
+        .await?;
+    wait_until(&mut session, "select count(*) from rw_ddl_progress", "1").await?;
+
+    cluster.pause().await?;
+    timeout(Duration::from_secs(20), session.run("recover group1")).await??;
+
+    let mut insert = Box::pin(session.run("insert into t1 values (1)"));
+    assert!(timeout(Duration::from_secs(3), &mut insert).await.is_err());
+    cluster.resume().await?;
+    timeout(Duration::from_secs(10), insert).await??;
+    assert_eq!(session.run("select count(*) from t1").await?, "2");
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_adhoc_database_recovery_requires_isolation() -> Result<()> {
     let (_cluster, mut session) = prepare_isolation_env().await?;
@@ -213,7 +242,11 @@ async fn test_drop_queued_during_database_reset() -> Result<()> {
     let (mut cluster, mut session) = prepare_isolation_env().await?;
     let mut admin = cluster.start_session();
     let mut observer = cluster.start_session();
+    let mut other = cluster.start_session();
+    other.run("use group3").await?;
+    other.run("create table t3 (v int)").await?;
     session.run("use group1").await?;
+    observer.run("use group1").await?;
     session.run("create table t1 (v int)").await?;
     let id = session
         .run("select id from rw_tables where name = 't1'")
@@ -228,12 +261,13 @@ async fn test_drop_queued_during_database_reset() -> Result<()> {
     }
     // This DROP is queued after the reset has started, so it has no barrier to collect.
     let mut dropping = Box::pin(session.run("drop table t1"));
-    assert!(
-        timeout(Duration::from_secs(1), &mut dropping)
-            .await
-            .is_err()
-    );
+    tokio::select! {
+        result = &mut dropping => panic!("DROP finished before reset: {result:?}"),
+        result = wait_until(&mut observer, "select count(*) from rw_tables where name = 't1'", "0") => result?,
+    }
     assert_eq!(observer.run(&state).await?, "1");
+    // Waiting for group1's actor must not hold the source tick lock across databases.
+    timeout(Duration::from_secs(5), other.run("drop table t3")).await??;
     cluster.simple_kill_nodes(["compute-1"]).await;
     assert!(
         timeout(Duration::from_secs(2), &mut dropping)
@@ -262,13 +296,10 @@ async fn test_buffered_drop_does_not_wait_for_unrelated_worker() -> Result<()> {
 
     let (mut cluster, mut session) = prepare_isolation_env().await?;
     let mut admin = cluster.start_session();
-    let mut other = cluster.start_session();
     let mut observer = cluster.start_session();
     session.run("use group1").await?;
     session.run("create table t1 (v int)").await?;
     session.run("create table t2 (v int)").await?;
-    other.run("use group3").await?;
-    other.run("create table t3 (v int)").await?;
 
     // Keep graph reuse blocked on compute-2 after the only actor host has reset.
     Handle::current().pause("compute-2");
@@ -277,15 +308,7 @@ async fn test_buffered_drop_does_not_wait_for_unrelated_worker() -> Result<()> {
         result = &mut recovery => panic!("RECOVER finished before reset: {result:?}"),
         result = wait_until(&mut observer, "select count(*) from rw_event_logs where event_type = 'DATABASE_RECOVERY_START'", "1") => result?,
     }
-    // A buffered DROP holds the source tick lock, which other databases also need.
-    let mut dropping = Box::pin(session.run("drop table t1"));
-    assert!(
-        timeout(Duration::from_secs(1), &mut dropping)
-            .await
-            .is_err()
-    );
-    timeout(Duration::from_secs(5), other.run("drop table t3")).await??;
-    timeout(Duration::from_secs(1), dropping).await??;
+    timeout(Duration::from_secs(5), session.run("drop table t1")).await??;
 
     // A later DROP must also wake the worker after all actor hosts have already reset.
     timeout(Duration::from_secs(1), session.run("drop table t2")).await??;

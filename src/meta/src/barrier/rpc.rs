@@ -616,6 +616,11 @@ impl DatabaseInitialBarrierCollector {
     }
 }
 
+pub(super) enum RecoveryPause {
+    OnBootstrap,
+    AlreadyPaused,
+}
+
 impl PartialGraphRecoverer<'_> {
     /// Extract information from the loaded runtime barrier worker snapshot info, and inject the initial barrier.
     #[expect(clippy::too_many_arguments)]
@@ -631,12 +636,13 @@ impl PartialGraphRecoverer<'_> {
         source_splits: &mut HashMap<ActorId, Vec<SplitImpl>>,
         creating_jobs: &mut HashSet<JobId>,
         mv_depended_subscriptions: &mut HashMap<TableId, HashSet<SubscriptionId>>,
-        is_paused: bool,
+        pause: Option<RecoveryPause>,
         hummock_version_stats: &HummockVersionStats,
         cdc_table_snapshot_splits: &mut HashMap<JobId, CdcTableSnapshotSplits>,
         batch_refresh: HashMap<JobId, BatchRefreshRenderResult>,
         iceberg_v3: HashMap<JobId, IcebergV3RenderResult>,
     ) -> MetaResult<DatabaseCheckpointControl> {
+        let is_paused = pause.is_some();
         let term_id = Uuid::new_v4().to_string();
 
         fn collect_source_splits(
@@ -1095,7 +1101,9 @@ impl PartialGraphRecoverer<'_> {
                 !cdc_table_snapshot_splits.contains_key(&job_id),
                 "snapshot backfill job {job_id} should not have cdc backfill"
             );
-            if is_paused {
+            // A live pause only affects the main graph. Keep an existing independent
+            // backfill running across a database reset, as it was before the reset.
+            if matches!(pause, Some(RecoveryPause::OnBootstrap)) {
                 bail!("should not pause when having snapshot backfill job {job_id}");
             }
             let job_backfill_orders =

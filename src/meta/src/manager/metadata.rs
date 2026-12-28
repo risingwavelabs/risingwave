@@ -324,31 +324,26 @@ impl MetadataManager {
             .collect())
     }
 
-    pub async fn split_fragment_map_by_database<T: Debug>(
+    pub async fn split_fragment_map_by_database<T>(
         &self,
-        fragment_map: HashMap<FragmentId, T>,
+        mut fragment_map: HashMap<FragmentId, T>,
     ) -> MetaResult<HashMap<DatabaseId, HashMap<FragmentId, T>>> {
-        let fragment_to_database_map: HashMap<_, _> = self
+        // A DROP can remove fragments from the catalog before their actors stop
+        // and the source manager unregisters them. Only assign splits to live fragments.
+        let ids = fragment_map.keys().map(|&id| id as _).collect();
+        let fragments = self
             .catalog_controller
-            .list_fragment_database_ids(Some(
-                fragment_map
-                    .keys()
-                    .map(|fragment_id| *fragment_id as _)
-                    .collect(),
-            ))
-            .await?
-            .into_iter()
-            .map(|(fragment_id, database_id)| (fragment_id as FragmentId, database_id))
-            .collect();
+            .list_fragment_database_ids(Some(ids))
+            .await?;
         let mut ret: HashMap<_, HashMap<_, _>> = HashMap::new();
-        for (fragment_id, value) in fragment_map {
-            let database_id = *fragment_to_database_map
-                .get(&fragment_id)
-                .ok_or_else(|| anyhow!("cannot get database_id of fragment {fragment_id}"))?;
+        for (fragment_id, database_id) in fragments {
+            let fragment_id = fragment_id as FragmentId;
+            let value = fragment_map
+                .remove(&fragment_id)
+                .expect("requested fragment");
             ret.entry(database_id)
                 .or_default()
-                .try_insert(fragment_id, value)
-                .expect("non duplicate");
+                .insert(fragment_id, value);
         }
         Ok(ret)
     }
