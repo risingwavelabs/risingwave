@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
+use std::sync::Arc;
 
 use chrono::NaiveDateTime;
 use itertools::Itertools;
@@ -74,8 +75,8 @@ use crate::model::{
 use crate::stream::cdc::parallel_cdc_table_backfill_fragment;
 use crate::stream::{
     AutoRefreshSchemaSinkContext, ConnectorPropsChange, ExtendedFragmentBackfillOrder,
-    RefreshCycleActors, ReplaceJobSplitPlan, SourceSplitAssignment, SplitAssignment, SplitState,
-    UpstreamSinkInfo, build_actor_connector_splits,
+    PkIndexSinkSchemaChange, RefreshCycleActors, ReplaceJobSplitPlan, SourceSplitAssignment,
+    SplitAssignment, SplitState, UpstreamSinkInfo, build_actor_connector_splits,
 };
 use crate::{MetaError, MetaResult};
 
@@ -334,6 +335,11 @@ pub struct ReplaceStreamJobPlan {
     /// The associated source to be dropped, with its state tables, by `ALTER TABLE DROP CONNECTOR`.
     pub drop_table_connector_ctx: Option<DropTableConnectorContext>,
     pub auto_refresh_schema_sinks: Option<Vec<AutoRefreshSchemaSinkContext>>,
+    /// Iceberg pk-index sinks switching to a new plan at this barrier.
+    pub pk_index_sink_schema_changes: Vec<Arc<PkIndexSinkSchemaChange>>,
+    /// The part of `replace_upstream` for fragments of downstream Iceberg pk-index sinks. They are
+    /// outside the database graph, so only the catalog is updated.
+    pub pk_index_sink_replace_upstream: FragmentReplaceUpstream,
 }
 
 impl ReplaceStreamJobPlan {

@@ -3427,8 +3427,11 @@ mod tests {
                 updated_sink_catalogs: vec![],
                 drop_table_connector_ctx: None,
                 auto_refresh_schema_sinks: None,
+                pk_index_sink_schema_changes: vec![],
+                pk_index_sink_replace_upstream: Default::default(),
             },
             &Default::default(),
+            100,
         )
         .await?;
 

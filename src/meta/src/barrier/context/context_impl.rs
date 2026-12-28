@@ -974,7 +974,11 @@ impl PostCollectCommand {
                 barrier_manager_context
                     .metadata_manager
                     .catalog_controller
-                    .finish_replace_streaming_job(&replace_plan, &resolved_split_assignment)
+                    .finish_replace_streaming_job(
+                        &replace_plan,
+                        &resolved_split_assignment,
+                        epoch.prev,
+                    )
                     .await?;
 
                 // Apply the split changes in source manager.

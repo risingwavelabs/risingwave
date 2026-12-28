@@ -1222,3 +1222,18 @@ message ListUnmigratedTablesResponse {
   }
   repeated UnmigratedTable tables = 1;
 }
+
+// The new plan of an Iceberg pk-index sink that follows a schema change of its upstream table.
+// Stored in the meta store until the sink reaches the change.
+message PkIndexSinkPlan {
+  // The new sink catalog.
+  catalog.Sink sink = 1;
+  // The new stream nodes of the fragments that change.
+  map<uint32, stream_plan.StreamNode> fragment_nodes = 2;
+  // The new relation from the scan fragment to the writer fragment.
+  uint32 scan_fragment_id = 3;
+  uint32 writer_fragment_id = 4;
+  stream_plan.DispatchStrategy scan_dispatch = 5;
+  // The change of the Iceberg table that the new plan requires.
+  stream_plan.SinkSchemaChange schema_change = 6;
+}

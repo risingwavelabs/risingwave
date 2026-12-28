@@ -54,6 +54,7 @@ pub mod iceberg_tables;
 pub mod index;
 pub mod object;
 pub mod object_dependency;
+pub mod pending_sink_schema_change;
 pub mod pending_sink_state;
 pub mod refresh_job;
 pub mod schema;
@@ -106,6 +107,7 @@ macro_rules! for_all_meta_model_entities {
             index,
             object,
             object_dependency,
+            pending_sink_schema_change,
             pending_sink_state,
             refresh_job,
             schema,
@@ -469,6 +471,8 @@ derive_from_blob!(
     SinkSchemachange,
     risingwave_pb::stream_plan::PbSinkSchemaChange
 );
+
+derive_from_blob!(PkIndexSinkPlan, risingwave_pb::meta::PbPkIndexSinkPlan);
 
 derive_array_from_blob!(
     TypePairArray,

@@ -311,6 +311,20 @@ impl CheckpointControl {
                 return Ok(());
             }
 
+            if let Command::ReplaceStreamJob(plan) = &*command
+                && !plan.pk_index_sink_schema_changes.is_empty()
+            {
+                let err = anyhow!(
+                    "schema change of Iceberg sinks with `enable_pk_index = 'true'` is not supported yet"
+                )
+                .into();
+                let (_, notifier) = new_barrier
+                    .command
+                    .expect("matched command should still exist");
+                notifier.notify_start_failed(err);
+                return Ok(());
+            }
+
             let database = match self.databases.entry(database_id) {
                 Entry::Occupied(entry) => entry
                     .into_mut()
