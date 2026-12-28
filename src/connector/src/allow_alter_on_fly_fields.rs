@@ -207,6 +207,16 @@ pub static SINK_ALLOW_ALTER_ON_FLY_FIELDS: LazyLock<HashMap<String, HashSet<Stri
             "doris.stream_load.http.timeout.ms".to_owned(),
         ].into_iter().collect(),
     ).unwrap();
+    // DynamoDbConfig
+    map.try_insert(
+        std::any::type_name::<DynamoDbConfig>().to_owned(),
+        [
+            "dynamodb.sdk.connect_timeout_ms".to_owned(),
+            "dynamodb.sdk.read_timeout_ms".to_owned(),
+            "dynamodb.sdk.operation_timeout_ms".to_owned(),
+            "dynamodb.sdk.operation_attempt_timeout_ms".to_owned(),
+        ].into_iter().collect(),
+    ).unwrap();
     // ElasticSearchConfig
     map.try_insert(
         std::any::type_name::<ElasticSearchConfig>().to_owned(),
