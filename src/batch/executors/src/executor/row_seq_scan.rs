@@ -262,7 +262,7 @@ impl<S: StateStore> RowSeqScanExecutor<S> {
         let timer = histogram.as_ref().map(|histogram| histogram.start_timer());
 
         // Point Get.
-        let row = table.get_row(&pk_prefix, query_epoch.into()).await?;
+        let row = table.get_row(&pk_prefix, query_epoch.try_into()?).await?;
 
         if let Some(timer) = timer {
             timer.observe_duration()
@@ -287,7 +287,7 @@ impl<S: StateStore> RowSeqScanExecutor<S> {
         assert!(pk_prefix.len() < table.pk_indices().len());
         let iter = table
             .batch_chunk_iter_with_pk_bounds(
-                query_epoch.into(),
+                query_epoch.try_into()?,
                 &pk_prefix,
                 range_bounds,
                 ordered,

@@ -37,10 +37,13 @@ use risingwave_common::session_config::SessionConfig;
 use risingwave_common::system_param::AdaptiveParallelismStrategy;
 use risingwave_common::system_param::reader::SystemParamsReader;
 use risingwave_common::util::cluster_limit::ClusterLimit;
+use risingwave_common::util::epoch::Epoch;
 use risingwave_common::util::worker_util::DEFAULT_RESOURCE_GROUP;
 use risingwave_hummock_sdk::change_log::TableChangeLogs;
 use risingwave_hummock_sdk::version::{HummockVersion, HummockVersionDelta};
-use risingwave_hummock_sdk::{CompactionGroupId, HummockVersionId, INVALID_VERSION_ID};
+use risingwave_hummock_sdk::{
+    CompactionGroupId, HummockEpoch, HummockVersionId, INVALID_VERSION_ID,
+};
 use risingwave_pb::backup_service::MetaSnapshotMetadata;
 use risingwave_pb::catalog::{
     PbComment, PbDatabase, PbFunction, PbIndex, PbSchema, PbSink, PbSource, PbStreamJobStatus,
@@ -1308,6 +1311,19 @@ impl FrontendMetaClient for MockFrontendMetaClient {
 
     async fn get_hummock_current_version(&self) -> RpcResult<HummockVersion> {
         Ok(HummockVersion::default())
+    }
+
+    async fn get_hummock_last_commits(
+        &self,
+        reads: Vec<(TableId, HummockEpoch)>,
+    ) -> RpcResult<Vec<HummockEpoch>> {
+        // Never answers for a future time, like a meta node that can't be reached.
+        let now = Epoch::now().0;
+        if reads.iter().any(|(_, epoch)| *epoch > now) {
+            std::future::pending::<()>().await;
+        }
+        // Each table commits once every 10 epochs.
+        Ok(reads.iter().map(|(_, epoch)| epoch / 10 * 10).collect())
     }
 
     async fn get_hummock_checkpoint_version(&self) -> RpcResult<HummockVersion> {

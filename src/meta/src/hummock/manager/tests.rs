@@ -4300,7 +4300,7 @@ async fn test_schedule_group_split_with_normalize_disabled() {
 }
 
 /// Time travel finds the SSTs of each saved epoch, also after a commit that got an error or was not
-/// saved.
+/// saved. An epoch that was committed but not saved gets an error.
 #[cfg(feature = "failpoints")]
 #[tokio::test]
 async fn test_failpoints_time_travel_after_interrupted_commit() {
@@ -4311,14 +4311,15 @@ async fn test_failpoints_time_travel_after_interrupted_commit() {
     use sea_orm::ConnectionTrait;
 
     // Each commit adds one SST. The commits of epochs 1 and 3, which would save a whole version and a
-    // delta, are interrupted. The numbers are the SSTs that time travel then finds at epochs 1 to 4.
-    for (fail_point, saved_sst_nums) in [
+    // delta, are interrupted. The numbers are the SSTs that time travel then finds at epochs 1 to 5, or
+    // 0 for an error, and the last commits until these epochs, which are known even if not saved.
+    for (fail_point, saved_sst_nums, last_commits) in [
         // The meta store does not commit the transaction.
-        (Some("commit_failed"), [0, 1, 1, 2]),
+        (Some("commit_failed"), [0, 1, 1, 2, 2], [0, 2, 2, 4, 4]),
         // The meta store commits the transaction, but the meta node gets an error.
-        (Some("commit_reply_lost"), [1, 2, 3, 4]),
+        (Some("commit_reply_lost"), [1, 2, 3, 4, 4], [1, 2, 3, 4, 4]),
         // Time travel is disabled during the commit.
-        (None, [0, 2, 2, 4]),
+        (None, [0, 2, 0, 4, 4], [1, 2, 3, 4, 4]),
     ] {
         let mut opts = MetaOpts::test(false);
         opts.hummock_time_travel_snapshot_interval = 100;
@@ -4327,7 +4328,8 @@ async fn test_failpoints_time_travel_after_interrupted_commit() {
         let table_id = TableId::new(1);
         let mut table = table::ActiveModel::from(PbTable {
             id: table_id,
-            table_type: PbTableType::MaterializedView as i32,
+            // Every kind of table that queries can read is saved.
+            table_type: PbTableType::VectorIndex as i32,
             handle_pk_conflict_behavior: PbHandleConflictBehavior::NoCheck as i32,
             ..Default::default()
         });
@@ -4377,11 +4379,18 @@ async fn test_failpoints_time_travel_after_interrupted_commit() {
         }
 
         let mut found_sst_nums = vec![];
-        for epoch in 1..=4 {
-            let version = hummock_manager.epoch_to_version(epoch, table_id).await;
+        let mut found_commits = vec![];
+        for epoch in 1..=5 {
+            let commits = hummock_manager
+                .last_commits_until(std::iter::once((table_id, epoch)))
+                .await
+                .unwrap();
+            let version = hummock_manager.epoch_to_version(commits[0], table_id).await;
             found_sst_nums.push(version.map_or(0, |version| version.get_sst_infos().count()));
+            found_commits.push(commits[0]);
         }
         assert_eq!(found_sst_nums, saved_sst_nums, "{fail_point:?}");
+        assert_eq!(found_commits, last_commits, "{fail_point:?}");
     }
 }
 
@@ -4451,6 +4460,7 @@ async fn test_time_travel_vacuum_with_cross_database_epoch_order() {
             epoch: Set(epoch.try_into().unwrap()),
             table_id: Set(i64::from(table_id.as_raw_id())),
             version_id: Set(version_id.into()),
+            ..Default::default()
         })
         .exec(&env.meta_store_ref().conn)
         .await
@@ -4534,11 +4544,7 @@ async fn test_time_travel_epoch_mapping_excludes_internal_tables() {
 
     let user_table_id = TableId::new(1);
     let internal_table_id = TableId::new(2);
-    let compaction_group_id: CompactionGroupId = 1.into();
-    let tables_to_commit = [
-        (user_table_id, compaction_group_id, 100),
-        (internal_table_id, compaction_group_id, 100),
-    ];
+    let tables_to_commit = [(user_table_id, 100), (internal_table_id, 100)];
     let mut delta = HummockVersionDelta::default();
     delta.id = 2.into();
 
@@ -4552,9 +4558,7 @@ async fn test_time_travel_epoch_mapping_excludes_internal_tables() {
             &HashSet::new(),
             tables_to_commit
                 .iter()
-                .map(|(table_id, compaction_group_id, epoch)| {
-                    (table_id, compaction_group_id, *epoch)
-                }),
+                .map(|(table_id, epoch)| (table_id, None, *epoch)),
         )
         .await
         .unwrap();
@@ -4630,11 +4634,18 @@ async fn test_time_travel_vacuum_pins_snapshot_epoch() {
         .unwrap();
     }
 
-    async fn insert_epoch_mapping(env: &MetaSrvEnv, table_id: TableId, epoch: u64, version: u64) {
+    async fn insert_epoch_mapping(
+        env: &MetaSrvEnv,
+        table_id: TableId,
+        epoch: u64,
+        version: u64,
+        prev_epoch: Option<u64>,
+    ) {
         hummock_epoch_to_version::Entity::insert(hummock_epoch_to_version::ActiveModel {
             epoch: Set(epoch.try_into().unwrap()),
             table_id: Set(i64::from(table_id.as_raw_id())),
             version_id: Set(version.into()),
+            prev_committed_epoch: Set(prev_epoch.map(|epoch| epoch.try_into().unwrap())),
         })
         .exec(&env.meta_store_ref().conn)
         .await
@@ -4672,12 +4683,13 @@ async fn test_time_travel_vacuum_pins_snapshot_epoch() {
                 .collect::<HashSet<_>>(),
         );
     }
-    insert_epoch_mapping(&env, table_id, 100, 2).await;
-    insert_epoch_mapping(&env, table_id, 150, 3).await;
-    insert_epoch_mapping(&env, table_id, 175, 3).await;
-    insert_epoch_mapping(&env, table_id, 200, 4).await;
-    insert_epoch_mapping(&env, table_id, 300, 5).await;
-    insert_epoch_mapping(&env, TableId::new(2), 50, 6).await;
+    // Rows that were written by an older version don't have the previous epoch.
+    insert_epoch_mapping(&env, table_id, 100, 2, None).await;
+    insert_epoch_mapping(&env, table_id, 150, 3, None).await;
+    insert_epoch_mapping(&env, table_id, 175, 3, Some(150)).await;
+    insert_epoch_mapping(&env, table_id, 200, 4, Some(175)).await;
+    insert_epoch_mapping(&env, table_id, 300, 5, Some(200)).await;
+    insert_epoch_mapping(&env, TableId::new(2), 50, 6, None).await;
 
     hummock_manager
         .truncate_time_travel_metadata(
@@ -4742,33 +4754,32 @@ async fn test_time_travel_vacuum_pins_snapshot_epoch() {
             .try_take_may_delete_object_ids(1)
             .is_none()
     );
-    assert_eq!(
-        hummock_manager
-            .epoch_to_version(100, table_id)
-            .await
-            .unwrap()
-            .id
-            .as_raw_id(),
-        2
-    );
-    assert_eq!(
-        hummock_manager
-            .epoch_to_version(150, table_id)
-            .await
-            .unwrap()
-            .id
-            .as_raw_id(),
-        3
-    );
-    assert_eq!(
-        hummock_manager
-            .epoch_to_version(300, table_id)
-            .await
-            .unwrap()
-            .id
-            .as_raw_id(),
-        5
-    );
+    // The rows of epochs 175 and 200 have been deleted. The next row only tells that the last commit
+    // before it was at 200.
+    for (epoch, commit, version_id) in [
+        (100, Some(100), Some(2)),
+        (125, Some(100), Some(2)),
+        (150, Some(150), Some(3)),
+        (180, None, None),
+        (225, Some(200), None),
+        (300, Some(300), Some(5)),
+        // Does not fit into the column.
+        (u64::MAX, None, None),
+    ] {
+        let commits = hummock_manager
+            .last_commits_until(std::iter::once((table_id, epoch)))
+            .await;
+        let found_commit = commits.ok().map(|commits| commits[0]);
+        assert_eq!(found_commit, commit, "{epoch}");
+        let version = hummock_manager
+            .epoch_to_version(commit.unwrap_or(epoch), table_id)
+            .await;
+        assert_eq!(
+            version.ok().map(|version| version.id.as_raw_id()),
+            version_id,
+            "{epoch}"
+        );
+    }
 
     hummock_manager
         .truncate_time_travel_metadata(350, HashMap::new())

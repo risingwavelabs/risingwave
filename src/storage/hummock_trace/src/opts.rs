@@ -211,7 +211,6 @@ pub enum TracedHummockReadEpoch {
     Committed(TracedHummockEpoch),
     BatchQueryReadCommitted(TracedHummockEpoch, u64),
     Backup(TracedHummockEpoch),
-    TimeTravel(TracedHummockEpoch),
 }
 
 impl TryFrom<HummockReadEpoch> for TracedHummockReadEpoch {
@@ -224,7 +223,6 @@ impl TryFrom<HummockReadEpoch> for TracedHummockReadEpoch {
                 Self::BatchQueryReadCommitted(epoch, version_id.as_raw_id())
             }
             HummockReadEpoch::Backup(epoch) => Self::Backup(epoch),
-            HummockReadEpoch::TimeTravel(epoch) => Self::TimeTravel(epoch),
             HummockReadEpoch::LatestCommitted(_) => return Err(()),
         })
     }
@@ -238,7 +236,6 @@ impl From<TracedHummockReadEpoch> for HummockReadEpoch {
                 Self::BatchQueryCommitted(epoch, HummockVersionId::new(version_id))
             }
             TracedHummockReadEpoch::Backup(epoch) => Self::Backup(epoch),
-            TracedHummockReadEpoch::TimeTravel(epoch) => Self::TimeTravel(epoch),
         }
     }
 }
@@ -315,7 +312,6 @@ mod tests {
             TracedHummockReadEpoch::Committed(0),
             TracedHummockReadEpoch::BatchQueryReadCommitted(0, 0),
             TracedHummockReadEpoch::Backup(0),
-            TracedHummockReadEpoch::TimeTravel(0),
         ];
         for (discriminant, epoch) in epochs.into_iter().enumerate() {
             let bytes = bincode::encode_to_vec(&epoch, bincode::config::standard()).unwrap();

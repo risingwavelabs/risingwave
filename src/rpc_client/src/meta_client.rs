@@ -2002,6 +2002,21 @@ impl MetaClient {
         Ok(resp.ret)
     }
 
+    pub async fn get_last_commits(
+        &self,
+        reads: Vec<(TableId, HummockEpoch)>,
+    ) -> Result<Vec<HummockEpoch>> {
+        let reads = reads
+            .into_iter()
+            .map(|(table_id, epoch)| get_last_commits_request::Read { table_id, epoch })
+            .collect();
+        let resp = self
+            .inner
+            .get_last_commits(GetLastCommitsRequest { reads })
+            .await?;
+        Ok(resp.committed_epochs)
+    }
+
     pub async fn get_version_by_epoch(
         &self,
         epoch: HummockEpoch,
@@ -2849,6 +2864,7 @@ macro_rules! for_all_meta_rpc {
             ,{ hummock_client, list_compact_task_assignment, ListCompactTaskAssignmentRequest, ListCompactTaskAssignmentResponse }
             ,{ hummock_client, list_compact_task_progress, ListCompactTaskProgressRequest, ListCompactTaskProgressResponse }
             ,{ hummock_client, cancel_compact_task, CancelCompactTaskRequest, CancelCompactTaskResponse}
+            ,{ hummock_client, get_last_commits, GetLastCommitsRequest, GetLastCommitsResponse }
             ,{ hummock_client, get_version_by_epoch, GetVersionByEpochRequest, GetVersionByEpochResponse }
             ,{ hummock_client, merge_compaction_group, MergeCompactionGroupRequest, MergeCompactionGroupResponse }
             ,{ hummock_client, get_table_change_logs, GetTableChangeLogsRequest, GetTableChangeLogsResponse }

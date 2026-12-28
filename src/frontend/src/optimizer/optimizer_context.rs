@@ -98,6 +98,8 @@ pub struct OptimizerContext {
     with_options: WithOptions,
     /// Store the Session Timezone and whether it was used.
     session_timezone: RefCell<SessionTimezone>,
+    /// See [`Self::as_of_now`].
+    as_of_now: Cell<Option<i64>>,
     /// Total number of optimization rules have been applied.
     total_rule_applied: RefCell<usize>,
     /// Store the configs can be overwritten in with clause
@@ -172,6 +174,7 @@ impl OptimizerContext {
             logical_explain: RefCell::new(None),
             with_options: handler_args.with_options,
             session_timezone,
+            as_of_now: Cell::new(None),
             total_rule_applied: RefCell::new(0),
             overwrite_options,
             iceberg_snapshot_info_map: RefCell::new(HashMap::new()),
@@ -202,6 +205,7 @@ impl OptimizerContext {
             logical_explain: RefCell::new(None),
             with_options: Default::default(),
             session_timezone: RefCell::new(SessionTimezone::new("UTC".into())),
+            as_of_now: Cell::new(None),
             total_rule_applied: RefCell::new(0),
             overwrite_options: OverwriteOptions::default(),
             iceberg_snapshot_info_map: RefCell::new(HashMap::new()),
@@ -461,6 +465,15 @@ impl OptimizerContext {
         self.session_timezone.borrow().timezone()
     }
 
+    /// Returns the Unix time of `now()` in `FOR SYSTEM_TIME AS OF`. It is the same for the whole
+    /// query, so that all tables are read as of the same time.
+    pub fn as_of_now(&self) -> i64 {
+        let now = self.as_of_now.get();
+        let now = now.unwrap_or_else(|| chrono::Utc::now().timestamp());
+        self.as_of_now.set(Some(now));
+        now
+    }
+
     pub(crate) fn iceberg_snapshot_info_map(
         &self,
     ) -> RefMut<'_, HashMap<SourceId, Option<IcebergSnapshotInfo>>> {
@@ -495,5 +508,29 @@ impl std::fmt::Debug for OptimizerContext {
             self.last_plan_node_id.get(),
             self.last_correlated_id.get(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::license::{LicenseKey, LicenseManager};
+    use risingwave_pb::common::batch_query_epoch;
+    use risingwave_sqlparser::ast::{AsOf, DateTimeField};
+
+    use super::*;
+    use crate::optimizer::plan_node::utils::{to_batch_query_epoch, unix_timestamp_sec_to_epoch};
+
+    #[tokio::test]
+    async fn test_as_of_now_is_the_same_for_the_whole_query() {
+        LicenseManager::get().refresh(LicenseKey::default().as_ref());
+        let ctx = OptimizerContext::mock();
+        ctx.as_of_now.set(Some(1_700_000_000));
+        let as_of = AsOf::ProcessTimeWithInterval(("5".to_owned(), DateTimeField::Second));
+        let query_epoch = to_batch_query_epoch(&Some(as_of), &ctx).unwrap().unwrap();
+        let time = unix_timestamp_sec_to_epoch(1_700_000_000 - 5).0;
+        assert_eq!(
+            query_epoch.epoch,
+            Some(batch_query_epoch::Epoch::TimeTravel(time))
+        );
     }
 }

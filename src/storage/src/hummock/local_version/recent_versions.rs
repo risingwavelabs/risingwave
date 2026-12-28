@@ -99,23 +99,27 @@ impl RecentVersions {
         &self.latest_version
     }
 
-    /// Return the latest version that is safe to read `epoch` on `table_id`.
+    /// Returns a version in which the last commit of `table_id` is the one at `committed_epoch`.
     ///
-    /// `safe to read` means that the `committed_epoch` of the `table_id` in the version won't be greater than the given `epoch`
-    pub fn get_safe_version(
+    /// Returns `None` if there is no such version here, even if there are versions with an earlier and
+    /// a later commit. Commits in between may be missing, because this node does not receive them
+    /// while it is disconnected from the meta node.
+    pub fn get_committed_version(
         &self,
         table_id: TableId,
-        epoch: HummockEpoch,
+        committed_epoch: HummockEpoch,
     ) -> Option<PinnedVersion> {
-        let result = if let Some(info) = self.latest_version.state_table_info.info().get(&table_id)
+        let result = if self.latest_version.table_committed_epoch(table_id) == Some(committed_epoch)
         {
-            if info.committed_epoch <= epoch {
-                Some(self.latest_version.clone())
-            } else {
-                self.get_safe_version_from_recent(table_id, epoch)
-            }
+            Some(self.latest_version.clone())
         } else {
-            None
+            // In the versions from before the table was created it has no commit, and `None` sorts first.
+            self.recent_versions
+                .binary_search_by_key(&Some(committed_epoch), |version| {
+                    version.table_committed_epoch(table_id)
+                })
+                .ok()
+                .map(|index| self.recent_versions[index].clone())
         };
         if result.is_some() {
             self.metric.safe_version_hit.inc();
@@ -123,53 +127,6 @@ impl RecentVersions {
             self.metric.safe_version_miss.inc();
         }
         result
-    }
-
-    fn get_safe_version_from_recent(
-        &self,
-        table_id: TableId,
-        epoch: HummockEpoch,
-    ) -> Option<PinnedVersion> {
-        if cfg!(debug_assertions) {
-            assert!(
-                epoch
-                    < self
-                        .latest_version
-                        .state_table_info
-                        .info()
-                        .get(&table_id)
-                        .expect("should exist")
-                        .committed_epoch
-            );
-        }
-        let result = self.recent_versions.binary_search_by(|version| {
-            let committed_epoch = version.table_committed_epoch(table_id);
-            if let Some(committed_epoch) = committed_epoch {
-                committed_epoch.cmp(&epoch)
-            } else {
-                // We have ensured that the table_id exists in the latest version, so if the table_id does not exist in a
-                // previous version, the table must have not created yet, and therefore has  less ordering.
-                Ordering::Less
-            }
-        });
-        match result {
-            Ok(index) => Some(self.recent_versions[index].clone()),
-            Err(index) => {
-                // `index` is index of the first version that has `committed_epoch` greater than `epoch`
-                // or `index` equals `recent_version.len()` when `epoch` is greater than all `committed_epoch`
-                let version = if index >= self.recent_versions.len() {
-                    assert_eq!(index, self.recent_versions.len());
-                    self.recent_versions.last().cloned()
-                } else if index == 0 {
-                    // The earliest version has a higher committed epoch
-                    None
-                } else {
-                    self.recent_versions.get(index - 1).cloned()
-                };
-                // if the table does not exist in the version, return `None` to try get a time travel version
-                version.filter(|version| version.state_table_info.info().contains_key(&table_id))
-            }
-        }
     }
 }
 
@@ -222,7 +179,7 @@ mod tests {
             .cloned()
             .chain([(TEST_TABLE_ID1, 0, None), (TEST_TABLE_ID2, 0, None)])
         {
-            let version = recent_version.get_safe_version(table_id, epoch);
+            let version = recent_version.get_committed_version(table_id, epoch);
             assert_eq!(
                 version.as_ref().map(|version| version.id()),
                 expected_version.map(|version| version.id())
@@ -251,7 +208,7 @@ mod tests {
             &[
                 (TEST_TABLE_ID1, epoch0, None),
                 (TEST_TABLE_ID1, epoch1, Some(&version1)),
-                (TEST_TABLE_ID1, epoch2, Some(&version1)),
+                (TEST_TABLE_ID1, epoch2, None),
             ],
         );
 
@@ -270,7 +227,7 @@ mod tests {
                 (TEST_TABLE_ID1, epoch0, None),
                 (TEST_TABLE_ID1, epoch1, Some(&version1)),
                 (TEST_TABLE_ID1, epoch2, Some(&version3)),
-                (TEST_TABLE_ID1, epoch3, Some(&version3)),
+                (TEST_TABLE_ID1, epoch3, None),
             ],
         );
 
@@ -284,10 +241,10 @@ mod tests {
                 (TEST_TABLE_ID1, epoch0, None),
                 (TEST_TABLE_ID1, epoch1, Some(&version1)),
                 (TEST_TABLE_ID1, epoch2, Some(&version4)),
-                (TEST_TABLE_ID1, epoch3, Some(&version4)),
+                (TEST_TABLE_ID1, epoch3, None),
                 (TEST_TABLE_ID2, epoch0, None),
                 (TEST_TABLE_ID2, epoch1, Some(&version4)),
-                (TEST_TABLE_ID2, epoch2, Some(&version4)),
+                (TEST_TABLE_ID2, epoch2, None),
             ],
         );
 
@@ -302,10 +259,23 @@ mod tests {
                 (TEST_TABLE_ID1, epoch1, None),
                 (TEST_TABLE_ID1, epoch2, Some(&version4)),
                 (TEST_TABLE_ID1, epoch3, Some(&version5)),
-                (TEST_TABLE_ID1, epoch4, Some(&version5)),
+                (TEST_TABLE_ID1, epoch4, None),
                 (TEST_TABLE_ID2, epoch0, None),
                 (TEST_TABLE_ID2, epoch1, Some(&version5)),
-                (TEST_TABLE_ID2, epoch2, Some(&version5)),
+                (TEST_TABLE_ID2, epoch2, None),
+            ],
+        );
+
+        // This node was disconnected when `epoch4` was committed.
+        let epoch5 = epoch4 + 1;
+        let version7 = gen_pin_version(7, [(TEST_TABLE_ID2, epoch1), (TEST_TABLE_ID1, epoch5)]);
+        let recent_versions = recent_versions.with_new_version(version7.clone());
+        assert_query_equal(
+            &recent_versions,
+            &[
+                (TEST_TABLE_ID1, epoch3, Some(&version5)),
+                (TEST_TABLE_ID1, epoch4, None),
+                (TEST_TABLE_ID1, epoch5, Some(&version7)),
             ],
         );
     }

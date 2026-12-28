@@ -1273,7 +1273,7 @@ mod tests {
             handler
                 .recent_versions
                 .load()
-                .get_safe_version(TEST_TABLE_ID, test_epoch(2))
+                .get_committed_version(TEST_TABLE_ID, test_epoch(2))
                 .unwrap()
                 .id()
                 .as_raw_id(),

@@ -140,6 +140,8 @@ message BatchQueryEpoch {
   oneof epoch {
     BatchQueryCommittedEpoch committed = 1;
     uint64 backup = 3;
+    // Only used inside the frontend. Before the query is sent, it is replaced by the last commit of
+    // the table that is not after this time, as `committed`.
     uint64 time_travel = 4;
     BatchQueryLatestCommittedEpoch latest_committed = 5;
   }

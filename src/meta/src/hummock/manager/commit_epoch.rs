@@ -130,7 +130,7 @@ impl HummockManager {
             Some(&self.table_committed_epoch_notifiers),
             &self.metrics,
             &self.env.opts,
-            &self.version_stat_tx,
+            &self.current_version_tx,
         );
 
         let state_table_info = &version.latest_version().state_table_info;
@@ -307,13 +307,10 @@ impl HummockManager {
             *time_travel_snapshot_interval_counter += 1;
         }
         let time_travel_tables_to_commit =
-            table_compaction_group_mapping
-                .iter()
-                .filter_map(|(table_id, cg_id)| {
-                    tables_to_commit
-                        .get(table_id)
-                        .map(|committed_epoch| (table_id, cg_id, *committed_epoch))
-                });
+            tables_to_commit.iter().map(|(table_id, committed_epoch)| {
+                let prev_committed_epoch = version.orig_version().table_committed_epoch(*table_id);
+                (table_id, prev_committed_epoch, *committed_epoch)
+            });
         let time_travel_table_ids: HashSet<_> = self
             .metadata_manager
             .catalog_controller

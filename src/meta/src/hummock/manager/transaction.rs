@@ -75,7 +75,7 @@ pub(super) struct HummockVersionTransaction<'a> {
     notification_manager: &'a NotificationManager,
     table_committed_epoch_notifiers: Option<&'a Mutex<TableCommittedEpochNotifiers>>,
     meta_metrics: &'a MetaMetrics,
-    version_stat_tx: &'a tokio::sync::mpsc::UnboundedSender<Arc<HummockVersion>>,
+    current_version_tx: &'a tokio::sync::watch::Sender<Arc<HummockVersion>>,
 
     pre_applied_version: Option<(
         HummockVersion,
@@ -96,7 +96,7 @@ impl<'a> HummockVersionTransaction<'a> {
         table_committed_epoch_notifiers: Option<&'a Mutex<TableCommittedEpochNotifiers>>,
         meta_metrics: &'a MetaMetrics,
         opts: &'a MetaOpts,
-        version_stat_tx: &'a tokio::sync::mpsc::UnboundedSender<Arc<HummockVersion>>,
+        current_version_tx: &'a tokio::sync::watch::Sender<Arc<HummockVersion>>,
     ) -> Self {
         Self {
             orig_version: version,
@@ -109,7 +109,7 @@ impl<'a> HummockVersionTransaction<'a> {
             table_committed_epoch_notifiers,
             meta_metrics,
             opts,
-            version_stat_tx,
+            current_version_tx,
         }
     }
 
@@ -119,6 +119,11 @@ impl<'a> HummockVersionTransaction<'a> {
             "should only call disable at the beginning of txn"
         );
         self.disable_apply_to_txn = true;
+    }
+
+    /// The version before this transaction.
+    pub(super) fn orig_version(&self) -> &HummockVersion {
+        self.orig_version.as_ref()
     }
 
     pub(super) fn latest_version(&self) -> &HummockVersion {
@@ -277,6 +282,9 @@ impl InMemValTransaction for HummockVersionTransaction<'_> {
     fn commit(self) {
         if let Some((version, deltas, table_change_log_delta)) = self.pre_applied_version {
             *self.orig_version = Arc::new(version);
+            // Before the notifications, so that whoever knows this commit also finds it here.
+            self.current_version_tx
+                .send_replace(self.orig_version.clone());
             for change_log_delta in table_change_log_delta.updates {
                 HummockVersion::apply_change_log_delta(
                     self.orig_table_change_log,
@@ -324,7 +332,6 @@ impl InMemValTransaction for HummockVersionTransaction<'_> {
             }
 
             trigger_delta_log_stats(self.meta_metrics, self.orig_deltas.len());
-            let _ = self.version_stat_tx.send(self.orig_version.clone());
         }
     }
 }

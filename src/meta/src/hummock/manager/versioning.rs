@@ -354,7 +354,7 @@ impl HummockManager {
                 None,
                 &self.metrics,
                 &self.env.opts,
-                &self.version_stat_tx,
+                &self.current_version_tx,
             );
             let mut new_version_delta = version.new_delta();
             new_version_delta.with_latest_version(|version, delta| {

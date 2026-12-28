@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::anyhow;
 use futures::TryStreamExt;
+use futures::future::try_join_all;
 use risingwave_common::catalog::TableId;
 use risingwave_common::util::epoch::Epoch;
 use risingwave_hummock_sdk::compaction_group::StateTableId;
@@ -24,7 +25,7 @@ use risingwave_hummock_sdk::time_travel::{
     IncompleteHummockVersion, IncompleteHummockVersionDelta, refill_version,
 };
 use risingwave_hummock_sdk::version::{GroupDeltaCommon, HummockVersion, HummockVersionDelta};
-use risingwave_hummock_sdk::{CompactionGroupId, HummockEpoch, HummockObjectId, HummockSstableId};
+use risingwave_hummock_sdk::{HummockEpoch, HummockObjectId, HummockSstableId};
 use risingwave_meta_model::hummock_sstable_info::SstableInfoV2Backend;
 use risingwave_meta_model::{
     HummockVersionId, hummock_epoch_to_version, hummock_sstable_info, hummock_time_travel_delta,
@@ -34,7 +35,7 @@ use risingwave_pb::hummock::{PbHummockVersion, PbHummockVersionDelta};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Select, TransactionTrait,
 };
 use tracing::info;
 
@@ -540,14 +541,77 @@ impl HummockManager {
         Ok(count)
     }
 
-    /// Attempt to locate the version corresponding to `query_epoch`.
+    /// For each `(table_id, epoch)`, returns the epoch of the last commit of the table that is not
+    /// after `epoch`.
     ///
-    /// The version is retrieved from `hummock_epoch_to_version`, selecting the entry with the largest epoch that's lte `query_epoch`.
+    /// Only the meta node can do this, because the other nodes may miss commits. They only read the
+    /// commits returned here. The version of such a commit may still be missing, if it was not saved
+    /// or has been deleted.
+    pub async fn last_commits_until(
+        &self,
+        reads: impl Iterator<Item = (TableId, HummockEpoch)>,
+    ) -> Result<Vec<HummockEpoch>> {
+        // Must be read before the entries, because a commit saves its entries before it updates the
+        // current version.
+        let version = self.current_version_tx.borrow().clone();
+        try_join_all(reads.map(|(table_id, epoch)| {
+            let latest_commit = version.table_committed_epoch(table_id);
+            async move {
+                let commit = match latest_commit {
+                    Some(latest_commit) if latest_commit <= epoch => Some(latest_commit),
+                    _ => self.find_saved_commit(table_id, epoch).await?,
+                };
+                commit.ok_or(Error::TimeTravelVersionExpired { table_id, epoch })
+            }
+        }))
+        .await
+    }
+
+    /// Finds the last commit that is not after `epoch` with the entries of the saved commits.
+    ///
+    /// Returns `None` if commits around `epoch` have no entry, so that the last one is unknown.
+    async fn find_saved_commit(
+        &self,
+        table_id: TableId,
+        epoch: HummockEpoch,
+    ) -> Result<Option<HummockEpoch>> {
+        let conn = &self.env.meta_store_ref().conn;
+        let Ok(epoch) = risingwave_meta_model::Epoch::try_from(epoch) else {
+            return Ok(None);
+        };
+        // An entry tells which commit came right before it. So the first entry that is not before
+        // `epoch` is enough.
+        let Some(next) = entries_of_table(table_id)
+            .filter(hummock_epoch_to_version::Column::Epoch.gte(epoch))
+            .order_by_asc(hummock_epoch_to_version::Column::Epoch)
+            .one(conn)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let commit = if next.epoch == epoch {
+            Some(epoch)
+        } else if next.prev_committed_epoch.is_some() {
+            next.prev_committed_epoch.filter(|prev| *prev <= epoch)
+        } else {
+            // The entry was written before the previous commit was recorded. If that commit has no
+            // entry, an older one is returned.
+            entries_of_table(table_id)
+                .filter(hummock_epoch_to_version::Column::Epoch.lt(epoch))
+                .order_by_desc(hummock_epoch_to_version::Column::Epoch)
+                .one(conn)
+                .await?
+                .map(|entry| entry.epoch)
+        };
+        Ok(commit.map(|commit| commit.try_into().unwrap()))
+    }
+
+    /// Returns the version of the commit of the table at `committed_epoch`.
     ///
     /// The resulted version is complete, i.e. with correct `SstableInfo`.
     pub async fn epoch_to_version(
         &self,
-        query_epoch: HummockEpoch,
+        committed_epoch: HummockEpoch,
         table_id: TableId,
     ) -> Result<HummockVersion> {
         let sql_store = self.env.meta_store_ref();
@@ -557,58 +621,38 @@ impl HummockManager {
                 self.env.opts.max_inflight_time_travel_query
             ))
         })?;
-        let epoch_to_version = hummock_epoch_to_version::Entity::find()
-            .filter(
-                Condition::any()
-                    .add(
-                        hummock_epoch_to_version::Column::TableId
-                            .eq(i64::from(table_id.as_raw_id())),
-                    )
-                    // for backward compatibility
-                    .add(hummock_epoch_to_version::Column::TableId.eq(0)),
-            )
-            .filter(
-                hummock_epoch_to_version::Column::Epoch
-                    .lte(risingwave_meta_model::Epoch::try_from(query_epoch).unwrap()),
-            )
-            .order_by_desc(hummock_epoch_to_version::Column::Epoch)
+        let expired = || Error::TimeTravelVersionExpired {
+            table_id,
+            epoch: committed_epoch,
+        };
+        let entry_epoch =
+            risingwave_meta_model::Epoch::try_from(committed_epoch).map_err(|_| expired())?;
+        let version_id = entries_of_table(table_id)
+            .filter(hummock_epoch_to_version::Column::Epoch.eq(entry_epoch))
             .one(&sql_store.conn)
             .await?
-            .ok_or_else(|| Error::TimeTravelVersionExpired {
-                table_id,
-                epoch: query_epoch,
-            })?;
+            .ok_or_else(expired)?
+            .version_id;
         let timer = self
             .metrics
             .time_travel_version_replay_latency
             .start_timer();
-        let actual_version_id = epoch_to_version.version_id;
         tracing::debug!(
-            query_epoch,
-            query_tz = ?(Epoch(query_epoch).as_timestamptz()),
-            actual_epoch = epoch_to_version.epoch,
-            actual_tz = ?(Epoch(u64::try_from(epoch_to_version.epoch).unwrap()).as_timestamptz()),
-            %actual_version_id,
-            "convert query epoch"
+            committed_epoch,
+            committed_tz = ?(Epoch(committed_epoch).as_timestamptz()),
+            %version_id,
+            "find the version of a commit"
         );
 
-        let Some(resolved) =
-            resolve_time_travel_version(&sql_store.conn, actual_version_id).await?
-        else {
-            return Err(Error::TimeTravelVersionExpired {
-                table_id,
-                epoch: query_epoch,
-            });
-        };
+        let resolved = resolve_time_travel_version(&sql_store.conn, version_id)
+            .await?
+            .ok_or_else(expired)?;
         let mut actual_version = replay_archive(
             resolved.replay_version.to_protobuf(),
             resolved.deltas.into_iter().map(|delta| delta.to_protobuf()),
         )?;
-        if actual_version.id != actual_version_id {
-            return Err(Error::TimeTravelVersionExpired {
-                table_id,
-                epoch: query_epoch,
-            });
+        if actual_version.id != version_id {
+            return Err(expired());
         }
 
         // SstableInfo in actual_version is incomplete before refill_version.
@@ -632,10 +676,7 @@ impl HummockManager {
             }
         }
         if sst_count != sst_id_to_info.len() {
-            return Err(Error::TimeTravelVersionExpired {
-                table_id,
-                epoch: query_epoch,
-            });
+            return Err(expired());
         }
         refill_version(&mut actual_version, &sst_id_to_info, table_id);
         timer.observe_duration();
@@ -649,7 +690,7 @@ impl HummockManager {
         delta: HummockVersionDelta,
         time_travel_table_ids: HashSet<StateTableId>,
         skip_sst_ids: &HashSet<HummockSstableId>,
-        tables_to_commit: impl Iterator<Item = (&TableId, &CompactionGroupId, u64)>,
+        tables_to_commit: impl Iterator<Item = (&TableId, Option<HummockEpoch>, HummockEpoch)>,
     ) -> Result<Option<HashSet<HummockSstableId>>> {
         let _timer = self
             .metrics
@@ -690,7 +731,7 @@ impl HummockManager {
         }
 
         let mut batch = vec![];
-        for (table_id, _cg_id, committed_epoch) in tables_to_commit {
+        for (table_id, prev_committed_epoch, committed_epoch) in tables_to_commit {
             if !time_travel_table_ids.contains(table_id) {
                 continue;
             }
@@ -698,6 +739,9 @@ impl HummockManager {
                 epoch: Set(committed_epoch.try_into().unwrap()),
                 table_id: Set(i64::from(table_id.as_raw_id())),
                 version_id: Set(delta.id),
+                prev_committed_epoch: Set(
+                    prev_committed_epoch.map(|epoch| epoch.try_into().unwrap())
+                ),
             };
             batch.push(m);
             if batch.len()
@@ -797,6 +841,15 @@ impl HummockManager {
 
         Ok(version_sst_ids)
     }
+}
+
+fn entries_of_table(table_id: TableId) -> Select<hummock_epoch_to_version::Entity> {
+    hummock_epoch_to_version::Entity::find().filter(
+        Condition::any()
+            .add(hummock_epoch_to_version::Column::TableId.eq(i64::from(table_id.as_raw_id())))
+            // for backward compatibility
+            .add(hummock_epoch_to_version::Column::TableId.eq(0)),
+    )
 }
 
 struct ResolvedTimeTravelVersion {

@@ -368,6 +368,14 @@ impl HummockStorageReadSnapshot {
                     _ => HummockError::meta_error(e.to_report_string()),
                 })?;
             let version = HummockVersion::from_rpc_protobuf(&pb_version);
+            let committed_epoch = version.table_committed_epoch(table_id);
+            if committed_epoch != Some(epoch) {
+                return Err(HummockError::committed_epoch_mismatch(
+                    table_id,
+                    committed_epoch,
+                    epoch,
+                ));
+            }
             let (tx, _rx) = unbounded_channel();
             Ok(PinnedVersion::new(version, tx))
         };
@@ -397,32 +405,15 @@ impl HummockStorageReadSnapshot {
                 self.build_read_version_tuple_from_backup(epoch, self.table_id, key_range)
                     .await
             }
-            HummockReadEpoch::Committed(epoch) => {
-                let tuple = self
-                    .build_read_version_tuple_from_committed(epoch, self.table_id, key_range)
-                    .await?;
-                let (_, (_, _, version)) = &tuple;
-                let Some(committed_epoch) = version.table_committed_epoch(self.table_id) else {
-                    return Err(HummockError::other(format!(
-                        "table {} not found in version",
-                        self.table_id
-                    ))
-                    .into());
-                };
-                if committed_epoch != epoch {
-                    return Err(HummockError::committed_epoch_mismatch(
-                        self.table_id,
-                        committed_epoch,
-                        epoch,
-                    )
-                    .into());
-                }
-                Ok(tuple)
-            }
-            HummockReadEpoch::BatchQueryCommitted(epoch, _)
-            | HummockReadEpoch::TimeTravel(epoch) => {
-                self.build_read_version_tuple_from_committed(epoch, self.table_id, key_range)
-                    .await
+            HummockReadEpoch::Committed(epoch)
+            | HummockReadEpoch::BatchQueryCommitted(epoch, _) => {
+                let version = self.get_epoch_hummock_version(epoch, self.table_id).await?;
+                Ok(get_committed_read_version_tuple(
+                    version,
+                    self.table_id,
+                    key_range,
+                    epoch,
+                ))
             }
         }
     }
@@ -453,6 +444,7 @@ impl HummockStorageReadSnapshot {
         }
     }
 
+    /// Returns a version in which the last commit of the table is the one at `epoch`.
     async fn get_epoch_hummock_version(
         &self,
         epoch: u64,
@@ -464,23 +456,11 @@ impl HummockStorageReadSnapshot {
         match self
             .recent_versions
             .load()
-            .get_safe_version(table_id, epoch)
+            .get_committed_version(table_id, epoch)
         {
             Some(version) => Ok(version),
             None => self.get_time_travel_version(epoch, table_id).await,
         }
-    }
-
-    async fn build_read_version_tuple_from_committed(
-        &self,
-        epoch: u64,
-        table_id: TableId,
-        key_range: TableKeyRange,
-    ) -> StorageResult<(TableKeyRange, ReadVersionTuple)> {
-        let version = self.get_epoch_hummock_version(epoch, table_id).await?;
-        Ok(get_committed_read_version_tuple(
-            version, table_id, key_range, epoch,
-        ))
     }
 }
 
@@ -674,8 +654,7 @@ impl StateStoreReadVector for HummockStorageReadSnapshot {
         let version = match self.epoch {
             HummockReadEpoch::LatestCommitted(_) => unreachable!("snapshot epoch must be resolved"),
             HummockReadEpoch::Committed(epoch)
-            | HummockReadEpoch::BatchQueryCommitted(epoch, _)
-            | HummockReadEpoch::TimeTravel(epoch) => {
+            | HummockReadEpoch::BatchQueryCommitted(epoch, _) => {
                 self.get_epoch_hummock_version(epoch, self.table_id).await?
             }
             HummockReadEpoch::Backup(epoch) => self

@@ -34,7 +34,7 @@ use super::QueryExecution;
 use super::stats::DistributedQueryMetrics;
 use crate::catalog::catalog_service::CatalogReader;
 use crate::scheduler::plan_fragmenter::{Query, QueryId};
-use crate::scheduler::{ExecutionContextRef, ReadSnapshot, SchedulerResult};
+use crate::scheduler::{ExecutionContextRef, SchedulerResult};
 
 pub struct DistributedQueryStream {
     chunk_rx: tokio::sync::mpsc::Receiver<SchedulerResult<DataChunk>>,
@@ -189,14 +189,8 @@ impl QueryManager {
     pub async fn schedule(
         &self,
         context: ExecutionContextRef,
-        mut query: Query,
-        snapshot_override: Option<ReadSnapshot>,
+        query: Query,
     ) -> SchedulerResult<DistributedQueryStream> {
-        // TODO: if there's no table scan, we don't need to acquire snapshot.
-        let pinned_snapshot =
-            snapshot_override.unwrap_or_else(|| context.session().pinned_snapshot());
-        pinned_snapshot.fill_batch_query_epoch(&mut query)?;
-
         if let Some(query_limit) = self.distributed_query_limit
             && self.query_metrics.running_query_num.get() as u64 == query_limit
         {

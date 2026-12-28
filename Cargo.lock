@@ -13952,6 +13952,7 @@ dependencies = [
  "maplit",
  "md-5 0.11.0",
  "memcomparable",
+ "moka",
  "mysql_async",
  "num-integer",
  "parking_lot 0.13.0",
@@ -14021,6 +14022,7 @@ dependencies = [
 name = "risingwave_hummock_sdk"
 version = "3.3.0-alpha"
 dependencies = [
+ "anyhow",
  "bytes",
  "hex",
  "itertools 0.14.0",

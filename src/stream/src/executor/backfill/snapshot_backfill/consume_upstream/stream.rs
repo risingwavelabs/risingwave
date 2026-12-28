@@ -626,7 +626,7 @@ mod tests {
         let committed_epoch_mismatch =
             stream_error_from_hummock(HummockError::committed_epoch_mismatch(
                 TableId::new(233),
-                10682740646084608,
+                Some(10682740646084608),
                 10678350547714048,
             ));
         assert!(is_retention_or_snapshot_expired_error(
