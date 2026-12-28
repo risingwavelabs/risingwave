@@ -1043,10 +1043,10 @@ impl<S: StateStore> EowcOverWindowExecutor<S> {
                 // Watermarks are not forwarded, see `StreamEowcOverWindow`.
                 Message::Watermark(watermark) => {
                     if watermark.col_idx == this.order_key_index {
-                        #[for_await]
-                        for chunk in Self::apply_watermark(&mut this, &mut vars, watermark.val) {
-                            yield Message::Chunk(chunk?);
-                        }
+                        yield_from!(
+                            Self::apply_watermark(&mut this, &mut vars, watermark.val)
+                                .map_ok(Message::Chunk)
+                        );
                     }
                 }
                 Message::Chunk(chunk) => {
