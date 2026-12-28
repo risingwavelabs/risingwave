@@ -82,3 +82,63 @@
     └─StreamExchange { dist: HashShard(t1.v2) }
       └─StreamProject { exprs: [t1.v2, t1.v1] }
         └─StreamTableScan { table: t1, columns: [t1.v1, t1.v2], stream_scan_type: ArrangementBackfill, stream_key: [t1.v1], pk: [v1], dist: UpstreamHashShard(t1.v1) }
+- name: test functional dependency for order key pruning (grouping sets, input fd)
+  sql: |
+    create table t1 (id int primary key, name varchar, amount int);
+    select id, name, sum(amount) as s from t1 group by rollup (id, name) order by id, name limit 1;
+  logical_plan: |-
+    LogicalTopN { order: [t1.id ASC, t1.name ASC], limit: 1, offset: 0 }
+    └─LogicalProject { exprs: [t1.id, t1.name, sum(t1.amount)] }
+      └─LogicalAgg { group_key: [t1.id, t1.name], aggs: [sum(t1.amount)] }
+        └─LogicalProject { exprs: [t1.id, t1.name, t1.amount] }
+          └─LogicalScan { table: t1, columns: [t1.id, t1.name, t1.amount, t1._rw_timestamp, t1._rw_vnode] }
+  batch_plan: |-
+    BatchTopN { order: [t1.id_expanded ASC, t1.name_expanded ASC], limit: 1, offset: 0 }
+    └─BatchExchange { order: [], dist: Single }
+      └─BatchTopN { order: [t1.id_expanded ASC, t1.name_expanded ASC], limit: 1, offset: 0 }
+        └─BatchProject { exprs: [t1.id_expanded, t1.name_expanded, sum(t1.amount)] }
+          └─BatchHashAgg { group_key: [t1.id_expanded, t1.name_expanded, flag], aggs: [sum(t1.amount)] }
+            └─BatchExchange { order: [], dist: HashShard(t1.id_expanded, t1.name_expanded, flag) }
+              └─BatchExpand { column_subsets: [[], [t1.id], [t1.id, t1.name]] }
+                └─BatchScan { table: t1, columns: [t1.id, t1.name, t1.amount], distribution: UpstreamHashShard(t1.id) }
+  stream_plan: |-
+    StreamMaterialize { columns: [id, name, s], stream_key: [], pk_columns: [id, name], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [t1.id_expanded, t1.name_expanded, $expr1] }
+      └─StreamTopN { order: [t1.id_expanded ASC, t1.name_expanded ASC], limit: 1, offset: 0 }
+        └─StreamExchange { dist: Single }
+          └─StreamGroupTopN { order: [t1.id_expanded ASC, t1.name_expanded ASC], limit: 1, offset: 0, group_key: [_vnode] }
+            └─StreamProject { exprs: [t1.id_expanded, t1.name_expanded, Case((count(t1.amount) = 0:Int64), null:Int64, sum(t1.amount)) as $expr1, flag, Vnode(t1.id_expanded, t1.name_expanded, flag) as _vnode] }
+              └─StreamHashAgg { group_key: [t1.id_expanded, t1.name_expanded, flag], aggs: [sum(t1.amount), count(t1.amount), count] }
+                └─StreamExchange { dist: HashShard(t1.id_expanded, t1.name_expanded, flag) }
+                  └─StreamExpand { column_subsets: [[], [t1.id], [t1.id, t1.name]] }
+                    └─StreamTableScan { table: t1, columns: [t1.id, t1.name, t1.amount], stream_scan_type: SnapshotBackfill, stream_key: [t1.id], pk: [id], dist: UpstreamHashShard(t1.id) }
+- name: test functional dependency for order key pruning (grouping sets, group key)
+  sql: |
+    create table t1 (k int, amount int);
+    select k, sum(amount) as s from t1 group by rollup (k) order by k, s limit 1;
+  logical_plan: |-
+    LogicalTopN { order: [t1.k ASC, sum(t1.amount) ASC], limit: 1, offset: 0 }
+    └─LogicalProject { exprs: [t1.k, sum(t1.amount)] }
+      └─LogicalAgg { group_key: [t1.k], aggs: [sum(t1.amount)] }
+        └─LogicalProject { exprs: [t1.k, t1.amount] }
+          └─LogicalScan { table: t1, columns: [t1.k, t1.amount, t1._row_id, t1._rw_timestamp, t1._rw_vnode] }
+  batch_plan: |-
+    BatchTopN { order: [t1.k_expanded ASC, sum(t1.amount) ASC], limit: 1, offset: 0 }
+    └─BatchExchange { order: [], dist: Single }
+      └─BatchTopN { order: [t1.k_expanded ASC, sum(t1.amount) ASC], limit: 1, offset: 0 }
+        └─BatchProject { exprs: [t1.k_expanded, sum(t1.amount)] }
+          └─BatchHashAgg { group_key: [t1.k_expanded, flag], aggs: [sum(t1.amount)] }
+            └─BatchExchange { order: [], dist: HashShard(t1.k_expanded, flag) }
+              └─BatchExpand { column_subsets: [[], [t1.k]] }
+                └─BatchScan { table: t1, columns: [t1.k, t1.amount], distribution: SomeShard }
+  stream_plan: |-
+    StreamMaterialize { columns: [k, s], stream_key: [], pk_columns: [k, s], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [t1.k_expanded, $expr1] }
+      └─StreamTopN { order: [t1.k_expanded ASC, $expr1 ASC], limit: 1, offset: 0 }
+        └─StreamExchange { dist: Single }
+          └─StreamGroupTopN { order: [t1.k_expanded ASC, $expr1 ASC], limit: 1, offset: 0, group_key: [_vnode] }
+            └─StreamProject { exprs: [t1.k_expanded, Case((count(t1.amount) = 0:Int64), null:Int64, sum(t1.amount)) as $expr1, flag, Vnode(t1.k_expanded, flag) as _vnode] }
+              └─StreamHashAgg { group_key: [t1.k_expanded, flag], aggs: [sum(t1.amount), count(t1.amount), count] }
+                └─StreamExchange { dist: HashShard(t1.k_expanded, flag) }
+                  └─StreamExpand { column_subsets: [[], [t1.k]] }
+                    └─StreamTableScan { table: t1, columns: [t1.k, t1.amount, t1._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t1._row_id], pk: [_row_id], dist: UpstreamHashShard(t1._row_id) }

@@ -26,3 +26,46 @@ drop materialized view v;
 
 statement ok
 drop table items_sold;
+
+# Order keys must not be pruned by functional dependencies that do not hold on the subtotals.
+# https://github.com/risingwavelabs/risingwave/issues/28594
+
+statement ok
+create table customer (id int primary key, name varchar, amount int);
+
+statement ok
+insert into customer values (1, 'a', 4), (2, 'b', 5);
+
+statement ok
+create table nullable_key (k int, amount int);
+
+statement ok
+insert into nullable_key values (null, 1), (2, 5);
+
+statement ok
+create materialized view v1 as SELECT id, name, sum(amount) FROM customer GROUP BY ROLLUP (id, name) ORDER BY id, name LIMIT 1;
+
+query ITI
+select * from v1;
+----
+1 a 4
+
+statement ok
+create materialized view v2 as SELECT k, sum(amount) FROM nullable_key GROUP BY ROLLUP (k) ORDER BY k NULLS FIRST, sum(amount) DESC LIMIT 1;
+
+query II
+select * from v2;
+----
+NULL 6
+
+statement ok
+drop materialized view v2;
+
+statement ok
+drop materialized view v1;
+
+statement ok
+drop table nullable_key;
+
+statement ok
+drop table customer;
