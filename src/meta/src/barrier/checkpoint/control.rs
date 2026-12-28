@@ -237,53 +237,13 @@ impl CheckpointControl {
     /// return Some(failed `database_id` -> `err`)
     pub(crate) fn handle_new_barrier(
         &mut self,
-        mut new_barrier: NewBarrier<'_>,
+        new_barrier: NewBarrier<'_>,
         partial_graph_manager: &mut PartialGraphManager,
         worker_nodes: &HashMap<WorkerId, WorkerNode>,
     ) -> MetaResult<()> {
         let database_id = new_barrier.database_id;
-        if let Some((command, _)) = &mut new_barrier.command {
-            if let &mut Command::CreateStreamingJob {
-                ref mut cross_db_snapshot_backfill_info,
-                ref info,
-                ..
-            } = command
-            {
-                for (table_id, snapshot_epoch) in
-                    &mut cross_db_snapshot_backfill_info.upstream_mv_table_id_to_backfill_epoch
-                {
-                    for database in self.databases.values() {
-                        if let Some(database) = database.running_state()
-                            && database.database_info.contains_job(table_id.as_job_id())
-                        {
-                            if let Some(committed_epoch) = database.committed_epoch {
-                                *snapshot_epoch = Some(committed_epoch);
-                            }
-                            break;
-                        }
-                    }
-                    if snapshot_epoch.is_none() {
-                        let table_id = *table_id;
-                        warn!(
-                            ?cross_db_snapshot_backfill_info,
-                            ?table_id,
-                            ?info,
-                            "database of cross db upstream table not found"
-                        );
-                        let err: MetaError =
-                            anyhow!("database of cross db upstream table {} not found", table_id)
-                                .into();
-                        let (_, notifier) = new_barrier
-                            .command
-                            .expect("matched command should still exist");
-                        notifier.notify_start_failed(err);
-
-                        return Ok(());
-                    }
-                }
-            }
-
-            if let Command::ApplyIcebergPkIndexCompaction { sink_id, .. } = &*command
+        if let Some((command, _)) = &new_barrier.command {
+            if let Command::ApplyIcebergPkIndexCompaction { sink_id, .. } = command
                 && self
                     .databases
                     .get(&database_id)
@@ -315,7 +275,7 @@ impl CheckpointControl {
                 Entry::Occupied(entry) => entry
                     .into_mut()
                     .expect_running("should not have command when not running"),
-                Entry::Vacant(entry) => match &*command {
+                Entry::Vacant(entry) => match command {
                     Command::CreateStreamingJob { info, job_type, .. } => {
                         let CreateStreamingJobType::Normal = job_type else {
                             if cfg!(debug_assertions) {

@@ -208,17 +208,29 @@ impl HummockManager {
         }
     }
 
-    pub async fn truncate_table_change_log(&self, info: TableChangeLogTruncateInfo) -> Result<()> {
+    /// Deletes the change logs that the readers in `info` do not need any more.
+    ///
+    /// `info` is awaited with the lock of the versioning, so nothing is committed in the meantime. A
+    /// reader that is added later starts after everything that is deleted here, or, with
+    /// `since_timestamp`, needs the lock to find its first epoch.
+    pub async fn truncate_table_change_log(
+        &self,
+        info: impl Future<Output = Option<TableChangeLogTruncateInfo>>,
+    ) -> Result<()> {
         let _timer = self.metrics.table_change_log_truncate_latency.start_timer();
         let resolution_started_at = Instant::now();
-        let (progress_table_truncate_epochs, progress_table_untruncatable_table_ids) = {
-            let progress = self.table_change_log_progress.read();
-            resolve_progress_table_truncate_epochs(&info.progress_table_subscribers, &progress)
-        };
         let mut versioning = self
             .versioning
             .write_with_process_name("truncate_table_change_log")
             .await;
+        let Some(info) = info.await else {
+            warn!("table change log truncation paused because retention metadata is unavailable");
+            return Ok(());
+        };
+        let (progress_table_truncate_epochs, progress_table_untruncatable_table_ids) = {
+            let progress = self.table_change_log_progress.read();
+            resolve_progress_table_truncate_epochs(&info.progress_table_subscribers, &progress)
+        };
         let current_time_epoch = Epoch::now();
         let truncate_epochs = resolve_table_change_log_truncate_epochs(
             &info,

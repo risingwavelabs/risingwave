@@ -40,6 +40,7 @@ use crate::controller::id::{
 use crate::controller::session_params::{SessionParamsController, SessionParamsControllerRef};
 use crate::controller::system_param::{SystemParamsController, SystemParamsControllerRef};
 use crate::hummock::sequence::SequenceGenerator;
+use crate::hummock::time_travel_pins::TimeTravelPins;
 use crate::manager::event_log::{EventLogManagerRef, start_event_log_manager};
 use crate::manager::{IdleManager, IdleManagerRef, NotificationManager, NotificationManagerRef};
 use crate::model::ClusterId;
@@ -88,6 +89,8 @@ pub struct MetaSrvEnv {
     pub opts: Arc<MetaOpts>,
 
     actor_id_generator: Arc<AtomicU32>,
+
+    pub time_travel_pins: Arc<TimeTravelPins>,
 }
 
 /// Options shared by all meta service instances
@@ -518,6 +521,7 @@ impl MetaSrvEnv {
             // Await trees on the meta node is lightweight, thus always enabled.
             await_tree_reg: await_tree::Registry::new(Default::default()),
             actor_id_generator: Arc::new(AtomicU32::new(0)),
+            time_travel_pins: Default::default(),
         })
     }
 

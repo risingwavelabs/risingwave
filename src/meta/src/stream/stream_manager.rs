@@ -53,6 +53,7 @@ use crate::controller::fragment::{InflightActorInfo, InflightFragmentInfo};
 use crate::controller::streaming_job::AbortCreatingJobResult;
 use crate::error::bail_invalid_parameter;
 use crate::hummock::HummockManagerRef;
+use crate::hummock::time_travel_pins::TimeTravelPin;
 use crate::manager::iceberg_pk_index_sink::IcebergPkIndexSinkManager;
 use crate::manager::sink_coordination::SinkCoordinatorManager;
 use crate::manager::{
@@ -409,7 +410,7 @@ impl GlobalStreamManager {
     pub async fn create_streaming_job(
         self: &Arc<Self>,
         stream_job_fragments: StreamJobFragmentsToCreate,
-        ctx: CreateStreamingJobContext,
+        mut ctx: CreateStreamingJobContext,
         permit: OwnedSemaphorePermit,
         reschedule_job_lock: RwLockReadGuard<'_, ()>,
     ) -> CreateStreamingJobResult {
@@ -431,10 +432,11 @@ impl GlobalStreamManager {
         let fut = async move {
             let create_type = ctx.create_type;
             for subscription in &ctx.cross_db_subscriptions {
-                stream_manager
+                let snapshot = stream_manager
                     .create_cross_db_subscription(subscription)
                     .await
                     .map_err(|err| (err, false, None))?;
+                ctx.cross_db_snapshot_backfill_info.set_snapshot(snapshot);
             }
             let streaming_job = Box::pin(
                 stream_manager.run_create_streaming_job_command(stream_job_fragments, ctx),
@@ -1251,6 +1253,7 @@ impl GlobalStreamManager {
         let command = Command::CreateSubscription {
             subscription_id: subscription.id,
             upstream_mv_table_id: subscription.dependent_table_id,
+            snapshot_tx: None,
         };
 
         tracing::debug!("sending Command::CreateSubscription");
@@ -1260,17 +1263,23 @@ impl GlobalStreamManager {
         Ok(())
     }
 
+    /// Returns the snapshot of the upstream table that its change log starts after.
     pub async fn create_cross_db_subscription(
         self: &Arc<Self>,
         info: &crate::controller::catalog::CrossDbSubscriptionInfo,
-    ) -> MetaResult<()> {
+    ) -> MetaResult<Arc<TimeTravelPin>> {
+        let (snapshot_tx, snapshot_rx) = oneshot::channel();
         let command = Command::CreateSubscription {
             subscription_id: info.subscription_id,
             upstream_mv_table_id: info.upstream_table_id,
+            snapshot_tx: Some(snapshot_tx),
         };
         self.barrier_scheduler
             .run_command(info.upstream_database_id, command)
+            .await?;
+        Ok(snapshot_rx
             .await
+            .expect("sent when the barrier of the command is injected"))
     }
 
     pub async fn drop_cross_db_subscription(
