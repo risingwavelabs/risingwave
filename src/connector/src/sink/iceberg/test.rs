@@ -32,7 +32,8 @@ use crate::sink::iceberg::{
     CompactionType, DEFAULT_COMPACTION_MAX_SNAPSHOTS_NUM,
     ICEBERG_DEFAULT_WRITE_PARQUET_MAX_ROW_GROUP_BYTES, IcebergConfig, IcebergOrderKeyField,
     IcebergWriteMode, ORPHAN_FILE_CLEANUP_MIN_AGE_MILLIS_DEFAULT, parse_order_key_exprs,
-    validate_order_key_columns, validate_row_lineage_column_names,
+    validate_added_row_lineage_column_name, validate_order_key_columns,
+    validate_row_lineage_column_names,
 };
 
 pub const DEFAULT_ICEBERG_COMPACTION_INTERVAL: u64 = 3600; // 1 hour
@@ -1253,6 +1254,16 @@ fn test_validate_row_lineage_column_names() {
     // The pk-index sink carries a pk-less upstream's hidden row id as the relation-qualified
     // `<table>._row_id`, which does not collide with the lineage column.
     validate_row_lineage_column_names(FormatVersion::V3, &columns("t._row_id")).unwrap();
+
+    for reserved in ["_row_id", "_last_updated_sequence_number"] {
+        let err = validate_added_row_lineage_column_name(FormatVersion::V3, reserved).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot add column"),
+            "unexpected error: {err}"
+        );
+        validate_added_row_lineage_column_name(FormatVersion::V2, reserved).unwrap();
+    }
+    validate_added_row_lineage_column_name(FormatVersion::V3, "t._row_id").unwrap();
 }
 
 // Iceberg tables require a native Tokio runtime, which madsim does not provide.

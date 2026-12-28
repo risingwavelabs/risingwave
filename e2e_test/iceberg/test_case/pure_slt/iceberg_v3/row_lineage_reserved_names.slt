@@ -1,5 +1,6 @@
 # Iceberg V3 reserves `_row_id` and `_last_updated_sequence_number` for row lineage
-# metadata. Creating a V3 table with a data column of either name must be rejected.
+# metadata. Creating a V3 table with a data column of either name must be rejected, and so must
+# adding such a column through auto schema change.
 
 statement ok
 create table row_lineage_reserved_names_t (v int);
@@ -26,3 +27,159 @@ with (
 
 statement ok
 drop table row_lineage_reserved_names_t;
+
+# Adding a column with either name is rejected for Iceberg engine tables, with and without the
+# pk index, and for sinks with auto schema change. The table and the sink stay usable.
+
+statement ok
+create secret row_lineage_secret with (
+  backend = 'meta'
+) as 'hummockadmin';
+
+statement ok
+create connection row_lineage_conn
+with (
+    type = 'iceberg',
+    catalog.type = 'storage',
+    warehouse.path = 's3://hummock001/iceberg_v3_row_lineage',
+    s3.access.key = secret row_lineage_secret,
+    s3.secret.key = secret row_lineage_secret,
+    s3.endpoint = 'http://127.0.0.1:9301',
+    s3.region = 'us-west-2'
+);
+
+statement ok
+set iceberg_engine_connection = 'public.row_lineage_conn';
+
+statement ok
+create table row_lineage_engine (id int primary key, v int)
+with (
+    commit_checkpoint_interval = 1,
+    format_version = 3
+) engine = iceberg;
+
+statement ok
+create table row_lineage_engine_pk_index (id int primary key, v int)
+with (
+    commit_checkpoint_interval = 1,
+    format_version = 3,
+    enable_pk_index = 'true'
+) engine = iceberg;
+
+# `DROP SINK` keeps the Iceberg table of a user sink: clear it from previous runs.
+system ok
+./risedev mc rm --recursive --force hummock-minio/hummock001/iceberg_v3_row_lineage_sink/
+
+statement ok
+create table row_lineage_upstream (id int primary key, v int);
+
+statement ok
+create sink row_lineage_auto_sink from row_lineage_upstream
+with (
+  connector = 'iceberg',
+  type = 'upsert',
+  primary_key = 'id',
+  warehouse.path = 's3a://hummock001/iceberg_v3_row_lineage_sink',
+  s3.endpoint = 'http://127.0.0.1:9301',
+  s3.access.key = 'hummockadmin',
+  s3.secret.key = 'hummockadmin',
+  s3.region = 'us-east-1',
+  catalog.type = 'storage',
+  database.name = 'demo_db',
+  table.name = 'row_lineage_auto_sink',
+  create_table_if_not_exists = 'true',
+  format_version = '3',
+  commit_checkpoint_interval = 1,
+  auto.schema.change = 'true'
+);
+
+statement error cannot add column `_row_id` to an Iceberg V3 table
+alter table row_lineage_engine add column _row_id bigint;
+
+statement error cannot add column `_last_updated_sequence_number` to an Iceberg V3 table
+alter table row_lineage_engine add column _last_updated_sequence_number bigint;
+
+statement error cannot add column `_row_id` to an Iceberg V3 table
+alter table row_lineage_engine_pk_index add column _row_id bigint;
+
+statement error cannot add column `_last_updated_sequence_number` to an Iceberg V3 table
+alter table row_lineage_engine_pk_index add column _last_updated_sequence_number bigint;
+
+statement error cannot add column `_row_id` to an Iceberg V3 table
+alter table row_lineage_upstream add column _row_id bigint;
+
+statement error cannot add column `_last_updated_sequence_number` to an Iceberg V3 table
+alter table row_lineage_upstream add column _last_updated_sequence_number bigint;
+
+# Other columns can still be added.
+
+statement ok
+alter table row_lineage_engine add column c int;
+
+statement ok
+alter table row_lineage_engine_pk_index add column c int;
+
+statement ok
+alter table row_lineage_upstream add column c int;
+
+statement ok
+insert into row_lineage_engine values (1, 10, 100);
+
+statement ok
+insert into row_lineage_engine_pk_index values (1, 10, 100);
+
+statement ok
+insert into row_lineage_upstream values (1, 10, 100);
+
+statement ok
+flush;
+
+query III retry 6 backoff 1s
+select * from row_lineage_engine;
+----
+1 10 100
+
+query III retry 6 backoff 1s
+select * from row_lineage_engine_pk_index;
+----
+1 10 100
+
+statement ok
+create source row_lineage_auto_sink_src
+with (
+  connector = 'iceberg',
+  warehouse.path = 's3a://hummock001/iceberg_v3_row_lineage_sink',
+  s3.endpoint = 'http://127.0.0.1:9301',
+  s3.access.key = 'hummockadmin',
+  s3.secret.key = 'hummockadmin',
+  s3.region = 'us-east-1',
+  catalog.type = 'storage',
+  database.name = 'demo_db',
+  table.name = 'row_lineage_auto_sink'
+);
+
+query III retry 6 backoff 1s
+select id, v, c from row_lineage_auto_sink_src;
+----
+1 10 100
+
+statement ok
+drop source row_lineage_auto_sink_src;
+
+statement ok
+drop sink row_lineage_auto_sink;
+
+statement ok
+drop table row_lineage_upstream;
+
+statement ok
+drop table row_lineage_engine_pk_index;
+
+statement ok
+drop table row_lineage_engine;
+
+statement ok
+drop connection row_lineage_conn;
+
+statement ok
+drop secret row_lineage_secret;
