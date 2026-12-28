@@ -33,6 +33,8 @@ use crate::expr::{CorrelatedId, Expr as _, ExprImpl, ExprType, FunctionCall, Inp
 use crate::optimizer::plan_node::generic::CHANGELOG_OP;
 use crate::utils::group_by::GroupBy;
 
+type BoundSelectList<'a> = (Vec<ExprImpl>, Vec<Option<String>>, Vec<Option<&'a Expr>>);
+
 #[derive(Debug, Clone)]
 pub struct BoundSelect {
     pub distinct: BoundDistinct,
@@ -114,19 +116,29 @@ impl BoundSelect {
     }
 
     pub fn exprs(&self) -> impl Iterator<Item = &ExprImpl> {
+        let distinct_on = match &self.distinct {
+            BoundDistinct::DistinctOn(entries) => entries.as_slice(),
+            _ => &[],
+        };
         self.select_items
             .iter()
             .chain(self.group_by.iter())
             .chain(self.where_clause.iter())
             .chain(self.having.iter())
+            .chain(distinct_on.iter().map(|entry| &entry.expr))
     }
 
     pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut ExprImpl> {
+        let distinct_on = match &mut self.distinct {
+            BoundDistinct::DistinctOn(entries) => entries.as_mut_slice(),
+            _ => &mut [],
+        };
         self.select_items
             .iter_mut()
             .chain(self.group_by.iter_mut())
             .chain(self.where_clause.iter_mut())
             .chain(self.having.iter_mut())
+            .chain(distinct_on.iter_mut().map(|entry| &mut entry.expr))
     }
 
     pub fn is_correlated_by_scope(&self, scope: ScopeId) -> bool {
@@ -170,20 +182,54 @@ impl BoundSelect {
 }
 
 #[derive(Debug, Clone)]
+pub struct BoundDistinctOnExpr {
+    pub expr: ExprImpl,
+    /// Explicit aliases and ordinals keep their own output position.
+    pub column_index: Option<usize>,
+    /// An ORDER BY expression resolves to the first equivalent projection, which can
+    /// differ from the column named by DISTINCT ON.
+    pub(super) first_match: Option<usize>,
+    pub source_expr: Option<Expr>,
+}
+
+impl BoundDistinctOnExpr {
+    /// Compare resolved expressions when possible, including columns introduced by a
+    /// wildcard. A matching DISTINCT ON key must share its value with the projection
+    /// or sort key even for volatile expressions. Subqueries cannot be compared before
+    /// unnesting, so retain their syntax.
+    pub(crate) fn matches(&self, expr: &ExprImpl, source: Option<&Expr>) -> bool {
+        fn unwrap_nested(expr: &Expr) -> &Expr {
+            match expr {
+                Expr::Nested(inner) => unwrap_nested(inner),
+                _ => expr,
+            }
+        }
+
+        match (self.expr.has_subquery(), expr.has_subquery()) {
+            (false, false) => return &self.expr == expr,
+            (true, true) => {}
+            _ => return false,
+        }
+        match (&self.source_expr, source) {
+            (Some(a), Some(b)) => unwrap_nested(a) == unwrap_nested(b),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum BoundDistinct {
     All,
     Distinct,
-    DistinctOn(Vec<ExprImpl>),
+    DistinctOn(Vec<BoundDistinctOnExpr>),
 }
 
 impl RewriteExprsRecursive for BoundDistinct {
     fn rewrite_exprs_recursive(&mut self, rewriter: &mut impl crate::expr::ExprRewriter) {
-        if let Self::DistinctOn(exprs) = self {
-            let new_exprs = std::mem::take(exprs)
-                .into_iter()
-                .map(|expr| rewriter.rewrite_expr(expr))
-                .collect::<Vec<_>>();
-            exprs.extend(new_exprs);
+        if let Self::DistinctOn(entries) = self {
+            for entry in entries {
+                entry.expr = rewriter.rewrite_expr(entry.expr.clone());
+            }
         }
     }
 }
@@ -221,12 +267,22 @@ impl Binder {
         self.context.named_windows = named_windows.clone();
 
         // Bind SELECT clause.
-        let (select_items, aliases) = self.bind_select_list(&select.projection)?;
-        let out_name_to_index = Self::build_name_to_index(aliases.iter().filter_map(Clone::clone));
+        let (select_items, aliases, projection_exprs) =
+            self.bind_select_list_with_projection_exprs(&select.projection)?;
+        // Unnamed select items still occupy positions in the select list.
+        let out_name_to_index = Self::build_name_to_index(
+            aliases
+                .iter()
+                .enumerate()
+                .filter_map(|(index, alias)| alias.clone().map(|name| (index, name))),
+        );
 
-        // Bind DISTINCT ON.
-        let distinct =
-            self.bind_distinct_on(&select.distinct, &out_name_to_index, &select_items)?;
+        let distinct = self.bind_distinct_on(
+            &select.distinct,
+            &out_name_to_index,
+            &select_items,
+            &projection_exprs,
+        )?;
 
         // Bind WHERE clause.
         self.context.clause = Some(Clause::Where);
@@ -341,8 +397,18 @@ impl Binder {
         &mut self,
         select_items: &[SelectItem],
     ) -> Result<(Vec<ExprImpl>, Vec<Option<String>>)> {
+        let (select_list, aliases, _) =
+            self.bind_select_list_with_projection_exprs(select_items)?;
+        Ok((select_list, aliases))
+    }
+
+    fn bind_select_list_with_projection_exprs<'a>(
+        &mut self,
+        select_items: &'a [SelectItem],
+    ) -> Result<BoundSelectList<'a>> {
         let mut select_list = vec![];
         let mut aliases = vec![];
+        let mut projection_exprs = vec![];
         for item in select_items {
             match item {
                 SelectItem::UnnamedExpr(expr) => {
@@ -350,13 +416,16 @@ impl Binder {
                     let bound = self.bind_expr(expr)?;
                     select_list.push(bound);
                     aliases.push(alias);
+                    projection_exprs.push(Some(expr));
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
                     check_column_name_not_reserved(&alias.real_value())?;
 
+                    let source_expr = expr;
                     let expr = self.bind_expr(expr)?;
                     select_list.push(expr);
                     aliases.push(Some(alias.real_value()));
+                    projection_exprs.push(Some(source_expr));
                 }
                 SelectItem::QualifiedWildcard(obj_name, except) => {
                     let (schema_name, table_name) =
@@ -372,11 +441,13 @@ impl Binder {
                     );
                     select_list.extend(exprs);
                     aliases.extend(names);
+                    projection_exprs.resize(select_list.len(), None);
                 }
                 SelectItem::ExprQualifiedWildcard(expr, prefix) => {
                     let (exprs, names) = self.bind_wildcard_field_column(expr, prefix)?;
                     select_list.extend(exprs);
                     aliases.extend(names);
+                    projection_exprs.resize(select_list.len(), None);
                 }
                 SelectItem::Wildcard(except) => {
                     if self.context.range_of.is_empty() {
@@ -392,6 +463,7 @@ impl Binder {
                     let (exprs, names) = self.iter_column_groups();
                     select_list.extend(exprs);
                     aliases.extend(names);
+                    projection_exprs.resize(select_list.len(), None);
 
                     let except_indices = self.generate_except_indices(except.as_deref())?;
 
@@ -409,6 +481,7 @@ impl Binder {
 
                     select_list.extend(exprs);
                     aliases.extend(names);
+                    projection_exprs.resize(select_list.len(), None);
                     // TODO: we will need to be able to handle wildcard expressions bound to
                     // aliases in the future. We'd then need a
                     // `NaturalGroupContext` bound to each alias
@@ -421,7 +494,8 @@ impl Binder {
             }
         }
         assert_eq!(select_list.len(), aliases.len());
-        Ok((select_list, aliases))
+        assert_eq!(select_list.len(), projection_exprs.len());
+        Ok((select_list, aliases, projection_exprs))
     }
 
     /// Bind an `GROUP BY` expression in a [`Select`], which can be either:
@@ -642,32 +716,30 @@ impl Binder {
         distinct: &Distinct,
         name_to_index: &HashMap<String, usize>,
         select_items: &[ExprImpl],
+        projection_exprs: &[Option<&Expr>],
     ) -> Result<BoundDistinct> {
         Ok(match distinct {
             Distinct::All => BoundDistinct::All,
             Distinct::Distinct => BoundDistinct::Distinct,
             Distinct::DistinctOn(exprs) => {
-                let mut bound_exprs = vec![];
+                let mut bound = vec![];
                 for expr in exprs {
-                    let expr_impl = match expr {
+                    let explicit_index = match expr {
                         Expr::Identifier(name)
-                            if let Some(index) = name_to_index.get(&name.real_value()) =>
+                            if let Some(&index) = name_to_index.get(&name.real_value()) =>
                         {
-                            match *index {
-                                usize::MAX => {
-                                    return Err(ErrorCode::BindError(format!(
-                                        "DISTINCT ON \"{}\" is ambiguous",
-                                        name.real_value()
-                                    ))
-                                    .into());
-                                }
-                                _ => select_items[*index].clone(),
+                            if index == usize::MAX {
+                                return Err(ErrorCode::BindError(format!(
+                                    "DISTINCT ON \"{}\" is ambiguous",
+                                    name.real_value()
+                                ))
+                                .into());
                             }
+                            Some(index)
                         }
                         Expr::Value(Value::Number(number)) => match number.parse::<usize>() {
                             Ok(index) if 1 <= index && index <= select_items.len() => {
-                                let idx_from_0 = index - 1;
-                                select_items[idx_from_0].clone()
+                                Some(index - 1)
                             }
                             _ => {
                                 return Err(ErrorCode::InvalidInputSyntax(format!(
@@ -677,11 +749,31 @@ impl Binder {
                                 .into());
                             }
                         },
-                        expr => self.bind_expr(expr)?,
+                        _ => None,
                     };
-                    bound_exprs.push(expr_impl);
+                    let (bound_expr, source) = match explicit_index {
+                        Some(index) => (select_items[index].clone(), projection_exprs[index]),
+                        None => (self.bind_expr(expr)?, Some(expr)),
+                    };
+                    let mut entry = BoundDistinctOnExpr {
+                        source_expr: if bound_expr.has_subquery() {
+                            source.cloned()
+                        } else {
+                            None
+                        },
+                        expr: bound_expr,
+                        column_index: explicit_index,
+                        first_match: None,
+                    };
+                    // A wildcard may project the same column before an explicit alias.
+                    entry.first_match = select_items
+                        .iter()
+                        .zip_eq_fast(projection_exprs.iter())
+                        .position(|(item, source)| entry.matches(item, *source));
+                    entry.column_index = explicit_index.or(entry.first_match);
+                    bound.push(entry);
                 }
-                BoundDistinct::DistinctOn(bound_exprs)
+                BoundDistinct::DistinctOn(bound)
             }
         })
     }
