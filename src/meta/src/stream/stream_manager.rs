@@ -334,6 +334,10 @@ pub struct ReplaceStreamJobContext {
 
     pub tmp_id: JobId,
 
+    /// Existing sinks into the table that have not recorded the target columns they were created
+    /// with. Only for sinks created in earlier versions.
+    pub updated_sink_catalogs: Vec<SinkId>,
+
     /// Used for dropping an associated source. Dropping source and related internal tables.
     pub drop_table_connector_ctx: Option<DropTableConnectorContext>,
 
@@ -810,7 +814,8 @@ impl GlobalStreamManager {
         Ok(streaming_job)
     }
 
-    /// Send replace job command to barrier scheduler.
+    /// Send replace job command to barrier scheduler. When it returns successfully, the job has been
+    /// replaced in the catalog too.
     pub async fn replace_stream_job(
         &self,
         new_fragments: StreamJobFragmentsToCreate,
@@ -820,6 +825,7 @@ impl GlobalStreamManager {
             upstream_fragment_downstreams,
             tmp_id,
             streaming_job,
+            updated_sink_catalogs,
             drop_table_connector_ctx,
             auto_refresh_schema_sinks,
             streaming_job_model,
@@ -858,13 +864,8 @@ impl GlobalStreamManager {
                     streaming_job,
                     streaming_job_model,
                     tmp_id,
-                    to_drop_state_table_ids: {
-                        if let Some(drop_table_connector_ctx) = &drop_table_connector_ctx {
-                            drop_table_connector_ctx.to_remove_state_table_ids.clone()
-                        } else {
-                            Vec::new()
-                        }
-                    },
+                    updated_sink_catalogs,
+                    drop_table_connector_ctx,
                     auto_refresh_schema_sinks,
                 }),
             )
