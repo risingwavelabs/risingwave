@@ -31,6 +31,7 @@ use risingwave_pb::catalog::Database;
 use risingwave_pb::common::{HostAddress, PbWorkerType, WorkerNode, worker_node};
 use risingwave_pb::hummock::HummockVersionStats;
 use risingwave_pb::stream_plan::PbStreamNode;
+use risingwave_pb::stream_service::barrier_complete_response::IcebergPkIndexSinkMetadata;
 use risingwave_pb::stream_service::streaming_control_stream_request::Request;
 use risingwave_pb::stream_service::streaming_control_stream_response::Response;
 use risingwave_pb::stream_service::{
@@ -58,11 +59,15 @@ use crate::barrier::{
 use crate::controller::scale::{LoadedFragment, LoadedFragmentContext, NoShuffleEnsemble};
 use crate::controller::utils::StreamingJobExtraInfo;
 use crate::hummock::CommitEpochInfo;
+use crate::manager::sink_coordination::RecoveryStart;
 use crate::manager::{ActiveStreamingWorkerNodes, MetaOpts, MetaSrvEnv};
 use crate::model::{FragmentDownstreamRelation, FragmentId};
 
 enum ContextRequest {
     AbortAndMarkBlocked(RecoveryStatus),
+    CommitEpoch(oneshot::Sender<()>),
+    CommitIceberg(Vec<SinkId>),
+    StartSinkRecovery(DatabaseId),
     MarkReady(HashMap<DatabaseId, HashSet<JobId>>),
     ReloadRuntimeInfo(oneshot::Sender<BarrierWorkerRuntimeInfoSnapshot>),
     NewControlStream(WorkerNode, oneshot::Sender<StreamingControlHandle>),
@@ -71,25 +76,32 @@ enum ContextRequest {
 struct MockBarrierWorkerContext(UnboundedSender<ContextRequest>);
 impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
     async fn commit_epoch(&self, _commit_info: CommitEpochInfo) -> MetaResult<HummockVersionStats> {
-        unreachable!()
+        let (tx, rx) = oneshot::channel();
+        self.0.send(ContextRequest::CommitEpoch(tx)).unwrap();
+        rx.await.unwrap();
+        Ok(HummockVersionStats::default())
     }
 
     async fn next_scheduled(&self) -> Scheduled {
         pending().await
     }
 
-    async fn abort_and_mark_blocked(
+    fn abort_and_mark_blocked(
         &self,
-        recovery: crate::manager::sink_coordination::RecoveryStart,
+        _database_id: Option<DatabaseId>,
         recovery_reason: &RecoveryReason,
-    ) -> MetaResult<()> {
-        assert!(matches!(
-            recovery,
-            crate::manager::sink_coordination::RecoveryStart::Global
-        ));
+    ) {
         self.0
             .send(ContextRequest::AbortAndMarkBlocked(recovery_reason.into()))
             .unwrap();
+    }
+
+    async fn start_sink_recovery(&self, recovery: RecoveryStart) -> MetaResult<()> {
+        if let RecoveryStart::Database { database_id, .. } = recovery {
+            self.0
+                .send(ContextRequest::StartSinkRecovery(database_id))
+                .unwrap();
+        }
         Ok(())
     }
 
@@ -121,12 +133,10 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
         _command: PostCollectCommand,
         _epoch: EpochPair,
     ) -> MetaResult<()> {
-        unreachable!()
+        Ok(())
     }
 
-    async fn notify_creating_job_failed(&self, database_id: Option<DatabaseId>, _err: String) {
-        assert_eq!(database_id, None);
-    }
+    async fn notify_creating_job_failed(&self, _database_id: Option<DatabaseId>, _err: String) {}
 
     async fn finish_creating_job(&self, _job: TrackingJob) -> MetaResult<()> {
         unreachable!()
@@ -185,23 +195,22 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
 
     async fn pre_commit_iceberg_pk_index_sink_metadata(
         &self,
-        _metadata: Vec<crate::manager::iceberg_pk_index_sink::IcebergPkIndexPreCommitMetadata>,
+        metadata: Vec<crate::manager::iceberg_pk_index_sink::IcebergPkIndexPreCommitMetadata>,
     ) -> MetaResult<Vec<SinkId>> {
-        unimplemented!()
+        Ok(metadata.into_iter().map(|report| report.sink_id).collect())
     }
 
-    async fn commit_iceberg_pk_index_sink_metadata(
-        &self,
-        _sink_ids: Vec<SinkId>,
-    ) -> MetaResult<()> {
-        unimplemented!()
+    async fn commit_iceberg_pk_index_sink_metadata(&self, sink_ids: Vec<SinkId>) -> MetaResult<()> {
+        self.0
+            .send(ContextRequest::CommitIceberg(sink_ids))
+            .unwrap();
+        Ok(())
     }
 
     fn advance_iceberg_pk_index_sink_committed_epochs(
         &self,
         _epochs: impl IntoIterator<Item = (PartialGraphId, u64)>,
     ) {
-        unimplemented!()
     }
 }
 
@@ -625,4 +634,92 @@ async fn test_recovery_waiter_after_initialized_worker_crashes() {
         failed_databases,
         HashMap::from([(db1, HashSet::from([JobId::new(234)]))])
     );
+}
+
+#[tokio::test]
+async fn test_scoped_recovery_drains_iceberg_commit_before_sink_recovery() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let env = MetaSrvEnv::for_test_opts(MetaOpts::test(true), |param| {
+        param.per_database_isolation = Some(true);
+        param.checkpoint_frequency = Some(1);
+    })
+    .await;
+    let (request_tx, request_rx) = mpsc::unbounded_channel();
+    let mut worker =
+        GlobalBarrierWorker::new_inner(env, request_rx, Arc::new(MockBarrierWorkerContext(tx)))
+            .await;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let handle = tokio::spawn(async move {
+        worker.recovery(false, RecoveryReason::Adhoc).await;
+        Box::pin(worker.run_inner(shutdown_rx)).await;
+    });
+    assert!(matches!(
+        rx.recv().await,
+        Some(ContextRequest::AbortAndMarkBlocked(_))
+    ));
+    let Some(ContextRequest::ReloadRuntimeInfo(tx)) = rx.recv().await else {
+        unreachable!()
+    };
+    let database_id = DatabaseId::new(233);
+    let sink_id = SinkId::new(234);
+    let mut workers = setup_workers(&mut rx, tx, [database_id; 2]).await;
+    for worker in &mut workers {
+        worker.complete_initial_barrier(database_id).await;
+    }
+    assert!(matches!(
+        rx.recv().await,
+        Some(ContextRequest::MarkReady(_))
+    ));
+    for (i, worker) in workers.iter_mut().enumerate() {
+        let Request::InjectBarrier(req) = worker.requests.recv().await.unwrap().request.unwrap()
+        else {
+            unreachable!()
+        };
+        let epoch = req.barrier.unwrap().epoch.unwrap().prev;
+        let mut resp = BarrierCompleteResponse {
+            worker_id: worker.node.id,
+            partial_graph_id: req.partial_graph_id,
+            epoch,
+            ..Default::default()
+        };
+        if i == 0 {
+            resp.iceberg_pk_index_sink_metadata
+                .push(IcebergPkIndexSinkMetadata {
+                    sink_id,
+                    prev_epoch: epoch,
+                    ..Default::default()
+                });
+        }
+        worker
+            .responses
+            .send(Ok(StreamingControlStreamResponse {
+                response: Some(Response::CompleteBarrier(resp)),
+            }))
+            .unwrap();
+    }
+
+    // Hold the Hummock commit between the Iceberg pre-commit and commit.
+    let Some(ContextRequest::CommitEpoch(resume_commit)) = rx.recv().await else {
+        unreachable!()
+    };
+    let (sender, _waiter) = oneshot::channel();
+    request_tx
+        .send(BarrierManagerRequest::AdhocRecovery {
+            database_id: Some(database_id),
+            sender,
+        })
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(ContextRequest::AbortAndMarkBlocked(RecoveryStatus::Adhoc))
+    ));
+    resume_commit.send(()).unwrap();
+    assert!(
+        matches!(rx.recv().await, Some(ContextRequest::CommitIceberg(ids)) if ids == [sink_id])
+    );
+    assert!(
+        matches!(rx.recv().await, Some(ContextRequest::StartSinkRecovery(id)) if id == database_id)
+    );
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap();
 }

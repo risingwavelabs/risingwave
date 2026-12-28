@@ -925,7 +925,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_reset_checks_workers_per_drop() {
-        use crate::notification::{Notifier, wait_collection};
+        use crate::notification::{Notifier, StartResult, wait_collection};
 
         let mut state = PartialGraphRunningState::new(Box::new(TestPartialGraphStat));
         let mut receivers = vec![];
@@ -936,7 +936,10 @@ mod tests {
             info.post_collect_command = PostCollectCommand::DropStreamingJobs;
             info.notifier = Some(starter.add_notify());
             starter.started();
-            receivers.push(started.await.unwrap().unwrap());
+            let StartResult::Started(pending) = started.await.unwrap().unwrap() else {
+                unreachable!()
+            };
+            receivers.push(pending);
             state.barrier_item_collector.enqueue(
                 EpochPair::new(prev + 1, prev),
                 HashSet::from([WorkerId::new(prev as u32)]),

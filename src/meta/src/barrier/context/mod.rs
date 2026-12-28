@@ -91,11 +91,12 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
     ) -> impl Future<Output = MetaResult<HummockVersionStats>> + Send + '_;
 
     async fn next_scheduled(&self) -> Scheduled;
-    async fn abort_and_mark_blocked(
+    fn abort_and_mark_blocked(
         &self,
-        recovery: RecoveryStart,
+        database_id: Option<DatabaseId>,
         recovery_reason: &RecoveryReason,
-    ) -> MetaResult<()>;
+    );
+    async fn start_sink_recovery(&self, recovery: RecoveryStart) -> MetaResult<()>;
     async fn mark_ready(
         &self,
         options: MarkReadyOptions,

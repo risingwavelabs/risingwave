@@ -381,11 +381,15 @@ message ApplyThrottleResponse {
   common.Status status = 1;
 }
 
-message RecoverRequest {
-  optional uint32 database_id = 1;
-}
+message RecoverRequest {}
 
 message RecoverResponse {}
+
+message RecoverDatabaseRequest {
+  uint32 database_id = 1;
+}
+
+message RecoverDatabaseResponse {}
 
 message AlterConnectorPropsRequest {
   message AlterIcebergTableIds {
@@ -534,6 +538,8 @@ service StreamManagerService {
   rpc ListActorSplits(ListActorSplitsRequest) returns (ListActorSplitsResponse);
   rpc ApplyThrottle(ApplyThrottleRequest) returns (ApplyThrottleResponse);
   rpc Recover(RecoverRequest) returns (RecoverResponse);
+  // A separate method prevents older Meta nodes from interpreting a scoped request as global.
+  rpc RecoverDatabase(RecoverDatabaseRequest) returns (RecoverDatabaseResponse);
   rpc ListRateLimits(ListRateLimitsRequest) returns (ListRateLimitsResponse);
   rpc AlterConnectorProps(AlterConnectorPropsRequest) returns (AlterConnectorPropsResponse);
   rpc AlterSourcePropertiesSafe(AlterSourcePropertiesSafeRequest) returns (AlterSourcePropertiesSafeResponse);

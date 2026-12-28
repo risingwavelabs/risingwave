@@ -438,20 +438,21 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
             return Ok(());
         };
         self.context
-            .abort_and_mark_blocked(
-                RecoveryStart::Database {
-                    database_id,
-                    job_ids: entering_recovery.job_ids(),
-                },
-                &reason,
-            )
+            .abort_and_mark_blocked(Some(database_id), &reason);
+        // A checkpoint may still need its Iceberg coordinator after committing to Hummock.
+        // Drain it before removing coordinators, while new commands are blocked.
+        let output = self.completing_task.wait_completing_task().await?;
+        self.context
+            .start_sink_recovery(RecoveryStart::Database {
+                database_id,
+                job_ids: entering_recovery.job_ids(),
+            })
             .await?;
         if let Some(error) = creating_job_error {
             self.context
                 .notify_creating_job_failed(Some(database_id), error)
                 .await;
         }
-        let output = self.completing_task.wait_completing_task().await?;
         entering_recovery.enter(output, &mut self.partial_graph_manager)
     }
 
@@ -1210,8 +1211,9 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
             }
             RecoveryReason::Adhoc => "adhoc recovery".to_owned(),
         };
+        self.context.abort_and_mark_blocked(None, &recovery_reason);
         self.context
-            .abort_and_mark_blocked(RecoveryStart::Global, &recovery_reason)
+            .start_sink_recovery(RecoveryStart::Global)
             .await
             .expect("sink coordinator manager should be running during global recovery");
 

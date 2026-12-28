@@ -1216,10 +1216,13 @@ impl MetaClient {
     }
 
     pub async fn recover(&self, database_id: Option<DatabaseId>) -> Result<()> {
-        let request = RecoverRequest {
-            database_id: database_id.map(|id| id.as_raw_id()),
-        };
-        self.inner.recover(request).await?;
+        if let Some(database_id) = database_id {
+            self.inner
+                .recover_database(RecoverDatabaseRequest { database_id })
+                .await?;
+        } else {
+            self.inner.recover(RecoverRequest {}).await?;
+        }
         Ok(())
     }
 
@@ -2753,6 +2756,7 @@ macro_rules! for_all_meta_rpc {
             ,{ stream_client, list_actor_states, ListActorStatesRequest, ListActorStatesResponse }
             ,{ stream_client, list_actor_splits, ListActorSplitsRequest, ListActorSplitsResponse }
             ,{ stream_client, recover, RecoverRequest, RecoverResponse }
+            ,{ stream_client, recover_database, RecoverDatabaseRequest, RecoverDatabaseResponse }
             ,{ stream_client, list_rate_limits, ListRateLimitsRequest, ListRateLimitsResponse }
             ,{ stream_client, list_cdc_progress, ListCdcProgressRequest, ListCdcProgressResponse }
             ,{ stream_client, list_refresh_table_states, ListRefreshTableStatesRequest, ListRefreshTableStatesResponse }

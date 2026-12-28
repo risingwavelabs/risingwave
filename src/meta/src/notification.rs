@@ -19,7 +19,14 @@ use tokio::sync::oneshot;
 use crate::{MetaError, MetaResult};
 
 pub(crate) type CollectionReceiver = oneshot::Receiver<MetaResult<()>>;
-pub(crate) type StartReceiver = oneshot::Receiver<MetaResult<Vec<CollectionReceiver>>>;
+pub(crate) type StartReceiver = oneshot::Receiver<MetaResult<StartResult>>;
+
+#[derive(Debug)]
+pub(crate) enum StartResult {
+    Started(Vec<CollectionReceiver>),
+    /// Recovery completed the operation, including its cleanup, without injecting a barrier.
+    PreApplied,
+}
 
 pub(crate) async fn wait_collection(receivers: Vec<CollectionReceiver>) -> MetaResult<()> {
     let mut first_error = None;
@@ -43,13 +50,17 @@ pub(crate) async fn wait_collection(receivers: Vec<CollectionReceiver>) -> MetaR
 /// Notifies a caller when an operation starts and when all of its parts complete.
 #[derive(Debug)]
 pub(crate) struct Notifier {
-    started: oneshot::Sender<MetaResult<Vec<CollectionReceiver>>>,
+    started: oneshot::Sender<MetaResult<StartResult>>,
 }
 
 impl Notifier {
     pub fn new() -> (Self, StartReceiver) {
         let (started, receiver) = oneshot::channel();
         (Self { started }, receiver)
+    }
+
+    pub fn notify_pre_applied(self) {
+        self.started.send(Ok(StartResult::PreApplied)).ok();
     }
 
     pub fn start(self) -> NotifierStarter {
@@ -67,7 +78,7 @@ impl Notifier {
 /// Builds the set of completion notifications before publishing that the operation has started.
 #[derive(Debug)]
 pub(crate) struct NotifierStarter {
-    started: oneshot::Sender<MetaResult<Vec<CollectionReceiver>>>,
+    started: oneshot::Sender<MetaResult<StartResult>>,
     pending_collection: Vec<CollectionReceiver>,
 }
 
@@ -79,7 +90,9 @@ impl NotifierStarter {
     }
 
     pub fn started(self) {
-        self.started.send(Ok(self.pending_collection)).ok();
+        self.started
+            .send(Ok(StartResult::Started(self.pending_collection)))
+            .ok();
     }
 
     pub fn notify_start_failed(self, err: MetaError) {
@@ -110,12 +123,19 @@ mod tests {
 
     use super::*;
 
+    async fn started_receivers(started_rx: StartReceiver) -> Vec<CollectionReceiver> {
+        let StartResult::Started(receivers) = started_rx.await.unwrap().unwrap() else {
+            panic!("expected a started operation")
+        };
+        receivers
+    }
+
     #[tokio::test]
     async fn test_zero_collection_notifier() {
         let (notifier, started_rx) = Notifier::new();
         notifier.start().started();
 
-        let receivers = started_rx.await.unwrap().unwrap();
+        let receivers = started_receivers(started_rx).await;
         assert!(receivers.is_empty());
         wait_collection(receivers).await.unwrap();
     }
@@ -128,7 +148,7 @@ mod tests {
         start.started();
 
         collection.notify_collected();
-        let receivers = started_rx.await.unwrap().unwrap();
+        let receivers = started_receivers(started_rx).await;
         wait_collection(receivers).await.unwrap();
     }
 
@@ -140,7 +160,7 @@ mod tests {
         let second = start.add_notify();
         start.started();
 
-        let receivers = started_rx.await.unwrap().unwrap();
+        let receivers = started_receivers(started_rx).await;
         let mut wait = Box::pin(wait_collection(receivers));
         first.notify_collected();
         assert!(timeout(Duration::from_millis(10), &mut wait).await.is_err());
@@ -156,7 +176,7 @@ mod tests {
         let second = start.add_notify();
         start.started();
 
-        let receivers = started_rx.await.unwrap().unwrap();
+        let receivers = started_receivers(started_rx).await;
         let mut wait = Box::pin(wait_collection(receivers));
         first.notify_collection_failed(anyhow!("first part failed").into());
         assert!(timeout(Duration::from_millis(10), &mut wait).await.is_err());
@@ -173,7 +193,7 @@ mod tests {
         start.started();
         drop(dropped);
 
-        let receivers = started_rx.await.unwrap().unwrap();
+        let receivers = started_receivers(started_rx).await;
         assert!(wait_collection(receivers).await.is_err());
     }
 

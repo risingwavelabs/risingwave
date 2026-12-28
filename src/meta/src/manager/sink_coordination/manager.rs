@@ -48,7 +48,7 @@ use crate::manager::sink_coordination::coordinator_worker::{
 };
 use crate::manager::sink_coordination::handle::SinkWriterCoordinationHandle;
 use crate::notification::{
-    CollectionNotifier, Notifier, NotifierStarter, StartReceiver, wait_collection,
+    CollectionNotifier, Notifier, NotifierStarter, StartReceiver, StartResult, wait_collection,
 };
 
 macro_rules! send_with_err_check {
@@ -328,9 +328,12 @@ impl SinkCoordinatorManager {
     }
 
     async fn wait_for_completion(started_rx: StartReceiver) -> anyhow::Result<()> {
-        let receivers = started_rx
+        let StartResult::Started(receivers) = started_rx
             .await
-            .map_err(|_| anyhow!("sink coordinator manager dropped start notifier"))??;
+            .map_err(|_| anyhow!("sink coordinator manager dropped start notifier"))??
+        else {
+            unreachable!("sink coordinator requests cannot be pre-applied")
+        };
         wait_collection(receivers).await?;
         Ok(())
     }

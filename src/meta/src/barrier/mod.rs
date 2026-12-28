@@ -65,6 +65,7 @@ pub(crate) use self::info::{SharedActorInfos, SharedFragmentInfo};
 pub use self::manager::{BarrierManagerRef, GlobalBarrierManager};
 pub(crate) use self::rpc::to_partial_graph_id;
 pub use self::schedule::BarrierScheduler;
+pub(crate) use self::schedule::CommandCompletion;
 pub use self::trace::TracedEpoch;
 use crate::barrier::cdc_progress::CdcProgress;
 use crate::barrier::context::recovery::LoadedRecoveryContext;

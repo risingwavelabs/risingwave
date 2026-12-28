@@ -481,6 +481,8 @@ impl GlobalBarrierWorkerContextImpl {
             "drop_streaming_jobs",
         )
         .await?;
+        self.scheduled_barriers
+            .finish_pre_applied_drops(drop_cancel.queue_lengths);
         Ok(has_drop_streaming_jobs)
     }
 

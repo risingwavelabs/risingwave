@@ -170,18 +170,11 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         self.scheduled_barriers.next_scheduled().await
     }
 
-    async fn abort_and_mark_blocked(
+    fn abort_and_mark_blocked(
         &self,
-        recovery: RecoveryStart,
+        database_id: Option<DatabaseId>,
         recovery_reason: &RecoveryReason,
-    ) -> MetaResult<()> {
-        let (database_id, database_job_ids) = match &recovery {
-            RecoveryStart::Global => (None, None),
-            RecoveryStart::Database {
-                database_id,
-                job_ids,
-            } => (Some(*database_id), Some(job_ids.clone())),
-        };
+    ) {
         if database_id.is_none() {
             self.set_status(BarrierManagerStatus::Recovering(recovery_reason.into()));
         }
@@ -189,8 +182,15 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         // Mark blocked and abort buffered schedules, they might be dirty already.
         self.scheduled_barriers
             .abort_and_mark_blocked(database_id, "cluster is under recovering");
+    }
+
+    async fn start_sink_recovery(&self, recovery: RecoveryStart) -> MetaResult<()> {
+        let database_job_ids = match &recovery {
+            RecoveryStart::Global => None,
+            RecoveryStart::Database { job_ids, .. } => Some(job_ids),
+        };
         self.iceberg_pk_index_sink_manager
-            .start_recovery(database_job_ids.as_ref());
+            .start_recovery(database_job_ids);
         self.sink_manager.start_recovery(recovery).await?;
         Ok(())
     }
