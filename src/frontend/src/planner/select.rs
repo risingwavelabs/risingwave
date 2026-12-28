@@ -50,7 +50,7 @@ impl Planner {
             mut select_items,
             group_by,
             mut having,
-            mut distinct,
+            distinct,
             ..
         }: BoundSelect,
         extra_order_exprs: Vec<ExprImpl>,
@@ -68,7 +68,6 @@ impl Planner {
         let mut deferred_casts = Vec::new();
         let distinct_on_indices: Vec<usize> = match &distinct {
             BoundDistinct::DistinctOn(entries) => {
-                let mut hidden_index = keep_len;
                 let mut indices: Vec<usize> = Vec::with_capacity(entries.len());
                 for (entry_index, entry) in entries.iter().enumerate() {
                     // Alias and ordinal references retain their output positions, even
@@ -90,10 +89,13 @@ impl Planner {
                             previous.matches(&entry.expr, entry.source_expr.as_ref())
                         })
                         .map(|previous_index| indices[previous_index]);
+                    // Append each hidden `DISTINCT ON` key once so it goes through the
+                    // same aggregate rewriting as SELECT and ORDER BY expressions.
+                    // This maps group-key references and rejects columns that are
+                    // neither grouped nor aggregated (matching PostgreSQL).
                     let index = duplicate_index.unwrap_or_else(|| {
-                        let index = hidden_index;
-                        hidden_index += 1;
-                        index
+                        select_items.push(entry.expr.clone());
+                        select_items.len() - 1
                     });
                     indices.push(index);
                 }
@@ -101,6 +103,7 @@ impl Planner {
             }
             _ => vec![],
         };
+        // The DISTINCT ON expression(s) must match the leftmost ORDER BY expression(s).
         if matches!(&distinct, BoundDistinct::DistinctOn(_)) {
             let mut covered: HashMap<usize, bool> = distinct_on_indices
                 .iter()
@@ -129,57 +132,25 @@ impl Planner {
             }
         }
 
+        // Plan the FROM clause.
         let mut root = match from {
             None => self.create_dummy_values(),
             Some(t) => self.plan_relation(t)?,
         };
+        // Plan the WHERE clause.
         if let Some(where_clause) = where_clause {
             root = self.plan_where(root, where_clause)?;
         }
-        let has_agg_call = select_items.iter().any(|expr| expr.has_agg_call())
-            || match &distinct {
-                BoundDistinct::DistinctOn(entries) => {
-                    entries.iter().any(|entry| entry.expr.has_agg_call())
-                }
-                _ => false,
-            };
+        // Plan the SELECT clause.
+        // TODO: select-agg, group-by, having can also contain subquery exprs.
+        let has_agg_call = select_items.iter().any(|expr| expr.has_agg_call());
         if !group_by.is_empty() || having.is_some() || has_agg_call {
-            let n_distinct_on = if let BoundDistinct::DistinctOn(entries) = &distinct {
-                select_items.extend(entries.iter().map(|entry| entry.expr.clone()));
-                entries.len()
-            } else {
-                0
-            };
-
             (root, select_items, having) =
                 LogicalAgg::create(select_items, group_by, having, root)?;
-
-            if n_distinct_on > 0 {
-                let rewritten = select_items.split_off(select_items.len() - n_distinct_on);
-                if let BoundDistinct::DistinctOn(entries) = &mut distinct {
-                    for (entry, expr) in entries.iter_mut().zip_eq_fast(rewritten) {
-                        entry.expr = expr;
-                    }
-                }
-            }
         }
 
         if let Some(having) = having {
             root = self.plan_where(root, having)?;
-        }
-
-        if let BoundDistinct::DistinctOn(entries) = &distinct {
-            select_items.extend(
-                entries
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(entry_index, entry)| {
-                        let index = distinct_on_indices[entry_index];
-                        (entry.column_index.is_none()
-                            && !distinct_on_indices[..entry_index].contains(&index))
-                        .then(|| entry.expr.clone())
-                    }),
-            );
         }
 
         if select_items.iter().any(|e| e.has_subquery()) {

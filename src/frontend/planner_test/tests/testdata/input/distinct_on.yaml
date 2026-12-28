@@ -308,3 +308,15 @@
   expected_outputs:
     - logical_plan
     - batch_plan
+- name: distinct on resolves an alias after an unnamed select item
+  sql: |
+    create table t (x int, y int);
+    select distinct on (b) x + 1, y as b from t order by 2;
+  expected_outputs:
+    - logical_plan
+- name: group by resolves an alias after an unnamed select item
+  sql: |
+    create table t (x int, y int);
+    select x + 1, y as b from t group by b, x;
+  expected_outputs:
+    - logical_plan

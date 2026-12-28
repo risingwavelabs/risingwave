@@ -267,15 +267,13 @@ impl Binder {
         // Bind SELECT clause.
         let (select_items, aliases, projection_exprs) =
             self.bind_select_list_with_projection_exprs(&select.projection)?;
-        let mut out_name_to_index = HashMap::new();
-        for (index, alias) in aliases.iter().enumerate() {
-            if let Some(alias) = alias {
-                out_name_to_index
-                    .entry(alias.clone())
-                    .and_modify(|v| *v = usize::MAX)
-                    .or_insert(index);
-            }
-        }
+        // Unnamed select items still occupy positions in the select list.
+        let out_name_to_index = Self::build_name_to_index(
+            aliases
+                .iter()
+                .enumerate()
+                .filter_map(|(index, alias)| alias.clone().map(|name| (index, name))),
+        );
 
         let distinct = self.bind_distinct_on(
             &select.distinct,

@@ -239,8 +239,13 @@ impl Binder {
             self.bind_with(with)?;
         }
         let mut body = self.bind_set_expr(body)?;
-        let name_to_index =
-            Self::build_name_to_index(body.schema().fields().iter().map(|f| f.name.clone()));
+        let name_to_index = Self::build_name_to_index(
+            body.schema()
+                .fields()
+                .iter()
+                .map(|f| f.name.clone())
+                .enumerate(),
+        );
         let mut extra_order_exprs = vec![];
         let mut distinct_on_order_columns = HashMap::new();
         let visible_output_num = body.schema().len();
@@ -274,9 +279,11 @@ impl Binder {
         })
     }
 
-    pub fn build_name_to_index(names: impl Iterator<Item = String>) -> HashMap<String, usize> {
+    pub fn build_name_to_index(
+        names: impl Iterator<Item = (usize, String)>,
+    ) -> HashMap<String, usize> {
         let mut m = HashMap::new();
-        names.enumerate().for_each(|(index, name)| {
+        names.for_each(|(index, name)| {
             m.entry(name)
                 // Ambiguous (duplicate) output names are marked with usize::MAX.
                 // This is not necessarily an error as long as not actually referenced.
