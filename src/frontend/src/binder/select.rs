@@ -33,6 +33,8 @@ use crate::expr::{CorrelatedId, Expr as _, ExprImpl, ExprType, FunctionCall, Inp
 use crate::optimizer::plan_node::generic::CHANGELOG_OP;
 use crate::utils::group_by::GroupBy;
 
+type BoundSelectList<'a> = (Vec<ExprImpl>, Vec<Option<String>>, Vec<Option<&'a Expr>>);
+
 #[derive(Debug, Clone)]
 pub struct BoundSelect {
     pub distinct: BoundDistinct,
@@ -403,7 +405,7 @@ impl Binder {
     fn bind_select_list_with_projection_exprs<'a>(
         &mut self,
         select_items: &'a [SelectItem],
-    ) -> Result<(Vec<ExprImpl>, Vec<Option<String>>, Vec<Option<&'a Expr>>)> {
+    ) -> Result<BoundSelectList<'a>> {
         let mut select_list = vec![];
         let mut aliases = vec![];
         let mut projection_exprs = vec![];
