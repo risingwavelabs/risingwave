@@ -1,0 +1,317 @@
+# Iceberg sinks with `enable_pk_index = 'true'` follow ADD COLUMN and DROP COLUMN of their upstream
+# table, for both Iceberg engine tables and sinks with `auto.schema.change = 'true'`.
+
+# `DROP SINK` keeps the Iceberg tables of user sinks: clear them from previous runs.
+system ok
+./risedev mc rm --recursive --force hummock-minio/hummock001/iceberg_pk_index_auto_schema_change/
+
+statement ok
+create secret pk_index_schema_secret with (
+  backend = 'meta'
+) as 'hummockadmin';
+
+statement ok
+create connection pk_index_schema_conn
+with (
+    type = 'iceberg',
+    catalog.type = 'storage',
+    warehouse.path = 's3://hummock001/iceberg_pk_index_auto_schema_change',
+    s3.access.key = secret pk_index_schema_secret,
+    s3.secret.key = secret pk_index_schema_secret,
+    s3.endpoint = 'http://127.0.0.1:9301',
+    s3.region = 'us-west-2'
+);
+
+statement ok
+set iceberg_engine_connection = 'public.pk_index_schema_conn';
+
+# Iceberg engine table.
+
+statement ok
+create table t_engine(id int primary key, v1 int)
+with (
+    commit_checkpoint_interval = 1,
+    format_version = 3,
+    enable_pk_index = 'true'
+) engine = iceberg;
+
+statement ok
+insert into t_engine values (1, 10), (2, 20);
+
+statement ok
+flush;
+
+query II rowsort retry 6 backoff 1s
+select * from t_engine;
+----
+1 10
+2 20
+
+statement ok
+alter table t_engine add column v2 varchar;
+
+statement ok
+insert into t_engine values (3, 30, 'c');
+
+statement ok
+update t_engine set v2 = 'a' where id = 1;
+
+statement ok
+flush;
+
+# Rows written before the column was added read NULL.
+query IIT rowsort retry 6 backoff 1s
+select id, v1, v2 from t_engine;
+----
+1 10 a
+2 20 NULL
+3 30 c
+
+statement ok
+alter table t_engine drop column v1;
+
+statement ok
+update t_engine set v2 = 'b' where id = 2;
+
+statement ok
+delete from t_engine where id = 3;
+
+statement ok
+flush;
+
+query IT rowsort retry 6 backoff 1s
+select * from t_engine;
+----
+1 a
+2 b
+
+# The rows above were written after the switch, so the sink has applied the schema change: the
+# Iceberg table has exactly the columns of the table.
+statement ok
+create source src_engine
+with (
+    connector = 'iceberg',
+    connection = pk_index_schema_conn,
+    database.name = 'public',
+    table.name = 't_engine'
+);
+
+query IT rowsort
+select * from src_engine;
+----
+1 a
+2 b
+
+statement ok
+drop source src_engine;
+
+# The pk-index path deletes rows by position across schema changes.
+query T retry 6 backoff 1s
+select count(*) = 0 from rw_iceberg_files
+where schema_name = 'public'
+  and source_name = '__iceberg_source_t_engine'
+  and content = 'EqualityDeletes';
+----
+t
+
+statement ok
+drop table t_engine;
+
+# Sinks from a regular table. `s_follow` follows the table schema. `s_fixed` keeps its columns,
+# and replacing the table must not touch its fragments, which run outside the database graph.
+
+statement ok
+create table t_user(id int primary key, v1 int, v2 varchar);
+
+statement ok
+insert into t_user values (1, 10, 'a'), (2, 20, 'b');
+
+statement ok
+create sink s_follow from t_user
+with (
+    connector = 'iceberg',
+    connection = pk_index_schema_conn,
+    database.name = 'public',
+    table.name = 's_follow',
+    type = 'upsert',
+    create_table_if_not_exists = 'true',
+    commit_checkpoint_interval = 1,
+    enable_pk_index = 'true',
+    auto.schema.change = 'true'
+);
+
+statement ok
+create sink s_fixed from t_user
+with (
+    connector = 'iceberg',
+    connection = pk_index_schema_conn,
+    database.name = 'public',
+    table.name = 's_fixed',
+    type = 'upsert',
+    create_table_if_not_exists = 'true',
+    commit_checkpoint_interval = 1,
+    enable_pk_index = 'true'
+);
+
+statement ok
+create source src_fixed
+with (
+    connector = 'iceberg',
+    connection = pk_index_schema_conn,
+    database.name = 'public',
+    table.name = 's_fixed'
+);
+
+statement ok
+create source src_follow
+with (
+    connector = 'iceberg',
+    connection = pk_index_schema_conn,
+    database.name = 'public',
+    table.name = 's_follow'
+);
+
+query IIT rowsort retry 6 backoff 1s
+select * from src_fixed;
+----
+1 10 a
+2 20 b
+
+query IIT rowsort retry 6 backoff 1s
+select * from src_follow;
+----
+1 10 a
+2 20 b
+
+statement ok
+alter table t_user add column v3 int;
+
+statement ok
+insert into t_user values (3, 30, 'c', 300);
+
+statement ok
+update t_user set v3 = 100, v1 = 11 where id = 1;
+
+statement ok
+flush;
+
+# The rows are written after the switch. Once they are visible, the sink has applied the schema
+# change, and a source created now sees the new column.
+query IIT rowsort retry 6 backoff 1s
+select * from src_follow;
+----
+1 11 a
+2 20 b
+3 30 c
+
+statement ok
+drop source src_follow;
+
+statement ok
+create source src_follow
+with (
+    connector = 'iceberg',
+    connection = pk_index_schema_conn,
+    database.name = 'public',
+    table.name = 's_follow'
+);
+
+query IITI rowsort
+select * from src_follow;
+----
+1 11 a 100
+2 20 b NULL
+3 30 c 300
+
+query IIT rowsort retry 6 backoff 1s
+select * from src_fixed;
+----
+1 11 a
+2 20 b
+3 30 c
+
+# `s_fixed` reads the column to drop. `src_follow` was created with it, and the column will be
+# deleted from the Iceberg table.
+statement ok
+drop source src_follow;
+
+statement ok
+drop source src_fixed;
+
+statement ok
+drop sink s_fixed;
+
+statement ok
+alter table t_user drop column v1;
+
+statement ok
+update t_user set v2 = 'bb' where id = 2;
+
+statement ok
+delete from t_user where id = 3;
+
+statement ok
+flush;
+
+statement ok
+create source src_follow
+with (
+    connector = 'iceberg',
+    connection = pk_index_schema_conn,
+    database.name = 'public',
+    table.name = 's_follow'
+);
+
+query ITI rowsort retry 6 backoff 1s
+select id, v2, v3 from src_follow;
+----
+1 a 100
+2 bb NULL
+
+# The sink has applied the switch, so a source created now sees exactly the sink columns: `v1` has
+# been deleted from the Iceberg table.
+statement ok
+drop source src_follow;
+
+statement ok
+create source src_follow
+with (
+    connector = 'iceberg',
+    connection = pk_index_schema_conn,
+    database.name = 'public',
+    table.name = 's_follow'
+);
+
+query ITI rowsort
+select * from src_follow;
+----
+1 a 100
+2 bb NULL
+
+# REPLACE SINK is still rejected for pk-index sinks.
+statement error REPLACE SINK
+create or replace sink s_follow from t_user
+with (
+    connector = 'iceberg',
+    connection = pk_index_schema_conn,
+    database.name = 'public',
+    table.name = 's_follow',
+    type = 'upsert',
+    enable_pk_index = 'true',
+    auto.schema.change = 'true'
+);
+
+statement ok
+drop source src_follow;
+
+statement ok
+drop sink s_follow;
+
+statement ok
+drop table t_user;
+
+statement ok
+drop connection pk_index_schema_conn;
+
+statement ok
+drop secret pk_index_schema_secret;
