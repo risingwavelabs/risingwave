@@ -1192,3 +1192,17 @@
     - optimized_logical_plan_for_stream
     - batch_plan
     - stream_plan
+- name: stateless grouped partials shuffle on the projected group key
+  sql: |
+    SET RW_FORCE_TWO_PHASE_AGG=true;
+    create table bids(id int, k int, price int) append only;
+    select k, count(*), sum(price), min(price), max(price) from bids group by k;
+  expected_outputs:
+  - stream_plan
+- name: retractable grouped input must keep state across barriers
+  sql: |
+    SET RW_FORCE_TWO_PHASE_AGG=true;
+    create table bids(id int, k int, price int);
+    select k, count(*), sum(price), min(price), max(price) from bids group by k;
+  expected_outputs:
+  - stream_plan

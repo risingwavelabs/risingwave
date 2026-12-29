@@ -31,11 +31,13 @@ mod distinct;
 mod hash_agg;
 mod minput;
 mod simple_agg;
+mod stateless_hash_agg;
 mod stateless_simple_agg;
 
 pub use agg_state::AggStateStorage;
 pub use hash_agg::HashAggExecutor;
 pub use simple_agg::SimpleAggExecutor;
+pub use stateless_hash_agg::StatelessHashAggExecutor;
 pub use stateless_simple_agg::StatelessSimpleAggExecutor;
 
 /// Arguments needed to construct an `XxxAggExecutor`.

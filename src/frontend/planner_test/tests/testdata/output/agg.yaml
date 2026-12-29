@@ -2391,3 +2391,28 @@
       └─StreamExchange { dist: HashShard(m7.a, m7.b) }
         └─StreamFilter { predicate: (m7.a > 0:Int32) }
           └─StreamTableScan { table: m7, columns: [m7.a, m7.b], stream_scan_type: SnapshotBackfill, stream_key: [], pk: [], dist: Single }
+- name: stateless grouped partials shuffle on the projected group key
+  sql: |
+    SET RW_FORCE_TWO_PHASE_AGG=true;
+    create table bids(id int, k int, price int) append only;
+    select k, count(*), sum(price), min(price), max(price) from bids group by k;
+  stream_plan: |-
+    StreamMaterialize { columns: [k, count, sum, min, max], stream_key: [k], pk_columns: [k], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [bids.k, sum0(count), sum(sum(bids.price)), min(min(bids.price)), max(max(bids.price))] }
+      └─StreamHashAgg [append_only] { group_key: [bids.k], aggs: [sum0(count), sum(sum(bids.price)), min(min(bids.price)), max(max(bids.price)), count] }
+        └─StreamExchange { dist: HashShard(bids.k) }
+          └─StreamStatelessHashAgg { group_key: [bids.k], aggs: [count, sum(bids.price), min(bids.price), max(bids.price)] }
+            └─StreamTableScan { table: bids, columns: [bids.k, bids.price, bids._row_id], stream_scan_type: SnapshotBackfill, stream_key: [bids._row_id], pk: [_row_id], dist: UpstreamHashShard(bids._row_id) }
+- name: retractable grouped input must keep state across barriers
+  sql: |
+    SET RW_FORCE_TWO_PHASE_AGG=true;
+    create table bids(id int, k int, price int);
+    select k, count(*), sum(price), min(price), max(price) from bids group by k;
+  stream_plan: |-
+    StreamMaterialize { columns: [k, count, sum, min, max], stream_key: [k], pk_columns: [k], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [bids.k, sum0(count), Case((sum0(count(bids.price)) = 0:Int64), null:Int64, sum(sum(bids.price))) as $expr1, min(min(bids.price)), max(max(bids.price))] }
+      └─StreamHashAgg { group_key: [bids.k], aggs: [sum0(count), sum(sum(bids.price)), min(min(bids.price)), max(max(bids.price)), sum0(count(bids.price)), count] }
+        └─StreamExchange { dist: HashShard(bids.k) }
+          └─StreamHashAgg { group_key: [bids.k, _vnode], aggs: [count, sum(bids.price), min(bids.price), max(bids.price), count(bids.price)] }
+            └─StreamProject { exprs: [bids.k, bids.price, bids._row_id, Vnode(bids._row_id) as _vnode] }
+              └─StreamTableScan { table: bids, columns: [bids.k, bids.price, bids._row_id], stream_scan_type: SnapshotBackfill, stream_key: [bids._row_id], pk: [_row_id], dist: UpstreamHashShard(bids._row_id) }

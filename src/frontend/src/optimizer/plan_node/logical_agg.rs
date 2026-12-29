@@ -25,8 +25,8 @@ use super::utils::impl_distill_by_unit;
 use super::{
     BatchHashAgg, BatchSimpleAgg, ColPrunable, ExprRewritable, Logical, LogicalPlanRef as PlanRef,
     PlanBase, PlanTreeNodeUnary, PredicatePushdown, StreamHashAgg, StreamPlanRef, StreamProject,
-    StreamShare, StreamSimpleAgg, StreamStatelessSimpleAgg, ToBatch, ToStream,
-    try_enforce_locality_requirement,
+    StreamShare, StreamSimpleAgg, StreamStatelessHashAgg, StreamStatelessSimpleAgg, ToBatch,
+    ToStream, try_enforce_locality_requirement,
 };
 use crate::error::{ErrorCode, Result, RwError};
 use crate::expr::{
@@ -122,6 +122,26 @@ impl LogicalAgg {
             approx_percentile_col_mapping,
             non_approx_percentile_col_mapping,
         )
+    }
+
+    /// A group can contribute multiple partial rows, including across barriers.
+    /// Restrict this to append-only inputs: the global count of partial rows cannot
+    /// detect a group disappearing after a retraction.
+    fn gen_stateless_grouped_agg_plan(&self, input: StreamPlanRef) -> Result<StreamPlanRef> {
+        let core = self.core.clone_with_input(input);
+        let key_count = core.group_key.len();
+        let calls = core
+            .agg_calls
+            .iter()
+            .enumerate()
+            .map(|(idx, call)| call.partial_to_total_agg_call(key_count + idx))
+            .collect_vec();
+        let local: StreamPlanRef = StreamStatelessHashAgg::new(core)?.into();
+        let keys = (0..key_count).collect_vec();
+        let exchange = RequiredDist::shard_by_key(local.schema().len(), &keys)
+            .streaming_enforce_if_not_satisfies(local)?;
+        let global = Agg::new(calls, keys.into_iter().collect(), exchange);
+        Ok(new_stream_hash_agg(global, None)?.into())
     }
 
     /// Generate plan for stateless/stateful 2-phase streaming agg.
@@ -273,6 +293,31 @@ impl LogicalAgg {
             && input_dist.satisfies(&RequiredDist::AnyShard)
         {
             return self.gen_stateless_two_phase_streaming_agg_plan(stream_input);
+        }
+
+        // Grouped two-phase aggregation is opt-in. Keep the shuffle plan if
+        // rows for each group are already colocated, and leave special aggregate
+        // rewrites (such as approx_percentile) on their existing path.
+        if !self.group_key().is_empty()
+            && stream_input.append_only()
+            && input_dist.satisfies(&RequiredDist::AnyShard)
+            && !self.core.hash_agg_dist_satisfied_by_input_dist(input_dist)
+            && self.core.all_local_aggs_are_stateless(true)
+            && self.agg_calls().iter().all(|call| {
+                matches!(
+                    call.agg_type,
+                    AggType::Builtin(
+                        PbAggKind::Count
+                            | PbAggKind::Sum
+                            | PbAggKind::Sum0
+                            | PbAggKind::Min
+                            | PbAggKind::Max
+                            | PbAggKind::BitXor
+                    )
+                )
+            })
+        {
+            return self.gen_stateless_grouped_agg_plan(stream_input);
         }
 
         // If input is [`Distribution::SomeShard`] and we must try to use two phase agg,
