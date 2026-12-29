@@ -81,10 +81,7 @@ async fn test_reject_exchange_request_with_stale_partial_graph_term() -> StreamR
             partial_graph_id: TEST_PARTIAL_GRAPH_ID,
             term_id: "stale".to_owned(),
             ids: (1.into(), 2.into()),
-            request: TakeReceiverRequest::Remote {
-                result_sender,
-                upstream_fragment_id: 1.into(),
-            },
+            request: NewOutputRequest::Remote(result_sender),
         })
         .await?;
 
@@ -127,22 +124,15 @@ async fn test_filter_buffered_exchange_requests_by_partial_graph_term() -> Strea
 
     let actor_op_tx = test_env.actor_op_tx.clone();
     let take_receiver = move |term_id: &str, upstream_actor_id: ActorId| {
-        let actor_op_tx = actor_op_tx.clone();
-        let term_id = term_id.to_owned();
-        tokio::spawn(async move {
-            actor_op_tx
-                .send_and_await(|result_sender| LocalActorOperation::TakeReceiver {
-                    partial_graph_id: TEST_PARTIAL_GRAPH_ID,
-                    term_id,
-                    ids: (upstream_actor_id, 3.into()),
-                    request: TakeReceiverRequest::Remote {
-                        result_sender,
-                        upstream_fragment_id: 1.into(),
-                    },
-                })
-                .await
-                .unwrap()
-        })
+        let (result_sender, result_receiver) = oneshot::channel();
+        // Enqueue before flushing: spawning a task does not guarantee it has sent its request.
+        actor_op_tx.send_event(LocalActorOperation::TakeReceiver {
+            partial_graph_id: TEST_PARTIAL_GRAPH_ID,
+            term_id: term_id.to_owned(),
+            ids: (upstream_actor_id, 3.into()),
+            request: NewOutputRequest::Remote(result_sender),
+        });
+        result_receiver
     };
     let stale_request = take_receiver("for_test", 1.into());
     let matching_request = take_receiver("next_term", 2.into());
@@ -162,11 +152,46 @@ async fn test_filter_buffered_exchange_requests_by_partial_graph_term() -> Strea
         }))
         .unwrap();
 
-    assert!(stale_request.await.unwrap().is_err());
-    assert!(matching_request.await.unwrap().is_ok());
+    let stale_error = stale_request.await.unwrap().err().unwrap();
+    assert!(stale_error.to_string().contains("stale partial graph term"));
     let pending = test_env.take_pending_new_output_requests(2.into()).await;
+    assert!(matching_request.await.unwrap().is_ok());
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].0, ActorId::from(3));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_pending_local_subscription_fails_on_reset() -> StreamResult<()> {
+    let test_env = LocalBarrierTestEnv::for_test().await;
+    let upstream_graph = PartialGraphId::new(123);
+    let receiver = test_env
+        .local_barrier_manager
+        .register_local_upstream_output(2.into(), 1.into(), upstream_graph);
+    test_env.flush_all_events().await;
+    test_env
+        .request_tx
+        .send(Ok(StreamingControlStreamRequest {
+            request: Some(
+                streaming_control_stream_request::Request::ResetPartialGraphs(
+                    ResetPartialGraphsRequest {
+                        partial_graph_ids: vec![upstream_graph],
+                    },
+                ),
+            ),
+        }))
+        .unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), receiver)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("partial graph reset")
+    );
     Ok(())
 }
 

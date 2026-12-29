@@ -198,6 +198,7 @@ fn format_rows(rows: &[SimpleQueryMessage]) -> String {
                     .join(", ");
                 Some(formatted_row)
             }
+            SimpleQueryMessage::RowDescription(_) => None,
             SimpleQueryMessage::CommandComplete(_n_rows) => None,
             _ => unreachable!(),
         })

@@ -38,9 +38,8 @@ pub async fn batch_read(mut stream: BoxedDataChunkStream, rows: usize) {
         if cnt < rows {
             continue;
         } else {
-            yield chunk_list;
+            yield std::mem::take(&mut chunk_list);
             cnt = 0;
-            chunk_list = vec![];
         }
     }
     if !chunk_list.is_empty() {

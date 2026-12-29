@@ -1,0 +1,161 @@
+# Check the achieved rate of the executors that wait on the rate limiter once per chunk: snapshot
+# backfill and sink.
+#
+# With 10-row chunks and a rate above 10000 rows/s the wait per chunk is below 1 ms, which tokio
+# rounds up to the next millisecond, so each chunk used to cost about 1 ms regardless of the
+# configured limit.
+#
+# The chunk size of a job can only be set after its creation, and it applies after a recovery.
+# So each job is created in the background with its backfill paused, gets the small chunk size,
+# and is resumed after the recovery. The duration is measured from the resume.
+#
+# Snapshot backfill: the materialized view only counts the rows, so the scan is much faster than
+# the limit and the 600000 rows should take 12 s at 50000 rows/s. At least 8 s to check the limit
+# is applied, and at most 30 s to check the chunks are not delayed.
+#
+# Sink: the scan feeding the sink is not much faster than the limit, so the duration depends on
+# the machine. It is compared with the same sink without a rate limit: at most 2.5 times that, or
+# 2.5 times the 6 s the 600000 rows take at 100000 rows/s if this is longer. The sink is not
+# decoupled, so its backfill cannot finish before the sink has consumed the rows.
+
+statement ok
+set streaming_parallelism = 1;
+
+statement ok
+set streaming_use_snapshot_backfill = true;
+
+statement ok
+set background_ddl = true;
+
+statement ok
+set sink_decouple = false;
+
+statement ok
+create table per_chunk_t (v int);
+
+statement ok
+insert into per_chunk_t select * from generate_series(1, 600000);
+
+statement ok
+flush;
+
+statement ok
+create table per_chunk_resumed (job varchar primary key, resumed_at timestamptz);
+
+statement ok
+create materialized view per_chunk_mv with (backfill_rate_limit = 0) as
+select count(*) as cnt from per_chunk_t;
+
+statement ok
+alter materialized view per_chunk_mv set config (streaming.developer.chunk_size = 10);
+
+statement ok
+recover;
+
+statement ok
+insert into per_chunk_resumed values ('per_chunk_mv', now());
+
+statement ok
+alter materialized view per_chunk_mv set backfill_rate_limit = 50000;
+
+statement ok
+wait;
+
+query I
+select cnt from per_chunk_mv;
+----
+600000
+
+query B
+select created_at - (select resumed_at from per_chunk_resumed where job = 'per_chunk_mv')
+    between interval '8 s' and interval '30 s'
+from rw_materialized_views where name = 'per_chunk_mv';
+----
+t
+
+statement ok
+set backfill_rate_limit = 0;
+
+statement ok
+create sink per_chunk_sink_unlimited as select * from per_chunk_t with (connector = 'blackhole');
+
+statement ok
+alter sink per_chunk_sink_unlimited set config (streaming.developer.chunk_size = 10);
+
+statement ok
+recover;
+
+statement ok
+insert into per_chunk_resumed values ('per_chunk_sink_unlimited', now());
+
+statement ok
+alter sink per_chunk_sink_unlimited set backfill_rate_limit = default;
+
+statement ok
+wait;
+
+statement ok
+set sink_rate_limit = 100000;
+
+statement ok
+create sink per_chunk_sink as select * from per_chunk_t with (connector = 'blackhole');
+
+statement ok
+set sink_rate_limit = default;
+
+statement ok
+set backfill_rate_limit = default;
+
+statement ok
+alter sink per_chunk_sink set config (streaming.developer.chunk_size = 10);
+
+statement ok
+recover;
+
+statement ok
+insert into per_chunk_resumed values ('per_chunk_sink', now());
+
+statement ok
+alter sink per_chunk_sink set backfill_rate_limit = default;
+
+statement ok
+wait;
+
+query B
+select
+    (select created_at from rw_sinks where name = 'per_chunk_sink')
+        - (select resumed_at from per_chunk_resumed where job = 'per_chunk_sink')
+    <= greatest(
+        (select created_at from rw_sinks where name = 'per_chunk_sink_unlimited')
+            - (select resumed_at from per_chunk_resumed where job = 'per_chunk_sink_unlimited'),
+        interval '6 s'
+    ) * 2.5;
+----
+t
+
+statement ok
+drop sink per_chunk_sink;
+
+statement ok
+drop sink per_chunk_sink_unlimited;
+
+statement ok
+drop materialized view per_chunk_mv;
+
+statement ok
+drop table per_chunk_resumed;
+
+statement ok
+drop table per_chunk_t;
+
+statement ok
+set sink_decouple = default;
+
+statement ok
+set background_ddl = default;
+
+statement ok
+set streaming_use_snapshot_backfill = default;
+
+statement ok
+set streaming_parallelism = default;

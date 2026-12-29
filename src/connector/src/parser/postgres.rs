@@ -83,8 +83,7 @@ macro_rules! try_handle_data_type {
 
 pub fn postgres_row_to_owned_row(row: tokio_postgres::Row, schema: &Schema) -> OwnedRow {
     let mut datums = vec![];
-    for i in 0..schema.fields.len() {
-        let rw_field = &schema.fields[i];
+    for (i, rw_field) in schema.fields.iter().enumerate() {
         let name = rw_field.name.as_str();
         let datum = postgres_cell_to_scalar_impl(&row, &rw_field.data_type, i, name);
         datums.push(datum);
@@ -225,6 +224,7 @@ pub fn postgres_cell_to_scalar_impl_strict(
 
 #[cfg(test)]
 mod tests {
+    use thiserror_ext::AsReport;
     use tokio_postgres::NoTls;
 
     use crate::parser::postgres::PgVectorAdapter;
@@ -262,7 +262,7 @@ mod tests {
         // so spawn it off to run on its own.
         tokio::spawn(async move {
             if let Err(e) = connection.await {
-                eprintln!("connection error: {}", e);
+                eprintln!("connection error: {}", e.as_report());
             }
         });
 

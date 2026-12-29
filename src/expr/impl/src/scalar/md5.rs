@@ -17,7 +17,7 @@ use risingwave_expr::function;
 
 #[function("md5(varchar) -> varchar")]
 pub fn md5(s: &str, writer: &mut impl std::fmt::Write) {
-    write!(writer, "{:x}", Md5::digest(s)).unwrap();
+    md5_from_bytea(s.as_bytes(), writer)
 }
 
 #[function("md5(bytea) -> varchar")]

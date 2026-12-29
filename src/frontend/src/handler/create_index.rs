@@ -763,3 +763,31 @@ pub async fn handle_create_index(
 
     Ok(PgResponse::empty_result(StatementType::CREATE_INDEX))
 }
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::catalog::{DEFAULT_DATABASE_NAME, DEFAULT_SCHEMA_NAME};
+
+    use crate::catalog::root_catalog::SchemaPath;
+    use crate::test_utils::LocalFrontend;
+
+    #[tokio::test]
+    async fn test_index_filter_columns() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        for sql in [
+            "create table t (a int, b int, id int primary key)",
+            "create index idx on t(a, b)",
+        ] {
+            frontend.run_sql(sql).await.unwrap();
+        }
+
+        let session = frontend.session_ref();
+        let catalog = session.env().catalog_reader().read_guard();
+        let schema = SchemaPath::Name(DEFAULT_SCHEMA_NAME);
+        let (index, _) = catalog
+            .get_created_table_by_name(DEFAULT_DATABASE_NAME, schema, "idx")
+            .unwrap();
+        // The pk is `(a, b, id)`, but the SST filters are only built on the index columns.
+        assert_eq!((index.pk.len(), index.read_prefix_len_hint), (3, 2));
+    }
+}

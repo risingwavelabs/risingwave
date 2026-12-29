@@ -497,6 +497,8 @@ impl TryFrom<SinkParam> for SnowflakeV2Sink {
 impl Sink for SnowflakeV2Sink {
     type LogSinker = CoordinatedLogSinker<SnowflakeSinkWriter>;
 
+    // Enabled when the coordinator schema precheck is implemented.
+    const AUTO_SCHEMA_CHANGE_REQUIRES_PRECHECK: bool = false;
     const SINK_NAME: &'static str = SNOWFLAKE_SINK_V2;
 
     crate::impl_validate_sink_unknown_fields!();

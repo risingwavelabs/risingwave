@@ -202,7 +202,7 @@ mod tests {
     }
 
     fn test_agg(pretty: &str, input: StreamChunk, expected: Datum) {
-        let agg = build(&AggCall::from_pretty(pretty)).unwrap();
+        let agg = build(&AggCall::from_pretty(pretty)).unwrap().function;
         let mut state = agg.create_state().unwrap();
         agg.update(&mut state, &input)
             .now_or_never()

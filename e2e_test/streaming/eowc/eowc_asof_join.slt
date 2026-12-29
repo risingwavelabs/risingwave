@@ -1,0 +1,73 @@
+# EOWC grouped by the larger side of an as-of join's inequality closes a group once the watermarks of
+# both sides pass it.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+SET STREAMING_PARALLELISM = 1;
+
+statement ok
+create table a (k int, ts int, watermark for ts as ts - 1) append only;
+
+statement ok
+create table b (k int, ts int, watermark for ts as ts - 1) append only;
+
+statement ok
+create materialized view mv as
+select a.ts, count(*) as n, sum(b.ts) as b_ts
+from a asof left join b on a.k = b.k and a.ts >= b.ts
+group by a.ts
+emit on window close;
+
+# An inner join also retracts the old match when a closer one arrives, so `min` has to take deletes.
+statement ok
+create materialized view mv_inner as
+select a.ts, min(b.ts) as b_ts
+from a asof join b on a.k = b.k and a.ts >= b.ts
+group by a.ts
+emit on window close;
+
+statement ok
+insert into b values (1, 5);
+
+statement ok
+insert into a values (1, 10), (2, 11);
+
+# A closer match for the first row of `a`.
+statement ok
+insert into b values (1, 8);
+
+# Only the watermark of `a` passes the groups, so `b` may still change them.
+statement ok
+insert into a values (3, 20);
+
+query III
+select * from mv;
+----
+
+statement ok
+insert into b values (3, 20);
+
+query III
+select * from mv order by ts;
+----
+10 1 8
+11 1 NULL
+
+query II
+select * from mv_inner;
+----
+10 8
+
+statement ok
+drop materialized view mv_inner;
+
+statement ok
+drop materialized view mv;
+
+statement ok
+drop table a;
+
+statement ok
+drop table b;

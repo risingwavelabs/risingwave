@@ -95,7 +95,7 @@ fn create_hash_agg_executor(
     let fields = group_key_types
         .iter()
         .cloned()
-        .chain(agg_init_states.iter().map(|fac| fac.return_type()))
+        .chain(agg_init_states.iter().map(|fac| fac.function.return_type()))
         .map(Field::unnamed)
         .collect_vec();
     let schema = Schema { fields };

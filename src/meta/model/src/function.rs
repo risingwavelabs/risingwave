@@ -101,10 +101,10 @@ impl From<PbFunction> for ActiveModel {
     fn from(function: PbFunction) -> Self {
         let mut options = BTreeMap::new();
         if let Some(b) = function.is_batched {
-            options.insert("batch".to_string(), b.to_string());
+            options.insert("batch".to_owned(), b.to_string());
         }
         if let Some(b) = function.is_async {
-            options.insert("async".to_string(), b.to_string());
+            options.insert("async".to_owned(), b.to_string());
         }
         Self {
             function_id: Set(function.id),

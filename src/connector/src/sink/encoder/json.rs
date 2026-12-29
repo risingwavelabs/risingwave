@@ -400,7 +400,7 @@ fn datum_to_json_object(
                             .map(|(name, dt)| Field::with_name(dt.clone(), name)),
                     ) {
                         let value = datum_to_json_object(&sub_field, sub_datum_ref, config)?;
-                        map.insert(sub_field.name.clone(), value);
+                        map.insert(sub_field.name, value);
                     }
                     Value::String(
                         serde_json::to_string(&map).context("failed to serialize into JSON")?,
@@ -418,7 +418,7 @@ fn datum_to_json_object(
                             .map(|(name, dt)| Field::with_name(dt.clone(), name)),
                     ) {
                         let value = datum_to_json_object(&sub_field, sub_datum_ref, config)?;
-                        map.insert(sub_field.name.clone(), value);
+                        map.insert(sub_field.name, value);
                     }
                     json!(map)
                 }

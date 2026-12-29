@@ -167,7 +167,8 @@ mod tests {
         let agg = build(&AggCall::from_pretty(
             "(array_agg:int4[] $0:int4 orderby $1:asc $0:desc)",
         ))
-        .unwrap();
+        .unwrap()
+        .function;
         let mut state = agg.create_state().unwrap();
         agg.update(&mut state, &chunk).await.unwrap();
         assert_eq!(
@@ -188,7 +189,8 @@ mod tests {
         let agg = build(&AggCall::from_pretty(
             "(string_agg:varchar $0:varchar $1:varchar orderby $2:asc $3:desc $0:desc)",
         ))
-        .unwrap();
+        .unwrap()
+        .function;
         let mut state = agg.create_state().unwrap();
         agg.update(&mut state, &chunk).await.unwrap();
         assert_eq!(

@@ -181,7 +181,7 @@ impl SplitEnumerator for KafkaSplitEnumerator {
         if let Some(log_level) = read_kafka_log_level() {
             config.set_log_level(log_level);
         }
-        properties.connection.set_security_properties(&mut config);
+        properties.connection.set_client_properties(&mut config);
         properties.set_client(&mut config);
         // The meta-side split enumerator does not export librdkafka native stats, so disable
         // periodic statistics callbacks here even if the source properties enable them for

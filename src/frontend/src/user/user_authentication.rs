@@ -120,7 +120,7 @@ pub fn md5_hash_with_salt(encrypted_value: &[u8], salt: &[u8; 4]) -> Vec<u8> {
     let mut ctx = md5::Md5::new();
     ctx.update(encrypted_value);
     ctx.update(salt);
-    format!("md5{:x}", ctx.finalize()).into_bytes()
+    format!("md5{}", hex::encode(ctx.finalize())).into_bytes()
 }
 
 #[inline(always)]
@@ -140,7 +140,7 @@ pub fn sha256_hash(name: &str, password: &str) -> Vec<u8> {
     let mut hasher = Sha256::new();
     hasher.update(password.as_bytes());
     hasher.update(name.as_bytes());
-    format!("{:x}", hasher.finalize()).into_bytes()
+    hex::encode(hasher.finalize()).into_bytes()
 }
 
 /// Encrypt "`password`+`name`" with MD5.
@@ -149,7 +149,7 @@ pub fn md5_hash(name: &str, password: &str) -> Vec<u8> {
     let mut ctx = md5::Md5::new();
     ctx.update(password.as_bytes());
     ctx.update(name.as_bytes());
-    format!("{:x}", ctx.finalize()).into_bytes()
+    hex::encode(ctx.finalize()).into_bytes()
 }
 
 #[cfg(test)]

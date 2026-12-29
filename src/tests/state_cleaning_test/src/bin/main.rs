@@ -26,6 +26,7 @@ use futures::{StreamExt, TryStreamExt};
 use regex::Regex;
 use serde::Deserialize;
 use serde_with::{OneOrMany, serde_as};
+use thiserror_ext::AsReport;
 use tokio::fs;
 use tokio_postgres::{NoTls, SimpleQueryMessage};
 use tokio_stream::wrappers::ReadDirStream;
@@ -174,7 +175,7 @@ async fn main() -> anyhow::Result<()> {
         .dbname(&opt.db)
         .connect(NoTls)
         .await
-        .unwrap_or_else(|e| panic!("Failed to connect to database: {}", e));
+        .unwrap_or_else(|e| panic!("Failed to connect to database: {}", e.as_report()));
 
     tokio::spawn(async move {
         if let Err(e) = connection.await {

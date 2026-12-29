@@ -172,14 +172,10 @@ impl GrpcCompactorProxyClient {
 
     #[inline(always)]
     fn should_retry(status: &tonic::Status) -> bool {
-        if status.code() == tonic::Code::Unavailable
+        status.code() == tonic::Code::Unavailable
             || status.code() == tonic::Code::Unknown
             || (status.code() == tonic::Code::Unauthenticated
                 && status.message().contains("invalid auth token"))
-        {
-            return true;
-        }
-        false
     }
 }
 

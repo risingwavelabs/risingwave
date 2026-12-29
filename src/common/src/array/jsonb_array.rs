@@ -100,6 +100,15 @@ impl JsonbArrayBuilder {
     pub fn writer(&mut self) -> JsonbWriter<'_> {
         JsonbWriter::new(self)
     }
+
+    /// Whether the jsonb data written so far has reached `limit` bytes. All rows are encoded in a
+    /// single jsonbb array value, whose internal offsets are limited.
+    ///
+    /// `finish` writes a few more bytes per row, which are not counted: callers should leave room
+    /// for them in `limit`.
+    pub fn jsonb_limit_reached(&self, limit: usize) -> bool {
+        self.builder.buffer_len() >= limit
+    }
 }
 
 impl JsonbArray {

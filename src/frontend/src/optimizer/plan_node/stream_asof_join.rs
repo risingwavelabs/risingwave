@@ -14,13 +14,13 @@
 
 use itertools::Itertools;
 use pretty_xmlish::{Pretty, XmlNode};
-use risingwave_common::util::functional::SameOrElseExt;
 use risingwave_common::util::sort_util::OrderType;
-use risingwave_pb::plan_common::{AsOfJoinDesc, AsOfJoinType, JoinType};
+use risingwave_pb::plan_common::{AsOfJoinDesc, AsOfJoinInequalityType, AsOfJoinType, JoinType};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
-use risingwave_pb::stream_plan::{AsOfJoinNode, PbJoinEncodingType};
+use risingwave_pb::stream_plan::{AsOfJoinNode, OutputWatermarkColumns, PbJoinEncodingType};
 
 use super::stream::prelude::*;
+use super::stream_join_common::JoinWatermarkDeriver;
 use super::utils::{
     Distill, TableCatalogBuilder, childless_record, plan_node_name, watermark_pretty,
 };
@@ -31,10 +31,9 @@ use super::{
 use crate::TableCatalog;
 use crate::expr::{ExprRewriter, ExprVisitor};
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
-use crate::optimizer::plan_node::generic::GenericPlanNode;
 use crate::optimizer::plan_node::utils::IndicesDisplay;
 use crate::optimizer::plan_node::{EqJoinPredicate, EqJoinPredicateDisplay};
-use crate::optimizer::property::{MonotonicityMap, WatermarkColumns};
+use crate::optimizer::property::MonotonicityMap;
 use crate::stream_fragmenter::BuildFragmentGraphState;
 
 /// [`StreamAsOfJoin`] implements [`super::LogicalJoin`] with hash tables.
@@ -42,10 +41,6 @@ use crate::stream_fragmenter::BuildFragmentGraphState;
 pub struct StreamAsOfJoin {
     pub base: PlanBase<Stream>,
     core: generic::Join<PlanRef>,
-
-    /// Whether can optimize for append-only stream.
-    /// It is true if input of both side is append-only
-    is_append_only: bool,
 
     /// inequality description
     inequality_desc: AsOfJoinDesc,
@@ -69,40 +64,21 @@ impl StreamAsOfJoin {
             .expect("StreamAsOfJoin requires JoinOn::EqPredicate in core");
 
         let watermark_columns = {
-            let l2i = core.l2i_col_mapping();
-            let r2i = core.r2i_col_mapping();
-            let mut watermark_columns = WatermarkColumns::new();
-            for (left_idx, right_idx) in
-                eq_join_predicate
-                    .eq_indexes()
-                    .into_iter()
-                    .chain(std::iter::once((
-                        inequality_desc.left_idx as usize,
-                        inequality_desc.right_idx as usize,
-                    )))
-            {
-                if let Some(l_wtmk_group) = core.left.watermark_columns().get_group(left_idx)
-                    && let Some(r_wtmk_group) = core.right.watermark_columns().get_group(right_idx)
-                {
-                    if let Some(internal) = l2i.try_map(left_idx) {
-                        watermark_columns.insert(
-                            internal,
-                            l_wtmk_group.same_or_else(r_wtmk_group, || {
-                                core.ctx().next_watermark_group_id()
-                            }),
-                        );
-                    }
-                    if let Some(internal) = r2i.try_map(right_idx) {
-                        watermark_columns.insert(
-                            internal,
-                            l_wtmk_group.same_or_else(r_wtmk_group, || {
-                                core.ctx().next_watermark_group_id()
-                            }),
-                        );
-                    }
-                }
+            let mut deriver = JoinWatermarkDeriver::new(&core);
+            for (left_idx, right_idx) in eq_join_predicate.eq_indexes() {
+                deriver.add_equal_key(left_idx, right_idx);
             }
-            watermark_columns.map_clone(&core.i2o_col_mapping())
+            let left_is_larger = matches!(
+                inequality_desc.inequality_type(),
+                AsOfJoinInequalityType::AsOfInequalityTypeGt
+                    | AsOfJoinInequalityType::AsOfInequalityTypeGe
+            );
+            deriver.add_inequality(
+                inequality_desc.left_idx as usize,
+                inequality_desc.right_idx as usize,
+                left_is_larger,
+            );
+            deriver.finish()
         };
 
         // TODO: derive from input
@@ -118,7 +94,6 @@ impl StreamAsOfJoin {
         Ok(Self {
             base,
             core,
-            is_append_only: stream_kind.is_append_only(),
             inequality_desc,
         })
     }
@@ -209,7 +184,6 @@ impl Distill for StreamAsOfJoin {
 
         let name = plan_node_name!("StreamAsOfJoin",
             { "window", self.left().watermark_columns().contains(ljk) && self.right().watermark_columns().contains(rjk) },
-            { "append_only", self.is_append_only },
         );
         let verbose = self.base.ctx().is_explain_verbose();
         let mut vec = Vec::with_capacity(6);
@@ -322,6 +296,11 @@ impl StreamNode for StreamAsOfJoin {
             #[expect(deprecated)]
             join_encoding_type: PbJoinEncodingType::Unspecified as _,
             use_cache: Some(use_cache),
+            output_watermark_columns: Some(OutputWatermarkColumns {
+                indices: (self.base.watermark_columns().indices())
+                    .map(|idx| idx as u32)
+                    .collect(),
+            }),
         }))
     }
 }

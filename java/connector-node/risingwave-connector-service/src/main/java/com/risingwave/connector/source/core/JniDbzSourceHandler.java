@@ -22,8 +22,6 @@ import com.risingwave.connector.source.common.CdcConnectorException;
 import com.risingwave.connector.source.common.CdcSource;
 import com.risingwave.connector.source.common.CdcSourceFactory;
 import com.risingwave.connector.source.common.DbzConnectorConfig;
-import com.risingwave.connector.source.common.PostgresCdcSource;
-import com.risingwave.connector.source.common.PostgresDbzConnectorConfig;
 import com.risingwave.java.binding.CdcSourceChannel;
 import com.risingwave.metrics.ConnectorNodeMetrics;
 import com.risingwave.proto.ConnectorServiceProto;
@@ -63,9 +61,6 @@ public class JniDbzSourceHandler {
                             getEventStreamRequestBytes);
             var source = CdcSourceFactory.createSource(request);
             var config = source.getConfig();
-            if (config instanceof PostgresDbzConnectorConfig postgresConfig) {
-                PostgresCdcSource.createPublication(postgresConfig);
-            }
             JniDbzSourceHandler handler = new JniDbzSourceHandler(source, config, channel);
             handler.start();
         } catch (Throwable t) {

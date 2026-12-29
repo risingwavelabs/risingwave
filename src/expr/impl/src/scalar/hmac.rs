@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit as _, Mac};
 use risingwave_expr::{ExprError, Result, function};
 use sha1::Sha1;
 use sha2::Sha256;

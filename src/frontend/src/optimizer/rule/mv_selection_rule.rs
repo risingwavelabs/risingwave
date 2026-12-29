@@ -149,7 +149,7 @@ impl MvSelectionRule {
                         )
                     })?
                     .0;
-                normalized_call_to_mv_idx.insert(normalized_query_call.clone(), mv_call_idx);
+                normalized_call_to_mv_idx.insert(normalized_query_call, mv_call_idx);
                 mv_call_idx
             };
 

@@ -162,7 +162,7 @@ pub trait WithPropertiesExt: Get + GetKeyIter + Sized {
         dispatch_cdc_source_type!(self.cdc_source_type(), T, T::CAN_BACKFILL, false)
     }
 
-    fn enable_transaction_metadata(&self) -> bool {
+    fn can_use_transaction_metadata(&self) -> bool {
         dispatch_cdc_source_type!(
             self.cdc_source_type(),
             T,

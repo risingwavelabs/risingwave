@@ -118,7 +118,7 @@ impl Rule<Logical> for PullUpCorrelatedProjectValueRule {
 
         // Add all expressions from the left input (outer query)
         for (i, field) in apply_left.schema().fields().iter().enumerate() {
-            new_proj_exprs.push(InputRef::new(i, field.data_type().clone()).into());
+            new_proj_exprs.push(InputRef::new(i, field.data_type()).into());
         }
 
         // Add the correlated expressions (these now reference the left input)

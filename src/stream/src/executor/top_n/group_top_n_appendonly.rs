@@ -172,7 +172,9 @@ where
             self.metrics.group_top_n_total_query_cache_count.inc();
             // If 'self.caches' does not already have a cache for the current group, create a new
             // cache for it and insert it into `self.caches`
-            if !self.caches.contains(group_cache_key) {
+            let mut cache = if let Some(cache) = self.caches.get_mut(group_cache_key) {
+                cache
+            } else {
                 self.metrics.group_top_n_cache_miss_count.inc();
                 let mut topn_cache = TopNCache::with_min_capacity(
                     self.offset,
@@ -184,9 +186,8 @@ where
                     .init_append_only_topn_cache(Some(group_key), &mut topn_cache)
                     .await?;
                 self.caches.put(group_cache_key.clone(), topn_cache);
-            }
-
-            let mut cache = self.caches.get_mut(group_cache_key).unwrap();
+                self.caches.get_mut(group_cache_key).unwrap()
+            };
             let staging = stagings.entry(group_cache_key.clone()).or_default();
 
             debug_assert_eq!(op, Op::Insert);

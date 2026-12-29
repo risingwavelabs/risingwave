@@ -1,0 +1,111 @@
+# Kafka metrics push can be disabled on a source or inherited from a connection.
+control substitution on
+
+system ok
+rpk topic delete rw_metrics_push_config || true
+
+system ok
+rpk topic create rw_metrics_push_config -p 1
+ retry 10 backoff 1s
+system ok
+printf '%s\n' '{"v": 1}' | rpk topic produce rw_metrics_push_config
+
+statement ok
+SET background_ddl = false;
+
+# A connection without this option can be used by a source that disables it.
+statement ok
+CREATE CONNECTION metrics_push_default_conn WITH (
+    type = 'kafka',
+    properties.bootstrap.server = '${RISEDEV_KAFKA_BOOTSTRAP_SERVERS}'
+);
+
+statement ok
+CREATE SOURCE metrics_push_source (v INT) WITH (
+    connector = 'kafka',
+    connection = metrics_push_default_conn,
+    topic = 'rw_metrics_push_config',
+    scan.startup.mode = 'earliest',
+    properties.enable.metrics.push = 'false'
+) FORMAT PLAIN ENCODE JSON;
+
+statement ok
+CREATE MATERIALIZED VIEW metrics_push_mv AS SELECT * FROM metrics_push_source;
+
+query I
+SELECT v FROM metrics_push_mv;
+----
+1
+
+# Disable telemetry for connection validation and all sources using the connection.
+statement ok
+CREATE CONNECTION metrics_push_disabled_conn WITH (
+    type = 'kafka',
+    properties.bootstrap.server = '${RISEDEV_KAFKA_BOOTSTRAP_SERVERS}',
+    properties.enable.metrics.push = 'false'
+);
+
+statement ok
+CREATE SOURCE metrics_push_inherited_source (v INT) WITH (
+    connector = 'kafka',
+    connection = metrics_push_disabled_conn,
+    topic = 'rw_metrics_push_config',
+    scan.startup.mode = 'earliest'
+) FORMAT PLAIN ENCODE JSON;
+
+statement ok
+CREATE MATERIALIZED VIEW metrics_push_inherited_mv AS SELECT * FROM metrics_push_inherited_source;
+
+query I
+SELECT v FROM metrics_push_inherited_mv;
+----
+1
+
+# Updating either scope rebuilds clients and preserves their ingestion progress.
+statement ok
+ALTER SOURCE metrics_push_source CONNECTOR WITH (properties.enable.metrics.push = 'true');
+
+statement ok
+ALTER SOURCE metrics_push_source CONNECTOR WITH (properties.enable.metrics.push = 'false');
+
+statement ok
+ALTER CONNECTION metrics_push_disabled_conn CONNECTOR WITH (properties.enable.metrics.push = 'true');
+
+statement ok
+ALTER CONNECTION metrics_push_disabled_conn CONNECTOR WITH (properties.enable.metrics.push = 'false');
+
+system ok
+printf '%s\n' '{"v": 2}' | rpk topic produce rw_metrics_push_config
+
+query I rowsort retry 15 backoff 1s
+SELECT v FROM metrics_push_mv;
+----
+1
+2
+
+query I rowsort retry 15 backoff 1s
+SELECT v FROM metrics_push_inherited_mv;
+----
+1
+2
+
+statement ok
+DROP MATERIALIZED VIEW metrics_push_inherited_mv;
+
+statement ok
+DROP SOURCE metrics_push_inherited_source;
+
+statement ok
+DROP CONNECTION metrics_push_disabled_conn;
+
+statement ok
+DROP MATERIALIZED VIEW metrics_push_mv;
+
+statement ok
+DROP SOURCE metrics_push_source;
+
+statement ok
+DROP CONNECTION metrics_push_default_conn;
+
+system ok
+rpk topic delete rw_metrics_push_config

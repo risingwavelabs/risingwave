@@ -18,8 +18,8 @@ use risingwave_pb::batch_plan::plan_node::NodeBody;
 use super::batch::prelude::*;
 use super::utils::impl_distill_by_unit;
 use super::{
-    BatchPlanRef as PlanRef, ExprRewritable, PlanBase, PlanTreeNodeLeaf, ToBatchPb,
-    ToDistributedBatch, generic,
+    BatchPlanRef as PlanRef, ExprRewritable, LocalModeLocation, LocalPlan, PlanBase,
+    PlanTreeNodeLeaf, ToBatchPb, ToDistributedBatch, generic,
 };
 use crate::error::Result;
 use crate::expr::{ExprRewriter, ExprVisitor};
@@ -64,8 +64,15 @@ impl ToBatchPb for BatchTableFunction {
 }
 
 impl ToLocalBatch for BatchTableFunction {
-    fn to_local(&self) -> Result<PlanRef> {
-        Ok(Self::with_dist(self.core.clone(), Distribution::Single).into())
+    fn to_local(&self) -> Result<LocalPlan> {
+        Ok(LocalPlan {
+            plan: Self::with_dist(self.core.clone(), Distribution::Single).into(),
+            location: if self.requires_frontend_context() {
+                LocalModeLocation::Frontend
+            } else {
+                LocalModeLocation::Either
+            },
+        })
     }
 }
 

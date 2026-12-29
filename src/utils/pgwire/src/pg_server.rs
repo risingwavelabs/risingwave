@@ -438,36 +438,41 @@ pub async fn handle_connection<S, SM>(
         .await;
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use bytes::Bytes;
+    use bytes::{BufMut, Bytes, BytesMut};
     use futures::StreamExt;
     use futures::stream::BoxStream;
     use risingwave_common::id::DatabaseId;
     use risingwave_common::types::DataType;
     use risingwave_common::util::tokio_util::sync::CancellationToken;
-    use risingwave_sqlparser::ast::Statement;
+    use risingwave_sqlparser::ast::{SqlOptionRedaction, Statement};
+    use thiserror_ext::AsReport;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
     use tokio_postgres::NoTls;
 
     use crate::error::PsqlResult;
     use crate::memory_manager::MessageMemoryManager;
+    use crate::net::Address;
     use crate::pg_field_descriptor::PgFieldDescriptor;
     use crate::pg_message::TransactionStatus;
     use crate::pg_protocol::ConnectionContext;
     use crate::pg_response::{PgResponse, RowSetResult, StatementType};
     use crate::pg_server::{
         BoxedError, ExecContext, ExecContextGuard, Session, SessionId, SessionManager,
-        UserAuthenticator, pg_serve,
+        UserAuthenticator, handle_connection, pg_serve,
     };
     use crate::types;
     use crate::types::Row;
 
-    struct MockSessionManager {
+    pub(crate) struct MockSessionManager {
         authenticator: UserAuthenticator,
         session_id: SessionId,
         cancelled: Arc<Mutex<Vec<SessionId>>>,
+        running_sqls: Arc<Mutex<Vec<Arc<str>>>>,
     }
 
     impl Default for MockSessionManager {
@@ -476,13 +481,15 @@ mod tests {
                 authenticator: UserAuthenticator::None,
                 session_id: (0, 0),
                 cancelled: Arc::new(Mutex::new(Vec::new())),
+                running_sqls: Arc::new(Mutex::new(Vec::new())),
             }
         }
     }
 
-    struct MockSession {
+    pub(crate) struct MockSession {
         authenticator: UserAuthenticator,
         id: SessionId,
+        running_sqls: Arc<Mutex<Vec<Arc<str>>>>,
     }
 
     const STREAMING_TEST_QUERY: &str = "SELECT 'pgwire_streaming_test'";
@@ -507,6 +514,7 @@ mod tests {
             Ok(Arc::new(MockSession {
                 authenticator: self.authenticator.clone(),
                 id: self.session_id,
+                running_sqls: self.running_sqls.clone(),
             }))
         }
 
@@ -641,6 +649,7 @@ mod tests {
         }
 
         fn init_exec_context(&self, sql: Arc<str>) -> ExecContextGuard {
+            self.running_sqls.lock().unwrap().push(sql.clone());
             let exec_context = Arc::new(ExecContext {
                 running_sql: sql,
                 last_instant: Instant::now(),
@@ -689,7 +698,7 @@ mod tests {
         // so spawn it off to run on its own.
         tokio::spawn(async move {
             if let Err(e) = connection.await {
-                eprintln!("connection error: {}", e);
+                eprintln!("connection error: {}", e.as_report());
             }
         });
 
@@ -697,8 +706,8 @@ mod tests {
             .simple_query("SELECT ''")
             .await
             .expect("Error executing query");
-        // Row + CommandComplete
-        assert_eq!(rows.len(), 2);
+        // RowDescription + Row + CommandComplete
+        assert_eq!(rows.len(), 3);
 
         let rows = client
             .query("SELECT ''", &[])
@@ -715,6 +724,7 @@ mod tests {
             authenticator: UserAuthenticator::ClearText(b"pw".to_vec()),
             session_id,
             cancelled: cancelled.clone(),
+            ..Default::default()
         };
 
         tokio::spawn(async move {
@@ -768,6 +778,85 @@ mod tests {
     #[tokio::test]
     async fn test_query_tcp() {
         do_test_query("127.0.0.1:10000", "host=localhost port=10000").await;
+    }
+
+    #[tokio::test]
+    async fn test_malformed_startup_requests_keep_server_accepting_connections() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut packets = Vec::new();
+            for len in [8, 12, 17] {
+                let mut packet = BytesMut::new();
+                packet.put_i32(len);
+                packet.put_i32(80877102);
+                packet.resize(len as usize, 0);
+                packets.push(packet.freeze());
+            }
+            for len in [i32::MIN, -1, 0, 7, i32::MAX] {
+                packets.push(Bytes::copy_from_slice(&len.to_be_bytes()));
+            }
+            for code in [80877103, 80877104, 0] {
+                let mut packet = BytesMut::new();
+                packet.put_i32(9);
+                packet.put_i32(code);
+                packet.put_u8(0);
+                packets.push(packet.freeze());
+            }
+            let connections = packets.len() + 1;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let session_mgr = Arc::new(MockSessionManager::default());
+                // Handle malformed requests followed by a normal query connection.
+                for _ in 0..connections {
+                    let (stream, peer_addr) = listener.accept().await.unwrap();
+                    handle_connection(
+                        stream,
+                        session_mgr.clone(),
+                        Arc::new(Address::Tcp(peer_addr)),
+                        ConnectionContext {
+                            tls_config: None,
+                            sql_option_redaction: None,
+                            message_memory_manager: MessageMemoryManager::new(
+                                u64::MAX,
+                                u64::MAX,
+                                u64::MAX,
+                            )
+                            .into(),
+                            stream_flush_threshold_bytes: 64 * 1024,
+                        },
+                    )
+                    .await;
+                }
+            });
+
+            for packet in packets {
+                let mut stream = TcpStream::connect(addr).await.unwrap();
+                stream.write_all(&packet).await.unwrap();
+                stream.flush().await.unwrap();
+                // The complete malformed frame must be rejected while the client stays open.
+                match stream.read(&mut [0]).await {
+                    Ok(0) => {}
+                    // Rejecting a header before reading its body can reset the connection.
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+                    result => panic!("expected connection closure, got {result:?}"),
+                }
+            }
+
+            let (client, connection) = tokio_postgres::connect(
+                &format!("host=127.0.0.1 port={} user=mock", addr.port()),
+                NoTls,
+            )
+            .await
+            .unwrap();
+            let connection = tokio::spawn(connection);
+            assert_eq!(client.simple_query("SELECT ''").await.unwrap().len(), 3);
+            drop(client);
+            connection.await.unwrap().unwrap();
+            // A reader panic must fail the test even without the production panic hook.
+            server.await.unwrap();
+        })
+        .await
+        .expect("malformed requests must not prevent subsequent connections");
     }
 
     #[cfg(not(madsim))]
@@ -832,6 +921,56 @@ mod tests {
         drop(client);
         cancellation.cancel();
         connection_handle.abort();
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn test_extended_query_running_sql_is_redacted() {
+        let port: i16 = 10003;
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join(format!(".s.PGSQL.{port}"));
+        let bind_addr = format!("unix:{}", sock.to_str().unwrap());
+        let pg_config = format!("host={} port={port}", dir.path().to_str().unwrap());
+        let session_mgr = MockSessionManager::default();
+        let running_sqls = session_mgr.running_sqls.clone();
+
+        tokio::spawn(async move {
+            pg_serve(
+                &bind_addr,
+                socket2::TcpKeepalive::new(),
+                Arc::new(session_mgr),
+                ConnectionContext {
+                    tls_config: None,
+                    sql_option_redaction: Some(Arc::new(SqlOptionRedaction::new(
+                        ["token".to_owned()],
+                        Vec::new(),
+                    ))),
+                    message_memory_manager: MessageMemoryManager::new(u64::MAX, u64::MAX, u64::MAX)
+                        .into(),
+                    stream_flush_threshold_bytes: 64 * 1024,
+                },
+                CancellationToken::new(), // dummy
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let (client, connection) = tokio_postgres::connect(&pg_config, NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client
+            .query(
+                "ALTER SECRET s WITH (backend = 'hashicorp_vault', auth_token = 'hvs.x') AS NULL",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            running_sqls.lock().unwrap().as_slice(),
+            &[Arc::<str>::from(
+                "ALTER SECRET s WITH (backend = 'hashicorp_vault', auth_token = [REDACTED]) AS [REDACTED]"
+            )]
+        );
     }
 
     mod jwt_validation_tests {

@@ -35,6 +35,6 @@ fn main() {
             println!("unparse: {}", stmt);
         }
 
-        sql = String::new();
+        sql.clear();
     }
 }

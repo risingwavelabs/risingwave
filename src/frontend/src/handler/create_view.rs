@@ -122,6 +122,7 @@ pub async fn handle_create_view(
             view,
             dependent_relations
                 .into_iter()
+                .map(|id| id.as_object_id())
                 .chain(
                     dependent_secrets
                         .iter()

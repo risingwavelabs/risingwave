@@ -320,7 +320,7 @@ impl TestCase {
         let mut is_diff = false;
         let mut pending_input = vec![];
         for input_line in input_lines {
-            let original_input_line = input_line.strip_prefix(PREFIX_IGNORE).unwrap_or(input_line);
+            let original_input_line = input_line.trim_prefix(PREFIX_IGNORE);
 
             // Find the matching output line, and collect lines before the next matching line.
             let mut expected_output = vec![];

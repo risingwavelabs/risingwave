@@ -37,6 +37,7 @@ use risingwave_common::session_config::SessionConfig;
 use risingwave_common::system_param::AdaptiveParallelismStrategy;
 use risingwave_common::system_param::reader::SystemParamsReader;
 use risingwave_common::util::cluster_limit::ClusterLimit;
+use risingwave_common::util::epoch::Epoch;
 use risingwave_common::util::worker_util::DEFAULT_RESOURCE_GROUP;
 use risingwave_hummock_sdk::change_log::TableChangeLogs;
 use risingwave_hummock_sdk::version::{HummockVersion, HummockVersionDelta};
@@ -444,6 +445,7 @@ impl CatalogWriter for MockCatalogWriter {
     ) -> Result<()> {
         index_table.id = self.gen_id();
         index_table.stream_job_status = PbStreamJobStatus::Created as _;
+        index_table.finish_epoch = Some(Epoch::now().0);
         index_table.maybe_vnode_count = VnodeCount::for_test().to_protobuf();
         self.catalog.write().create_table(&index_table);
         self.add_table_or_index_id(
@@ -726,7 +728,7 @@ impl CatalogWriter for MockCatalogWriter {
             for schema in database.iter_schemas() {
                 if let Some(subscription) = schema.get_subscription_by_id(subscription_id) {
                     let mut pb_subscription = subscription.to_proto();
-                    pb_subscription.retention_seconds = retention_seconds;
+                    pb_subscription.retention_seconds = Some(retention_seconds);
                     pb_subscription.definition = definition;
                     self.catalog.write().update_subscription(&pb_subscription);
                     return Ok(());
@@ -1391,6 +1393,15 @@ impl FrontendMetaClient for MockFrontendMetaClient {
 
     async fn get_cluster_recovery_status(&self) -> RpcResult<RecoveryStatus> {
         Ok(RecoveryStatus::StatusRunning)
+    }
+
+    async fn warm_up_table_cache(
+        &self,
+        _table_id: risingwave_common::id::TableId,
+        _concurrency: u32,
+        _user_id: UserId,
+    ) -> RpcResult<(u64, u32)> {
+        unimplemented!()
     }
 
     async fn get_cluster_limits(&self) -> RpcResult<Vec<ClusterLimit>> {

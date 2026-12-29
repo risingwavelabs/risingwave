@@ -20,7 +20,7 @@ use sea_orm::FromJsonQueryResult;
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::{CreateType, JobStatus, StreamingParallelism, derive_from_json_struct};
+use crate::{CreateType, Epoch, JobStatus, StreamingParallelism, derive_from_json_struct};
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Serialize, Deserialize)]
 #[sea_orm(table_name = "streaming_job")]
@@ -42,6 +42,8 @@ pub struct Model {
     pub specific_resource_group: Option<String>,
     pub is_serverless_backfill: bool,
     pub refresh_interval_sec: Option<i64>,
+    /// The epoch that completed the job. `None` if the job is not finished.
+    pub finish_epoch: Option<Epoch>,
 }
 
 // This data structure contains an adjacency list of backfill nodes.

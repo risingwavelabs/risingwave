@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use anyhow::Context;
-use futures_async_stream::try_stream;
 use futures_util::stream::StreamExt;
 use risingwave_common::array::DataChunk;
 use risingwave_common::catalog::Schema;
@@ -23,6 +22,7 @@ use risingwave_connector::source::ConnectorProperties;
 use risingwave_connector::source::iceberg::IcebergTimeTravelInfo;
 use risingwave_pb::batch_plan::iceberg_metadata_scan_node::{MetadataType, TimeTravel};
 use risingwave_pb::batch_plan::plan_node::NodeBody;
+use rw_futures_util::try_stream;
 
 use crate::error::{BatchError, anyhow};
 use crate::executor::{BoxedExecutor, BoxedExecutorBuilder, Executor, ExecutorBuilder};
@@ -54,15 +54,12 @@ impl IcebergMetadataScanExecutor {
     #[try_stream(ok = DataChunk, error = BatchError)]
     async fn do_execute(self: Box<Self>) {
         let table = self.properties.load_table().await?;
-        #[for_await]
-        for chunk in scan_iceberg_metadata(
+        yield_from!(scan_iceberg_metadata(
             table,
             self.metadata_type,
             self.time_travel_info,
             self.chunk_size,
-        ) {
-            yield chunk?;
-        }
+        ));
     }
 }
 

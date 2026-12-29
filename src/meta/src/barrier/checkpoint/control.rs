@@ -49,6 +49,7 @@ use crate::barrier::checkpoint::recovery::{
 use crate::barrier::checkpoint::state::{ApplyCommandInfo, BarrierWorkerState};
 use crate::barrier::complete_task::{BarrierCompleteOutput, CompleteBarrierTask};
 use crate::barrier::info::{InflightDatabaseInfo, SharedActorInfos};
+use crate::barrier::load_progress::LoadReport;
 use crate::barrier::partial_graph::{CollectedBarrier, PartialGraphManager, PartialGraphStat};
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::rpc::{from_partial_graph_id, to_partial_graph_id};
@@ -361,7 +362,6 @@ impl CheckpointControl {
                     | Command::SourceChangeSplit(_)
                     | Command::Throttle { .. }
                     | Command::CreateSubscription { .. }
-                    | Command::AlterSubscriptionRetention { .. }
                     | Command::ConnectorPropsChange(_)
                     | Command::Refresh { .. }
                     | Command::ListFinish { .. }
@@ -599,6 +599,13 @@ impl CheckpointControl {
                         .remove(&independent_job_id)
                     {
                         Some(independent_job) => {
+                            let mut writer = database
+                                .database_info
+                                .shared_actor_infos
+                                .start_writer(database_id);
+                            writer.remove_job(independent_job_id);
+                            writer.finish();
+
                             database
                                 .pending_independent_job_subscriptions_to_drop
                                 .extend(independent_job.on_partial_graph_reset());
@@ -1061,7 +1068,7 @@ impl DatabaseCheckpointControl {
                         let resps = resps.into_values().collect_vec();
                         if let Some(tracking_job) = tracking_job {
                             let task = task.get_or_insert_default();
-                            task.finished_jobs.push(tracking_job);
+                            task.finished_jobs.push((tracking_job, epoch));
                         }
                         independent_jobs_task.push((*job_id, epoch, resps, info, None));
                     }
@@ -1072,7 +1079,7 @@ impl DatabaseCheckpointControl {
                     {
                         if let Some(tracking_job) = tracking_job {
                             let task = task.get_or_insert_default();
-                            task.finished_jobs.push(tracking_job);
+                            task.finished_jobs.push((tracking_job, epoch));
                         }
                         independent_jobs_task.push((
                             *job_id,
@@ -1161,7 +1168,12 @@ impl DatabaseCheckpointControl {
                     self.collect_backfill_pinned_upstream_tables(),
                 );
                 self.completing_barrier = Some(info.barrier_info.epoch());
-                task.finished_jobs.extend(staging_commit_info.finished_jobs);
+                task.finished_jobs.extend(
+                    staging_commit_info
+                        .finished_jobs
+                        .into_iter()
+                        .map(|job| (job, epoch)),
+                );
                 task.finished_cdc_table_backfill
                     .extend(staging_commit_info.finished_cdc_table_backfill);
                 task.epoch_infos
@@ -1232,22 +1244,10 @@ impl DatabaseCheckpointControl {
         task: &mut Option<CompleteBarrierTask>,
         resps: &HashMap<WorkerId, BarrierCompleteResponse>,
     ) {
-        let list_finished_info = resps
-            .values()
-            .flat_map(|resp| resp.list_finished_sources.clone())
-            .collect::<Vec<_>>();
-        if !list_finished_info.is_empty() {
+        let refresh_load_progress = LoadReport::from_responses(resps).collect::<Vec<_>>();
+        if !refresh_load_progress.is_empty() {
             let task = task.get_or_insert_default();
-            task.list_finished_source_ids.extend(list_finished_info);
-        }
-
-        let load_finished_info = resps
-            .values()
-            .flat_map(|resp| resp.load_finished_sources.clone())
-            .collect::<Vec<_>>();
-        if !load_finished_info.is_empty() {
-            let task = task.get_or_insert_default();
-            task.load_finished_source_ids.extend(load_finished_info);
+            task.refresh_load_progress.extend(refresh_load_progress);
         }
 
         let refresh_finished_actors = resps

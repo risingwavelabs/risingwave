@@ -19,10 +19,11 @@ use itertools::Itertools;
 use pretty_xmlish::{Pretty, XmlNode};
 use risingwave_common::catalog::{ColumnDesc, Schema};
 use risingwave_common::util::sort_util::{ColumnOrder, OrderType};
+use risingwave_expr::expr_context::TIME_ZONE;
 use risingwave_sqlparser::ast::AsOf;
 
 use super::generic::{GenericPlanNode, GenericPlanRef};
-use super::utils::{Distill, childless_record};
+use super::utils::{Distill, childless_record, to_unix_timestamp_sec, unix_timestamp_sec_to_epoch};
 use super::{
     BackfillType, BatchFilter, BatchPlanRef, BatchProject, ColPrunable, ExprRewritable, Logical,
     LogicalPlanRef as PlanRef, PlanBase, PlanNodeId, PredicatePushdown, StreamFilter,
@@ -89,13 +90,18 @@ impl GenericPlanRef for LogicalScan {
 }
 
 impl LogicalScan {
-    /// Create a [`LogicalScan`] node. Used by planner.
+    /// Create a fresh logical scan using the catalog's initial stream key.
+    /// Do not use this to recreate an existing scan during rewrites or cloning:
+    /// use the clone helpers instead to preserve its possibly rewritten stream key.
     pub fn create(
         table_catalog: Arc<TableCatalog>,
         ctx: OptimizerContextRef,
         as_of: Option<AsOf>,
     ) -> Self {
         let output_col_idx: Vec<usize> = (0..table_catalog.columns().len()).collect();
+        let table_scan_stream_key = table_catalog
+            .supports_streaming_scan()
+            .then(|| table_catalog.stream_key());
         generic::TableScan::new(
             output_col_idx,
             table_catalog,
@@ -104,6 +110,7 @@ impl LogicalScan {
             ctx,
             Condition::true_cond(),
             as_of,
+            table_scan_stream_key,
         )
         .into()
     }
@@ -112,18 +119,41 @@ impl LogicalScan {
         base_table: &BoundBaseTable,
         ctx: OptimizerContextRef,
         as_of: Option<AsOf>,
-    ) -> Self {
+    ) -> Result<Self> {
         let table_catalog = base_table.table_catalog.clone();
         let output_col_idx: Vec<usize> = (0..table_catalog.columns().len()).collect();
+        // The time is evaluated only here, so that the indexes are chosen for the time that is read.
+        let (as_of, time_travel_epoch) = match as_of {
+            Some(
+                as_of @ (AsOf::ProcessTimeWithInterval(_)
+                | AsOf::TimestampNum(_)
+                | AsOf::TimestampString(_)),
+            ) => {
+                let timestamp = TIME_ZONE::sync_scope(ctx.get_session_timezone(), || {
+                    to_unix_timestamp_sec(&as_of)
+                })?;
+                (
+                    Some(AsOf::TimestampNum(timestamp)),
+                    Some(unix_timestamp_sec_to_epoch(timestamp)?),
+                )
+            }
+            as_of => (as_of, None),
+        };
         let mut table_indexes = vec![];
         let mut vector_indexes = vec![];
         for index in &base_table.table_indexes {
+            if time_travel_epoch.is_some_and(|epoch| !index.is_complete_at(epoch)) {
+                continue;
+            }
             match &index.index_type {
                 IndexType::Table(index) => table_indexes.push(index.clone()),
                 IndexType::Vector(index) => vector_indexes.push(index.clone()),
             }
         }
-        generic::TableScan::new(
+        let table_scan_stream_key = table_catalog
+            .supports_streaming_scan()
+            .then(|| table_catalog.stream_key());
+        Ok(generic::TableScan::new(
             output_col_idx,
             table_catalog,
             table_indexes,
@@ -131,12 +161,27 @@ impl LogicalScan {
             ctx,
             Condition::true_cond(),
             as_of,
+            table_scan_stream_key,
         )
-        .into()
+        .into())
     }
 
     pub fn table_name(&self) -> &str {
         &self.core.table_catalog.name
+    }
+
+    fn check_streaming_scan(&self) -> Result<()> {
+        if !self.table().supports_streaming_scan() {
+            return Err(ErrorCode::NotSupported(
+                format!(
+                    "table \"{}\" cannot be read by a streaming scan",
+                    self.table_name()
+                ),
+                "Read from the upstream table or materialized view instead.".to_owned(),
+            )
+            .into());
+        }
+        Ok(())
     }
 
     pub fn as_of(&self) -> Option<AsOf> {
@@ -326,6 +371,8 @@ impl LogicalScan {
 
         predicate = predicate.rewrite_expr(&mut inverse_mapping);
 
+        // Preserve the scan key established by stream rewriting, which can include
+        // physical primary-key columns needed by snapshot or cross-database backfill.
         let scan_without_predicate = generic::TableScan::new(
             self.required_col_idx().clone(),
             self.core.table_catalog.clone(),
@@ -334,6 +381,7 @@ impl LogicalScan {
             self.ctx(),
             Condition::true_cond(),
             self.as_of(),
+            self.core.table_scan_stream_key().map(ToOwned::to_owned),
         );
         let project_expr = if self.required_col_idx() != self.output_col_idx() {
             Some(self.output_idx_to_input_ref())
@@ -344,7 +392,7 @@ impl LogicalScan {
     }
 
     pub(crate) fn clone_with_predicate(&self, predicate: Condition) -> Self {
-        generic::TableScan::new_inner(
+        generic::TableScan::new(
             self.output_col_idx().clone(),
             self.table().clone(),
             self.table_indexes().to_vec(),
@@ -358,7 +406,7 @@ impl LogicalScan {
     }
 
     pub fn clone_with_output_indices(&self, output_col_idx: Vec<usize>) -> Self {
-        generic::TableScan::new_inner(
+        generic::TableScan::new(
             output_col_idx,
             self.core.table_catalog.clone(),
             self.table_indexes().to_vec(),
@@ -622,6 +670,7 @@ impl ToStream for LogicalScan {
         &self,
         ctx: &mut ToStreamContext,
     ) -> Result<crate::optimizer::plan_node::StreamPlanRef> {
+        self.check_streaming_scan()?;
         if self.predicate().always_true() {
             if self.core.cross_database()
                 && (ctx.backfill_type() == BackfillType::Replicated
@@ -678,6 +727,7 @@ impl ToStream for LogicalScan {
         &self,
         ctx: &mut RewriteStreamContext,
     ) -> Result<(PlanRef, ColIndexMapping)> {
+        self.check_streaming_scan()?;
         // For snapshot backfill, apply streaming index selection rule which handles:
         // 1. Covering index selection (picks lowest-cost covering index)
         // 2. IN expansion (splits IN predicates into LogicalUnion of LogicalScans)

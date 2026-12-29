@@ -818,15 +818,35 @@ pub fn bind_connector_props(
         ))));
     }
     if with_properties.is_cdc_connector() {
-        if with_properties.contains_key(CDC_TRANSACTIONAL_KEY)
-            || with_properties
-                .secret_ref()
-                .contains_key(CDC_TRANSACTIONAL_KEY)
+        if with_properties
+            .secret_ref()
+            .contains_key(CDC_TRANSACTIONAL_KEY)
         {
-            return Err(RwError::from(ErrorCode::InvalidInputSyntax(format!(
-                "'{}' cannot be set: RisingWave enables transaction metadata itself for the connectors that support it",
+            return Err(RwError::from(ErrorCode::InvalidParameterValue(format!(
+                "'{}' cannot be provided as a SECRET; use a plaintext 'true' or 'false'",
                 CDC_TRANSACTIONAL_KEY
             ))));
+        }
+        if let Some(value) = with_properties.get(CDC_TRANSACTIONAL_KEY)
+            && value.parse::<bool>().map_err(|_| {
+                ErrorCode::InvalidInputSyntax(format!(
+                    "invalid value of '{}' option",
+                    CDC_TRANSACTIONAL_KEY
+                ))
+            })?
+            && !with_properties.can_use_transaction_metadata()
+        {
+            return Err(ErrorCode::NotSupported(
+                format!(
+                    "transactional CDC for connector {}",
+                    with_properties.get_connector().unwrap()
+                ),
+                format!(
+                    "Remove the '{}' option or set it to false",
+                    CDC_TRANSACTIONAL_KEY
+                ),
+            )
+            .into());
         }
         if with_properties.contains_key(CDC_NEEDS_OFFSET_COMMIT_ON_CHECKPOINT_KEY)
             || with_properties
@@ -881,8 +901,11 @@ pub fn bind_connector_props(
         with_properties.insert(CDC_SNAPSHOT_MODE_KEY.into(), CDC_SNAPSHOT_BACKFILL.into());
         // enable cdc sharing mode, which will capture all tables in the given `database.name`
         with_properties.insert(CDC_SHARING_MODE_KEY.into(), "true".into());
-        // enable transactional cdc
-        if with_properties.enable_transaction_metadata() {
+        // enable transactional cdc by default, only for the connectors that support transaction
+        // metadata and only if not already specified by user
+        if with_properties.can_use_transaction_metadata()
+            && !with_properties.contains_key(CDC_TRANSACTIONAL_KEY)
+        {
             with_properties.insert(CDC_TRANSACTIONAL_KEY.into(), "true".into());
         }
         // Only set CDC_WAIT_FOR_STREAMING_START_TIMEOUT if not already specified by user.

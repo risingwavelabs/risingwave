@@ -19,32 +19,35 @@ macro_rules! commit_multi_var {
     ($meta_store:expr, $($val_txn:expr),*) => {
         {
             async {
-                use crate::model::{MetadataModelError, InMemValTransaction, ValTransaction};
+                use crate::model::MetadataModelError;
                 use sea_orm::TransactionTrait;
                 let mut txn = $meta_store.conn.begin().await.map_err(MetadataModelError::from)?;
-                $(
-                    $val_txn.apply_to_txn(&mut txn).await?;
-                )*
-                txn.commit().await.map_err(MetadataModelError::from)?;
-                $(
-                    $val_txn.commit();
-                )*
-                Result::Ok(())
+                crate::hummock::manager::commit_multi_var_with_provided_txn!($meta_store, txn, $($val_txn),*)
             }.await
         }
     };
 }
 
 macro_rules! commit_multi_var_with_provided_txn {
-    ($txn:expr, $($val_txn:expr),*) => {
+    ($meta_store:expr, $txn:expr, $($val_txn:expr),*) => {
         {
             async {
-                use crate::model::{InMemValTransaction, ValTransaction};
-                use crate::model::MetadataModelError;
+                use crate::model::{InMemValTransaction, MetadataModelError, ValTransaction};
+                use thiserror_ext::AsReport;
                 $(
                     $val_txn.apply_to_txn(&mut $txn).await?;
                 )*
-                $txn.commit().await.map_err(MetadataModelError::from)?;
+                if let Err(err) = crate::hummock::manager::utils::commit_txn($txn).await {
+                    // The connection may have been lost after the meta store has committed the transaction.
+                    let mut is_persisted = false;
+                    $(
+                        is_persisted |= ValTransaction::<sea_orm::DatabaseTransaction>::is_persisted(&$val_txn, &$meta_store).await;
+                    )*
+                    tracing::warn!(error = %err.as_report(), is_persisted, "commit to meta store returned an error");
+                    if !is_persisted {
+                        return Err(MetadataModelError::from(err).into());
+                    }
+                }
                 $(
                     $val_txn.commit();
                 )*
@@ -54,9 +57,22 @@ macro_rules! commit_multi_var_with_provided_txn {
     };
 }
 
+pub(super) async fn commit_txn(txn: DatabaseTransaction) -> std::result::Result<(), DbErr> {
+    fail_point!("commit_failed", |_| Err(DbErr::Custom(
+        "commit_failed".to_owned()
+    )));
+    txn.commit().await?;
+    fail_point!("commit_reply_lost", |_| Err(DbErr::Custom(
+        "commit_reply_lost".to_owned()
+    )));
+    Ok(())
+}
+
 pub(crate) use commit_multi_var;
 pub(crate) use commit_multi_var_with_provided_txn;
+use fail::fail_point;
 use risingwave_hummock_sdk::ObjectIdRange;
+use sea_orm::{DatabaseTransaction, DbErr};
 
 use crate::hummock::HummockManager;
 use crate::hummock::error::Result;

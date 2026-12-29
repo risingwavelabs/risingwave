@@ -20,7 +20,10 @@ use risingwave_sqlparser::ast::AsOf;
 
 use super::batch::prelude::*;
 use super::utils::{Distill, childless_record, scan_ranges_as_strs, to_batch_query_epoch};
-use super::{BatchPlanRef as PlanRef, ExprRewritable, PlanBase, ToDistributedBatch, generic};
+use super::{
+    BatchPlanRef as PlanRef, ExprRewritable, LocalModeLocation, LocalPlan, PlanBase,
+    ToDistributedBatch, generic,
+};
 use crate::catalog::ColumnId;
 use crate::error::Result;
 use crate::expr::{ExprRewriter, ExprVisitor};
@@ -217,23 +220,14 @@ impl TryToBatchPb for BatchSeqScan {
 }
 
 impl ToLocalBatch for BatchSeqScan {
-    fn to_local(&self) -> Result<PlanRef> {
-        let dist = if let Some(distribution_key) = self.core.distribution_key()
-            && !distribution_key.is_empty()
-        {
-            Distribution::UpstreamHashShard(distribution_key, self.core.table_catalog.id)
-        } else {
-            // NOTE(kwannoel): This is a hack to force an exchange to always be inserted before
-            // scan.
-            Distribution::SomeShard
-        };
-        Ok(Self::new_inner(
-            self.core.clone(),
-            dist,
-            self.scan_ranges.clone(),
-            self.limit,
-        )
-        .into())
+    fn to_local(&self) -> Result<LocalPlan> {
+        if self.requires_frontend_context() {
+            return Err(super::local::frontend_in_compute_error());
+        }
+        Ok(LocalPlan {
+            plan: self.clone_with_dist().into(),
+            location: LocalModeLocation::Compute,
+        })
     }
 }
 

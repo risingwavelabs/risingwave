@@ -61,10 +61,7 @@ where
     E: Into<RwError>,
 {
     fn from_residual(residual: Result<Infallible, E>) -> Self {
-        match residual {
-            Ok(i) => match i {},
-            Err(e) => Self::Err(e.into()),
-        }
+        Self::Err(residual.into_err().into())
     }
 }
 

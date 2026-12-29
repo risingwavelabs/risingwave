@@ -161,14 +161,12 @@ async fn test_latest_committed_snapshot() {
             reverse.reverse();
             assert_eq!(rows, reverse);
         };
-    assert_eq!(snapshot.read_epoch(), Some(epoch1));
     check(&snapshot, &[("a", "old"), ("b", "deleted")]).await;
     assert!(futures::poll!(&mut wait).is_pending());
     test_env.commit_epoch(epoch2).await;
     wait.await.unwrap();
 
     // Reads started after the version update still use the original snapshot's version and epoch.
-    assert_eq!(snapshot.read_epoch(), Some(epoch1));
     check(&snapshot, &[("a", "old"), ("b", "deleted")]).await;
     let newer = storage
         .new_read_snapshot(
@@ -181,7 +179,6 @@ async fn test_latest_committed_snapshot() {
         .now_or_never()
         .unwrap()
         .unwrap();
-    assert_eq!(newer.read_epoch(), Some(epoch2));
     check(&newer, &[("a", "new"), ("c", "inserted")]).await;
 }
 
@@ -583,79 +580,13 @@ async fn test_storage_basic() {
     // Write the first batch.
     hummock_storage.ingest_batch(batch1).await.unwrap();
 
-    // Get the value after flushing to remote.
-    let value = test_env
-        .storage
-        .get(
-            gen_key_from_str(VirtualNode::ZERO, "aa"),
-            epoch1,
-            ReadOptions {
-                table_id: TEST_TABLE_ID,
-
-                cache_policy: CachePolicy::Fill(Hint::Normal),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(value, Bytes::from("111"));
-    let value = test_env
-        .storage
-        .get(
-            gen_key_from_str(VirtualNode::ZERO, "bb"),
-            epoch1,
-            ReadOptions {
-                table_id: TEST_TABLE_ID,
-                cache_policy: CachePolicy::Fill(Hint::Normal),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(value, Bytes::from("222"));
-
-    // Test looking for a nonexistent key. `next()` would return the next key.
-    let value = test_env
-        .storage
-        .get(
-            gen_key_from_str(VirtualNode::ZERO, "ab"),
-            epoch1,
-            ReadOptions {
-                table_id: TEST_TABLE_ID,
-                cache_policy: CachePolicy::Fill(Hint::Normal),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(value, None);
-
     let epoch2 = epoch1.next_epoch();
     test_env
         .storage
         .start_epoch(epoch2, HashSet::from_iter([TEST_TABLE_ID]));
     hummock_storage.seal_current_epoch(epoch2, SealCurrentEpochOptions::for_test());
+    test_env.commit_epoch(epoch1).await;
     hummock_storage.ingest_batch(batch2).await.unwrap();
-
-    // Get the value after flushing to remote.
-    let value = test_env
-        .storage
-        .get(
-            gen_key_from_str(VirtualNode::ZERO, "aa"),
-            epoch2,
-            ReadOptions {
-                table_id: TEST_TABLE_ID,
-
-                cache_policy: CachePolicy::Fill(Hint::Normal),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(value, Bytes::from("111111"));
 
     // Write the third batch.
     let epoch3 = epoch2.next_epoch();
@@ -663,7 +594,10 @@ async fn test_storage_basic() {
         .storage
         .start_epoch(epoch3, HashSet::from_iter([TEST_TABLE_ID]));
     hummock_storage.seal_current_epoch(epoch3, SealCurrentEpochOptions::for_test());
+    test_env.commit_epoch(epoch2).await;
     hummock_storage.ingest_batch(batch3).await.unwrap();
+    hummock_storage.seal_current_epoch(u64::MAX, SealCurrentEpochOptions::for_test());
+    test_env.commit_epoch(epoch3).await;
 
     // Get the value after flushing to remote.
     let value = test_env
@@ -895,8 +829,6 @@ async fn test_storage_basic() {
         iter.try_next().await.unwrap()
     );
     assert_eq!(None, iter.try_next().await.unwrap());
-
-    // TODO: add more test cases after sync is supported
 }
 
 #[tokio::test]
@@ -1081,7 +1013,6 @@ async fn test_state_store_sync() {
                 ReadOptions {
                     table_id: TEST_TABLE_ID,
                     cache_policy: CachePolicy::Fill(Hint::Normal),
-                    read_committed: true,
                     ..Default::default()
                 },
             )
@@ -1101,7 +1032,6 @@ async fn test_state_store_sync() {
                 ReadOptions {
                     table_id: TEST_TABLE_ID,
                     cache_policy: CachePolicy::Fill(Hint::Normal),
-                    read_committed: true,
                     ..Default::default()
                 },
             )
@@ -1243,88 +1173,6 @@ async fn test_state_store_sync() {
             );
         }
     }
-}
-
-#[tokio::test]
-async fn test_snapshot_read_ignores_uninitialized_local() {
-    const TEST_TABLE_ID: TableId = TableId::new(233);
-    let test_env = prepare_hummock_test_env().await;
-    test_env.register_table_id(TEST_TABLE_ID).await;
-    let mut local = test_env
-        .storage
-        .new_local(NewLocalOptions::for_test(TEST_TABLE_ID))
-        .await;
-
-    let epoch1 = test_epoch(1);
-    test_env
-        .storage
-        .start_epoch(epoch1, HashSet::from_iter([TEST_TABLE_ID]));
-    local.init_for_test(epoch1).await.unwrap();
-
-    let user_key = gen_key_from_str(VirtualNode::ZERO, "dup-vnode");
-    let batch = vec![(user_key.clone(), StorageValue::new_put("value"))];
-    let read_options = ReadOptions {
-        table_id: TEST_TABLE_ID,
-        cache_policy: CachePolicy::Fill(Hint::Normal),
-        ..Default::default()
-    };
-
-    local.ingest_batch(batch).await.unwrap();
-
-    // The first snapshot read should pick up the uncommitted data.
-    let value = test_env
-        .storage
-        .get(user_key.clone(), epoch1, read_options.clone())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(value, Bytes::from("value"));
-
-    // Create another local store with the same vnode bitmap but leave it uninitialized.
-    let mut second_local = test_env
-        .storage
-        .new_local(NewLocalOptions::for_test(TEST_TABLE_ID))
-        .await;
-
-    // We should still be able to read the uncommitted data without hitting duplicated vnode errors.
-    let value = test_env
-        .storage
-        .get(user_key, epoch1, read_options.clone())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(value, Bytes::from("value"));
-
-    let epoch2 = epoch1.next_epoch();
-    test_env
-        .storage
-        .start_epoch(epoch2, HashSet::from_iter([TEST_TABLE_ID]));
-    local.seal_current_epoch(epoch2, SealCurrentEpochOptions::for_test());
-    test_env.commit_epoch(epoch1).await;
-    drop(local);
-    test_env.storage.flush_events_for_test().await;
-    second_local.init_for_test(epoch2).await.unwrap();
-
-    let epoch2_key = gen_key_from_str(VirtualNode::ZERO, "epoch2-key");
-    second_local
-        .ingest_batch(vec![(epoch2_key.clone(), StorageValue::new_put("value2"))])
-        .await
-        .unwrap();
-
-    let value = test_env
-        .storage
-        .get(epoch2_key.clone(), epoch2, read_options.clone())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(value, Bytes::from("value2"));
-
-    // Local reads should also observe its own write.
-    let value = second_local
-        .get(epoch2_key, Default::default())
-        .await
-        .unwrap();
-    assert_eq!(value.unwrap(), Bytes::from("value2"));
 }
 
 #[tokio::test]
@@ -1596,6 +1444,7 @@ async fn test_delete_get() {
                 gen_key_from_str(VirtualNode::ZERO, "bb"),
                 epoch2,
                 ReadOptions {
+                    table_id: TEST_TABLE_ID,
                     prefix_hint: None,
                     cache_policy: CachePolicy::Fill(Hint::Normal),
                     ..Default::default()
@@ -1669,7 +1518,7 @@ async fn test_multiple_epoch_sync() {
         ),
     ];
     hummock_storage.ingest_batch(batch3).await.unwrap();
-    let test_get = |read_committed: bool| {
+    let test_get = || {
         let hummock_storage_clone = &test_env.storage;
         async move {
             assert_eq!(
@@ -1679,7 +1528,6 @@ async fn test_multiple_epoch_sync() {
                         epoch1,
                         ReadOptions {
                             table_id: TEST_TABLE_ID,
-                            read_committed,
                             cache_policy: CachePolicy::Fill(Hint::Normal),
                             ..Default::default()
                         },
@@ -1696,7 +1544,6 @@ async fn test_multiple_epoch_sync() {
                         epoch2,
                         ReadOptions {
                             table_id: TEST_TABLE_ID,
-                            read_committed,
                             cache_policy: CachePolicy::Fill(Hint::Normal),
                             ..Default::default()
                         },
@@ -1712,7 +1559,6 @@ async fn test_multiple_epoch_sync() {
                         epoch3,
                         ReadOptions {
                             table_id: TEST_TABLE_ID,
-                            read_committed,
                             cache_policy: CachePolicy::Fill(Hint::Normal),
                             ..Default::default()
                         },
@@ -1724,8 +1570,6 @@ async fn test_multiple_epoch_sync() {
             );
         }
     };
-    test_get(false).await;
-
     let epoch4 = epoch3.next_epoch();
     test_env
         .storage
@@ -1747,8 +1591,6 @@ async fn test_multiple_epoch_sync() {
         .seal_and_sync_epoch(epoch3, table_id_set)
         .await
         .unwrap();
-    test_get(false).await;
-
     test_env
         .meta_client
         .commit_epoch(epoch1, sync_result1)
@@ -1767,7 +1609,7 @@ async fn test_multiple_epoch_sync() {
         .await
         .unwrap();
     test_env.wait_sync_committed_version().await;
-    test_get(true).await;
+    test_get().await;
 }
 
 #[tokio::test]
@@ -1830,86 +1672,6 @@ async fn test_iter_with_min_epoch() {
     hummock_storage.seal_current_epoch(epoch3, SealCurrentEpochOptions::for_test());
 
     {
-        // test before sync
-        {
-            let iter = test_env
-                .storage
-                .iter(
-                    prefixed_range_with_vnode(
-                        (Bound::<Bytes>::Unbounded, Bound::<Bytes>::Unbounded),
-                        VirtualNode::ZERO,
-                    ),
-                    epoch1,
-                    ReadOptions {
-                        table_id: TEST_TABLE_ID,
-                        prefetch_options: PrefetchOptions::default(),
-                        cache_policy: CachePolicy::Fill(Hint::Normal),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap()
-                .into_stream(to_owned_item);
-
-            futures::pin_mut!(iter);
-
-            let result: Vec<_> = iter.try_collect().await.unwrap();
-            assert_eq!(10, result.len());
-        }
-
-        {
-            let iter = test_env
-                .storage
-                .iter(
-                    prefixed_range_with_vnode(
-                        (Bound::<Bytes>::Unbounded, Bound::<Bytes>::Unbounded),
-                        VirtualNode::ZERO,
-                    ),
-                    epoch2,
-                    ReadOptions {
-                        table_id: TEST_TABLE_ID,
-                        prefetch_options: PrefetchOptions::default(),
-                        cache_policy: CachePolicy::Fill(Hint::Normal),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap()
-                .into_stream(to_owned_item);
-
-            let result: Vec<_> = iter.try_collect().await.unwrap();
-            assert_eq!(20, result.len());
-        }
-
-        {
-            let iter = test_env
-                .storage
-                .iter(
-                    prefixed_range_with_vnode(
-                        (Bound::<Bytes>::Unbounded, Bound::<Bytes>::Unbounded),
-                        VirtualNode::ZERO,
-                    ),
-                    epoch2,
-                    ReadOptions {
-                        table_id: TEST_TABLE_ID,
-                        retention_seconds: Some(0),
-                        prefetch_options: PrefetchOptions::default(),
-                        cache_policy: CachePolicy::Fill(Hint::Normal),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap()
-                .into_stream(to_owned_item);
-
-            futures::pin_mut!(iter);
-
-            let result: Vec<_> = iter.try_collect().await.unwrap();
-            assert_eq!(10, result.len());
-        }
-    }
-
-    {
         // test after sync
 
         let sync_result1 = test_env
@@ -1947,7 +1709,6 @@ async fn test_iter_with_min_epoch() {
                         table_id: TEST_TABLE_ID,
                         prefetch_options: PrefetchOptions::default(),
                         cache_policy: CachePolicy::Fill(Hint::Normal),
-                        read_committed: true,
                         ..Default::default()
                     },
                 )
@@ -2524,90 +2285,6 @@ async fn test_get_with_min_epoch() {
 
     hummock_storage.seal_current_epoch(u64::MAX, SealCurrentEpochOptions::for_test());
 
-    {
-        // test before sync
-        let k = gen_key(0);
-        let prefix_hint = {
-            let mut ret = Vec::with_capacity(TABLE_PREFIX_LEN + k.len());
-            ret.put_u32(TEST_TABLE_ID.as_raw_id());
-            ret.put_slice(k.as_ref());
-            ret
-        };
-        {
-            let v = test_env
-                .storage
-                .get(
-                    k.clone(),
-                    epoch1,
-                    ReadOptions {
-                        table_id: TEST_TABLE_ID,
-                        prefetch_options: Default::default(),
-                        cache_policy: CachePolicy::Fill(Hint::Normal),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            assert!(v.is_some());
-        }
-
-        {
-            let v = test_env
-                .storage
-                .get(
-                    k.clone(),
-                    epoch1,
-                    ReadOptions {
-                        table_id: TEST_TABLE_ID,
-                        prefix_hint: Some(Bytes::from(prefix_hint.clone())),
-                        cache_policy: CachePolicy::Fill(Hint::Normal),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            assert!(v.is_some());
-        }
-
-        {
-            let v = test_env
-                .storage
-                .get(
-                    k.clone(),
-                    epoch2,
-                    ReadOptions {
-                        table_id: TEST_TABLE_ID,
-                        prefix_hint: Some(Bytes::from(prefix_hint.clone())),
-                        cache_policy: CachePolicy::Fill(Hint::Normal),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            assert!(v.is_some());
-        }
-
-        {
-            let v = test_env
-                .storage
-                .get(
-                    k.clone(),
-                    epoch2,
-                    ReadOptions {
-                        table_id: TEST_TABLE_ID,
-                        retention_seconds: Some(0),
-                        prefix_hint: Some(Bytes::from(prefix_hint.clone())),
-                        prefetch_options: Default::default(),
-                        cache_policy: CachePolicy::Fill(Hint::Normal),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            assert!(v.is_none());
-        }
-    }
-
     // test after sync
 
     let sync_result1 = test_env
@@ -2649,7 +2326,6 @@ async fn test_get_with_min_epoch() {
                 ReadOptions {
                     table_id: TEST_TABLE_ID,
                     cache_policy: CachePolicy::Fill(Hint::Normal),
-                    read_committed: true,
                     ..Default::default()
                 },
             )
@@ -2666,7 +2342,6 @@ async fn test_get_with_min_epoch() {
                 epoch1,
                 ReadOptions {
                     table_id: TEST_TABLE_ID,
-                    read_committed: true,
                     prefix_hint: Some(Bytes::from(prefix_hint.clone())),
                     cache_policy: CachePolicy::Fill(Hint::Normal),
                     ..Default::default()
@@ -3134,8 +2809,6 @@ async fn test_table_watermark() {
         }
     };
 
-    test_global_read(test_env.storage.clone(), epoch2).await;
-
     check_version_table_watermark(test_env.storage.get_pinned_version());
 
     let (local1, local2) = test_after_epoch2(local1, local2).await;
@@ -3171,8 +2844,6 @@ async fn test_table_watermark() {
             },
         );
     }
-
-    test_global_read(test_env.storage.clone(), epoch3).await;
 
     let (local1, local2) = test_after_epoch2(local1, local2).await;
 

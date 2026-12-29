@@ -13,12 +13,14 @@
 // limitations under the License.
 
 use itertools::Itertools;
+use risingwave_common::util::functional::SameOrElseExt;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_pb::plan_common::JoinType;
 
-use super::{EqJoinPredicate, generic};
-use crate::optimizer::plan_node::generic::GenericPlanRef;
-use crate::optimizer::property::Distribution;
+use super::stream::prelude::*;
+use super::{EqJoinPredicate, StreamPlanRef as PlanRef, generic};
+use crate::optimizer::plan_node::generic::GenericPlanNode;
+use crate::optimizer::property::{Distribution, WatermarkColumns};
 use crate::utils::ColIndexMappingRewriteExt;
 
 pub struct StreamJoinCommon;
@@ -83,6 +85,92 @@ impl StreamJoinCommon {
                 "suspicious distribution: left: {:?}, right: {:?}",
                 left, right
             ),
+        }
+    }
+}
+
+/// Derives the output watermark columns of a join from its conditions.
+///
+/// A condition between two columns that both carry a watermark gives the output the smaller of the
+/// two: an equal key on both columns, an inequality only on that of its larger side, because a new
+/// row of the larger side may match an old row of the smaller one. The side that the join pads with
+/// NULL gets none, because no watermark closes NULL.
+pub(super) struct JoinWatermarkDeriver<'a> {
+    core: &'a generic::Join<PlanRef>,
+    /// On the internal columns of the join.
+    watermark_columns: WatermarkColumns,
+}
+
+impl<'a> JoinWatermarkDeriver<'a> {
+    pub(super) fn new(core: &'a generic::Join<PlanRef>) -> Self {
+        Self {
+            core,
+            watermark_columns: WatermarkColumns::new(),
+        }
+    }
+
+    /// Returns whether both columns of the key carry a watermark.
+    pub(super) fn add_equal_key(&mut self, left_idx: usize, right_idx: usize) -> bool {
+        let (Some(left_group), Some(right_group)) = (
+            self.core.left.watermark_columns().get_group(left_idx),
+            self.core.right.watermark_columns().get_group(right_idx),
+        ) else {
+            return false;
+        };
+        let columns = [self.left_internal(left_idx), self.right_internal(right_idx)];
+        self.watermark_columns
+            .insert_equal(columns.into_iter().flatten(), || {
+                left_group.same_or_else(right_group, || self.core.ctx().next_watermark_group_id())
+            });
+        true
+    }
+
+    /// Returns whether the inequality gives a watermark to a column that has none yet.
+    pub(super) fn add_inequality(
+        &mut self,
+        left_idx: usize,
+        right_idx: usize,
+        left_is_larger: bool,
+    ) -> bool {
+        if !self.core.left.watermark_columns().contains(left_idx)
+            || !self.core.right.watermark_columns().contains(right_idx)
+        {
+            return false;
+        }
+        let larger = if left_is_larger {
+            self.left_internal(left_idx)
+        } else {
+            self.right_internal(right_idx)
+        };
+        if let Some(internal) = larger
+            && !self.watermark_columns.contains(internal)
+        {
+            let group = self.core.ctx().next_watermark_group_id();
+            self.watermark_columns.insert(internal, group);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn finish(self) -> WatermarkColumns {
+        self.watermark_columns
+            .map_clone(&self.core.i2o_col_mapping())
+    }
+
+    /// The internal index of a left input column. `None` if the join pads the left side with NULL or
+    /// does not output it.
+    fn left_internal(&self, idx: usize) -> Option<usize> {
+        match self.core.join_type {
+            JoinType::RightOuter | JoinType::FullOuter => None,
+            _ => self.core.l2i_col_mapping().try_map(idx),
+        }
+    }
+
+    fn right_internal(&self, idx: usize) -> Option<usize> {
+        match self.core.join_type {
+            JoinType::LeftOuter | JoinType::FullOuter | JoinType::AsofLeftOuter => None,
+            _ => self.core.r2i_col_mapping().try_map(idx),
         }
     }
 }

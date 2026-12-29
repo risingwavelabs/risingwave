@@ -93,10 +93,8 @@ impl<S: StateStore> ColumnDeduplicater<S> {
                 CompactedRow::from(group_key.map(GroupKey::cache_key).chain(row::once(datum)));
 
             self.metrics.agg_distinct_total_cache_count.inc();
-            // TODO(yuhao): avoid this `contains`.
-            // https://github.com/risingwavelabs/risingwave/issues/9233
-            let mut counts = if self.cache.contains(&cache_key) {
-                self.cache.get_mut(&cache_key).unwrap()
+            let mut counts = if let Some(counts) = self.cache.get_mut(&cache_key) {
+                counts
             } else {
                 self.metrics.agg_distinct_cache_miss_count.inc();
                 // load from table into the cache

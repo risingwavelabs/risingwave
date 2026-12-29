@@ -19,7 +19,8 @@ use anyhow::anyhow;
 use risingwave_common::system_param::common::CommonHandler;
 use risingwave_common::system_param::reader::SystemParamsReader;
 use risingwave_common::system_param::{
-    check_missing_params, derive_missing_fields, set_system_param, validate_init_system_params,
+    ParamValue, check_missing_params, derive_missing_fields, set_system_param,
+    validate_init_system_params,
 };
 use risingwave_common::{for_all_params, key_of};
 use risingwave_meta_model::prelude::SystemParameter;
@@ -106,8 +107,15 @@ macro_rules! impl_system_params_to_models {
 // params are not set. Use init value.
 // 4. None, None: A new version of RW cluster is launched for the first time and newly introduced
 // params are not set. The new field is not initialized either, just leave it as `None`.
+fn display_param<T: ParamValue>(value: &impl ToString) -> String {
+    value
+        .to_string()
+        .parse::<T>()
+        .map_or_else(|_| "<invalid>".to_owned(), |v| v.to_string())
+}
+
 macro_rules! impl_merge_params {
-    ($({ $field:ident, $($rest:tt)* },)*) => {
+    ($({ $field:ident, $type:ty, $($rest:tt)* },)*) => {
         #[expect(deprecated)]
         fn merge_params(mut persisted: PbSystemParams, init: PbSystemParams) -> PbSystemParams {
             $(
@@ -117,8 +125,8 @@ macro_rules! impl_merge_params {
                             tracing::warn!(
                                 "The initializing value of {} ({}) differ from persisted ({}), using persisted value",
                                 key_of!($field),
-                                init,
-                                persisted
+                                display_param::<$type>(&init),
+                                display_param::<$type>(persisted)
                             );
                         }
                     },
@@ -263,6 +271,68 @@ mod tests {
 
     use super::*;
     use crate::manager::MetaSrvEnv;
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_differing_init_params_are_logged_without_credentials() {
+        let mut persisted = system_params_for_test();
+        persisted.license_key = Some("key-in-meta-store".to_owned());
+        persisted.state_store =
+            Some("hummock+minio://admin:pw-in-meta-store@localhost:9000/hummock".to_owned());
+        persisted.backup_storage_url =
+            Some("minio://admin:pw-in-meta-store@localhost:9000/backup".to_owned());
+        persisted.barrier_interval_ms = Some(1000);
+
+        let mut init = system_params_for_test();
+        init.license_key = Some("key-at-startup".to_owned());
+        init.state_store =
+            Some("hummock+minio://admin:pw-at-startup@localhost:9000/hummock".to_owned());
+        init.backup_storage_url =
+            Some("minio://admin:pw-at-startup@localhost:9000/backup".to_owned());
+        init.barrier_interval_ms = Some(2000);
+
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer({
+                let buffer = buffer.clone();
+                move || buffer.clone()
+            })
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            merge_params(persisted, init);
+        });
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+
+        assert!(logs.contains(
+            "The initializing value of license_key (<redacted>) differ from persisted (<redacted>)"
+        ));
+        assert!(logs.contains(
+            "The initializing value of state_store (hummock+minio://****:****@localhost:9000/hummock) differ from persisted (hummock+minio://****:****@localhost:9000/hummock)"
+        ));
+        assert!(logs.contains(
+            "The initializing value of backup_storage_url (minio://****:****@localhost:9000/backup) differ from persisted (minio://****:****@localhost:9000/backup)"
+        ));
+        assert!(logs.contains(
+            "The initializing value of barrier_interval_ms (2000) differ from persisted (1000)"
+        ));
+        assert!(!logs.contains("key-in-meta-store"));
+        assert!(!logs.contains("key-at-startup"));
+        assert!(!logs.contains("pw-in-meta-store"));
+        assert!(!logs.contains("pw-at-startup"));
+    }
 
     #[tokio::test]
     async fn test_system_params() {

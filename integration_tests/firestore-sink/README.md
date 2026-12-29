@@ -52,8 +52,8 @@ FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 cargo test -p risingwave_connector --lib 
 ```
 
 The connector honors the standard `FIRESTORE_EMULATOR_HOST=host:port` variable.
-For this endpoint it uses the emulator owner token, without requesting ADC or
-forwarding configured cloud credentials. Keep the variable unset for cloud use.
+Leave `firestore.credentials` unset and it will not request ADC but use the
+emulator owner token. Keep the variable unset for cloud use.
 
 The test invokes the actual sink writer and reads raw Firestore documents. It
 checks insert/update/delete, repeated delivery after recreating the writer,

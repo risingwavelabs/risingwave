@@ -13,7 +13,7 @@ execute_sql_and_expect \
 
 execute_sql_and_expect \
 "SHOW parameters;" \
-"| minio://hummockadmin:hummockadmin@127.0.0.1:9301/hummock001"
+"| minio://****:****@127.0.0.1:9301/hummock001"
 
 backup
 

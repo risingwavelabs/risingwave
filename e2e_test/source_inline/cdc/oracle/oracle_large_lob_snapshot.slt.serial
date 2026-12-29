@@ -1,0 +1,64 @@
+include oracle_test_env.slt.part
+
+statement ok
+DROP SOURCE IF EXISTS oracle_large_lob_source CASCADE;
+
+system ok
+python3 e2e_test/source_inline/cdc/oracle/oracle_test_utils.py prepare
+
+# Rows 1 to 40 hold a 1 MB BLOB each, so the snapshot cuts its batches by bytes before it reaches
+# the row limit. Row 41 holds a 20 MB BLOB, which is larger than the byte limit of a batch on its
+# own.
+system ok
+PYTHONPATH=e2e_test/source_inline/cdc/oracle python3 - <<'PY'
+from oracle_test_utils import execute_oracle_sqls
+execute_oracle_sqls([
+    "CREATE TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_LARGE_LOB (ID NUMBER(9) PRIMARY KEY, DATA BLOB)",
+    "ALTER TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_LARGE_LOB ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS",
+    "DECLARE b BLOB; BEGIN "
+    "FOR i IN 1..41 LOOP "
+    "DBMS_LOB.CREATETEMPORARY(b, TRUE); "
+    "FOR j IN 1..(CASE WHEN i = 41 THEN 10240 ELSE 512 END) LOOP "
+    "DBMS_LOB.WRITEAPPEND(b, 2000, UTL_RAW.COPIES(HEXTORAW('AB'), 2000)); END LOOP; "
+    "INSERT INTO $TEST_ORACLE_SOURCE_SCHEMA.RW_LARGE_LOB VALUES (i, b); "
+    "DBMS_LOB.FREETEMPORARY(b); "
+    "END LOOP; COMMIT; END;",
+])
+PY
+
+statement ok
+CREATE SOURCE oracle_large_lob_source WITH (
+    ${TEST_ORACLE_WITH_OPTIONS_COMMON},
+    schema.name = '${TEST_ORACLE_SOURCE_SCHEMA}',
+    heartbeat.table.name = '${TEST_ORACLE_USER}.${TEST_ORACLE_HEARTBEAT_TABLE}',
+    heartbeat.table.auto.initialize = 'true'
+) FORMAT PLAIN ENCODE JSON;
+
+statement ok
+CREATE TABLE oracle_large_lob (*)
+FROM oracle_large_lob_source TABLE 'APP.RW_LARGE_LOB';
+
+# Every row arrives once and with its full value.
+query III retry 120 backoff 1s
+SELECT
+    count(*),
+    sum(octet_length("DATA")),
+    count(*) FILTER (WHERE "DATA" = decode(repeat('ab', octet_length("DATA")), 'hex'))
+FROM oracle_large_lob;
+----
+41 61440000 41
+
+# Every ID from 1 to 41 is there with the length of its own value. "ID" is the primary key, so
+# 41 matching rows mean each ID appears exactly once.
+query I
+SELECT count(*) FROM oracle_large_lob
+WHERE "ID" BETWEEN 1 AND 41
+    AND octet_length("DATA") = CASE WHEN "ID" = 41 THEN 20480000 ELSE 1024000 END;
+----
+41
+
+statement ok
+DROP SOURCE oracle_large_lob_source CASCADE;
+
+system ok
+python3 e2e_test/source_inline/cdc/oracle/oracle_test_utils.py cleanup

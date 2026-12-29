@@ -81,7 +81,7 @@ fn init_logger() {
 }
 
 #[tokio::test]
-async fn test_cross_db_retention_miss_after_restart_does_not_recover() -> Result<()> {
+async fn test_cross_db_retention_protects_offline_downstream() -> Result<()> {
     init_logger();
 
     let mut config = Configuration::for_background_ddl();
@@ -156,12 +156,12 @@ async fn test_cross_db_retention_miss_after_restart_does_not_recover() -> Result
     session.run("insert into t values (50101, 50101);").await?;
     session.run("flush;").await?;
 
-    // Wait through one async truncation interval, then confirm that the changelog prefix needed by
-    // the offline actor is gone before restarting it.
+    // Wait through one async truncation interval, then confirm that the implicit subscription
+    // still protects the changelog prefix needed by the offline actor after the explicit
+    // subscription's retention has expired.
     sleep(Duration::from_secs(TABLE_CHANGE_LOG_TRUNCATE_INTERVAL_SEC)).await;
-    wait_for_query_result(
-        &mut session,
-        &format!(
+    let retained_prefix = session
+        .run(&format!(
             r#"
 WITH epochs AS (
     SELECT
@@ -169,13 +169,17 @@ WITH epochs AS (
     FROM rw_catalog.rw_hummock_table_change_log
     WHERE table_id = (SELECT id FROM rw_catalog.rw_tables WHERE name = 't')
 )
-SELECT count(*) FROM epochs WHERE epoch <= {first_offline_batch_max_epoch};
+SELECT CASE WHEN count(*) > 0 THEN 1 ELSE 0 END
+FROM epochs
+WHERE epoch <= {first_offline_batch_max_epoch};
 "#
-        ),
-        "0",
-        100,
-    )
-    .await?;
+        ))
+        .await?;
+    assert_eq!(
+        retained_prefix.trim(),
+        "1",
+        "the implicit subscription should protect the changelog needed by the offline downstream"
+    );
 
     cluster.simple_restart_nodes([downstream_node]).await;
     wait_all_database_recovered(&mut cluster).await;
@@ -188,20 +192,19 @@ SELECT count(*) FROM epochs WHERE epoch <= {first_offline_batch_max_epoch};
         "recovery count should not decrease: before={recovery_count_before_kill}, after_restart={recovery_count_after_restart}"
     );
 
-    sleep(Duration::from_secs(20)).await;
-
-    let recovery_count_after_retention_miss = recovery_event_count(&mut session).await?;
-    assert_eq!(
-        recovery_count_after_retention_miss, recovery_count_after_restart,
-        "cross-db retention miss should not trigger another recovery after compute restart"
-    );
-
     session.run("use dst_db;").await?;
-    let mv_count_after_retention_miss = session.run("select count(*) from mv_retention;").await?;
+    wait_for_query_result(
+        &mut session,
+        "select count(*) from mv_retention;",
+        "50101",
+        100,
+    )
+    .await?;
+
+    let recovery_count_after_catch_up = recovery_event_count(&mut session).await?;
     assert_eq!(
-        mv_count_after_retention_miss.trim(),
-        mv_count_after_snapshot.trim(),
-        "cross-db MV should stop producing further changes after upstream changelog retention is exceeded"
+        recovery_count_after_catch_up, recovery_count_after_restart,
+        "catching up from the protected changelog should not trigger another recovery"
     );
 
     Ok(())

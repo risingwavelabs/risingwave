@@ -26,7 +26,7 @@ serde_with = "3"
 serde_yaml = "0.9"
 thiserror-ext = { workspace = true }
 tokio = { workspace = true, features = ["fs"] }
-walkdir = "2"
+walkdir = "3"
 
 [target.'cfg(not(madsim))'.dependencies]
 workspace-hack = { path = "../../workspace-hack" }

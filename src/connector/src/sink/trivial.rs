@@ -80,6 +80,7 @@ impl<T: TrivialSinkType> TryFrom<SinkParam> for TrivialSink<T> {
 impl<T: TrivialSinkType> Sink for TrivialSink<T> {
     type LogSinker = Self;
 
+    const AUTO_SCHEMA_CHANGE_REQUIRES_PRECHECK: bool = false;
     const SINK_NAME: &'static str = T::SINK_NAME;
 
     /// Enable sink decoupling for sink-into-table.

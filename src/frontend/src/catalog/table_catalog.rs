@@ -173,6 +173,10 @@ pub struct TableCatalog {
     /// If it is creating, we should hide it.
     pub stream_job_status: StreamJobStatus,
 
+    /// The epoch that completed the streaming job. The table is incomplete at earlier epochs.
+    /// `None` if the job is not finished.
+    pub finish_epoch: Option<Epoch>,
+
     /// description of table, set by `comment on`.
     pub description: Option<String>,
 
@@ -388,6 +392,16 @@ impl TableCatalog {
         self.table_type == TableType::Internal
     }
 
+    /// Whether an ordinary streaming table scan can consume this relation.
+    /// Executor state tables are not exposed as upstream streaming relations, and
+    /// vector indexes use specialized storage and search operators instead of table scans.
+    pub fn supports_streaming_scan(&self) -> bool {
+        matches!(
+            self.table_type,
+            TableType::Table | TableType::MaterializedView | TableType::Index
+        )
+    }
+
     pub fn is_mview(&self) -> bool {
         self.table_type == TableType::MaterializedView
     }
@@ -417,10 +431,11 @@ impl TableCatalog {
         &self.columns
     }
 
-    pub fn columns_without_rw_timestamp(&self) -> Vec<ColumnCatalog> {
+    /// Columns in the persisted table schema, excluding runtime-generated system columns.
+    pub fn columns_without_system_columns(&self) -> Vec<ColumnCatalog> {
         self.columns
             .iter()
-            .filter(|c| !c.is_rw_timestamp_column())
+            .filter(|c| !c.is_rw_sys_column())
             .cloned()
             .collect()
     }
@@ -566,9 +581,9 @@ impl TableCatalog {
             schema_id: self.schema_id,
             database_id: self.database_id,
             name: self.name.clone(),
-            // ignore `_rw_timestamp` when serializing
+            // Runtime-generated system columns are not part of the persisted schema.
             columns: self
-                .columns_without_rw_timestamp()
+                .columns_without_system_columns()
                 .iter()
                 .map(|c| c.to_protobuf())
                 .collect(),
@@ -605,6 +620,7 @@ impl TableCatalog {
             #[expect(deprecated)]
             cleaned_by_watermark: false,
             stream_job_status: self.stream_job_status.to_proto().into(),
+            finish_epoch: self.finish_epoch.map(|epoch| epoch.0),
             create_type: self.create_type.to_proto().into(),
             description: self.description.clone(),
             #[expect(deprecated)]
@@ -815,11 +831,14 @@ impl From<PbTable> for TableCatalog {
             .iter()
             .map(|&idx| idx as usize)
             .collect();
+        let engine = Engine::from_protobuf(&tb_engine);
         let mut columns: Vec<ColumnCatalog> =
             tb.columns.into_iter().map(ColumnCatalog::from).collect();
-        if columns.iter().all(|c| !c.is_rw_timestamp_column()) {
-            // Add system column `_rw_timestamp` to every table, but notice that this column is never persisted.
-            columns.push(ColumnCatalog::rw_timestamp_column());
+        // Add runtime-generated system columns to the frontend catalog. They are
+        // excluded from persistence by `columns_without_system_columns`.
+        columns.push(ColumnCatalog::rw_timestamp_column());
+        if engine == Engine::Hummock {
+            columns.push(ColumnCatalog::rw_vnode_column());
         }
         for (idx, catalog) in columns.clone().into_iter().enumerate() {
             let col_name = catalog.name();
@@ -836,7 +855,6 @@ impl From<PbTable> for TableCatalog {
         for idx in &tb.watermark_indices {
             watermark_columns.insert(*idx as _);
         }
-        let engine = Engine::from_protobuf(&tb_engine);
 
         Self {
             id,
@@ -875,6 +893,7 @@ impl From<PbTable> for TableCatalog {
             initialized_at_epoch: tb.initialized_at_epoch.map(Epoch::from),
             create_type: CreateType::from_proto(create_type),
             stream_job_status: StreamJobStatus::from_proto(stream_job_status),
+            finish_epoch: tb.finish_epoch.map(Epoch::from),
             description: tb.description,
             created_at_cluster_version: tb.created_at_cluster_version.clone(),
             initialized_at_cluster_version: tb.initialized_at_cluster_version.clone(),
@@ -977,6 +996,7 @@ mod tests {
             #[expect(deprecated)]
             cleaned_by_watermark: false,
             stream_job_status: PbStreamJobStatus::Created.into(),
+            finish_epoch: None,
             create_type: PbCreateType::Foreground.into(),
             description: Some("description".to_owned()),
             #[expect(deprecated)]
@@ -1029,6 +1049,7 @@ mod tests {
                         is_hidden: false
                     },
                     ColumnCatalog::rw_timestamp_column(),
+                    ColumnCatalog::rw_vnode_column(),
                 ],
                 stream_key: vec![0],
                 pk: vec![ColumnOrder::new(0, OrderType::ascending())],
@@ -1045,12 +1066,13 @@ mod tests {
                 conflict_behavior: ConflictBehavior::NoCheck,
                 read_prefix_len_hint: 0,
                 version: Some(TableVersion::new_initial_for_test(ColumnId::new(1))),
-                watermark_columns: FixedBitSet::with_capacity(3),
+                watermark_columns: FixedBitSet::with_capacity(4),
                 dist_key_in_pk: vec![0],
                 cardinality: Cardinality::unknown(),
                 created_at_epoch: None,
                 initialized_at_epoch: None,
                 stream_job_status: StreamJobStatus::Created,
+                finish_epoch: None,
                 create_type: CreateType::Foreground,
                 description: Some("description".to_owned()),
                 created_at_cluster_version: None,
@@ -1069,6 +1091,20 @@ mod tests {
                 cdc_table_type: None,
             }
         );
-        assert_eq!(table, TableCatalog::from(table.to_prost()));
+        let persisted = table.to_prost();
+        assert_eq!(persisted.columns.len(), 2);
+        assert_eq!(table, TableCatalog::from(persisted.clone()));
+
+        // Iceberg has no Hummock vnode; its existing timestamp behavior is unchanged.
+        let iceberg = TableCatalog::from(PbTable {
+            engine: Some(PbEngine::Iceberg as i32),
+            ..persisted.clone()
+        });
+        assert_eq!(iceberg.columns.len(), 3);
+        assert_eq!(
+            iceberg.columns.last(),
+            Some(&ColumnCatalog::rw_timestamp_column())
+        );
+        assert_eq!(iceberg.to_prost().columns, persisted.columns);
     }
 }

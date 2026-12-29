@@ -19,12 +19,12 @@ use itertools::Itertools;
 use risingwave_common::array::{Array, ArrayBuilderImpl, ArrayImpl, DataChunk, StreamChunk};
 use risingwave_common::catalog::{Field, Schema};
 use risingwave_common::util::iter_util::ZipEqFast;
-use risingwave_expr::aggregate::{AggCall, AggregateState, BoxedAggregateFunction};
+use risingwave_expr::aggregate::{AggCall, AggregateFunction, AggregateState};
 use risingwave_expr::expr::{BoxedExpression, build_from_prost};
 use risingwave_pb::batch_plan::plan_node::NodeBody;
 
 use crate::error::{BatchError, Result};
-use crate::executor::aggregation::build as build_agg;
+use crate::executor::aggregation::{Aggregate, agg_inputs, build as build_agg};
 use crate::executor::{
     BoxedDataChunkStream, BoxedExecutor, BoxedExecutorBuilder, Executor, ExecutorBuilder,
 };
@@ -38,7 +38,7 @@ use crate::task::ShutdownToken;
 /// As a special case, simple aggregate without groups satisfies the requirement
 /// automatically because all tuples should be aggregated together.
 pub struct SortAggExecutor {
-    aggs: Vec<BoxedAggregateFunction>,
+    aggs: Vec<Aggregate>,
     group_key: Vec<BoxedExpression>,
     child: BoxedExecutor,
     schema: Schema,
@@ -74,7 +74,7 @@ impl BoxedExecutorBuilder for SortAggExecutor {
         let fields = group_key
             .iter()
             .map(|e| e.return_type())
-            .chain(aggs.iter().map(|e| e.return_type()))
+            .chain(aggs.iter().map(|e| e.function.return_type()))
             .map(Field::unnamed)
             .collect::<Vec<Field>>();
 
@@ -111,7 +111,7 @@ impl SortAggExecutor {
         let mut agg_states: Vec<_> = self
             .aggs
             .iter()
-            .map(|agg| agg.create_state())
+            .map(|agg| agg.function.create_state())
             .try_collect()?;
         let (mut group_builders, mut agg_builders) =
             Self::create_builders(&self.group_key, &self.aggs);
@@ -130,6 +130,7 @@ impl SortAggExecutor {
                 let result = expr.eval(&child_chunk).await?;
                 group_columns.push(result);
             }
+            let inputs = agg_inputs(&self.aggs, &child_chunk).await?;
 
             let groups = if group_columns.is_empty() {
                 EqGroups::single_with_len(child_chunk.cardinality())
@@ -177,7 +178,7 @@ impl SortAggExecutor {
                     }
                 }
 
-                Self::update_agg_states(&self.aggs, &mut agg_states, &child_chunk, range).await?;
+                Self::update_agg_states(&inputs, &mut agg_states, range).await?;
             }
         }
 
@@ -204,19 +205,18 @@ impl SortAggExecutor {
     }
 
     async fn update_agg_states(
-        aggs: &[BoxedAggregateFunction],
+        inputs: &[(&dyn AggregateFunction, StreamChunk)],
         agg_states: &mut [AggregateState],
-        child_chunk: &StreamChunk,
         range: Range<usize>,
     ) -> Result<()> {
-        for (agg, state) in aggs.iter().zip_eq_fast(agg_states.iter_mut()) {
-            agg.update_range(state, child_chunk, range.clone()).await?;
+        for ((function, input), state) in inputs.iter().zip_eq_fast(agg_states.iter_mut()) {
+            function.update_range(state, input, range.clone()).await?;
         }
         Ok(())
     }
 
     async fn output_agg_states(
-        aggs: &[BoxedAggregateFunction],
+        aggs: &[Aggregate],
         agg_states: &mut [AggregateState],
         agg_builders: &mut [ArrayBuilderImpl],
     ) -> Result<()> {
@@ -225,16 +225,16 @@ impl SortAggExecutor {
             .zip_eq_fast(agg_states.iter_mut())
             .zip_eq_fast(agg_builders)
         {
-            let result = agg.get_result(state).await?;
+            let result = agg.function.get_result(state).await?;
             builder.append(result);
-            *state = agg.create_state()?;
+            *state = agg.function.create_state()?;
         }
         Ok(())
     }
 
     fn create_builders(
         group_key: &[BoxedExpression],
-        aggs: &[BoxedAggregateFunction],
+        aggs: &[Aggregate],
     ) -> (Vec<ArrayBuilderImpl>, Vec<ArrayBuilderImpl>) {
         let group_builders = group_key
             .iter()
@@ -243,7 +243,7 @@ impl SortAggExecutor {
 
         let agg_builders = aggs
             .iter()
-            .map(|e| e.return_type().create_array_builder(1))
+            .map(|e| e.function.return_type().create_array_builder(1))
             .collect();
 
         (group_builders, agg_builders)
@@ -358,16 +358,27 @@ impl Iterator for EqGroupsIter<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use assert_matches::assert_matches;
     use futures::StreamExt;
     use futures_async_stream::for_await;
-    use risingwave_common::array::I64Array;
+    use risingwave_common::array::{ArrayRef, I64Array};
+    use risingwave_common::hash::Key32;
+    use risingwave_common::memory::MemoryContext;
+    use risingwave_common::row::OwnedRow;
+    use risingwave_common::schema_unnamed;
     use risingwave_common::test_prelude::DataChunkTestExt;
-    use risingwave_common::types::DataType;
-    use risingwave_expr::expr::build_from_pretty;
+    use risingwave_common::types::{DataType, Datum};
+    use risingwave_expr::expr::{
+        ExpressionInfo, SyncExpression, SyncExpressionBoxExt, build_from_pretty,
+    };
 
     use super::*;
+    use crate::executor::HashAggExecutor;
     use crate::executor::test_utils::MockExecutor;
+    use crate::monitor::BatchSpillMetrics;
 
     #[tokio::test]
     async fn execute_count_star_int32() -> Result<()> {
@@ -410,7 +421,7 @@ mod tests {
         let fields = group_exprs
             .iter()
             .map(|e| e.return_type())
-            .chain(aggs.iter().map(|e| e.return_type()))
+            .chain(aggs.iter().map(|e| e.function.return_type()))
             .map(Field::unnamed)
             .collect::<Vec<Field>>();
 
@@ -494,7 +505,7 @@ mod tests {
         let fields = group_exprs
             .iter()
             .map(|e| e.return_type())
-            .chain(aggs.iter().map(|e| e.return_type()))
+            .chain(aggs.iter().map(|e| e.function.return_type()))
             .map(Field::unnamed)
             .collect::<Vec<Field>>();
 
@@ -587,7 +598,7 @@ mod tests {
         let fields = group_exprs
             .iter()
             .map(|e| e.return_type())
-            .chain(aggs.iter().map(|e| e.return_type()))
+            .chain(aggs.iter().map(|e| e.function.return_type()))
             .map(Field::unnamed)
             .collect::<Vec<Field>>();
         let executor = Box::new(SortAggExecutor {
@@ -657,7 +668,7 @@ mod tests {
         let fields = group_exprs
             .iter()
             .map(|e| e.return_type())
-            .chain(aggs.iter().map(|e| e.return_type()))
+            .chain(aggs.iter().map(|e| e.function.return_type()))
             .map(Field::unnamed)
             .collect::<Vec<Field>>();
 
@@ -749,7 +760,7 @@ mod tests {
         let fields = group_exprs
             .iter()
             .map(|e| e.return_type())
-            .chain(aggs.iter().map(|e| e.return_type()))
+            .chain(aggs.iter().map(|e| e.function.return_type()))
             .map(Field::unnamed)
             .collect::<Vec<Field>>();
 
@@ -810,6 +821,77 @@ mod tests {
         Ok(())
     }
 
+    /// The boolean column `$1`, counting how many times it is evaluated.
+    #[derive(Debug)]
+    struct CountedCondition(Arc<AtomicUsize>);
+
+    impl ExpressionInfo for CountedCondition {
+        fn return_type(&self) -> DataType {
+            DataType::Boolean
+        }
+    }
+
+    impl SyncExpression for CountedCondition {
+        fn eval(&self, input: &DataChunk) -> risingwave_expr::Result<ArrayRef> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(input.column_at(1).clone())
+        }
+
+        fn eval_row(&self, _input: &OwnedRow) -> risingwave_expr::Result<Datum> {
+            unimplemented!()
+        }
+    }
+
+    /// Sort and hash aggregation evaluate the condition of a `FILTER` clause once per chunk, not per
+    /// group or row.
+    #[tokio::test]
+    async fn test_filter_evaluated_once_per_chunk() -> Result<()> {
+        let evals = Arc::new(AtomicUsize::new(0));
+        let count = AggCall::from_pretty("(count:int8)")
+            .with_filter(CountedCondition(evals.clone()).boxed());
+        let child = || {
+            let chunk = DataChunk::from_pretty(
+                "i B
+                 1 t
+                 1 f
+                 2 .
+                 2 t",
+            );
+            let schema = schema_unnamed!(DataType::Int32, DataType::Boolean);
+            Box::new(MockExecutor::with_chunk(chunk, schema))
+        };
+        let schema = schema_unnamed!(DataType::Int32, DataType::Int64);
+        let sort_agg = SortAggExecutor {
+            aggs: vec![build_agg(&count)?],
+            group_key: vec![build_from_pretty("$0:int4")],
+            child: child(),
+            schema: schema.clone(),
+            identity: "SortAggExecutor".to_owned(),
+            output_size_limit: 1024,
+            shutdown_rx: ShutdownToken::empty(),
+        };
+        let hash_agg = HashAggExecutor::<Key32>::new(
+            Arc::new(vec![build_agg(&count)?]),
+            vec![0],
+            vec![DataType::Int32],
+            schema,
+            child(),
+            "HashAggExecutor".to_owned(),
+            1024,
+            MemoryContext::none(),
+            None,
+            BatchSpillMetrics::for_test(),
+            ShutdownToken::empty(),
+        );
+        let executors: [BoxedExecutor; 2] = [Box::new(sort_agg), Box::new(hash_agg)];
+        for executor in executors {
+            let output = executor.execute().next().await.unwrap()?;
+            assert_eq!(*output.column_at(1), I64Array::from_iter([1, 1]).into_ref());
+            assert_eq!(evals.swap(0, Ordering::Relaxed), 1);
+        }
+        Ok(())
+    }
+
     fn check_group_key_column(actual: &DataChunk, col_idx: usize, expect: Vec<Option<i32>>) {
         assert_eq!(
             actual
@@ -842,7 +924,7 @@ mod tests {
         let fields = group_exprs
             .iter()
             .map(|e| e.return_type())
-            .chain(aggs.iter().map(|e| e.return_type()))
+            .chain(aggs.iter().map(|e| e.function.return_type()))
             .map(Field::unnamed)
             .collect::<Vec<Field>>();
 

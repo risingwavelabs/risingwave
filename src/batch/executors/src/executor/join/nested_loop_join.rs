@@ -97,7 +97,10 @@ impl NestedLoopJoinExecutor {
                 let c = chunk?;
                 trace!("Estimated chunk size is {:?}", c.estimated_heap_size());
                 if !self.mem_context.add(c.estimated_heap_size() as i64) {
-                    Err(BatchError::OutOfMemory(self.mem_context.mem_limit()))?;
+                    Err(BatchError::OutOfMemory {
+                        limit: self.mem_context.mem_limit(),
+                        reason: None,
+                    })?;
                 }
                 ret.push(c);
             }

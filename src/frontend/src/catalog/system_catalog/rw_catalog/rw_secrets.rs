@@ -16,7 +16,7 @@ use risingwave_common::id::{SchemaId, SecretId, UserId};
 use risingwave_common::types::Fields;
 use risingwave_frontend_macro::system_catalog;
 
-use crate::catalog::system_catalog::{SysCatalogReaderImpl, get_acl_items};
+use crate::catalog::system_catalog::{CatalogAcl, SysCatalogReaderImpl};
 use crate::error::Result;
 
 #[derive(Fields)]
@@ -34,11 +34,10 @@ fn read_rw_secret_info(reader: &SysCatalogReaderImpl) -> Result<Vec<RwSecret>> {
     let catalog_reader = reader.catalog_reader.read_guard();
     let schemas = catalog_reader.iter_schemas(&reader.auth_context.database)?;
     let user_reader = reader.user_info_reader.read_guard();
-    let users = user_reader.get_all_users();
     let current_user = user_reader
         .get_user_by_name(&reader.auth_context.user_name)
         .expect("user not found");
-    let username_map = user_reader.get_user_name_map();
+    let acl = CatalogAcl::new(&user_reader);
 
     Ok(schemas
         .flat_map(|schema| {
@@ -49,7 +48,7 @@ fn read_rw_secret_info(reader: &SysCatalogReaderImpl) -> Result<Vec<RwSecret>> {
                     schema_id: secret.schema_id,
                     name: secret.name.clone(),
                     owner: secret.owner,
-                    acl: get_acl_items(secret.id, false, &users, username_map),
+                    acl: acl.for_object(secret.id, false),
                 })
         })
         .collect())

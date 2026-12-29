@@ -239,7 +239,7 @@ pub(super) mod handlers {
         let subscriptions = srv
             .metadata_manager
             .catalog_controller
-            .list_subscriptions()
+            .list_user_created_subscriptions()
             .await
             .map_err(err)?;
 
@@ -861,9 +861,9 @@ pub(super) mod handlers {
 
                 // Set the evaluation time if provided
                 if let Some(at_time) = params.at {
-                    input_query = input_query.at(at_time);
-                    output_query = output_query.at(at_time);
-                    backpressure_query = backpressure_query.at(at_time);
+                    input_query = input_query.time(at_time);
+                    output_query = output_query.time(at_time);
+                    backpressure_query = backpressure_query.time(at_time);
                 }
 
                 tokio::try_join!(

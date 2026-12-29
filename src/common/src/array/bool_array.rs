@@ -238,7 +238,7 @@ mod tests {
                 })
                 .collect_vec();
 
-            let array = helper_test_builder(v.clone());
+            let array = helper_test_builder(v);
 
             let encoded = array.to_protobuf();
             let decoded = ArrayImpl::from_protobuf(&encoded, num_bits)

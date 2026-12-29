@@ -67,3 +67,21 @@ select count(*) from (select distinct on(a + b) a, b, c from t_issue_19175);
 
 statement ok
 drop table t_issue_19175;
+
+query R rowsort
+select distinct on (x) x
+from (values (9007199254740992::bigint), (9007199254740993::bigint)) as t(x)
+union all select 0::double precision;
+----
+0
+9007199254740992
+9007199254740992
+
+query T rowsort
+select distinct on (r) row(x) as r
+from (values (9007199254740992::bigint), (9007199254740993::bigint)) as t(x)
+union all select row(0::double precision);
+----
+(0)
+(9007199254740992)
+(9007199254740992)

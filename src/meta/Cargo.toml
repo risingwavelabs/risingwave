@@ -10,6 +10,7 @@ repository = { workspace = true }
 [features]
 test = ["risingwave_hummock_sdk/test"]
 failpoints = ["fail/failpoints"]
+sync_point = ["sync-point/sync_point"]
 
 [dependencies]
 anyhow = "1"
@@ -45,7 +46,7 @@ otlp-embedded = { workspace = true }
 parking_lot = { workspace = true }
 pretty_assertions = "1"
 prometheus = "0.14"
-prometheus-http-query = "0.9.0"
+prometheus-http-query = "0.10.2"
 prost = { workspace = true }
 rand = { workspace = true }
 risingwave_backup = { workspace = true }
@@ -62,7 +63,6 @@ risingwave_pb = { workspace = true }
 risingwave_rpc_client = { workspace = true }
 risingwave_sqlparser = { workspace = true }
 rw_futures_util = { workspace = true }
-scopeguard = "1.2.0"
 sea-orm = { workspace = true }
 serde = { workspace = true }
 serde_json = "1.0.113"

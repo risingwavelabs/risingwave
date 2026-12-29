@@ -1,5 +1,5 @@
 [submodule "java/debezium"]
 	path = java/debezium
 	url = https://github.com/risingwavelabs/debezium.git
-	branch = v3.2.4.rw
+	branch = v3.7.1.rw
 	shallow = true

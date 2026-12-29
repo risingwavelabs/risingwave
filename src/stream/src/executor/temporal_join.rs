@@ -181,9 +181,8 @@ impl<K: HashKey, S: StateStore, SD: ValueRowSerde> TemporalSide<K, S, SD> {
                 let Some((op, row)) = r else {
                     continue;
                 };
-                if self.cache.contains(&key) {
+                if let Some(mut entry) = self.cache.get_mut(&key) {
                     // Update cache
-                    let mut entry = self.cache.get_mut(&key).unwrap();
                     let stream_key = row.project(right_stream_key_indices).into_owned_row();
                     match op {
                         Op::Insert | Op::UpdateInsert => {
@@ -290,12 +289,7 @@ pub(super) async fn align_input<const YIELD_RIGHT_CHUNKS: bool>(left: Executor, 
                     break 'inner;
                 }
                 Some(Either::Right(Ok(Message::Barrier(b)))) => {
-                    #[for_await]
-                    for internal_message in
-                        internal_messages_until_barrier(left.by_ref(), b.clone())
-                    {
-                        yield internal_message?;
-                    }
+                    yield_from!(internal_messages_until_barrier(left.by_ref(), b.clone()));
                     yield InternalMessage::Barrier(right_chunks, b);
                     break 'inner;
                 }

@@ -16,12 +16,35 @@ use std::time::Duration;
 
 use indexmap::IndexMap;
 use itertools::Itertools;
+use risingwave_common::error::AsReport;
 use risingwave_sqlparser::ast::Statement;
 use risingwave_sqlparser::parser::Parser;
 use shell_words::split;
 use sqllogictest::{DBOutput, DefaultColumnType};
 
 use crate::ctl_ext::start_ctl;
+
+/// Error of [`RisingWave`].
+///
+/// sqllogictest checks expected errors against `Display`. Since tokio-postgres 0.7.15, `Display`
+/// of [`tokio_postgres::Error`] is just `db error` and leaves out the server's message, so this
+/// type prints the whole error chain.
+#[derive(Debug)]
+pub struct Error(tokio_postgres::Error);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0.as_report())
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<tokio_postgres::Error> for Error {
+    fn from(err: tokio_postgres::Error) -> Self {
+        Self(err)
+    }
+}
 
 /// A RisingWave client.
 pub struct RisingWave {
@@ -66,10 +89,7 @@ impl SetStmts {
 }
 
 impl RisingWave {
-    pub async fn connect(
-        host: String,
-        dbname: String,
-    ) -> Result<Self, tokio_postgres::error::Error> {
+    pub async fn connect(host: String, dbname: String) -> Result<Self, Error> {
         let set_stmts = SetStmts::default();
         let (client, task) = Self::connect_inner(&host, &dbname, &set_stmts).await?;
         Ok(Self {
@@ -97,7 +117,7 @@ impl RisingWave {
             .await?;
         let task = tokio::spawn(async move {
             if let Err(e) = connection.await {
-                tracing::error!("postgres connection error: {e}");
+                tracing::error!("postgres connection error: {}", e.as_report());
             }
         });
         // replay all SET statements
@@ -169,7 +189,7 @@ fn command_output(exit_code: i32, stderr: Vec<u8>) -> std::process::Output {
 #[async_trait::async_trait]
 impl sqllogictest::AsyncDB for RisingWave {
     type ColumnType = DefaultColumnType;
-    type Error = tokio_postgres::error::Error;
+    type Error = Error;
 
     async fn run(&mut self, sql: &str) -> Result<DBOutput<Self::ColumnType>, Self::Error> {
         use sqllogictest::DBOutput;
@@ -208,6 +228,7 @@ impl sqllogictest::AsyncDB for RisingWave {
                     cnt = cnt_;
                     break;
                 }
+                tokio_postgres::SimpleQueryMessage::RowDescription(_) => continue,
                 _ => unreachable!(),
             }
             output.push(row_vec);

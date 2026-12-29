@@ -304,7 +304,7 @@ impl StreamSink {
 
         let mut emit_pk_extension_notice: Option<String> = None;
         let mut columns = derive_columns(input.schema(), out_names, &user_cols)?;
-        let (pk, _) = derive_pk(
+        let (pk, ..) = derive_pk(
             input.clone(),
             user_distributed_by.clone(),
             user_order_by,

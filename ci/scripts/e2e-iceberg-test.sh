@@ -56,6 +56,9 @@ poetry run python main.py
 echo "--- Running pure slt tests"
 risedev slt './e2e_test/iceberg/test_case/pure_slt/**/*.slt'
 
+echo "--- Running DataFusion query protocol test in extended mode"
+risedev slt -e postgres-extended './e2e_test/iceberg/test_case/pure_slt/datafusion/query_protocol.slt'
+
 # Run benchmarks separately (not parallelized)
 echo "--- Running benchmarks"
 poetry run python main.py -t ./benches/predicate_pushdown.toml

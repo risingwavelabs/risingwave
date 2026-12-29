@@ -165,10 +165,7 @@ where
                         .try_into()
                         .expect("affected rows count large than i64")
                 }
-                Some(Format::Text) => String::from_utf8(affected_rows_str.to_vec())
-                    .unwrap()
-                    .parse()
-                    .unwrap_or_default(),
+                Some(Format::Text) => i32::from_ascii_bytes(affected_rows_str).unwrap_or_default(),
                 None => panic!("affected rows count should be set"),
             };
 

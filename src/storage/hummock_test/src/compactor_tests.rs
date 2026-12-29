@@ -282,6 +282,7 @@ pub(crate) mod tests {
 
         // 4. get the latest version and check
         let version = hummock_manager_ref.get_current_version().await;
+        let get_epoch = version.table_committed_epoch(table_id).unwrap();
         let output_tables = version
             .get_compaction_group_levels(compaction_group_id)
             .levels
@@ -304,7 +305,6 @@ pub(crate) mod tests {
         }
         // 5. storage get back the correct kv after compaction
         storage.wait_version(version).await;
-        let get_epoch = test_epoch(SST_COUNT + 1);
         let get_val = storage
             .get(
                 TableKey(key.clone()),
@@ -580,6 +580,7 @@ pub(crate) mod tests {
 
         // 5. get the latest version and check
         let version: HummockVersion = hummock_manager_ref.get_current_version().await;
+        let read_epoch = version.table_committed_epoch(existing_table_id).unwrap();
         let mut tables_from_version = vec![];
         version.level_iter(compaction_group_id, |level| {
             tables_from_version.extend(level.table_infos.iter().cloned());
@@ -616,7 +617,7 @@ pub(crate) mod tests {
                     (Bound::<Bytes>::Unbounded, Bound::<Bytes>::Unbounded),
                     vnode,
                 ),
-                epoch,
+                read_epoch,
                 None,
                 ReadOptions {
                     table_id: existing_table_id,
@@ -761,6 +762,7 @@ pub(crate) mod tests {
 
         // 4. get the latest version and check
         let version: HummockVersion = hummock_manager_ref.get_current_version().await;
+        let read_epoch = version.table_committed_epoch(existing_table_id).unwrap();
         let mut tables_from_version = vec![];
         version.level_iter(compaction_group_id, |level| {
             tables_from_version.extend(level.table_infos.iter().cloned());
@@ -788,7 +790,6 @@ pub(crate) mod tests {
             .unwrap();
         assert!(compact_task.is_none());
 
-        epoch.inc_epoch();
         // to update version for hummock_storage
         storage.wait_version(version).await;
 
@@ -799,7 +800,7 @@ pub(crate) mod tests {
                     (Bound::<Bytes>::Unbounded, Bound::<Bytes>::Unbounded),
                     vnode,
                 ),
-                epoch,
+                read_epoch,
                 None,
                 ReadOptions {
                     table_id: existing_table_id,
@@ -946,6 +947,7 @@ pub(crate) mod tests {
 
         // 4. get the latest version and check
         let version: HummockVersion = hummock_manager_ref.get_current_version().await;
+        let read_epoch = version.table_committed_epoch(existing_table_id).unwrap();
         let tables_from_version: Vec<_> = version
             .get_compaction_group_levels(compaction_group_id)
             .levels
@@ -974,7 +976,6 @@ pub(crate) mod tests {
             .unwrap();
         assert!(compact_task.is_none());
 
-        epoch.inc_epoch();
         // to update version for hummock_storage
         storage.wait_version(version).await;
 
@@ -992,7 +993,7 @@ pub(crate) mod tests {
                     Bound::Included(start_bound_key),
                     Bound::Excluded(end_bound_key),
                 ),
-                epoch,
+                read_epoch,
                 None,
                 ReadOptions {
                     prefix_hint: Some(Bytes::from(bloom_filter_key)),

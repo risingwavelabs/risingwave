@@ -137,6 +137,10 @@ public class DbzChangeEventConsumer
         for (ChangeEvent<SourceRecord, SourceRecord> event : events) {
             var record = event.value();
             CdcEventType eventType = getEventType(record);
+            if (eventType == CdcEventType.HEARTBEAT
+                    && !source.shouldForwardHeartbeat(record.sourceOffset())) {
+                continue;
+            }
             DebeziumOffset offset =
                     new DebeziumOffset(
                             record.sourcePartition(),
