@@ -19,7 +19,8 @@ use mysql_async::consts::ColumnFlags;
 use risingwave_common::catalog::Schema;
 use risingwave_common::log::LogSuppressor;
 use risingwave_common::row::OwnedRow;
-use sqlx::{MySql, Row as _, Type, ValueRef};
+use sqlx::mysql::types::MySqlTime;
+use sqlx::{MySql, Row as _, Type, TypeInfo, ValueRef};
 use thiserror_ext::AsReport;
 
 use crate::parser::utils::log_error;
@@ -282,6 +283,15 @@ pub fn mysql_row_to_owned_row_with_strict_pk(
     )
 }
 
+fn mysql_snapshot_time(time: MySqlTime) -> anyhow::Result<Time> {
+    // SQLx's NaiveTime conversion discards the sign of negative MySQL durations.
+    // Reject them before they can advance the snapshot cursor to a different key.
+    if !time.is_valid_time_of_day() {
+        bail!("MySQL TIME value {time} is outside the time-of-day range");
+    }
+    Ok(Time(time.try_into().map_err(anyhow::Error::from_boxed)?))
+}
+
 /// Decode SQLx snapshot rows using the same strict primary-key policy as other CDC readers.
 pub(crate) fn mysql_snapshot_row_to_owned_row(
     row: &sqlx::mysql::MySqlRow,
@@ -319,9 +329,14 @@ pub(crate) fn mysql_snapshot_row_to_owned_row(
                 DataType::Decimal => Decimal::from(row.try_get::<RustDecimal, _>(index)?).into(),
                 // A binary collation can set the BINARY flag even for UTF-8 text.
                 DataType::Varchar => std::str::from_utf8(row.try_get::<&[u8], _>(index)?)?.into(),
+                // SQLx excludes BIT from Vec<u8> compatibility, but its wire bytes
+                // already have the required width and byte order, including leading zeros.
+                DataType::Bytea if value.type_info().name() == "BIT" => {
+                    row.try_get_unchecked::<Vec<u8>, _>(index)?.into()
+                }
                 DataType::Bytea => row.try_get::<Vec<u8>, _>(index)?.into(),
                 DataType::Date => Date(row.try_get(index)?).into(),
-                DataType::Time => Time(row.try_get(index)?).into(),
+                DataType::Time => mysql_snapshot_time(row.try_get(index)?)?.into(),
                 DataType::Timestamp => Timestamp(row.try_get(index)?).into(),
                 DataType::Timestamptz => Timestamptz::from_micros_uncheck(
                     row.try_get::<chrono::DateTime<chrono::Utc>, _>(index)?
@@ -369,10 +384,11 @@ mod tests {
     use mysql_async::{Column, Row as MySqlRow, Value};
     use risingwave_common::catalog::{Field, Schema};
     use risingwave_common::row::Row;
-    use risingwave_common::types::DataType;
+    use risingwave_common::types::{DataType, Time};
+    use sqlx::mysql::types::{MySqlTime, MySqlTimeSign};
     use tokio_stream::StreamExt;
 
-    use super::mysql_new_row;
+    use super::{mysql_new_row, mysql_snapshot_time};
     use crate::parser::{mysql_row_to_owned_row, mysql_row_to_owned_row_with_strict_pk};
 
     fn mysql_row(values: Vec<Value>, names: &[&str]) -> MySqlRow {
@@ -381,6 +397,26 @@ mod tests {
             .map(|name| Column::new(ColumnType::MYSQL_TYPE_VAR_STRING).with_name(name.as_bytes()))
             .collect::<Vec<_>>();
         mysql_new_row(values, Arc::from(columns))
+    }
+
+    #[test]
+    fn snapshot_time_rejects_durations_outside_a_day() {
+        use MySqlTimeSign::{Negative, Positive};
+
+        let negative = MySqlTime::new(Negative, 0, 0, 0, 1).unwrap();
+        let next_day = MySqlTime::new(Positive, 24, 0, 0, 0).unwrap();
+        assert!(mysql_snapshot_time(negative).is_err());
+        assert!(mysql_snapshot_time(next_day).is_err());
+
+        assert_eq!(
+            mysql_snapshot_time(MySqlTime::ZERO).unwrap(),
+            Time::from_hms_uncheck(0, 0, 0)
+        );
+        let last = MySqlTime::new(Positive, 23, 59, 59, 999_999).unwrap();
+        assert_eq!(
+            mysql_snapshot_time(last).unwrap(),
+            Time::from_hms_micro_uncheck(23, 59, 59, 999_999)
+        );
     }
 
     #[test]

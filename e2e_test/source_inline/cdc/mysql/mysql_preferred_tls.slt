@@ -14,6 +14,13 @@ mysql -e "
         PRIMARY KEY (customer_id, id)
     );
     INSERT INTO rw_preferred_tls.orders VALUES (1, 1, 10.55), (1, 2, 20.25), (4294967295, 1, NULL);
+    CREATE TABLE rw_preferred_tls.snapshot_types (
+        id INT PRIMARY KEY, duration TIME(6), flags BIT(9)
+    );
+    INSERT INTO rw_preferred_tls.snapshot_types VALUES
+        (1, '-01:02:03.123456', b'100000001'),
+        (2, '01:02:03.123456', b'000000001'),
+        (3, '24:00:00', NULL);
     CREATE USER 'rw_preferred_tls'@'%' IDENTIFIED BY 'tls_test_pwd' REQUIRE SSL;
     GRANT SELECT, RELOAD, SHOW DATABASES, REPLICATION SLAVE, REPLICATION CLIENT
         ON *.* TO 'rw_preferred_tls'@'%';
@@ -51,6 +58,19 @@ select customer_id, id, amount from mysql_tls_orders order by customer_id, id;
 1 2 20.25
 2 1 30.75
 4294967295 1 NULL
+
+# Explicit BYTEA mapping preserves all BIT bytes. Out-of-range non-key times become NULL.
+statement ok
+create table mysql_tls_snapshot_types (id int primary key, duration time, flags bytea)
+with (snapshot = 'true', snapshot.batch_size = 1)
+from s_mysql_preferred_tls table 'rw_preferred_tls.snapshot_types';
+
+query ITT retry 30 backoff 1s
+select id, duration, encode(flags, 'hex') from mysql_tls_snapshot_types order by id;
+----
+1 NULL 0101
+2 01:02:03.123456 0001
+3 NULL NULL
 
 # Debezium can ingest successfully even when the separate SHOW BINARY LOGS connection fails.
 system ok
