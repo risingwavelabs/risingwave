@@ -125,6 +125,11 @@ impl<W: WindowImpl> WindowBuffer<W> {
         self.buffer.is_empty()
     }
 
+    /// Number of rows in the frame before exclusion.
+    pub(super) fn frame_len(&self) -> usize {
+        self.curr_window_outer().len()
+    }
+
     fn curr_window_outer(&self) -> Range<usize> {
         self.left_idx..std::cmp::max(self.right_excl_idx, self.left_idx)
     }
