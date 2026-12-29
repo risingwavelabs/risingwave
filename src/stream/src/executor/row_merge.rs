@@ -88,16 +88,13 @@ impl RowMergeExecutor {
                             yield Message::Barrier(barrier);
                             continue;
                         }
-                        #[for_await]
-                        for output in Self::flush_buffers(
+                        yield_from!(Self::flush_buffers(
                             &data_types,
                             &lhs_mapping,
                             &rhs_mapping,
                             &mut lhs_buffer,
                             &mut rhs_buffer,
-                        ) {
-                            yield output?;
-                        }
+                        ));
                         yield Message::Barrier(barrier);
                     }
                     AlignedMessage::WatermarkLeft(watermark) => {

@@ -599,6 +599,13 @@ impl CheckpointControl {
                         .remove(&independent_job_id)
                     {
                         Some(independent_job) => {
+                            let mut writer = database
+                                .database_info
+                                .shared_actor_infos
+                                .start_writer(database_id);
+                            writer.remove_job(independent_job_id);
+                            writer.finish();
+
                             database
                                 .pending_independent_job_subscriptions_to_drop
                                 .extend(independent_job.on_partial_graph_reset());
@@ -1061,7 +1068,7 @@ impl DatabaseCheckpointControl {
                         let resps = resps.into_values().collect_vec();
                         if let Some(tracking_job) = tracking_job {
                             let task = task.get_or_insert_default();
-                            task.finished_jobs.push(tracking_job);
+                            task.finished_jobs.push((tracking_job, epoch));
                         }
                         independent_jobs_task.push((*job_id, epoch, resps, info, None));
                     }
@@ -1072,7 +1079,7 @@ impl DatabaseCheckpointControl {
                     {
                         if let Some(tracking_job) = tracking_job {
                             let task = task.get_or_insert_default();
-                            task.finished_jobs.push(tracking_job);
+                            task.finished_jobs.push((tracking_job, epoch));
                         }
                         independent_jobs_task.push((
                             *job_id,
@@ -1161,7 +1168,12 @@ impl DatabaseCheckpointControl {
                     self.collect_backfill_pinned_upstream_tables(),
                 );
                 self.completing_barrier = Some(info.barrier_info.epoch());
-                task.finished_jobs.extend(staging_commit_info.finished_jobs);
+                task.finished_jobs.extend(
+                    staging_commit_info
+                        .finished_jobs
+                        .into_iter()
+                        .map(|job| (job, epoch)),
+                );
                 task.finished_cdc_table_backfill
                     .extend(staging_commit_info.finished_cdc_table_backfill);
                 task.epoch_infos

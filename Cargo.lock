@@ -15339,8 +15339,20 @@ name = "rw_futures_util"
 version = "0.0.0"
 dependencies = [
  "futures",
+ "futures-async-stream",
+ "pin-project",
  "pin-project-lite",
+ "rw_futures_util_macro",
  "tokio",
+]
+
+[[package]]
+name = "rw_futures_util_macro"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
 ]
 
 [[package]]

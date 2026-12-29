@@ -15,7 +15,6 @@
 use std::marker::PhantomData;
 
 use futures::StreamExt;
-use futures_async_stream::try_stream;
 use itertools::Itertools;
 use prometheus::core::Atomic;
 use risingwave_common::array::DataChunk;
@@ -30,6 +29,7 @@ use risingwave_common::util::chunk_coalesce::DataChunkBuilder;
 use risingwave_common::util::sort_util::{OrderType, cmp_datum_iter};
 use risingwave_common_estimate_size::EstimateSize;
 use risingwave_expr::expr::BoxedExpression;
+use rw_futures_util::try_stream;
 
 use super::AsOfDesc;
 use crate::error::BatchError;
@@ -194,17 +194,14 @@ impl<K: HashKey, B: LookupExecutorBuilder> LookupJoinBase<K, B> {
                 "lookup join does not support {:?}",
                 self.join_type
             );
-            #[for_await]
-            for chunk in HashJoinExecutor::probe_and_project(
+            yield_from!(HashJoinExecutor::probe_and_project(
                 params,
                 self.join_type,
                 self.condition.as_ref(),
                 &self.output_indices,
                 self.schema.data_types(),
                 None,
-            ) {
-                yield chunk?
-            }
+            ));
         }
     }
 }

@@ -22,15 +22,14 @@ pub mod mysql;
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, anyhow};
-use futures::pin_mut;
 use futures::stream::BoxStream;
-use futures_async_stream::try_stream;
 use risingwave_common::bail;
 use risingwave_common::catalog::{CdcKeyComparison, ColumnDesc, Field, Schema};
 use risingwave_common::row::OwnedRow;
 use risingwave_common::secret::LocalSecretManager;
 use risingwave_pb::catalog::table::CdcTableType as PbCdcTableType;
 use risingwave_pb::secret::PbSecretRef;
+use rw_futures_util::try_stream;
 use serde::{Deserialize, Serialize};
 
 use crate::WithPropertiesExt;
@@ -490,12 +489,7 @@ impl ExternalTableReaderImpl {
             }
         };
 
-        pin_mut!(stream);
-        #[for_await]
-        for row in stream {
-            let row = row?;
-            yield row;
-        }
+        yield_from!(stream);
     }
 
     #[try_stream(boxed, ok = CdcTableSnapshotSplit, error = ConnectorError)]
@@ -507,12 +501,7 @@ impl ExternalTableReaderImpl {
             ExternalTableReaderImpl::Oracle(e) => e.get_parallel_cdc_splits(options),
             ExternalTableReaderImpl::Mock(e) => e.get_parallel_cdc_splits(options),
         };
-        pin_mut!(stream);
-        #[for_await]
-        for row in stream {
-            let row = row?;
-            yield row;
-        }
+        yield_from!(stream);
     }
 
     #[try_stream(boxed, ok = OwnedRow, error = ConnectorError)]
@@ -541,12 +530,7 @@ impl ExternalTableReaderImpl {
             }
         };
 
-        pin_mut!(stream);
-        #[for_await]
-        for row in stream {
-            let row = row?;
-            yield row;
-        }
+        yield_from!(stream);
     }
 }
 

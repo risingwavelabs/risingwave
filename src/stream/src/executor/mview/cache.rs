@@ -494,28 +494,27 @@ fn versions_are_newer_or_equal(
 /// upstream did not log, such as PostgreSQL TOAST values and Oracle LOB, XML and extended string
 /// values.
 pub(super) mod placeholder {
-    use risingwave_common::types::{DEBEZIUM_UNAVAILABLE_VALUE, DEBEZIUM_UNAVAILABLE_VECTOR_ELEM};
+    use risingwave_common::types::{
+        DEBEZIUM_UNAVAILABLE_ARRAYS, DEBEZIUM_UNAVAILABLE_UUID, DEBEZIUM_UNAVAILABLE_VALUE,
+        DEBEZIUM_UNAVAILABLE_VECTOR_ELEM, DataType, DatumRef, ListRef, ScalarRefImpl,
+    };
 
     use super::*;
 
-    /// Fast string comparison to check if a string equals `DEBEZIUM_UNAVAILABLE_VALUE`.
-    /// Optimized by checking length first to avoid expensive string comparison.
     fn is_placeholder_str(s: &str) -> bool {
-        s.len() == DEBEZIUM_UNAVAILABLE_VALUE.len() && s == DEBEZIUM_UNAVAILABLE_VALUE
+        s == DEBEZIUM_UNAVAILABLE_VALUE
     }
 
     /// Check if a datum represents Debezium's placeholder.
     /// This function handles both scalar types and one-dimensional arrays.
-    fn is_debezium_placeholder(
-        datum: &Option<risingwave_common::types::ScalarRefImpl<'_>>,
-    ) -> bool {
+    fn is_debezium_placeholder(datum: &DatumRef<'_>) -> bool {
         match datum {
-            Some(risingwave_common::types::ScalarRefImpl::Utf8(val)) => is_placeholder_str(val),
-            Some(risingwave_common::types::ScalarRefImpl::Jsonb(jsonb_ref)) => {
+            Some(ScalarRefImpl::Utf8(val)) => is_placeholder_str(val),
+            Some(ScalarRefImpl::Jsonb(jsonb_ref)) => {
                 // For jsonb type, check if it's a string containing the placeholder
                 jsonb_ref.as_str().map(is_placeholder_str).unwrap_or(false)
             }
-            Some(risingwave_common::types::ScalarRefImpl::Bytea(bytea)) => {
+            Some(ScalarRefImpl::Bytea(bytea)) => {
                 // For bytea type, we need to check if it contains the string bytes of DEBEZIUM_UNAVAILABLE_VALUE
                 // This is because when processing bytea from Debezium, we convert the base64-encoded string
                 // to `DEBEZIUM_UNAVAILABLE_VALUE` in the json.rs parser to maintain consistency
@@ -525,7 +524,7 @@ pub(super) mod placeholder {
                     false
                 }
             }
-            Some(risingwave_common::types::ScalarRefImpl::Vector(vec_ref)) => {
+            Some(ScalarRefImpl::Vector(vec_ref)) => {
                 // pgvector unchanged-TOAST sentinel: the JSON parser materialises an N-d
                 // vector whose every element equals `DEBEZIUM_UNAVAILABLE_VECTOR_ELEM`
                 // (currently `f32::MAX`). N matches the column's declared dimension so the
@@ -538,21 +537,28 @@ pub(super) mod placeholder {
                         .iter()
                         .all(|f| f.0 == DEBEZIUM_UNAVAILABLE_VECTOR_ELEM)
             }
-            // For list type, check if it contains exactly one element with the placeholder.
-            // This is because when any element in an array triggers TOAST, Debezium treats the
-            // entire array as unchanged and sends a placeholder array with only one element.
-            Some(risingwave_common::types::ScalarRefImpl::List(list_ref))
-                if list_ref.len() == 1 =>
-            {
-                if let Some(Some(element)) = list_ref.get(0) {
-                    // Recursively check the array element
-                    is_debezium_placeholder(&Some(element))
-                } else {
-                    false
-                }
-            }
+            Some(ScalarRefImpl::List(list)) => is_debezium_array_placeholder(*list),
             _ => false,
         }
+    }
+
+    fn is_debezium_array_placeholder(list: ListRef<'_>) -> bool {
+        if let Ok(element) = list.iter().exactly_one() {
+            return element == DEBEZIUM_UNAVAILABLE_UUID || is_debezium_placeholder(&element);
+        }
+
+        if list.len() != DEBEZIUM_UNAVAILABLE_VALUE.len() {
+            return false;
+        }
+
+        let expected = match list.elem_type() {
+            DataType::Int32 => &DEBEZIUM_UNAVAILABLE_ARRAYS.int32,
+            DataType::Int64 => &DEBEZIUM_UNAVAILABLE_ARRAYS.int64,
+            DataType::Date => &DEBEZIUM_UNAVAILABLE_ARRAYS.date,
+            _ => return false,
+        };
+
+        list.iter().eq(expected.iter())
     }
 
     /// Whether any row in the chunk carries Debezium's placeholder in one of the given columns.

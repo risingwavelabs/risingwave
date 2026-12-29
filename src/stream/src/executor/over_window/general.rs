@@ -17,6 +17,7 @@ use std::marker::PhantomData;
 use std::ops::RangeInclusive;
 
 use delta_btree_map::Change;
+use futures::TryStreamExt;
 use itertools::Itertools;
 use risingwave_common::array::stream_record::Record;
 use risingwave_common::config::streaming::OverWindowCachePolicy as CachePolicy;
@@ -748,10 +749,10 @@ impl<S: StateStore> OverWindowExecutor<S> {
                     }
                 }
                 Message::Chunk(chunk) => {
-                    #[for_await]
-                    for chunk in Self::apply_chunk(&mut this, &mut vars, chunk, &metrics) {
-                        yield Message::Chunk(chunk?);
-                    }
+                    yield_from!(
+                        Self::apply_chunk(&mut this, &mut vars, chunk, &metrics)
+                            .map_ok(Message::Chunk)
+                    );
                     this.state_table.try_flush().await?;
 
                     // Also apply the LRU watermark at chunk boundaries, so that cold

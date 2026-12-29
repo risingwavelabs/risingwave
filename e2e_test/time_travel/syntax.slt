@@ -23,6 +23,14 @@ query error Time-travel version expired: table [0-9]+, epoch 0
 SELECT * FROM t FOR SYSTEM_TIME AS OF NOW() - '100' YEAR;
 
 
+# Milliseconds instead of seconds, and the largest number.
+query error timestamp out of range
+SELECT * FROM t FOR SYSTEM_TIME AS OF 1766400000000;
+
+query error timestamp out of range
+SELECT * FROM t FOR SYSTEM_TIME AS OF 9223372036854775807;
+
+
 query I
 SELECT *  FROM t FOR SYSTEM_TIME AS OF '2130-02-10T12:13:14-08:30';
 ----
