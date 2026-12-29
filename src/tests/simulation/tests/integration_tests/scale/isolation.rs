@@ -417,6 +417,168 @@ async fn recover_during_last_drop(remove_host: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(madsim)]
+#[tokio::test]
+async fn test_cross_db_subscription_drop_after_upstream_drop() -> Result<()> {
+    use madsim::runtime::Handle;
+
+    let (mut cluster, mut upstream) = prepare_isolation_env().await?;
+    let mut downstream = cluster.start_session();
+    let mut observer = cluster.start_session();
+    upstream.run("use group1").await?;
+    upstream.run("create table t(v int)").await?;
+    // Keep the upstream database active so it still processes subscription commands.
+    upstream.run("create table keep(v int)").await?;
+    upstream.run("insert into t values (1)").await?;
+    upstream
+        .run("create subscription sub from t with(retention = '1D')")
+        .await?;
+    downstream.run("use group2").await?;
+    observer.run("use group2").await?;
+    downstream
+        .run("create materialized view mv as select * from group1.public.t")
+        .await?;
+    downstream.run("wait").await?;
+
+    // Catalog deletion releases the dependency, but the downstream DROP cannot
+    // unregister the subscription until its actors have stopped.
+    Handle::current().pause("compute-2");
+    let mut dropping = Box::pin(downstream.run("drop materialized view mv"));
+    tokio::select! {
+        result = &mut dropping => panic!("DROP finished before its worker responded: {result:?}"),
+        result = wait_until(&mut observer, "select count(*) from rw_materialized_views where name = 'mv'", "0") => result?,
+    }
+    timeout(Duration::from_secs(5), upstream.run("drop table t cascade")).await??;
+    Handle::current().resume("compute-2");
+    timeout(Duration::from_secs(15), dropping).await??;
+    upstream.run("insert into keep values (1)").await?;
+    Ok(())
+}
+
+#[cfg(madsim)]
+#[tokio::test]
+async fn test_global_recovery_without_drop_skips_disconnected_worker() -> Result<()> {
+    let (mut cluster, mut session) = prepare_isolation_env().await?;
+    session.run("use group1").await?;
+    session.run("create table t1 (v int)").await?;
+    session.run("use group2").await?;
+    session.run("create table t2 (v int)").await?;
+
+    // A reset alone must not block healthy databases until the dead worker expires.
+    cluster.simple_kill_nodes(["compute-1"]).await;
+    wait_until(
+        &mut session,
+        "select count(*) from rw_event_logs where event_type = 'DATABASE_RECOVERY_START'",
+        "1",
+    )
+    .await?;
+    timeout(Duration::from_secs(5), session.run("recover")).await??;
+    session.run("insert into t2 values (1)").await?;
+    assert_eq!(
+        session
+            .run("select count(*) from rw_worker_nodes where host = '192.168.3.1'")
+            .await?,
+        "1"
+    );
+    Ok(())
+}
+
+#[cfg(madsim)]
+#[tokio::test]
+async fn test_global_recovery_during_queued_drop() -> Result<()> {
+    global_recovery_during_drop(true).await
+}
+
+#[cfg(madsim)]
+#[tokio::test]
+async fn test_global_recovery_during_injected_drop() -> Result<()> {
+    global_recovery_during_drop(false).await
+}
+
+#[cfg(madsim)]
+async fn global_recovery_during_drop(queued: bool) -> Result<()> {
+    use madsim::runtime::Handle;
+
+    let (mut cluster, mut session) = prepare_isolation_env().await?;
+    let mut admin = cluster.start_session();
+    let mut global_admin = cluster.start_session();
+    let mut observer = cluster.start_session();
+    session.run("use group1").await?;
+    observer.run("use group1").await?;
+    session.run("create table t(v int)").await?;
+    let id = session
+        .run("select id from rw_tables where name = 't'")
+        .await?;
+    let state = format!("select count(*) from rw_hummock_snapshot where table_id = {id}");
+    let reset = "select count(*) from rw_event_logs where event_type = 'DATABASE_RECOVERY_START'";
+    let global_start =
+        "select count(*) from rw_event_logs where event_type = 'GLOBAL_RECOVERY_START'";
+    let before = observer.run(global_start).await?.parse::<usize>()?;
+
+    Handle::current().pause("compute-1");
+    let mut scoped = Box::pin(admin.run("recover group1"));
+    let mut dropping = Box::pin(session.run("drop table t"));
+    if queued {
+        tokio::select! {
+            result = &mut scoped => panic!("RECOVER finished before reset: {result:?}"),
+            result = wait_until(&mut observer, reset, "1") => result?,
+        }
+        tokio::select! {
+            result = &mut dropping => panic!("queued DROP finished before reset: {result:?}"),
+            result = wait_until(&mut observer, "select count(*) from rw_tables where name = 't'", "0") => result?,
+        }
+    } else {
+        tokio::select! {
+            result = &mut dropping => panic!("injected DROP finished before collection: {result:?}"),
+            result = wait_until(&mut observer, "select count(*) from rw_actors", "0") => result?,
+        }
+        tokio::select! {
+            result = &mut scoped => panic!("RECOVER finished before reset: {result:?}"),
+            result = wait_until(&mut observer, reset, "1") => result?,
+        }
+    }
+
+    let mut global = Box::pin(global_admin.run("recover"));
+    let expected = (before + 1).to_string();
+    tokio::select! {
+        result = &mut global => panic!("global recovery finished before Init: {result:?}"),
+        result = wait_until(&mut observer, global_start, &expected) => result?,
+    }
+    // Closing the old stream does not stop the paused worker's actors.
+    assert!(
+        timeout(Duration::from_secs(1), &mut dropping)
+            .await
+            .is_err()
+    );
+    assert_eq!(observer.run(&state).await?, "1");
+    assert_eq!(
+        observer
+            .run("select count(*) from rw_worker_nodes where host = '192.168.3.1'")
+            .await?,
+        "1"
+    );
+
+    if queued {
+        // Losing the stream during Init must not release the buffered DROP either.
+        cluster.simple_kill_nodes(["compute-1"]).await;
+        assert!(
+            timeout(Duration::from_secs(1), &mut dropping)
+                .await
+                .is_err()
+        );
+        assert_eq!(observer.run(&state).await?, "1");
+        cluster.simple_restart_nodes(["compute-1"]).await;
+    } else {
+        Handle::current().resume("compute-1");
+    }
+    timeout(Duration::from_secs(30), global).await??;
+    timeout(Duration::from_secs(10), scoped).await??;
+    timeout(Duration::from_secs(10), dropping).await??;
+    assert_eq!(observer.run(&state).await?, "0");
+    session.run("create table t(v int)").await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_adhoc_database_recovery_waiters() -> Result<()> {
     let (mut cluster, mut session) = prepare_isolation_env().await?;

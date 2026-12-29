@@ -389,6 +389,21 @@ impl CheckpointControl {
                 },
             };
 
+            // A cross-database DROP unregisters its subscription only after the
+            // downstream actors stop. The upstream job may already be gone by then.
+            if let Command::DropSubscription {
+                upstream_mv_table_id,
+                ..
+            } = command
+                && !database
+                    .database_info
+                    .contains_job(upstream_mv_table_id.as_job_id())
+            {
+                let (_, notifier) = new_barrier.command.expect("matched subscription drop");
+                notifier.start().started();
+                return Ok(());
+            }
+
             database.handle_new_barrier(
                 new_barrier,
                 partial_graph_manager,
@@ -479,29 +494,27 @@ impl CheckpointControl {
     }
 
     pub(crate) fn databases_failed_at_worker_err(
-        &mut self,
+        &self,
         worker_id: WorkerId,
     ) -> impl Iterator<Item = DatabaseId> + '_ {
-        self.databases
-            .iter_mut()
-            .filter_map(
-                move |(database_id, database_status)| match database_status {
-                    DatabaseCheckpointControlStatus::Running(control) => {
-                        if !control.is_valid_after_worker_err(worker_id) {
-                            Some(*database_id)
-                        } else {
-                            None
-                        }
+        self.databases.iter().filter_map(
+            move |(database_id, database_status)| match database_status {
+                DatabaseCheckpointControlStatus::Running(control) => {
+                    if !control.is_valid_after_worker_err(worker_id) {
+                        Some(*database_id)
+                    } else {
+                        None
                     }
-                    DatabaseCheckpointControlStatus::Recovering(state) => {
-                        if !state.is_valid_after_worker_err(worker_id) {
-                            Some(*database_id)
-                        } else {
-                            None
-                        }
+                }
+                DatabaseCheckpointControlStatus::Recovering(state) => {
+                    if !state.is_valid_after_worker_err(worker_id) {
+                        Some(*database_id)
+                    } else {
+                        None
                     }
-                },
-            )
+                }
+            },
+        )
     }
 
     // ── Batch refresh trigger helpers (delegating to DatabaseCheckpointControl) ──

@@ -143,8 +143,8 @@ impl DatabaseRecoveringState {
         }
     }
 
-    pub(super) fn is_valid_after_worker_err(&mut self, worker_id: WorkerId) -> bool {
-        match &mut self.stage {
+    pub(super) fn is_valid_after_worker_err(&self, worker_id: WorkerId) -> bool {
+        match &self.stage {
             DatabaseRecoveringStage::Resetting { .. } => true,
             DatabaseRecoveringStage::Initializing {
                 initial_barrier_collector,

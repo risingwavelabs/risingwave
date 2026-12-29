@@ -21,6 +21,7 @@ use std::time::Instant;
 
 use educe::Educe;
 use itertools::Itertools;
+use risingwave_common::catalog::DatabaseId;
 use risingwave_common::util::epoch::EpochPair;
 use risingwave_pb::common::WorkerNode;
 use risingwave_pb::id::{ActorId, PartialGraphId, TableId, WorkerId};
@@ -35,7 +36,7 @@ use crate::barrier::BarrierKind;
 use crate::barrier::command::PostCollectCommand;
 use crate::barrier::context::GlobalBarrierWorkerContext;
 use crate::barrier::info::BarrierInfo;
-use crate::barrier::rpc::{ControlStreamManager, WorkerNodeEvent};
+use crate::barrier::rpc::{ControlStreamManager, WorkerNodeEvent, from_partial_graph_id};
 use crate::barrier::utils::{BarrierItemCollector, NodeToCollect, is_valid_after_worker_err};
 use crate::manager::MetaSrvEnv;
 use crate::model::StreamJobActorsToCreate;
@@ -320,6 +321,15 @@ fn existing_graphs(
         })
 }
 
+/// State that must outlive the old control streams when global recovery takes
+/// over a database reset. Runtime reload purges tables already absent from the catalog.
+#[derive(Default)]
+pub(super) struct GlobalRecoveryDrops {
+    pub(super) required_workers: NodeToCollect,
+    pub(super) resetting_workers: HashMap<DatabaseId, NodeToCollect>,
+    pub(super) notifiers: Vec<CollectionNotifier>,
+}
+
 pub(super) struct PartialGraphManager {
     control_stream_manager: ControlStreamManager,
     graphs: HashMap<PartialGraphId, PartialGraphStatus>,
@@ -367,16 +377,43 @@ impl PartialGraphManager {
         self.control_stream_manager.clear();
     }
 
-    pub(crate) fn notify_all_err(&mut self, err: &MetaError) {
-        for (_, graph) in self.graphs.drain() {
-            if let PartialGraphStatus::Running { state, .. } = graph {
-                for (info, _) in state.barrier_item_collector.into_infos_with_pending() {
-                    if let Some(notifier) = info.notifier {
-                        notifier.notify_collection_failed(err.clone());
+    pub(super) fn abort_for_global_recovery(&mut self, err: &MetaError) -> GlobalRecoveryDrops {
+        let mut drops = GlobalRecoveryDrops::default();
+        for (id, graph) in self.graphs.drain() {
+            match graph {
+                PartialGraphStatus::Running { state, .. } => {
+                    for (info, pending) in state.barrier_item_collector.into_infos_with_pending() {
+                        if let Some(notifier) = info.notifier {
+                            if matches!(
+                                info.post_collect_command,
+                                PostCollectCommand::DropStreamingJobs
+                            ) {
+                                drops.required_workers.extend(pending);
+                                drops.notifiers.push(notifier);
+                            } else {
+                                notifier.notify_collection_failed(err.clone());
+                            }
+                        }
                     }
                 }
+                PartialGraphStatus::Resetting(collector) => {
+                    // Preserve the old placement for queued DROPs, which have no
+                    // barrier of their own. Only injected DROPs always need a fence.
+                    let (database_id, _) = from_partial_graph_id(id);
+                    drops
+                        .resetting_workers
+                        .entry(database_id)
+                        .or_default()
+                        .extend(collector.required_workers);
+                    for drop in collector.pending_drops {
+                        drops.required_workers.extend(drop.required_workers);
+                        drops.notifiers.push(drop.notifier);
+                    }
+                }
+                PartialGraphStatus::Initializing { .. } => {}
             }
         }
+        drops
     }
 }
 
@@ -946,7 +983,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_reset_checks_workers_per_drop() {
-        use crate::notification::{Notifier, StartResult, wait_collection};
+        use crate::notification::{Notifier, wait_collection};
 
         let mut state = PartialGraphRunningState::new(Box::new(TestPartialGraphStat));
         let mut receivers = vec![];
@@ -957,10 +994,7 @@ mod tests {
             info.post_collect_command = PostCollectCommand::DropStreamingJobs;
             info.notifier = Some(starter.add_notify());
             starter.started();
-            let StartResult::Started(pending) = started.await.unwrap().unwrap() else {
-                unreachable!()
-            };
-            receivers.push(pending);
+            receivers.push(started.await.unwrap().unwrap());
             state.barrier_item_collector.enqueue(
                 EpochPair::new(prev + 1, prev),
                 HashSet::from([WorkerId::new(prev as u32)]),

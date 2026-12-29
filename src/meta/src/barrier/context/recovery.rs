@@ -467,8 +467,16 @@ impl GlobalBarrierWorkerContextImpl {
     pub(super) async fn apply_pre_applied_drop_cancel(
         &self,
         database_id: Option<DatabaseId>,
+        unfenced_databases: &HashSet<DatabaseId>,
     ) -> MetaResult<bool> {
         let drop_cancel = self.scheduled_barriers.pre_apply_drop_cancel(database_id);
+        // Check the same snapshot we will drain. A DROP can arrive while global
+        // recovery is reconnecting workers or loading the catalog.
+        for (id, _) in &drop_cancel.queue_lengths {
+            if unfenced_databases.contains(id) {
+                bail!("waiting for old actors in database {id} to stop before DROP cleanup");
+            }
+        }
         let has_drop_streaming_jobs = !drop_cancel.streaming_job_ids.is_empty();
         cleanup_dropped_streaming_jobs(
             &self.refresh_manager,
@@ -914,6 +922,7 @@ impl GlobalBarrierWorkerContextImpl {
 
     pub(super) async fn reload_runtime_info_impl(
         &self,
+        unfenced_databases: HashSet<DatabaseId>,
     ) -> MetaResult<BarrierWorkerRuntimeInfoSnapshot> {
         {
             {
@@ -943,16 +952,14 @@ impl GlobalBarrierWorkerContextImpl {
                     tracing::info!("recovered creating job progress");
 
                     // This is a quick path to accelerate the process of dropping and canceling streaming jobs.
-                    let _ = self.apply_pre_applied_drop_cancel(None).await?;
+                    let _ = self
+                        .apply_pre_applied_drop_cancel(None, &unfenced_databases)
+                        .await?;
                     self.metadata_manager
                         .catalog_controller
                         .cleanup_dropped_tables()
                         .await;
                     self.refresh_manager.abandon_cycles(None).await?;
-
-                    let active_streaming_nodes =
-                        ActiveStreamingWorkerNodes::new_snapshot(self.metadata_manager.clone())
-                            .await?;
 
                     let creating_streaming_jobs =
                         initial_creating_jobs.iter().cloned().collect_vec();
@@ -999,7 +1006,10 @@ impl GlobalBarrierWorkerContextImpl {
                     }
 
                     let mut recovery_context = self.load_recovery_context(None).await?;
-                    if self.apply_pre_applied_drop_cancel(None).await? {
+                    if self
+                        .apply_pre_applied_drop_cancel(None, &unfenced_databases)
+                        .await?
+                    {
                         recovery_context = self.load_recovery_context(None).await?;
                     }
 
@@ -1075,7 +1085,6 @@ impl GlobalBarrierWorkerContextImpl {
                             .await?;
 
                     Ok(BarrierWorkerRuntimeInfoSnapshot {
-                        active_streaming_nodes,
                         recovery_context,
                         state_table_committed_epochs,
                         state_table_log_epochs,
@@ -1116,7 +1125,7 @@ impl GlobalBarrierWorkerContextImpl {
 
         // This is a quick path to accelerate the process of dropping and canceling streaming jobs.
         let _ = self
-            .apply_pre_applied_drop_cancel(Some(database_id))
+            .apply_pre_applied_drop_cancel(Some(database_id), &HashSet::new())
             .await?;
 
         let recovery_context = self.load_recovery_context(Some(database_id)).await?;

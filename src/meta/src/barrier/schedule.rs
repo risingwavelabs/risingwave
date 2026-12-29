@@ -37,7 +37,7 @@ use tracing::{info, warn};
 use super::{Command, Scheduled};
 use crate::barrier::context::GlobalBarrierWorkerContext;
 use crate::hummock::HummockManagerRef;
-use crate::notification::{Notifier, StartResult, wait_collection};
+use crate::notification::{CommandCompletion, Notifier, wait_collection};
 use crate::rpc::metrics::GLOBAL_META_METRICS;
 use crate::{MetaError, MetaResult};
 
@@ -168,12 +168,6 @@ fn tracing_span() -> tracing::Span {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum CommandCompletion {
-    Collected,
-    PreApplied,
-}
-
 /// The sender side of the barrier scheduling queue.
 /// Can be cloned and held by other managers to schedule and run barriers.
 #[derive(Clone)]
@@ -295,14 +289,11 @@ impl BarrierScheduler {
         let (notifier, started_rx) = Notifier::new();
         self.push(database_id, vec![(command, notifier)])?;
         Ok(async move {
-            let StartResult::Started(collect_rxs) = started_rx
+            let collect_rxs = started_rx
                 .instrument_await("wait_injected")
                 .await
                 .ok()
-                .context("failed to inject barrier")??
-            else {
-                return Ok(CommandCompletion::PreApplied);
-            };
+                .context("failed to inject barrier")??;
             tracing::trace!(
                 collection_count = collect_rxs.len(),
                 "waiting for collect_rx"
@@ -310,8 +301,7 @@ impl BarrierScheduler {
             // Wait for every part before returning the first collection error.
             wait_collection(collect_rxs)
                 .instrument_await("wait_collected")
-                .await?;
-            Ok(CommandCompletion::Collected)
+                .await
         })
     }
 
@@ -645,7 +635,7 @@ pub(super) struct PreApplyDropCancel {
 }
 
 impl ScheduledBarriers {
-    /// Block scheduling and abort queued commands, preserving DROP cleanup for scoped recovery.
+    /// Block scheduling and abort queued commands, preserving DROP cleanup across recovery.
     pub(super) fn abort_and_mark_blocked(
         &self,
         database_id: Option<DatabaseId>,
@@ -659,15 +649,14 @@ impl ScheduledBarriers {
             database_id: DatabaseId,
             queue: &mut DatabaseScheduledQueue,
             reason: &String,
-            preserve_drops: bool,
         ) {
             let reason = database_blocked_reason(database_id, reason);
             let err: MetaError = anyhow!("{}", reason).into();
             queue.mark_blocked(reason);
-            // Catalog deletion has already committed. Scoped recovery relies on
-            // pre_apply_drop_cancel to unregister these tables without a global purge.
+            // Catalog deletion has committed. Keep the caller waiting for cleanup
+            // even when global recovery takes over a blocked database queue.
             for item in std::mem::take(&mut queue.queue) {
-                if preserve_drops && matches!(item.command, Command::DropStreamingJobs { .. }) {
+                if matches!(item.command, Command::DropStreamingJobs { .. }) {
                     queue.queue.push_back(item);
                 } else {
                     item.notifier.notify_start_failed(err.clone());
@@ -687,7 +676,7 @@ impl ScheduledBarriers {
                         }
                     }
                     info!(?database_id, "database marked as blocked");
-                    mark_blocked_and_notify_failed(database_id, queue, &reason, true);
+                    mark_blocked_and_notify_failed(database_id, queue, &reason);
                 }
                 Entry::Vacant(entry) => {
                     entry.insert(DatabaseScheduledQueue::new(QueueStatus::Blocked(
@@ -707,7 +696,7 @@ impl ScheduledBarriers {
             info!("cluster marked as blocked");
             queue.mark_blocked(reason.clone());
             for (database_id, queue) in &mut queue.queue {
-                mark_blocked_and_notify_failed(*database_id, queue, &reason, false);
+                mark_blocked_and_notify_failed(*database_id, queue, &reason);
             }
         }
     }
@@ -1020,8 +1009,15 @@ mod tests {
             unimplemented!()
         }
 
+        async fn active_streaming_nodes(
+            &self,
+        ) -> MetaResult<crate::manager::ActiveStreamingWorkerNodes> {
+            unimplemented!()
+        }
+
         async fn reload_runtime_info(
             &self,
+            _unfenced_databases: HashSet<DatabaseId>,
         ) -> MetaResult<crate::barrier::BarrierWorkerRuntimeInfoSnapshot> {
             unimplemented!()
         }

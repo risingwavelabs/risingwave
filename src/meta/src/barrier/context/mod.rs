@@ -45,7 +45,7 @@ use crate::manager::iceberg_pk_index_sink::{
     IcebergPkIndexPreCommitMetadata, IcebergPkIndexSinkManager,
 };
 use crate::manager::sink_coordination::{RecoveryStart, SinkCoordinatorManager};
-use crate::manager::{MetaSrvEnv, MetadataManager};
+use crate::manager::{ActiveStreamingWorkerNodes, MetaSrvEnv, MetadataManager};
 use crate::serving::ServingVnodeMappingRef;
 use crate::stream::source_manager::SplitAssignment;
 use crate::stream::{GlobalRefreshManagerRef, ScaleControllerRef, SourceManagerRef};
@@ -143,8 +143,11 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
         node: &'a WorkerNode,
     ) -> impl Future<Output = MetaResult<StreamingControlHandle>> + Send + 'a;
 
+    async fn active_streaming_nodes(&self) -> MetaResult<ActiveStreamingWorkerNodes>;
+
     fn reload_runtime_info(
         &self,
+        unfenced_databases: HashSet<DatabaseId>,
     ) -> impl Future<Output = MetaResult<BarrierWorkerRuntimeInfoSnapshot>> + Send + '_;
 
     async fn reload_database_runtime_info(

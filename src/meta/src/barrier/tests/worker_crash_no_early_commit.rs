@@ -69,6 +69,7 @@ enum ContextRequest {
     CommitIceberg(Vec<SinkId>),
     StartSinkRecovery(DatabaseId),
     MarkReady(HashMap<DatabaseId, HashSet<JobId>>),
+    ActiveStreamingNodes(oneshot::Sender<ActiveStreamingWorkerNodes>),
     ReloadRuntimeInfo(oneshot::Sender<BarrierWorkerRuntimeInfoSnapshot>),
     NewControlStream(WorkerNode, oneshot::Sender<StreamingControlHandle>),
 }
@@ -158,7 +159,18 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
         Ok(rx.await.unwrap())
     }
 
-    async fn reload_runtime_info(&self) -> MetaResult<BarrierWorkerRuntimeInfoSnapshot> {
+    async fn active_streaming_nodes(&self) -> MetaResult<ActiveStreamingWorkerNodes> {
+        let (tx, rx) = oneshot::channel();
+        self.0
+            .send(ContextRequest::ActiveStreamingNodes(tx))
+            .unwrap();
+        Ok(rx.await.map_err(|_| anyhow!("finish"))?)
+    }
+
+    async fn reload_runtime_info(
+        &self,
+        _unfenced_databases: HashSet<DatabaseId>,
+    ) -> MetaResult<BarrierWorkerRuntimeInfoSnapshot> {
         let (tx, rx) = oneshot::channel();
         self.0.send(ContextRequest::ReloadRuntimeInfo(tx)).unwrap();
         Ok(rx.await.map_err(|_| anyhow!("finish"))?)
@@ -224,7 +236,7 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
 
 async fn setup_workers(
     rx: &mut UnboundedReceiver<ContextRequest>,
-    tx: oneshot::Sender<BarrierWorkerRuntimeInfoSnapshot>,
+    tx: oneshot::Sender<ActiveStreamingWorkerNodes>,
     [database_id, second_database_id]: [DatabaseId; 2],
 ) -> [MockWorker; 2] {
     let job_id1 = JobId::new(234);
@@ -363,23 +375,10 @@ async fn setup_workers(
         fragment_relations: FragmentDownstreamRelation::default(),
     };
 
-    tx.send(BarrierWorkerRuntimeInfoSnapshot {
-        active_streaming_nodes: ActiveStreamingWorkerNodes::for_test(HashMap::from_iter([
-            (worker1.id, worker1.clone()),
-            (worker2.id, worker2.clone()),
-        ])),
-        recovery_context,
-        state_table_committed_epochs: HashMap::from([
-            (table1, initial_epoch),
-            (table2, initial_epoch),
-        ]),
-        state_table_log_epochs: HashMap::new(),
-        mv_depended_subscriptions: HashMap::new(),
-        creating_jobs: HashSet::new(),
-        hummock_version_stats: HummockVersionStats::default(),
-        database_infos,
-        cdc_table_snapshot_splits: HashMap::new(),
-    })
+    tx.send(ActiveStreamingWorkerNodes::for_test(HashMap::from_iter([
+        (worker1.id, worker1.clone()),
+        (worker2.id, worker2.clone()),
+    ])))
     .unwrap();
     let make_control_stream_handle = || {
         let (request_tx, request_rx) = mpsc::unbounded_channel();
@@ -406,6 +405,23 @@ async fn setup_workers(
         }
     }
 
+    let ContextRequest::ReloadRuntimeInfo(tx) = rx.recv().await.unwrap() else {
+        unreachable!()
+    };
+    tx.send(BarrierWorkerRuntimeInfoSnapshot {
+        recovery_context,
+        state_table_committed_epochs: HashMap::from([
+            (table1, initial_epoch),
+            (table2, initial_epoch),
+        ]),
+        state_table_log_epochs: HashMap::new(),
+        mv_depended_subscriptions: HashMap::new(),
+        creating_jobs: HashSet::new(),
+        hummock_version_stats: HummockVersionStats::default(),
+        database_infos,
+        cdc_table_snapshot_splits: HashMap::new(),
+    })
+    .unwrap();
     [
         MockWorker {
             node: worker1,
@@ -486,7 +502,7 @@ async fn test_barrier_manager_worker_crash_no_early_commit() {
     else {
         unreachable!()
     };
-    let ContextRequest::ReloadRuntimeInfo(tx) = rx.recv().await.unwrap() else {
+    let ContextRequest::ActiveStreamingNodes(tx) = rx.recv().await.unwrap() else {
         unreachable!()
     };
     // A failed bootstrap attempt must retain the completion sender for the successful retry.
@@ -495,7 +511,7 @@ async fn test_barrier_manager_worker_crash_no_early_commit() {
         initial_workers_rx.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
-    let ContextRequest::ReloadRuntimeInfo(tx) = rx.recv().await.unwrap() else {
+    let ContextRequest::ActiveStreamingNodes(tx) = rx.recv().await.unwrap() else {
         unreachable!()
     };
     let database_id = DatabaseId::new(233);
@@ -614,7 +630,7 @@ async fn test_recovery_waiter_after_initialized_worker_crashes() {
         rx.recv().await,
         Some(ContextRequest::AbortAndMarkBlocked(RecoveryStatus::Adhoc))
     ));
-    let ContextRequest::ReloadRuntimeInfo(tx) = rx.recv().await.unwrap() else {
+    let ContextRequest::ActiveStreamingNodes(tx) = rx.recv().await.unwrap() else {
         unreachable!()
     };
     let [mut worker1, mut worker2] = setup_workers(&mut rx, tx, [db1, db2]).await;
@@ -665,7 +681,7 @@ async fn test_scoped_recovery_drains_iceberg_commit_before_sink_recovery() {
         rx.recv().await,
         Some(ContextRequest::AbortAndMarkBlocked(_))
     ));
-    let Some(ContextRequest::ReloadRuntimeInfo(tx)) = rx.recv().await else {
+    let Some(ContextRequest::ActiveStreamingNodes(tx)) = rx.recv().await else {
         unreachable!()
     };
     let database_id = DatabaseId::new(233);

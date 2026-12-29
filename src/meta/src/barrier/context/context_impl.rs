@@ -53,7 +53,7 @@ use crate::manager::iceberg_pk_index_sink::{
     is_iceberg_pk_index_sink,
 };
 use crate::manager::sink_coordination::{RecoveryStart, RecoverySucceeded};
-use crate::manager::{LocalNotification, StreamingJob};
+use crate::manager::{ActiveStreamingWorkerNodes, LocalNotification, StreamingJob};
 use crate::model::FragmentDownstreamRelation;
 use crate::serving::{fetch_serving_infos, sync_serving_table_vnode_mappings_to_hummock};
 use crate::stream::{RefreshStage, SourceChange, cleanup_dropped_streaming_jobs};
@@ -175,7 +175,7 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
     }
 
     async fn apply_buffered_drops(&self, database_id: DatabaseId) -> MetaResult<()> {
-        self.apply_pre_applied_drop_cancel(Some(database_id))
+        self.apply_pre_applied_drop_cancel(Some(database_id), &HashSet::new())
             .await?;
         Ok(())
     }
@@ -347,8 +347,15 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         self.new_control_stream_impl(node).await
     }
 
-    async fn reload_runtime_info(&self) -> MetaResult<BarrierWorkerRuntimeInfoSnapshot> {
-        self.reload_runtime_info_impl().await
+    async fn active_streaming_nodes(&self) -> MetaResult<ActiveStreamingWorkerNodes> {
+        ActiveStreamingWorkerNodes::new_snapshot(self.metadata_manager.clone()).await
+    }
+
+    async fn reload_runtime_info(
+        &self,
+        unfenced_databases: HashSet<DatabaseId>,
+    ) -> MetaResult<BarrierWorkerRuntimeInfoSnapshot> {
+        self.reload_runtime_info_impl(unfenced_databases).await
     }
 
     async fn reload_database_runtime_info(
