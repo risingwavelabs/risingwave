@@ -280,7 +280,7 @@
     ├── primary key: [ $0 ASC, $1 ASC ]
     ├── value indices: [ 0, 1 ]
     ├── distribution key: [ 0 ]
-    └── read pk prefix len hint: 2
+    └── read pk prefix len hint: 1
 
 - name: deprecated arrangement backfill switch is ignored for sink
   sql: |

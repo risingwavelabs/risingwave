@@ -379,12 +379,13 @@ impl TrackingJob {
     /// Notify the metadata manager that the job is finished.
     pub(crate) async fn finish(
         self,
+        finish_epoch: u64,
         metadata_manager: &MetadataManager,
         source_manager: &SourceManagerRef,
     ) -> MetaResult<()> {
         metadata_manager
             .catalog_controller
-            .finish_streaming_job(self.job_id)
+            .finish_streaming_job(self.job_id, finish_epoch)
             .await?;
         if let Some(source_change) = self.source_change {
             source_manager.apply_source_change(source_change).await;
@@ -1238,6 +1239,7 @@ mod tests {
                 specific_resource_group: None,
                 is_serverless_backfill: false,
                 refresh_interval_sec: None,
+                finish_epoch: None,
             },
         };
 

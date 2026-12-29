@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -179,7 +180,7 @@ impl IcebergPkIndexSinkManager {
             self.inner.committed_epochs.ensure(partial_graph_id);
             (registration, config, catalog.db.clone())
         };
-        let cleanup = scopeguard::guard(registration, |registration| {
+        let cleanup = DropGuard::new(registration, |registration| {
             let mut coordinators = self.inner.coordinators.write();
             if coordinators
                 .get(&sink_id)
@@ -199,7 +200,7 @@ impl IcebergPkIndexSinkManager {
                 })?;
             sink.coordinator = Some(Arc::new(Mutex::new(coordinator)));
         }
-        scopeguard::ScopeGuard::into_inner(cleanup);
+        DropGuard::dismiss(cleanup);
         Ok(())
     }
 

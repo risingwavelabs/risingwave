@@ -14,13 +14,13 @@
 
 use std::sync::Arc;
 
-use futures_async_stream::try_stream;
 use risingwave_common::array::DataChunk;
 use risingwave_common::catalog::{Field, Schema};
 use risingwave_common::memory::MemoryContext;
 use risingwave_common::util::sort_util::ColumnOrder;
 use risingwave_pb::batch_plan::PbExchangeSource;
 use risingwave_pb::batch_plan::plan_node::NodeBody;
+use rw_futures_util::try_stream;
 
 use crate::error::{BatchError, Result};
 use crate::executor::{
@@ -114,10 +114,7 @@ impl<CS: 'static + Send + CreateSource> MergeSortExchangeExecutorImpl<CS> {
             self.mem_ctx,
         ));
 
-        #[for_await]
-        for chunk in merge_sort_executor.execute() {
-            yield chunk?;
-        }
+        yield_from!(merge_sort_executor.execute());
     }
 }
 

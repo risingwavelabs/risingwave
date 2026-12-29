@@ -83,9 +83,9 @@ impl MetricsReader for MetricsReaderImpl {
 
             // Set the evaluation time if provided
             if let Some(at_time) = at_time {
-                input_query = input_query.at(at_time);
-                output_query = output_query.at(at_time);
-                backpressure_query = backpressure_query.at(at_time);
+                input_query = input_query.time(at_time);
+                output_query = output_query.time(at_time);
+                backpressure_query = backpressure_query.time(at_time);
             }
 
             tokio::try_join!(

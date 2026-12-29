@@ -886,6 +886,7 @@ steps:
     plugins:
       - docker-compose#v5.5.0: *docker-compose
     timeout_in_minutes: 40
+    retry: *auto-retry
 
   - label: "Backfill tests"
     key: "backfill-tests"

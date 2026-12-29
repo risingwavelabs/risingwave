@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::mem::DropGuard;
+
 use anyhow::anyhow;
 use risingwave_connector::sink::catalog::SinkId;
 use risingwave_pb::iceberg_compaction::subscribe_iceberg_compaction_event_request::ReportTask as IcebergReportTask;
@@ -65,7 +67,7 @@ impl IcebergCompactionManager {
         let waiter = self.start_manual_compaction(sink_id).await?;
         // Drop this request's receiver before cleanup. A replacement request's
         // live sender is never removed by an obsolete caller's cancellation.
-        let mut cleanup_guard = scopeguard::guard(Some(waiter), |waiter| {
+        let mut cleanup_guard = DropGuard::new(Some(waiter), |waiter| {
             drop(waiter);
             self.cancel_closed_manual_compaction_waiter(sink_id);
         });
@@ -77,11 +79,11 @@ impl IcebergCompactionManager {
 
         match cleanup_guard.as_mut().unwrap().await {
             Ok(result) => {
-                let _ = scopeguard::ScopeGuard::into_inner(cleanup_guard);
+                let _ = DropGuard::dismiss(cleanup_guard);
                 result
             }
             Err(_) => {
-                let _ = scopeguard::ScopeGuard::into_inner(cleanup_guard);
+                let _ = DropGuard::dismiss(cleanup_guard);
                 Err(anyhow!(
                     "Manual iceberg compaction waiter dropped unexpectedly for sink {}",
                     sink_id,

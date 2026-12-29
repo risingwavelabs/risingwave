@@ -126,7 +126,7 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
         assert_eq!(database_id, None);
     }
 
-    async fn finish_creating_job(&self, _job: TrackingJob) -> MetaResult<()> {
+    async fn finish_creating_job(&self, _job: TrackingJob, _finish_epoch: u64) -> MetaResult<()> {
         unreachable!()
     }
 
@@ -308,6 +308,7 @@ async fn test_barrier_manager_worker_crash_no_early_commit() {
         specific_resource_group: Some(resource_group.to_owned()),
         is_serverless_backfill: false,
         refresh_interval_sec: None,
+        finish_epoch: None,
     };
     let job_model1 = build_job_model(job_id1, worker1_group);
     let job_model2 = build_job_model(job_id2, worker2_group);

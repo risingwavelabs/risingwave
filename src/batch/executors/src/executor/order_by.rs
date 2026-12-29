@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use futures_async_stream::try_stream;
 use itertools::Itertools;
 use prometheus::core::Atomic;
 use risingwave_common::array::{DataChunk, RowRef};
@@ -25,6 +24,7 @@ use risingwave_common::util::chunk_coalesce::DataChunkBuilder;
 use risingwave_common::util::sort_util::{ColumnOrder, compare_rows_in_chunk};
 use risingwave_common_estimate_size::EstimateSize;
 use risingwave_pb::batch_plan::plan_node::NodeBody;
+use rw_futures_util::try_stream;
 
 use super::{
     BoxedDataChunkStream, BoxedExecutor, BoxedExecutorBuilder, Executor, ExecutorBuilder,
@@ -142,7 +142,10 @@ impl SortExecutor {
                 None
             } else {
                 let Some(backend) = &spill_backend else {
-                    return Err(BatchError::OutOfMemory(mem_context.mem_limit()));
+                    return Err(BatchError::OutOfMemory {
+                        limit: mem_context.mem_limit(),
+                        reason: None,
+                    });
                 };
                 Some(backend)
             };
@@ -210,10 +213,7 @@ impl SortExecutor {
             runs.push(writer.finish().await?);
         }
 
-        #[for_await]
-        for chunk in merge(&runs) {
-            yield chunk?;
-        }
+        yield_from!(merge(&runs));
     }
 }
 

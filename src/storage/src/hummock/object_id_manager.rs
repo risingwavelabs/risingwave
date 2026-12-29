@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::VecDeque;
+use std::mem::DropGuard;
 use std::ops::DerefMut;
 use std::sync::Arc;
 
@@ -92,7 +93,7 @@ impl ObjectIdManager {
             }
             // Fetch new ids.
             // Release the fetch role and wake followers even if the leader is cancelled.
-            let mut notify_guard = scopeguard::guard(false, |success| self.notify_waiters(success));
+            let mut notify_guard = DropGuard::new(false, |success| self.notify_waiters(success));
             sync_point!("MAP_NEXT_SST_OBJECT_ID.AS_LEADER");
             sync_point!("MAP_NEXT_SST_OBJECT_ID.BEFORE_FETCH");
             async move {

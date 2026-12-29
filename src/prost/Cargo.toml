@@ -37,7 +37,7 @@ fs-err = "3.3"
 pbjson-build = "0.9"
 prost-build = { workspace = true }
 tonic-build = { workspace = true }
-walkdir = "2"
+walkdir = "3"
 
 [lints]
 workspace = true

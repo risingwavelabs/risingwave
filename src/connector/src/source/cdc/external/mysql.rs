@@ -17,8 +17,7 @@ use std::collections::HashMap;
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, NaiveDateTime};
 use futures::stream::BoxStream;
-use futures::{StreamExt, pin_mut, stream};
-use futures_async_stream::try_stream;
+use futures::{StreamExt, stream};
 use itertools::Itertools;
 use mysql_async::prelude::*;
 use mysql_async::{Params, Value};
@@ -29,6 +28,7 @@ use risingwave_common::catalog::{
 use risingwave_common::row::OwnedRow;
 use risingwave_common::types::{DataType, Datum, Decimal, F32, ScalarImpl};
 use risingwave_common::util::iter_util::ZipEqFast;
+use rw_futures_util::try_stream;
 use sea_schema::mysql::def::{ColumnDefault, ColumnType, IndexInfo, NumericAttr};
 use sea_schema::mysql::discovery::SchemaDiscovery;
 use sea_schema::mysql::query::SchemaQueryBuilder;
@@ -1105,12 +1105,7 @@ impl MysqlExternalTableReader {
                 mysql_row_to_owned_row_with_strict_pk(&mut row, &self.rw_schema, &self.pk_indices)
                     .map_err(ConnectorError::from)
             });
-            pin_mut!(row_stream);
-            #[for_await]
-            for row in row_stream {
-                let row = row?;
-                yield row;
-            }
+            yield_from!(row_stream);
         } else {
             let rs_stream = sql.stream::<mysql_async::Row, _>(&mut conn).await?;
             let row_stream = rs_stream.map(|row| {
@@ -1119,12 +1114,7 @@ impl MysqlExternalTableReader {
                 mysql_row_to_owned_row_with_strict_pk(&mut row, &self.rw_schema, &self.pk_indices)
                     .map_err(ConnectorError::from)
             });
-            pin_mut!(row_stream);
-            #[for_await]
-            for row in row_stream {
-                let row = row?;
-                yield row;
-            }
+            yield_from!(row_stream);
         }
         drop(conn);
     }

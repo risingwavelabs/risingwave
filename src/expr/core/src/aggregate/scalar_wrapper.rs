@@ -66,13 +66,10 @@ impl AggregateFunction for ScalarWrapper {
     ) -> Result<()> {
         let state = &mut state.downcast_mut::<State>().0;
         let column = input.column_at(0);
-        for i in input.visibility().iter_ones() {
-            if i < range.start {
-                continue;
-            } else if i >= range.end {
-                break;
+        for i in range {
+            if input.visibility().is_set(i) {
+                state.append(column.datum_at(i));
             }
-            state.append(column.datum_at(i));
         }
         Ok(())
     }

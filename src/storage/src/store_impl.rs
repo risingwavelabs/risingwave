@@ -483,50 +483,42 @@ pub mod verify {
         type Iter = impl StateStoreReadIter;
         type RevIter = impl StateStoreReadIter;
 
-        // TODO: may avoid manual async fn when the bug of rust compiler is fixed. Currently it will
-        // fail to compile.
-        #[expect(clippy::manual_async_fn)]
-        fn iter(
+        async fn iter(
             &self,
             key_range: TableKeyRange,
 
             read_options: ReadOptions,
-        ) -> impl Future<Output = StorageResult<Self::Iter>> + '_ {
-            async move {
-                let actual = self
-                    .actual
-                    .iter(key_range.clone(), read_options.clone())
-                    .await?;
-                let expected = if let Some(expected) = &self.expected {
-                    Some(expected.iter(key_range, read_options).await?)
-                } else {
-                    None
-                };
+        ) -> StorageResult<Self::Iter> {
+            let actual = self
+                .actual
+                .iter(key_range.clone(), read_options.clone())
+                .await?;
+            let expected = if let Some(expected) = &self.expected {
+                Some(expected.iter(key_range, read_options).await?)
+            } else {
+                None
+            };
 
-                Ok(verify_iter::<StateStoreKeyedRow>(actual, expected))
-            }
+            Ok(verify_iter::<StateStoreKeyedRow>(actual, expected))
         }
 
-        #[expect(clippy::manual_async_fn)]
-        fn rev_iter(
+        async fn rev_iter(
             &self,
             key_range: TableKeyRange,
 
             read_options: ReadOptions,
-        ) -> impl Future<Output = StorageResult<Self::RevIter>> + '_ {
-            async move {
-                let actual = self
-                    .actual
-                    .rev_iter(key_range.clone(), read_options.clone())
-                    .await?;
-                let expected = if let Some(expected) = &self.expected {
-                    Some(expected.rev_iter(key_range, read_options).await?)
-                } else {
-                    None
-                };
+        ) -> StorageResult<Self::RevIter> {
+            let actual = self
+                .actual
+                .rev_iter(key_range.clone(), read_options.clone())
+                .await?;
+            let expected = if let Some(expected) = &self.expected {
+                Some(expected.rev_iter(key_range, read_options).await?)
+            } else {
+                None
+            };
 
-                Ok(verify_iter::<StateStoreKeyedRow>(actual, expected))
-            }
+            Ok(verify_iter::<StateStoreKeyedRow>(actual, expected))
         }
     }
 
@@ -597,46 +589,40 @@ pub mod verify {
         type Iter<'a> = impl StateStoreIter + 'a;
         type RevIter<'a> = impl StateStoreIter + 'a;
 
-        #[expect(clippy::manual_async_fn)]
-        fn iter(
+        async fn iter(
             &self,
             key_range: TableKeyRange,
             read_options: ReadOptions,
-        ) -> impl Future<Output = StorageResult<Self::Iter<'_>>> + Send + '_ {
-            async move {
-                let actual = self
-                    .actual
-                    .iter(key_range.clone(), read_options.clone())
-                    .await?;
-                let expected = if let Some(expected) = &self.expected {
-                    Some(expected.iter(key_range, read_options).await?)
-                } else {
-                    None
-                };
+        ) -> StorageResult<Self::Iter<'_>> {
+            let actual = self
+                .actual
+                .iter(key_range.clone(), read_options.clone())
+                .await?;
+            let expected = if let Some(expected) = &self.expected {
+                Some(expected.iter(key_range, read_options).await?)
+            } else {
+                None
+            };
 
-                Ok(verify_iter::<StateStoreKeyedRow>(actual, expected))
-            }
+            Ok(verify_iter::<StateStoreKeyedRow>(actual, expected))
         }
 
-        #[expect(clippy::manual_async_fn)]
-        fn rev_iter(
+        async fn rev_iter(
             &self,
             key_range: TableKeyRange,
             read_options: ReadOptions,
-        ) -> impl Future<Output = StorageResult<Self::RevIter<'_>>> + Send + '_ {
-            async move {
-                let actual = self
-                    .actual
-                    .rev_iter(key_range.clone(), read_options.clone())
-                    .await?;
-                let expected = if let Some(expected) = &self.expected {
-                    Some(expected.rev_iter(key_range, read_options).await?)
-                } else {
-                    None
-                };
+        ) -> StorageResult<Self::RevIter<'_>> {
+            let actual = self
+                .actual
+                .rev_iter(key_range.clone(), read_options.clone())
+                .await?;
+            let expected = if let Some(expected) = &self.expected {
+                Some(expected.rev_iter(key_range, read_options).await?)
+            } else {
+                None
+            };
 
-                Ok(verify_iter::<StateStoreKeyedRow>(actual, expected))
-            }
+            Ok(verify_iter::<StateStoreKeyedRow>(actual, expected))
         }
 
         fn insert(

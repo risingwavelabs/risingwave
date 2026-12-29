@@ -17,7 +17,7 @@ use std::ops::Bound;
 
 use futures::{StreamExt, TryStreamExt, pin_mut};
 use itertools::Itertools;
-use risingwave_common::catalog::{ColumnDesc, ColumnId, TableId};
+use risingwave_common::catalog::{ColumnDesc, ColumnId, TableDesc, TableId};
 use risingwave_common::hash::VirtualNode;
 use risingwave_common::row::{self, OwnedRow, Row, RowExt};
 use risingwave_common::types::DataType;
@@ -26,6 +26,7 @@ use risingwave_common::util::epoch::{EpochPair, test_epoch};
 use risingwave_common::util::sort_util::OrderType;
 use risingwave_hummock_sdk::HummockReadEpoch;
 use risingwave_hummock_test::test_utils::prepare_hummock_test_env;
+use risingwave_storage::monitor::StoreLocalStatistic;
 use risingwave_storage::store::PrefetchOptions;
 use risingwave_storage::table::TableIter;
 use risingwave_storage::table::batch_table::BatchTable;
@@ -340,6 +341,88 @@ async fn test_shuffled_column_id_for_storage_table_get_row() {
         .await
         .unwrap();
     assert_eq!(get_no_exist_res, None);
+}
+
+/// The SST filters of this table are built on the first of its two pk columns.
+#[tokio::test]
+async fn test_read_with_filters_on_pk_prefix() {
+    const TEST_TABLE_ID: TableId = TableId::new(236);
+    let test_env = prepare_hummock_test_env().await;
+
+    let column_ids = [ColumnId::from(0), ColumnId::from(1)];
+    let table = gen_pbtable(
+        TEST_TABLE_ID,
+        vec![
+            ColumnDesc::unnamed(column_ids[0], DataType::Varchar),
+            ColumnDesc::unnamed(column_ids[1], DataType::Int32),
+        ],
+        vec![OrderType::ascending(), OrderType::descending()],
+        vec![0, 1],
+        1,
+    );
+    test_env.register_table(table.clone()).await;
+    let mut state =
+        StateTable::from_table_catalog_inconsistent_op(&table, test_env.storage.clone(), None)
+            .await;
+    let batch_table = BatchTable::new_partial(
+        test_env.storage.clone(),
+        column_ids.to_vec(),
+        None,
+        &TableDesc::from_pb_table(&table).try_to_protobuf().unwrap(),
+    );
+
+    let mut epoch = EpochPair::new_test_epoch(test_epoch(1));
+    test_env
+        .storage
+        .start_epoch(epoch.curr, HashSet::from_iter([TEST_TABLE_ID]));
+    state.init_epoch(epoch).await.unwrap();
+
+    let row = |a: &str, b: i32| OwnedRow::new(vec![Some(a.into()), Some(b.into())]);
+    // A flush of only a few rows is split into several SSTs, with keys missing in between.
+    for b in 1..=100 {
+        state.insert(row("abcdefgh", b));
+        state.insert(row("c", b));
+    }
+
+    epoch.inc_for_test();
+    test_env
+        .storage
+        .start_epoch(epoch.curr, HashSet::from_iter([TEST_TABLE_ID]));
+    state.commit_for_test(epoch).await.unwrap();
+    test_env.commit_epoch(epoch.prev).await;
+    let read_epoch = HummockReadEpoch::Committed(epoch.prev);
+
+    let ruled_out_ssts = || {
+        StoreLocalStatistic::flush_all();
+        let metrics = test_env.storage.version_reader().stats();
+        let counts = &metrics.bloom_filter_true_negative_counts;
+        counts
+            .with_guarded_label_values(&[&TEST_TABLE_ID.to_string(), "get"])
+            .get()
+    };
+    // No row has `b` in the first column, so the filter rules out the SST for both tables.
+    for (pk, exists, ruled_out) in [(row("abcdefgh", 1), true, 0), (row("b", 1), false, 2)] {
+        let before = ruled_out_ssts();
+        assert_eq!(state.get_row(&pk).await.unwrap().is_some(), exists);
+        let batch_row = batch_table.get_row(&pk, read_epoch).await.unwrap();
+        assert_eq!(batch_row.is_some(), exists);
+        assert_eq!(ruled_out_ssts() - before, ruled_out);
+    }
+
+    // The smallest integer is the last one in descending order, so the scan starts after all keys
+    // with the prefix, and its start key doesn't begin with the prefix.
+    let last = OwnedRow::new(vec![Some(i32::MIN.into())]);
+    let iter = batch_table
+        .batch_iter_with_pk_bounds(
+            read_epoch,
+            row("abcdefgh", 1).slice(..1),
+            (Bound::Excluded(last), Bound::Unbounded),
+            false,
+            PrefetchOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(iter.try_collect::<Vec<_>>().await.unwrap().is_empty());
 }
 
 #[tokio::test]

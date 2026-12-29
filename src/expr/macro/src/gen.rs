@@ -1166,11 +1166,9 @@ impl FunctionAttr {
                                 #update_state
                             }
                         } else {
-                            for row_id in input.visibility().iter_ones() {
-                                if row_id < range.start {
+                            for row_id in range {
+                                if unsafe { !input.visibility().is_set_unchecked(row_id) } {
                                     continue;
-                                } else if row_id >= range.end {
-                                    break;
                                 }
                                 let op = unsafe { *input.ops().get_unchecked(row_id) };
                                 #(#let_values)*

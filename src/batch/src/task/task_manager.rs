@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::{HashMap, hash_map};
+use std::mem::DropGuard;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -177,7 +178,7 @@ impl BatchManager {
     }
 
     async fn start_task_heartbeat(&self, mut state_reporter: StateReporter, task_id: TaskId) {
-        let _metric_guard = scopeguard::guard((), |_| {
+        let _metric_guard = DropGuard::new((), |_| {
             tracing::debug!("heartbeat worker for task {:?} stopped", task_id);
             self.metrics.batch_heartbeat_worker_num.dec();
         });

@@ -14,6 +14,7 @@
 
 use std::cmp;
 use std::collections::{HashMap, HashSet};
+use std::mem::DropGuard;
 use std::ops::DerefMut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -238,7 +239,7 @@ impl HummockManager {
         if !self.full_gc_state.try_start() {
             return Err(anyhow::anyhow!("failed to start GC due to an ongoing process").into());
         }
-        let _guard = scopeguard::guard(self.full_gc_state.clone(), |full_gc_state| {
+        let _guard = DropGuard::new(self.full_gc_state.clone(), |full_gc_state| {
             full_gc_state.stop()
         });
         self.metrics.full_gc_trigger_count.inc();

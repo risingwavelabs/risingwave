@@ -59,7 +59,7 @@ fn extract_slt(filepath: &Path) -> Vec<SltBlock> {
                 break;
             }
             // strip one leading space
-            content += line.strip_prefix(' ').unwrap_or(line);
+            content += line.trim_prefix(' ');
             content += "\n";
         }
         blocks.push(SltBlock {

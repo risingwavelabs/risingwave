@@ -1,0 +1,85 @@
+control substitution on
+
+statement ok
+drop source if exists pg_parallel_alter_src cascade;
+
+system ok retry 10 backoff 1s
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
+    WHERE slot_name = 'pg_parallel_alter_slot';
+    DROP PUBLICATION IF EXISTS rw_parallel_alter_pub;
+    DROP TABLE IF EXISTS public.pg_parallel_alter;
+    CREATE TABLE public.pg_parallel_alter (id int PRIMARY KEY, v text);
+    INSERT INTO public.pg_parallel_alter SELECT id, 'orig' FROM generate_series(1, 20) AS id;
+    ANALYZE public.pg_parallel_alter;
+    CREATE PUBLICATION rw_parallel_alter_pub FOR TABLE public.pg_parallel_alter;
+"
+
+statement ok
+create source pg_parallel_alter_src with (
+    connector = 'postgres-cdc',
+    hostname = '${PGHOST:localhost}',
+    port = '${PGPORT:5432}',
+    username = '${PGUSER:$USER}',
+    password = '${PGPASSWORD:}',
+    database.name = '${PGDATABASE:postgres}',
+    schema.name = 'public',
+    publication.name = 'rw_parallel_alter_pub',
+    publication.create.enable = 'false',
+    slot.name = 'pg_parallel_alter_slot',
+    auto.schema.change = 'false'
+);
+
+statement ok
+create table pg_parallel_alter (id int primary key, v varchar) with (
+    backfill.parallelism = '2',
+    backfill.num_rows_per_split = '5'
+) from pg_parallel_alter_src table 'public.pg_parallel_alter';
+
+query I retry 30 backoff 1s
+select count(*) from pg_parallel_alter;
+----
+20
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    UPDATE public.pg_parallel_alter SET v = v WHERE id IN (1, 20);
+"
+
+query I retry 30 backoff 1s
+select count(*) from rw_catalog.rw_cdc_progress p
+join rw_catalog.rw_tables t on p.job_id = t.id
+where t.name = 'pg_parallel_alter'
+  and split_total_count > 0 and split_completed_count = split_total_count;
+----
+1
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "ALTER TABLE public.pg_parallel_alter ADD COLUMN extra int;"
+
+statement ok
+alter table pg_parallel_alter add column extra int;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    INSERT INTO public.pg_parallel_alter VALUES (102, 'after-alter', 30);
+    UPDATE public.pg_parallel_alter SET v = 'updated', extra = 50 WHERE id = 5;
+    DELETE FROM public.pg_parallel_alter WHERE id = 6;
+"
+
+query ITI retry 30 backoff 1s
+select id, v, extra from pg_parallel_alter where id in (5, 6, 102) order by id;
+----
+5 updated 50
+102 after-alter 30
+
+statement ok
+drop source pg_parallel_alter_src cascade;
+
+system ok retry 10 backoff 1s
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
+    WHERE slot_name = 'pg_parallel_alter_slot';
+    DROP PUBLICATION IF EXISTS rw_parallel_alter_pub;
+    DROP TABLE IF EXISTS public.pg_parallel_alter;
+"

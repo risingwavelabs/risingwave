@@ -27,7 +27,7 @@ dependencies = [
  "regex",
  "toml 1.1.2+spec-1.1.0",
  "windows-registry",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1729,20 +1729,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "backoff"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b62ddb9cb1ec0a098ad4bbf9344d0713fa193ae1a80af55febcff2627b6a00c1"
-dependencies = [
- "futures-core",
- "getrandom 0.2.11",
- "instant",
- "pin-project-lite",
- "rand 0.8.5",
- "tokio",
-]
-
-[[package]]
 name = "backon"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3208,7 +3194,7 @@ dependencies = [
  "serde_json",
  "tinytemplate",
  "tokio",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -4641,7 +4627,7 @@ checksum = "29259db751c34980bfc44100875890c507f585323453b91936960ab1104272ca"
 dependencies = [
  "jwalk",
  "log",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -4672,7 +4658,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.2",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -5340,17 +5326,17 @@ checksum = "8fcfdc7a0362c9f4444381a9e697c79d435fe65b52a37466fc2c1184cee9edc6"
 
 [[package]]
 name = "firestore"
-version = "0.58.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5d650ddef91d2b323ea9641594e531c274204c2f15c349b6f3bc6383c484b74"
+checksum = "e7edd8d4c43a46803aa70f943abe3f5536fd79732049b81518595e8960f62bc7"
 dependencies = [
  "async-trait",
- "backoff",
+ "backon",
  "futures",
  "gcloud-sdk",
  "hex",
  "hyper",
- "jiff",
+ "jiff 1.1.1",
  "rand 0.10.1",
  "regex",
  "rsb_derive",
@@ -5960,16 +5946,16 @@ dependencies = [
 
 [[package]]
 name = "gcloud-sdk"
-version = "0.33.3"
+version = "0.34.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bfbb81834c9b141d0e2f1f16178e265a90479544175b3a850bad424a449a570a"
+checksum = "aa893c92cd876a47abc22fbc5953df2736e62f51ed9fdd0c241eaddc025eb675"
 dependencies = [
  "async-trait",
  "bytes",
  "futures",
  "google-cloud-auth",
  "hyper",
- "jiff",
+ "jiff 1.1.1",
  "once_cell",
  "prost 0.14.3",
  "prost-types 0.14.3",
@@ -6228,7 +6214,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "http",
- "jiff",
+ "jiff 0.2.46",
  "jsonwebtoken",
  "reqwest 0.13.4",
  "rustc_version",
@@ -7447,8 +7433,8 @@ version = "0.2.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "175dc66334db3b9ab9985bf8b61cfed50dc16d20964bb47f9e479adcae984a7f"
 dependencies = [
- "jiff-core",
- "jiff-static",
+ "jiff-core 0.1.8",
+ "jiff-static 0.2.46",
  "jiff-tzdb-platform",
  "js-sys",
  "log",
@@ -7457,6 +7443,20 @@ dependencies = [
  "serde_core",
  "wasm-bindgen",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core 1.1.1",
+ "jiff-static 1.1.1",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
 ]
 
 [[package]]
@@ -7469,15 +7469,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "jiff-static"
 version = "0.2.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c7b1af7547d47354bc438d797e3854601bde8f8d185780c5ba4ab27afa54f1ba"
 dependencies = [
- "jiff-core",
+ "jiff-core 0.1.8",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core 1.1.1",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
 ]
 
 [[package]]
@@ -7509,7 +7530,7 @@ dependencies = [
  "libloading 0.7.4",
  "log",
  "thiserror 1.0.63",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-sys 0.45.0",
 ]
 
@@ -7526,7 +7547,7 @@ dependencies = [
  "log",
  "simd_cesu8",
  "thiserror 2.0.21",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-link 0.2.1",
 ]
 
@@ -7599,7 +7620,7 @@ dependencies = [
  "ethnum",
  "fast-float2",
  "itoa",
- "jiff",
+ "jiff 0.2.46",
  "nom 8.0.0",
  "num-traits",
  "ordered-float 5.5.0",
@@ -9640,7 +9661,7 @@ dependencies = [
  "log",
  "mio",
  "notify-types",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-sys 0.60.2",
 ]
 
@@ -9905,7 +9926,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "walkdir",
+ "walkdir 2.5.1",
  "wasm-bindgen-futures",
  "web-time",
 ]
@@ -9990,7 +10011,7 @@ dependencies = [
  "bytes",
  "futures",
  "http",
- "jiff",
+ "jiff 0.2.46",
  "log",
  "md-5 0.11.0",
  "percent-encoding",
@@ -11700,9 +11721,9 @@ dependencies = [
 
 [[package]]
 name = "prometheus-http-query"
-version = "0.9.0"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "936d26139d1671e3281b77333edfd37b1d76b1953123721942e9385ec5aeee00"
+checksum = "0b18704406767c35aec6bbbb21dfc76774d1bced420a4aa16e9e0168a7919e43"
 dependencies = [
  "enum-as-inner 0.6.1",
  "mime",
@@ -12710,7 +12731,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "http",
- "jiff",
+ "jiff 0.2.46",
  "log",
  "mea",
  "percent-encoding",
@@ -13009,7 +13030,6 @@ dependencies = [
  "either",
  "futures",
  "futures-async-stream",
- "futures-util",
  "iceberg",
  "itertools 0.14.0",
  "linkme",
@@ -13031,7 +13051,6 @@ dependencies = [
  "risingwave_pb",
  "risingwave_rpc_client",
  "risingwave_storage",
- "scopeguard",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -13051,7 +13070,6 @@ dependencies = [
  "anyhow",
  "assert_matches",
  "async-trait",
- "bytes",
  "criterion",
  "either",
  "foyer",
@@ -13064,7 +13082,6 @@ dependencies = [
  "linkme",
  "madsim-tokio",
  "mysql_async",
- "opendal",
  "prometheus",
  "rand 0.9.5",
  "risingwave_batch",
@@ -13084,7 +13101,6 @@ dependencies = [
  "tokio-postgres",
  "tokio-stream 0.1.15",
  "tracing",
- "uuid",
  "workspace-hack",
 ]
 
@@ -13208,7 +13224,7 @@ dependencies = [
  "ipnet",
  "itertools 0.14.0",
  "itoa",
- "jiff",
+ "jiff 0.2.46",
  "jni 0.21.1",
  "jsonbb",
  "linkme",
@@ -13635,7 +13651,6 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pki-types",
  "rw_futures_util",
- "scopeguard",
  "sea-orm",
  "sea-schema",
  "serde",
@@ -13666,7 +13681,7 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
- "walkdir",
+ "walkdir 3.1.0",
  "with_options",
  "workspace-hack",
  "yup-oauth2",
@@ -13993,7 +14008,6 @@ dependencies = [
  "risingwave_storage",
  "risingwave_variables",
  "rw_futures_util",
- "scopeguard",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -14233,7 +14247,6 @@ dependencies = [
  "risingwave_sqlparser",
  "risingwave_test_runner",
  "rw_futures_util",
- "scopeguard",
  "sea-orm",
  "serde",
  "serde_json",
@@ -14439,7 +14452,7 @@ dependencies = [
  "thiserror-ext",
  "tonic-prost",
  "tracing",
- "walkdir",
+ "walkdir 3.1.0",
  "workspace-hack",
 ]
 
@@ -14464,7 +14477,7 @@ dependencies = [
  "serde_yaml",
  "tempfile",
  "thiserror-ext",
- "walkdir",
+ "walkdir 3.1.0",
  "workspace-hack",
 ]
 
@@ -14620,7 +14633,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
- "walkdir",
+ "walkdir 3.1.0",
  "winnow 1.0.1",
  "workspace-hack",
 ]
@@ -14728,7 +14741,6 @@ dependencies = [
  "risingwave_pb",
  "risingwave_rpc_client",
  "risingwave_test_runner",
- "scopeguard",
  "serde",
  "serde_bytes",
  "sled",
@@ -15048,7 +15060,7 @@ checksum = "e9e7760e252aaba7b09f4be00e36476cf585bdb68a53552ac954cdf504ab4bc9"
 dependencies = [
  "rust-embed-impl",
  "rust-embed-utils",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -15063,7 +15075,7 @@ dependencies = [
  "rust-embed-utils",
  "shellexpand",
  "syn 2.0.117",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -15074,7 +15086,7 @@ checksum = "42ffa149f6aa81b58a5b3011d01a857c4ed12c7a732d2c51947a4c7c692185f0"
 dependencies = [
  "mime_guess",
  "sha2 0.11.0",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -15348,8 +15360,20 @@ name = "rw_futures_util"
 version = "0.0.0"
 dependencies = [
  "futures",
+ "futures-async-stream",
+ "pin-project",
  "pin-project-lite",
+ "rw_futures_util_macro",
  "tokio",
+]
+
+[[package]]
+name = "rw_futures_util_macro"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -15970,7 +15994,7 @@ dependencies = [
  "hex",
  "indexmap 1.9.3",
  "indexmap 2.14.0",
- "jiff",
+ "jiff 0.2.46",
  "schemars 0.9.0",
  "schemars 1.2.3",
  "serde_core",
@@ -18467,12 +18491,24 @@ dependencies = [
 
 [[package]]
 name = "walkdir"
-version = "2.5.0"
+version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29790946404f91d9c5d06f9874efddea1dc06c5efe94541a7d6863108e3a5e4b"
+checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "walkdir"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6897e18abc193f58aec41069822e567ed64bd0a906f9fcf8165cc6e64c0f4ed7"
+dependencies = [
+ "cc",
+ "libc",
+ "same-file",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -19325,6 +19361,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-numerics"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -19434,6 +19476,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]

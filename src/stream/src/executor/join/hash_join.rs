@@ -536,11 +536,9 @@ impl<K: HashKey, S: StateStore, E: JoinEncoding> JoinHashMap<K, S, E> {
     /// Note: This will NOT remove anything from remote storage.
     pub fn take_state_opt(&mut self, key: &K) -> CacheResult<E> {
         self.metrics.total_lookup_count += 1;
-        if self.inner.contains(key) {
+        // Do not update the LRU statistics here with `peek_mut` since we will put the state back.
+        if let Some(mut state) = self.inner.peek_mut(key) {
             tracing::trace!("hit cache for join key: {:?}", key);
-            // Do not update the LRU statistics here with `peek_mut` since we will put the state
-            // back.
-            let mut state = self.inner.peek_mut(key).expect("checked contains");
             CacheResult::Hit(state.take())
         } else {
             self.metrics.lookup_miss_count += 1;
@@ -591,11 +589,8 @@ impl<K: HashKey, S: StateStore, E: JoinEncoding> JoinHashMap<K, S, E> {
     pub fn insert(&mut self, key: &K, value: JoinRow<impl Row>) -> StreamExecutorResult<()> {
         let pk = self.serialize_pk_from_row(&value.row);
 
-        // TODO(yuhao): avoid this `contains`.
-        // https://github.com/risingwavelabs/risingwave/issues/9233
-        if self.inner.contains(key) {
+        if let Some(mut entry) = self.inner.get_mut(key) {
             // Update cache
-            let mut entry = self.inner.get_mut(key).expect("checked contains");
             entry
                 .insert(pk, E::encode(&value))
                 .with_context(|| self.state.error_context(&value.row))?;

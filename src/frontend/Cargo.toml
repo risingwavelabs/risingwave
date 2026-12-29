@@ -64,7 +64,7 @@ postgres-types = { version = "0.2.6" }
 pretty-xmlish = "0.1.13"
 pretty_assertions = "1"
 prometheus = { version = "0.14", features = ["process"] }
-prometheus-http-query = "0.9.0"
+prometheus-http-query = "0.10.2"
 prost = { workspace = true }
 quick-xml = { version = "0.42", features = ["serialize"] }
 rand = { version = "0.9", features = ["small_rng"] }
@@ -84,7 +84,6 @@ risingwave_sqlparser = { workspace = true }
 risingwave_storage = { workspace = true }
 risingwave_variables = { workspace = true }
 rw_futures_util = { workspace = true }
-scopeguard = "1.2.0"
 serde = { workspace = true }
 serde_json = { version = "1", features = ["raw_value"] }
 serde_yaml = "0.9"

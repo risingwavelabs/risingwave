@@ -12,24 +12,54 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! This module contains wrappers over `Aggregator` trait that implement `order by`, `filter`,
-//! `distinct` and project.
+//! This module contains wrappers over `AggregateFunction` trait that implement `order by`, `distinct`
+//! and project, and [`agg_inputs`], which implements `filter`.
 
 mod distinct;
-mod filter;
 mod orderby;
 mod projection;
 
+use risingwave_common::array::StreamChunk;
+use risingwave_common::types::DataType;
 use risingwave_expr::Result;
-use risingwave_expr::aggregate::{AggCall, BoxedAggregateFunction, build_append_only};
+use risingwave_expr::aggregate::{
+    AggCall, AggregateFunction, BoxedAggregateFunction, build_append_only,
+};
+use risingwave_expr::expr::BoxedExpression;
 
 use self::distinct::Distinct;
-use self::filter::*;
 use self::orderby::ProjectionOrderBy;
 use self::projection::Projection;
 
-/// Build an `BoxedAggregateFunction` from `AggCall`.
-pub fn build(agg: &AggCall) -> Result<BoxedAggregateFunction> {
+/// An aggregate function, and the condition of its `FILTER` clause.
+pub struct Aggregate {
+    /// Does not check the condition: [`agg_inputs`] applies it to the input.
+    pub function: BoxedAggregateFunction,
+    condition: Option<BoxedExpression>,
+}
+
+/// Pairs each aggregate function with `chunk`, in which the rows that do not satisfy the condition are
+/// hidden. As `update_range` may be called row by row, call this once per chunk.
+pub async fn agg_inputs<'a>(
+    aggs: &'a [Aggregate],
+    chunk: &StreamChunk,
+) -> Result<Vec<(&'a dyn AggregateFunction, StreamChunk)>> {
+    let mut inputs = Vec::with_capacity(aggs.len());
+    for agg in aggs {
+        let input = match &agg.condition {
+            Some(condition) => {
+                let satisfied = condition.eval(chunk).await?.as_bool().to_bitmap();
+                chunk.clone_with_vis(chunk.visibility() & satisfied)
+            }
+            None => chunk.clone(),
+        };
+        inputs.push((&*agg.function, input));
+    }
+    Ok(inputs)
+}
+
+/// Build an [`Aggregate`] from `AggCall`.
+pub fn build(agg: &AggCall) -> Result<Aggregate> {
     let mut aggregator = build_append_only(agg)?;
 
     if agg.distinct {
@@ -45,9 +75,13 @@ pub fn build(agg: &AggCall) -> Result<BoxedAggregateFunction> {
             aggregator,
         ));
     }
-    if let Some(expr) = &agg.filter {
-        aggregator = Box::new(Filter::new(expr.clone(), aggregator));
+    let condition = agg.filter.clone();
+    if let Some(condition) = &condition {
+        assert_eq!(condition.return_type(), DataType::Boolean);
     }
 
-    Ok(aggregator)
+    Ok(Aggregate {
+        function: aggregator,
+        condition,
+    })
 }

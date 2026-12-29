@@ -19,6 +19,7 @@ use itertools::Itertools;
 use risingwave_common::bail;
 use risingwave_common::catalog::TableId;
 use risingwave_common::config::meta::default::compaction_config;
+use risingwave_common::system_param::reader::SystemParamsRead;
 use risingwave_hummock_sdk::change_log::EpochNewChangeLog;
 use risingwave_hummock_sdk::compaction_group::group_split::split_sst_with_table_ids;
 use risingwave_hummock_sdk::sstable_info::SstableInfo;
@@ -49,6 +50,7 @@ use crate::hummock::time_travel::should_mark_next_time_travel_version_snapshot;
 use crate::hummock::{
     CommittedTableChangeLogProgress, HummockManager, commit_multi_var_with_provided_txn,
 };
+use crate::model::VarTransaction;
 
 pub struct NewTableFragmentInfo {
     pub table_ids: HashSet<TableId>,
@@ -244,9 +246,10 @@ impl HummockManager {
             group_id_to_truncate_tables,
         );
 
+        let mut time_travel_snapshot_interval_counter =
+            VarTransaction::new(&mut versioning.time_travel_snapshot_interval_counter);
         if should_mark_next_time_travel_version_snapshot(&time_travel_delta) {
-            // Unable to invoke mark_next_time_travel_version_snapshot because versioning is already mutable borrowed.
-            versioning.time_travel_snapshot_interval_counter = u64::MAX;
+            *time_travel_snapshot_interval_counter = u64::MAX;
         }
 
         // Apply stats changes.
@@ -285,16 +288,23 @@ impl HummockManager {
             );
             table_metrics.inc_write_throughput(stats_value as u64);
         }
+        let saves_time_travel_metadata = self
+            .env
+            .system_params_reader()
+            .await
+            .time_travel_retention_ms()
+            > 0;
         let mut time_travel_version = None;
-        if versioning.time_travel_snapshot_interval_counter
+        if !saves_time_travel_metadata {
+            // Later versions can't be rebuilt from the last snapshot without the delta of this one.
+            *time_travel_snapshot_interval_counter = u64::MAX;
+        } else if *time_travel_snapshot_interval_counter
             >= self.env.opts.hummock_time_travel_snapshot_interval
         {
-            versioning.time_travel_snapshot_interval_counter = 0;
+            *time_travel_snapshot_interval_counter = 0;
             time_travel_version = Some(version.latest_version());
         } else {
-            versioning.time_travel_snapshot_interval_counter = versioning
-                .time_travel_snapshot_interval_counter
-                .saturating_add(1);
+            *time_travel_snapshot_interval_counter += 1;
         }
         let time_travel_tables_to_commit =
             table_compaction_group_mapping
@@ -313,8 +323,8 @@ impl HummockManager {
             .into_iter()
             .collect();
         let mut txn = self.env.meta_store_ref().conn.begin().await?;
-        let version_snapshot_sst_ids = self
-            .write_time_travel_metadata(
+        let version_snapshot_sst_ids = if saves_time_travel_metadata {
+            self.write_time_travel_metadata(
                 &txn,
                 time_travel_version,
                 time_travel_delta,
@@ -322,12 +332,17 @@ impl HummockManager {
                 &versioning.last_time_travel_snapshot_sst_ids,
                 time_travel_tables_to_commit,
             )
-            .await?;
+            .await?
+        } else {
+            None
+        };
         commit_multi_var_with_provided_txn!(
+            self.meta_store_ref(),
             txn,
             version,
             version_stats,
-            compaction_group_manager_txn
+            compaction_group_manager_txn,
+            time_travel_snapshot_interval_counter
         )?;
         if let Some(version_snapshot_sst_ids) = version_snapshot_sst_ids {
             versioning.last_time_travel_snapshot_sst_ids = version_snapshot_sst_ids;

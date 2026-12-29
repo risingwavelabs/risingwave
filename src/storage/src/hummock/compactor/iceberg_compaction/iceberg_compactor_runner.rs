@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Debug;
+use std::mem::DropGuard;
 use std::sync::{Arc, LazyLock};
 
 use derive_builder::Builder;
@@ -459,7 +460,7 @@ impl IcebergCompactionPlanRunner {
             .compact_task_pending_parallelism
             .add(input_parallelism as _);
 
-        let _release_guard = scopeguard::guard(
+        let _release_guard = DropGuard::new(
             (input_parallelism, metrics.clone()),
             |(val, metrics_guard)| {
                 metrics_guard.compact_task_pending_num.dec();

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -42,7 +43,6 @@ use crate::handler::util::{DataChunkToRowSetAdapter, to_pg_field};
 use crate::optimizer::BatchOptimizedLogicalPlanRoot;
 use crate::scheduler::SchedulerError;
 use crate::session::SessionImpl;
-use crate::utils::DropGuard;
 
 mod memory_ctx;
 mod query_planner;
@@ -205,17 +205,15 @@ pub async fn execute_datafusion_plan(
 
     let first_field_format = formats.first().copied().unwrap_or(Format::Text);
 
-    let failed_counter_guard = DropGuard::new({
-        let failed_query_counter = session
+    let failed_counter_guard = DropGuard::new(
+        session
             .env()
             .frontend_metrics
             .datafusion
             .failed_query_counter
-            .clone();
-        move || {
-            failed_query_counter.inc();
-        }
-    });
+            .clone(),
+        |failed_query_counter| failed_query_counter.inc(),
+    );
     let callback = async move {
         session
             .env()
@@ -230,7 +228,7 @@ pub async fn execute_datafusion_plan(
             .datafusion
             .completed_query_counter
             .inc();
-        failed_counter_guard.disarm();
+        DropGuard::dismiss(failed_counter_guard);
 
         Ok(())
     };

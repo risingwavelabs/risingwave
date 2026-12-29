@@ -1134,7 +1134,7 @@ impl DatabaseCheckpointControl {
                 // CDC table snapshot splits
                 let actor_cdc_table_snapshot_splits = self
                     .database_info
-                    .assign_cdc_backfill_splits(info.stream_job_fragments.stream_job_id())?;
+                    .assign_cdc_backfill_splits(info.stream_job_fragments.stream_job_id(), None)?;
 
                 // Mutation
                 let is_currently_paused = self.state.is_paused();
@@ -2139,6 +2139,7 @@ mod tests {
             specific_resource_group: Some("replacement".to_owned()),
             is_serverless_backfill: false,
             refresh_interval_sec: None,
+            finish_epoch: None,
         };
         let fragments = StreamJobFragmentsToCreate {
             inner: StreamJobFragments::new(

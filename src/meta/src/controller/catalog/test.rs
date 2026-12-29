@@ -79,7 +79,7 @@ mod tests {
             cdc_table_id: Set(None),
             vnode_count: Set(1),
             webhook_info: Set(None),
-            engine: Set(None),
+            engine: Set(Some(table::Engine::Hummock)),
             clean_watermark_index_in_pk: Set(None),
             clean_watermark_indices: Set(None),
             refreshable: Set(false),
@@ -187,6 +187,7 @@ mod tests {
             specific_resource_group: Set(None),
             is_serverless_backfill: Set(false),
             refresh_interval_sec: Set(None),
+            finish_epoch: Set(None),
         }
         .insert(txn)
         .await?;
@@ -1175,13 +1176,29 @@ mod tests {
         let txn = inner.db.begin().await?;
         let (operation, _, _, _) = mgr.finish_streaming_job_inner(&txn, job_id).await?;
         assert_eq!(operation, NotificationOperation::Update);
-        let (operation, _, _, _) = mgr.finish_streaming_job_inner(&txn, index_job_id).await?;
-        assert_eq!(operation, NotificationOperation::Update);
         let (operation, _, _, _) = mgr.finish_streaming_job_inner(&txn, source_job_id).await?;
         assert_eq!(operation, NotificationOperation::Update);
         let (operation, _, _, _) = mgr.finish_streaming_job_inner(&txn, sink_job_id).await?;
         assert_eq!(operation, NotificationOperation::Update);
         txn.commit().await?;
+        drop(inner);
+
+        mgr.finish_streaming_job(index_job_id, 233).await?;
+        let notification = notification_rx
+            .recv()
+            .await
+            .expect("frontend should receive an updating notification")
+            .into_notification()
+            .expect("updating notification should be valid");
+        assert_eq!(notification.operation(), NotificationOperation::Update);
+        let Some(NotificationInfo::ObjectGroup(object_group)) = notification.info else {
+            panic!("unexpected notification: {notification:?}");
+        };
+        assert!(object_group.objects.iter().any(|object| matches!(
+            &object.object_info,
+            Some(PbObjectInfo::Table(table))
+                if table.id == index_table_id && table.finish_epoch == Some(233)
+        )));
 
         Ok(())
     }
@@ -1443,6 +1460,7 @@ mod tests {
             specific_resource_group: Set(None),
             is_serverless_backfill: Set(false),
             refresh_interval_sec: Set(None),
+            finish_epoch: Set(None),
         }
         .insert(&txn)
         .await?;
@@ -2534,6 +2552,7 @@ mod tests {
             specific_resource_group: Set(None),
             is_serverless_backfill: Set(false),
             refresh_interval_sec: Set(None),
+            finish_epoch: Set(None),
         }
         .insert(&txn)
         .await?;
@@ -2736,6 +2755,7 @@ mod tests {
             specific_resource_group: Set(None),
             is_serverless_backfill: Set(false),
             refresh_interval_sec: Set(None),
+            finish_epoch: Set(None),
         }
         .insert(&txn)
         .await?;

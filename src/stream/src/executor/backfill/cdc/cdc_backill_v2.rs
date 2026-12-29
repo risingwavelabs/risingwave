@@ -523,19 +523,8 @@ impl<S: StateStore> ParallelizedCdcBackfillExecutor<S> {
                                                 continue 'backfill_stream;
                                             }
 
-                                            // TODO(zw): re-enable
-                                            // let chunk_cdc_offset =
-                                            //     get_cdc_chunk_last_offset(&offset_parse_func, &chunk)?;
-                                            // if *self.external_table.table_type()
-                                            //     == ExternalCdcTableType::Postgres
-                                            //     && let Some(cur) = actor_cdc_offset_low.as_ref()
-                                            //     && let Some(chunk_offset) = chunk_cdc_offset
-                                            //     && chunk_offset < *cur
-                                            // {
-                                            //     continue;
-                                            // }
-
-                                            // emit chunks belonging to past splits which are processed
+                                            // A PostgreSQL transaction can write a row before the split's low LSN
+                                            // but commit after the snapshot. Route changes by split progress.
                                             let chunk = mapping_chunk(chunk, &self.output_indices);
                                             let (forwarded_chunk, buffered_chunk) = route_cdc_chunk(
                                                 chunk,
@@ -829,14 +818,6 @@ impl<S: StateStore> ParallelizedCdcBackfillExecutor<S> {
 
                         let chunk_cdc_offset =
                             get_cdc_chunk_last_offset(&offset_parse_func, &chunk)?;
-                        // // TODO(zw): re-enable
-                        // if *self.external_table.table_type() == ExternalCdcTableType::Postgres
-                        //     && let Some(cur) = actor_cdc_offset_low.as_ref()
-                        //     && let Some(ref chunk_offset) = chunk_cdc_offset
-                        //     && *chunk_offset < *cur
-                        // {
-                        //     continue;
-                        // }
 
                         // should_report_actor_backfill_done is set to true at most once.
                         if let Some(high) = actor_cdc_offset_high.as_ref() {

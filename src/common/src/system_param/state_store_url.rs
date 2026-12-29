@@ -136,14 +136,14 @@ mod tests {
 
     #[test]
     fn test_url_without_credentials_is_unchanged() {
-        let url: StateStoreUrl = "hummock+s3://bucket-name".parse().unwrap();
+        let url: StateStoreUrl = "hummock+s3://bucket-name".parse().into_ok();
 
         assert_eq!(url.to_string(), "hummock+s3://bucket-name");
     }
 
     #[test]
     fn test_redact_username_without_password() {
-        let url: StateStoreUrl = "hummock+minio://admin@localhost/bucket".parse().unwrap();
+        let url: StateStoreUrl = "hummock+minio://admin@localhost/bucket".parse().into_ok();
 
         assert_eq!(url.to_string(), "hummock+minio://****@localhost/bucket");
     }
@@ -167,7 +167,7 @@ mod tests {
             "hummock+minio://admin:p@ss@localhost:9000/bucket",
             "hummock+minio://ad@min:secret@localhost:9000/bucket",
         ] {
-            let url: StateStoreUrl = url.parse().unwrap();
+            let url: StateStoreUrl = url.parse().into_ok();
 
             assert_eq!(
                 url.to_string(),

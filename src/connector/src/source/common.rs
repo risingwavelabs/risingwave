@@ -15,8 +15,8 @@
 use std::collections::HashMap;
 
 use futures::{Stream, StreamExt, TryStreamExt};
-use futures_async_stream::try_stream;
 use risingwave_common::array::StreamChunk;
+use rw_futures_util::try_stream;
 
 use crate::error::{ConnectorError, ConnectorResult};
 use crate::parser::ParserConfig;
@@ -44,10 +44,7 @@ pub(crate) async fn into_chunk_stream(
             SourceReaderEvent::SplitProgress(_) => None,
         })
     });
-    #[for_await]
-    for chunk in event_stream {
-        yield chunk?;
-    }
+    yield_from!(event_stream);
 }
 
 #[try_stream(boxed, ok = SourceReaderEvent, error = ConnectorError)]
@@ -124,8 +121,5 @@ pub(crate) async fn into_chunk_event_stream(
 
     let parser =
         crate::parser::ByteStreamSourceParserImpl::create(parser_config, source_ctx).await?;
-    #[for_await]
-    for event in parser.parse_stream_with_events(data_stream) {
-        yield event?;
-    }
+    yield_from!(parser.parse_stream_with_events(data_stream));
 }

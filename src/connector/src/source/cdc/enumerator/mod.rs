@@ -39,6 +39,7 @@ use crate::source::cdc::external::mysql::{
     build_mariadb_connection_pool, build_mysql_connection_pool,
 };
 use crate::source::cdc::external::sql_server::SqlServerCdcTimeouts;
+use crate::source::cdc::postgres::CURRENT_LSN;
 use crate::source::cdc::split::{extract_binlog_file_seq, parse_sql_server_lsn_str};
 use crate::source::cdc::{
     CdcProperties, CdcSourceType, CdcSourceTypeTrait, DebeziumCdcSplit, Mariadb, Mongodb, Mysql,
@@ -247,16 +248,17 @@ impl<T: CdcSourceTypeTrait> DebeziumSplitEnumerator<T> {
             .await
             .context("failed to create the PostgreSQL client")?;
 
-        let query = "SELECT confirmed_flush_lsn, pg_current_wal_lsn() \
-            FROM pg_replication_slots WHERE slot_name = $1";
+        let query = format!(
+            "SELECT confirmed_flush_lsn, {CURRENT_LSN} FROM pg_replication_slots WHERE slot_name = $1"
+        );
         let row = client
-            .query_opt(query, &[&slot_name])
+            .query_opt(&query, &[&slot_name])
             .await
             .context("failed to query PostgreSQL LSNs")?;
         match row {
             Some(row) => {
                 let confirmed_flush_lsn: Option<PgLsn> = row.get(0);
-                let upstream_max_lsn: PgLsn = row.get(1);
+                let upstream_max_lsn: PgLsn = row.try_get(1)?;
                 Ok(Some((
                     confirmed_flush_lsn.map(Into::into),
                     upstream_max_lsn.into(),

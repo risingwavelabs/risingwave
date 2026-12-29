@@ -629,6 +629,13 @@
     INNER JOIN t3 ON t3.id=t2.t3_id;
   expected_outputs:
     - stream_plan
+- name: read the primary table if the predicate covers its primary key, although an index matches more columns
+  sql: |
+    create table t (a int, b int primary key, c int);
+    create index idx on t(a);
+    select c from t where a = 1 and b = 2;
+  expected_outputs:
+    - batch_plan
 - name: stream index selection with casted group key
   sql: |
     create table t (transacttime timestamp, mark_price double precision);
@@ -731,5 +738,25 @@
     create materialized view m as select count(*) as cnt from t;
     create index mi on m(cnt);
     select * from m;
+  expected_outputs:
+  - batch_plan
+- name: time travel reads an index only if it was created before the queried time
+  sql: |
+    create table t (a int primary key, b int);
+    create index i_b on t(b);
+    explain select a from t for system_time as of '2000-02-20 12:13:14' where b = 1
+    union all
+    select a from t for system_time as of now() where b = 1;
+  expected_outputs:
+  - explain_output
+- name: lookup join by the same columns prefers the index with the best filters, then the one with the smallest rows, if the rows are distributed by the same columns
+  sql: |
+    create table p (a int, b int);
+    create table t (id int, a int, b int, x int, y int, z int, primary key (b, id));
+    create index i_ab on t(a, b);
+    create index i_a_x on t(a) include (x);
+    create index i_ab_xy on t(a, b) include (x, y);
+    create index i_ba_x on t(b, a) include (x);
+    select t.x from p join t on p.a = t.a and p.b = t.b;
   expected_outputs:
   - batch_plan

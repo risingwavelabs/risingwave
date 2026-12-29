@@ -175,6 +175,11 @@ public abstract class DbzConnectorConfig {
         return resolvedDbzProps;
     }
 
+    /** Resolves any settings that depend on the upstream server at reader startup. */
+    public Properties prepareForStreaming() {
+        return getResolvedDebeziumProps();
+    }
+
     public String getHost() {
         return userProps.get(HOST);
     }
