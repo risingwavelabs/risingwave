@@ -48,10 +48,9 @@ use risingwave_pb::ddl_service::drop_table_request::PbSourceId;
 use risingwave_pb::ddl_service::replace_job_plan::ReplaceMaterializedView;
 use risingwave_pb::ddl_service::{streaming_job_resource_type, *};
 use risingwave_pb::frontend_service::GetTableReplacePlanRequest;
-use risingwave_pb::meta::event_log;
 use risingwave_pb::meta::table_parallelism::{FixedParallelism, Parallelism};
+use risingwave_pb::meta::{ApplyThrottleRequest, ThrottleTarget, event_log};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
-use risingwave_pb::stream_plan::throttle_mutation::ThrottleConfig;
 use thiserror_ext::AsReport;
 use tokio::sync::oneshot::Sender;
 use tokio::task::JoinHandle;
@@ -1998,21 +1997,16 @@ impl DdlService for DdlServiceImpl {
         {
             let OptionalAssociatedSourceId::AssociatedSourceId(source_id) =
                 table_catalog.optional_associated_source_id.unwrap();
-            let fragment_nodes = self
-                .metadata_manager
-                .update_source_rate_limit_by_source_id(source_id, source_rate_limit)
-                .await?;
-            let throttle_config = ThrottleConfig {
-                throttle_type: risingwave_pb::common::ThrottleType::Source.into(),
-                rate_limit: source_rate_limit,
-            };
-            let config = fragment_nodes
-                .into_iter()
-                .map(|(fragment_id, stream_node)| (fragment_id, (throttle_config, stream_node)))
-                .collect();
-            let _ = self
-                .barrier_scheduler
-                .run_command(database_id, Command::Throttle { config })
+            self.barrier_scheduler
+                .run_command(
+                    database_id,
+                    Command::ThrottleIntent(ApplyThrottleRequest {
+                        throttle_target: ThrottleTarget::Source.into(),
+                        throttle_type: risingwave_pb::common::ThrottleType::Source.into(),
+                        id: source_id.as_raw_id(),
+                        rate: source_rate_limit,
+                    }),
+                )
                 .await?;
         }
 

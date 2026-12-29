@@ -29,7 +29,6 @@ use risingwave_meta::manager::iceberg_compaction::IcebergCompactionManagerRef;
 use risingwave_meta::stream::{GlobalRefreshManagerRef, SourceManagerRunningInfo};
 use risingwave_meta::{MetaError, model};
 use risingwave_meta_model::{ConnectionId, FragmentId, JobStatus, SourceId, StreamingParallelism};
-use risingwave_pb::common::ThrottleType;
 use risingwave_pb::meta::alter_connector_props_request::AlterConnectorPropsObject;
 use risingwave_pb::meta::cancel_creating_jobs_request::Jobs;
 use risingwave_pb::meta::list_actor_splits_response::FragmentType;
@@ -43,7 +42,6 @@ use risingwave_pb::meta::table_fragments::PbState;
 use risingwave_pb::meta::table_fragments::fragment::PbFragmentDistributionType;
 use risingwave_pb::meta::*;
 use risingwave_pb::stream_plan::stream_node::NodeBody;
-use risingwave_pb::stream_plan::throttle_mutation::ThrottleConfig;
 use tonic::{Request, Response, Status};
 
 use crate::barrier::{BarrierScheduler, Command};
@@ -207,89 +205,24 @@ impl StreamManagerService for StreamServiceImpl {
     ) -> Result<Response<ApplyThrottleResponse>, Status> {
         let request = request.into_inner();
 
-        // Decode enums from raw i32 fields to handle decoupled target/type.
         let throttle_target = request.throttle_target();
-        let mut throttle_type = request.throttle_type();
-
-        let raw_object_id: u32;
-        let fragments: HashMap<FragmentId, _>;
-
-        match (throttle_type, throttle_target) {
-            (ThrottleType::Source, ThrottleTarget::Source | ThrottleTarget::Table) => {
-                fragments = self
-                    .metadata_manager
-                    .update_source_rate_limit_by_source_id(request.id.into(), request.rate)
-                    .await?;
-                raw_object_id = request.id;
-            }
-            (ThrottleType::Backfill, ThrottleTarget::Mv)
-            | (ThrottleType::Backfill, ThrottleTarget::Sink)
-            | (ThrottleType::Backfill, ThrottleTarget::Table) => {
-                fragments = self
-                    .metadata_manager
-                    .update_backfill_rate_limit_by_job_id(JobId::from(request.id), request.rate)
-                    .await?;
-                raw_object_id = request.id;
-            }
-            (ThrottleType::Dml, ThrottleTarget::Table) => {
-                fragments = self
-                    .metadata_manager
-                    .update_dml_rate_limit_by_job_id(JobId::from(request.id), request.rate)
-                    .await?;
-                raw_object_id = request.id;
-            }
-            (ThrottleType::Sink, ThrottleTarget::Sink) => {
-                fragments = self
-                    .metadata_manager
-                    .update_sink_rate_limit_by_sink_id(request.id.into(), request.rate)
-                    .await?;
-                raw_object_id = request.id;
-            }
-            // FIXME(kwannoel): specialize for throttle type x target
-            (_, ThrottleTarget::Fragment) => {
-                let fragment_id = request.id.into();
-                let (resolved_type, stream_node) = self
-                    .metadata_manager
-                    .update_fragment_rate_limit_by_fragment_id(
-                        fragment_id,
-                        throttle_type,
-                        request.rate,
-                    )
-                    .await?;
-                throttle_type = resolved_type;
-                fragments = [(fragment_id, stream_node)].into_iter().collect();
-                let job_id = self
-                    .metadata_manager
-                    .catalog_controller
-                    .get_fragment_streaming_job_id(fragment_id)
-                    .await?;
-                raw_object_id = job_id.as_raw_id();
-            }
-            _ => {
-                return Err(Status::invalid_argument(format!(
-                    "unsupported throttle target/type: {:?}/{:?}",
-                    throttle_target, throttle_type
-                )));
-            }
+        let metadata = &self.metadata_manager;
+        let raw_object_id = if throttle_target == ThrottleTarget::Fragment {
+            metadata
+                .catalog_controller
+                .get_fragment_streaming_job_id(request.id.into())
+                .await?
+                .as_raw_id()
+        } else {
+            request.id
         };
-
-        let database_id = self
-            .metadata_manager
+        let database_id = metadata
             .catalog_controller
             .get_object_database_id(raw_object_id)
             .await?;
 
-        let throttle_config = ThrottleConfig {
-            rate_limit: request.rate,
-            throttle_type: throttle_type.into(),
-        };
-        let config = fragments
-            .into_iter()
-            .map(|(fragment_id, stream_node)| (fragment_id, (throttle_config, stream_node)))
-            .collect();
-        let _i = self
-            .barrier_scheduler
-            .run_command(database_id, Command::Throttle { config })
+        self.barrier_scheduler
+            .run_command(database_id, Command::ThrottleIntent(request))
             .await?;
 
         Ok(Response::new(ApplyThrottleResponse { status: None }))

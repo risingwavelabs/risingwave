@@ -360,6 +360,7 @@ impl CheckpointControl {
                     Command::RescheduleIntent { .. }
                     | Command::ReplaceStreamJob(_)
                     | Command::SourceChangeSplit(_)
+                    | Command::ThrottleIntent(_)
                     | Command::Throttle { .. }
                     | Command::CreateSubscription { .. }
                     | Command::ConnectorPropsChange(_)

@@ -884,6 +884,9 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                     } else {
                         new_barrier
                     };
+                    if !new_barrier.resolve_throttle(&*self.context).await {
+                        continue;
+                    }
                     match Self::prepare_snapshot_backfill(
                         &*self.context,
                         &mut self.completing_task,

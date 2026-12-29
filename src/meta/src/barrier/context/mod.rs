@@ -91,6 +91,10 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
     ) -> impl Future<Output = MetaResult<HummockVersionStats>> + Send + '_;
 
     async fn next_scheduled(&self) -> Scheduled;
+    async fn apply_throttle(
+        &self,
+        request: risingwave_pb::meta::ApplyThrottleRequest,
+    ) -> MetaResult<crate::barrier::command::ThrottleConfigMap>;
     async fn abort_and_mark_blocked(
         &self,
         recovery: RecoveryStart,

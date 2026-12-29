@@ -51,6 +51,27 @@ pub(super) struct NewBarrier<'a> {
 }
 
 impl NewBarrier<'_> {
+    /// Recovery can reject or drain queued requests. Only write the catalog after
+    /// dequeue, outside the cancellable select, in the same order as barrier injection.
+    pub(super) async fn resolve_throttle(
+        &mut self,
+        context: &impl GlobalBarrierWorkerContext,
+    ) -> bool {
+        if let Some((command, _)) = &mut self.command
+            && let Command::ThrottleIntent(request) = command
+        {
+            match context.apply_throttle(*request).await {
+                Ok(config) => *command = Command::Throttle { config },
+                Err(err) => {
+                    let (_, notifier) = self.command.take().expect("matched throttle intent");
+                    notifier.notify_start_failed(err);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Reset the periodic timer of the database, unless the barrier is the periodic one, and
     /// update its checkpoint counter. Call this only after the barrier is injected; a barrier
     /// discarded before injection, e.g. a no-op or rejected reschedule intent, is dropped
@@ -788,9 +809,87 @@ impl ScheduledBarriers {
 mod tests {
     use futures::FutureExt;
     use risingwave_meta_model::PartialGraphId;
+    use risingwave_pb::common::ThrottleType;
+    use risingwave_pb::meta::{ApplyThrottleRequest, ThrottleTarget};
+    use risingwave_pb::stream_plan::throttle_mutation::ThrottleConfig;
 
     use super::*;
     use crate::barrier::RescheduleContext;
+
+    fn throttle(rate: u32) -> Command {
+        Command::ThrottleIntent(ApplyThrottleRequest {
+            throttle_target: ThrottleTarget::Fragment.into(),
+            throttle_type: ThrottleType::SyncLogStoreRead.into(),
+            id: 2,
+            rate: Some(rate),
+        })
+    }
+
+    #[tokio::test]
+    async fn test_recovery_rejects_throttle_before_catalog_update() {
+        use crate::hummock::test_utils::setup_compute_env;
+
+        let (_, hummock, ..) = setup_compute_env(1234).await;
+        let database_id = DatabaseId::from(1);
+        for scope in [Some(database_id), None] {
+            let (scheduler, scheduled) = BarrierScheduler::new_pair(hummock.clone());
+            let queued = scheduler
+                .schedule_command(database_id, throttle(1))
+                .unwrap();
+            scheduled.abort_and_mark_blocked(scope, "recovering");
+            assert!(queued.await.is_err());
+            assert!(
+                scheduler
+                    .run_command(database_id, throttle(2))
+                    .await
+                    .is_err()
+            );
+            scheduled.mark_ready(match scope {
+                Some(id) => MarkReadyOptions::Database(id),
+                None => MarkReadyOptions::Global {
+                    failed_databases: HashMap::new(),
+                },
+            });
+            assert!(scheduled.next_scheduled().now_or_never().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_throttle_order() {
+        use crate::hummock::test_utils::setup_compute_env;
+
+        let (_, hummock, ..) = setup_compute_env(1234).await;
+        let (scheduler, scheduled) = BarrierScheduler::new_pair(hummock);
+        let database_id = DatabaseId::from(1);
+        let (context, tx) = MockGlobalBarrierWorkerContext::new();
+        let mut periodic = PeriodicBarriers::default();
+        let first = scheduler
+            .schedule_command(database_id, throttle(42))
+            .unwrap();
+        let invalid = scheduler
+            .schedule_command(database_id, throttle(0))
+            .unwrap();
+        let second = scheduler
+            .schedule_command(database_id, throttle(1))
+            .unwrap();
+        for expected in [42, 0, 1] {
+            tx.send(scheduled.next_scheduled().await).unwrap();
+            let mut barrier = periodic.next_barrier(&context).await;
+            if expected == 0 {
+                assert!(!barrier.resolve_throttle(&context).await);
+                continue;
+            }
+            assert!(barrier.resolve_throttle(&context).await);
+            let Some((Command::Throttle { config }, notifier)) = barrier.command else {
+                panic!("expected resolved throttle command");
+            };
+            assert_eq!(config[&2_u32].0.rate_limit, Some(expected));
+            notifier.start().started();
+        }
+        first.await.unwrap();
+        assert!(invalid.await.is_err());
+        second.await.unwrap();
+    }
 
     fn create_test_database(
         id: u32,
@@ -846,6 +945,23 @@ mod tests {
             _commit_info: crate::hummock::CommitEpochInfo,
         ) -> MetaResult<risingwave_pb::hummock::HummockVersionStats> {
             unimplemented!()
+        }
+
+        async fn apply_throttle(
+            &self,
+            request: ApplyThrottleRequest,
+        ) -> MetaResult<crate::barrier::command::ThrottleConfigMap> {
+            if request.rate == Some(0) {
+                return Err(MetaError::invalid_parameter("invalid rate"));
+            }
+            let config = ThrottleConfig {
+                rate_limit: request.rate,
+                throttle_type: request.throttle_type,
+            };
+            Ok(HashMap::from([(
+                request.id.into(),
+                (config, Default::default()),
+            )]))
         }
 
         async fn abort_and_mark_blocked(

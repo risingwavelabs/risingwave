@@ -530,6 +530,9 @@ pub enum Command {
     /// changed splits.
     SourceChangeSplit(SplitState),
 
+    /// Apply the catalog change only once the barrier worker takes this request.
+    ThrottleIntent(risingwave_pb::meta::ApplyThrottleRequest),
+
     /// `Throttle` command generates a `Throttle` barrier with the given throttle config to change
     /// the `rate_limit` of executors. `throttle_type` specifies which executor kinds should apply it.
     Throttle {
@@ -656,7 +659,7 @@ impl std::fmt::Display for Command {
                 write!(f, "ReplaceStreamJob: {}", plan.streaming_job)
             }
             Command::SourceChangeSplit { .. } => write!(f, "SourceChangeSplit"),
-            Command::Throttle { .. } => write!(f, "Throttle"),
+            Command::ThrottleIntent(_) | Command::Throttle { .. } => write!(f, "Throttle"),
             Command::CreateSubscription {
                 subscription_id, ..
             } => write!(f, "CreateSubscription: {subscription_id}"),

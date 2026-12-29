@@ -2795,6 +2795,8 @@ impl CatalogController {
                 fragment::Column::StreamNode,
             ])
             .filter(fragment::Column::JobId.eq(job_id))
+            // Job and fragment ALTERs can update different limits in the same plan.
+            .lock_exclusive()
             .into_tuple()
             .all(&txn)
             .await?;
@@ -2858,6 +2860,7 @@ impl CatalogController {
                     fragment::Column::FragmentTypeMask,
                     fragment::Column::StreamNode,
                 ])
+                .lock_exclusive()
                 .into_tuple()
                 .one(&txn)
                 .await?
