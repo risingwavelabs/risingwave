@@ -17,6 +17,7 @@ use std::sync::{Arc, LazyLock};
 
 use anyhow::Context;
 use either::Either;
+use fixedbitset::FixedBitSet;
 use iceberg::arrow::type_to_arrow_type;
 use iceberg::spec::Transform;
 use itertools::Itertools;
@@ -27,7 +28,7 @@ use risingwave_common::array::arrow::arrow_schema_iceberg::DataType as ArrowData
 use risingwave_common::bail;
 use risingwave_common::catalog::{
     ColumnCatalog, ICEBERG_SINK_PREFIX, ObjectId, RISINGWAVE_ICEBERG_ROW_ID, ROW_ID_COLUMN_NAME,
-    Schema, target_columns_to_visible_positions, written_target_column_ids,
+    Schema, target_columns_to_visible_positions,
 };
 use risingwave_common::license::Feature;
 use risingwave_common::secret::LocalSecretManager;
@@ -65,7 +66,7 @@ use crate::binder::{Binder, Relation};
 use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::table_catalog::TableType;
 use crate::error::{ErrorCode, Result, RwError};
-use crate::expr::{ExprImpl, InputRef, rewrite_now_to_proctime};
+use crate::expr::{ExprImpl, ExprRewriter, InputRef, rewrite_now_to_proctime};
 use crate::handler::HandlerArgs;
 use crate::handler::alter_table_column::fetch_table_catalog_for_alter;
 use crate::handler::create_mv::{
@@ -87,7 +88,9 @@ use crate::scheduler::streaming_manager::CreatingStreamingJobInfo;
 use crate::session::SessionImpl;
 use crate::session::current::notice_to_user;
 use crate::stream_fragmenter::{GraphJobType, build_graph_with_strategy};
-use crate::utils::{resolve_connection_ref_and_secret_ref, resolve_privatelink_in_with_option};
+use crate::utils::{
+    ColIndexMapping, resolve_connection_ref_and_secret_ref, resolve_privatelink_in_with_option,
+};
 use crate::{Explain, Planner, TableCatalog, WithOptions, WithOptionsSecResolved};
 
 static SINK_ALLOWED_CONNECTION_CONNECTOR: LazyLock<HashSet<PbConnectionType>> =
@@ -554,27 +557,81 @@ pub async fn gen_sink_plan(
             col_names.as_deref(),
             sink_catalog.visible_columns().count(),
         );
-        sink_catalog.target_column_ids =
-            written_target_column_ids(&table_columns_without_system_columns, &positions);
+        let generated_column_exprs = LogicalSource::derive_output_exprs_from_generated_columns(
+            &table_columns_without_system_columns,
+        )?
+        .unwrap_or_default();
+        let mut dml_column_count = 0;
+        let dml_positions = table_columns_without_system_columns
+            .iter()
+            .map(|column| {
+                (!column.is_generated()).then(|| {
+                    dml_column_count += 1;
+                    dml_column_count - 1
+                })
+            })
+            .collect_vec();
+        let mut sink_computed_columns =
+            FixedBitSet::with_capacity(table_columns_without_system_columns.len());
+        let mut sink_read_dml_positions = FixedBitSet::with_capacity(dml_column_count);
+        for (idx, expr) in generated_column_exprs.iter().enumerate() {
+            if table_columns_without_system_columns[idx].is_generated()
+                && table_catalog
+                    .pk()
+                    .iter()
+                    .any(|order| order.column_index == idx)
+            {
+                sink_computed_columns.insert(idx);
+                sink_read_dml_positions.union_with(&expr.collect_input_refs(dml_column_count));
+            }
+        }
+        let emitted_indices = (0..table_columns_without_system_columns.len())
+            .filter(|idx| {
+                positions[*idx].is_some()
+                    || table_catalog.distribution_key().contains(idx)
+                    || sink_computed_columns.contains(*idx)
+                    || dml_positions[*idx]
+                        .is_some_and(|position| sink_read_dml_positions.contains(position))
+            })
+            .collect_vec();
+        let emitted_columns = emitted_indices
+            .iter()
+            .map(|idx| table_columns_without_system_columns[*idx].clone())
+            .collect_vec();
+        let emitted_positions = emitted_indices
+            .iter()
+            .map(|idx| positions[*idx])
+            .collect_vec();
         let exprs = derive_default_column_project_for_sink(
             &sink_catalog,
             sink_plan.schema(),
-            &table_columns_without_system_columns,
-            &positions,
+            &emitted_columns,
+            &emitted_positions,
         )?;
 
         let logical_project = generic::Project::new(exprs, sink_plan);
 
         sink_plan = StreamProject::new(logical_project).into();
 
-        let exprs = LogicalSource::derive_output_exprs_from_generated_columns(
-            &table_columns_without_system_columns,
-        )?;
-
-        if let Some(exprs) = exprs {
+        if !sink_computed_columns.is_clear() {
+            let mut emitted_dml_positions = vec![None; dml_column_count];
+            for (emitted_dml_position, dml_position) in emitted_indices
+                .iter()
+                .filter_map(|idx| dml_positions[*idx])
+                .enumerate()
+            {
+                emitted_dml_positions[dml_position] = Some(emitted_dml_position);
+            }
+            let mut emitted_dml_mapping =
+                ColIndexMapping::new(emitted_dml_positions, sink_plan.schema().len());
+            let exprs = emitted_indices
+                .iter()
+                .map(|idx| emitted_dml_mapping.rewrite_expr(generated_column_exprs[*idx].clone()))
+                .collect_vec();
             let logical_project = generic::Project::new(exprs, sink_plan);
             sink_plan = StreamProject::new(logical_project).into();
         }
+        sink_catalog.original_target_columns = emitted_columns;
     };
 
     Ok(SinkPlanContext {
@@ -778,26 +835,19 @@ async fn create_sink_or_replace(
             );
         }
 
-        match &mode {
-            SinkCreateMode::Create { .. } => {
-                if let Some(table_catalog) = &target_table_catalog {
-                    sink.original_target_columns = table_catalog.columns_without_system_columns();
-                }
+        if let SinkCreateMode::Replace { original_sink } = &mode {
+            if target_table_catalog.is_some() {
+                return Err(ErrorCode::NotSupported(
+                    "REPLACE SINK INTO TABLE is not supported yet".to_owned(),
+                    "replace ordinary sinks first".to_owned(),
+                )
+                .into());
             }
-            SinkCreateMode::Replace { original_sink } => {
-                if target_table_catalog.is_some() {
-                    return Err(ErrorCode::NotSupported(
-                        "REPLACE SINK INTO TABLE is not supported yet".to_owned(),
-                        "replace ordinary sinks first".to_owned(),
-                    )
-                    .into());
-                }
 
-                sink.schema_id = original_sink.schema_id;
-                sink.database_id = original_sink.database_id;
-                sink.name = original_sink.name.clone();
-                sink.owner = original_sink.owner;
-            }
+            sink.schema_id = original_sink.schema_id;
+            sink.database_id = original_sink.database_id;
+            sink.name = original_sink.name.clone();
+            sink.owner = original_sink.owner;
         }
 
         let backfill_order =

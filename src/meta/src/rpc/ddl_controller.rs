@@ -31,6 +31,8 @@ use risingwave_common::id::{JobId, TableId};
 use risingwave_common::secret::{LocalSecretManager, SecretEncryption};
 use risingwave_common::system_param::adaptive_parallelism_strategy::parse_strategy;
 use risingwave_common::system_param::reader::SystemParamsRead;
+use risingwave_common::types::DataType;
+use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_cont_mut;
 use risingwave_common::{bail, bail_not_implemented};
 use risingwave_connector::WithOptionsSecResolved;
@@ -59,7 +61,8 @@ use risingwave_pb::ddl_service::{
 };
 use risingwave_pb::expr::expr_node::RexNode;
 use risingwave_pb::meta::table_fragments::fragment::FragmentDistributionType as PbFragmentDistributionType;
-use risingwave_pb::plan_common::{PbColumnCatalog, PbExternalTableDesc};
+use risingwave_pb::plan_common::column_desc::GeneratedOrDefaultColumn;
+use risingwave_pb::plan_common::{PbColumnCatalog, PbColumnDesc, PbExternalTableDesc};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{
     PbDispatchOutputMapping, PbStreamFragmentGraph, PbStreamNode, PbUpstreamSinkInfo,
@@ -149,6 +152,8 @@ impl StreamingJobId {
 pub struct ReplaceStreamJobInfo {
     pub streaming_job: StreamingJob,
     pub fragment_graph: StreamFragmentGraphProto,
+    /// Whether a new table may drop a column that a sink into the table emits.
+    pub allow_drop_column_used_by_sink: bool,
 }
 
 #[derive(Display)]
@@ -499,7 +504,15 @@ impl DdlController {
                 DdlCommand::ReplaceStreamJob(ReplaceStreamJobInfo {
                     streaming_job,
                     fragment_graph,
-                }) => ctrl.replace_job(streaming_job, fragment_graph).await,
+                    allow_drop_column_used_by_sink,
+                }) => {
+                    ctrl.replace_job(
+                        streaming_job,
+                        fragment_graph,
+                        allow_drop_column_used_by_sink,
+                    )
+                    .await
+                }
                 DdlCommand::AlterName(relation, name) => ctrl.alter_name(relation, &name).await,
                 DdlCommand::AlterObjectOwner(object, owner_id) => {
                     ctrl.alter_owner(object, owner_id).await
@@ -1578,6 +1591,7 @@ impl DdlController {
         &self,
         mut streaming_job: StreamingJob,
         fragment_graph: StreamFragmentGraphProto,
+        allow_drop_column_used_by_sink: bool,
     ) -> MetaResult<NotificationVersion> {
         match &streaming_job {
             StreamingJob::Table(..)
@@ -1811,7 +1825,17 @@ impl DdlController {
                     .catalog_controller
                     .get_all_upstream_sink_infos(table, union_fragment.fragment_id as _)
                     .await?;
-                reject_discarded_sink_columns(table, &upstream_infos)?;
+                let original_columns = self
+                    .metadata_manager
+                    .catalog_controller
+                    .get_table_columns(table.id)
+                    .await?;
+                reject_sink_column_changes(
+                    &original_columns,
+                    table,
+                    &upstream_infos,
+                    allow_drop_column_used_by_sink,
+                )?;
                 refill_upstream_sink_union_in_table(&mut union_fragment.nodes, &upstream_infos);
 
                 for upstream_info in &upstream_infos {
@@ -2055,12 +2079,6 @@ impl DdlController {
             let target_table = tables
                 .first()
                 .ok_or_else(|| MetaError::catalog_id_not_found("table", *table_id))?;
-            if sink.target_column_ids.is_empty() {
-                return Err(MetaError::invalid_parameter(format!(
-                    "sink \"{}\" writes no column of table \"{}\"",
-                    sink.name, target_table.name
-                )));
-            }
             let sink_fragment = stream_job_fragments
                 .sink_fragment()
                 .ok_or_else(|| anyhow::anyhow!("sink fragment not found for sink {}", sink.id))?;
@@ -2072,20 +2090,55 @@ impl DdlController {
             let upstream_sink_info = build_upstream_sink_info(
                 sink.id,
                 sink.name.clone(),
-                &sink.target_column_ids,
                 sink.original_target_columns.clone(),
                 sink_fragment.fragment_id as _,
                 target_table,
                 mview_fragment_id,
             )?;
-            if !upstream_sink_info.discarded_columns.is_empty() {
+            let changed_columns = sink
+                .original_target_columns
+                .iter()
+                .map(|c| c.column_desc.as_ref().unwrap())
+                .filter(|c| !takes_sink_column(&target_table.columns, c))
+                .map(|c| format!("\"{}\"", c.name))
+                .collect_vec();
+            if !changed_columns.is_empty() {
                 bail!(
                     "column(s) {} of table \"{}\" were dropped or altered while sink \"{}\" was being created, please retry",
-                    upstream_sink_info
-                        .discarded_columns
-                        .iter()
-                        .map(|c| format!("\"{}\"", c.name))
-                        .join(", "),
+                    changed_columns.join(", "),
+                    target_table.name,
+                    sink.name,
+                );
+            }
+            // A sink created before #28140 sends all the generated columns: a generated column
+            // cannot be added to an existing table, so every one already existed when the sink was
+            // created. A table planned since #28140 has the project for them in its
+            // `UpstreamSinkUnion` operator, and the migration adds it to the tables planned
+            // earlier. So only a sink created since #28140, which leaves these columns out, into a
+            // table that the migration could not handle would get no value for them. This check is
+            // for that case.
+            if target_table
+                .columns
+                .iter()
+                .zip_eq_fast(&upstream_sink_info.project_exprs)
+                .any(|(column, project_expr)| {
+                    matches!(
+                        column
+                            .column_desc
+                            .as_ref()
+                            .unwrap()
+                            .generated_or_default_column,
+                        Some(GeneratedOrDefaultColumn::GeneratedColumn(_))
+                    ) && !matches!(project_expr.rex_node, Some(RexNode::InputRef(_)))
+                })
+                && !self
+                    .metadata_manager
+                    .catalog_controller
+                    .has_generated_column_project(*table_id)
+                    .await?
+            {
+                bail!(
+                    "table \"{}\" does not compute its generated columns for sink \"{}\": alter the table once first, for example add a temporary column and then drop it",
                     target_table.name,
                     sink.name,
                 );
@@ -2541,7 +2594,6 @@ fn report_create_object(
 pub fn build_upstream_sink_info(
     sink_id: SinkId,
     sink_name: String,
-    target_column_ids: &[i32],
     sink_columns: Vec<PbColumnCatalog>,
     sink_fragment_id: FragmentId,
     target_table: &PbTable,
@@ -2591,22 +2643,10 @@ pub fn build_upstream_sink_info(
     };
     let current_target_columns = target_table.get_columns();
     let project_exprs = build_select_node_list(&sink_columns, current_target_columns);
-    let discarded_columns = sink_columns
-        .into_iter()
-        .map(|c| c.column_desc.unwrap())
-        .enumerate()
-        .filter(|(idx, c)| {
-            target_column_ids.contains(&c.column_id)
-                && !project_exprs
-                    .iter()
-                    .any(|e| e.rex_node == Some(RexNode::InputRef(*idx as _)))
-        })
-        .map(|(_, c)| c)
-        .collect_vec();
     Ok(UpstreamSinkInfo {
         sink_id,
         sink_name,
-        discarded_columns,
+        sink_original_target_columns: sink_columns,
         sink_fragment_id: sink_fragment_id as _,
         sink_output_fields,
         project_exprs,
@@ -2614,11 +2654,52 @@ pub fn build_upstream_sink_info(
     })
 }
 
-/// Rejects a new version of `table` that discards a column written by some incoming sink.
-fn reject_discarded_sink_columns(table: &PbTable, sinks: &[UpstreamSinkInfo]) -> MetaResult<()> {
+/// Whether `table_columns` have the column `sink_column` that a sink emits, with the same id and
+/// type, so that the table takes the column from the sink.
+fn takes_sink_column(table_columns: &[PbColumnCatalog], sink_column: &PbColumnDesc) -> bool {
+    let sink_column_type = DataType::from(sink_column.column_type.as_ref().unwrap());
+    table_columns.iter().any(|c| {
+        let c = c.column_desc.as_ref().unwrap();
+        c.column_id == sink_column.column_id
+            && DataType::from(c.column_type.as_ref().unwrap()).equals_datatype(&sink_column_type)
+    })
+}
+
+/// Rejects a new version of `table` that drops a column in the `original_target_columns` of some
+/// incoming sink, or changes its type.
+///
+/// Only the columns that the table takes from the sink before the change, as `original_columns`
+/// tells, are checked: a column that was dropped earlier with `allow_drop` stays in the row of the
+/// sink and must not fail later changes. `allow_drop` lets a column be dropped, but never lets
+/// its type change.
+fn reject_sink_column_changes(
+    original_columns: &[ColumnCatalog],
+    table: &PbTable,
+    sinks: &[UpstreamSinkInfo],
+    allow_drop: bool,
+) -> MetaResult<()> {
     let mut sinks_by_column: BTreeMap<(&str, i32), BTreeSet<&str>> = BTreeMap::new();
     for sink in sinks {
-        for column in &sink.discarded_columns {
+        for column in &sink.sink_original_target_columns {
+            let column = column.column_desc.as_ref().unwrap();
+            if takes_sink_column(&table.columns, column) {
+                continue;
+            }
+            let column_type = DataType::from(column.get_column_type()?);
+            if !original_columns.iter().any(|c| {
+                c.column_id().get_id() == column.column_id
+                    && c.data_type().equals_datatype(&column_type)
+            }) {
+                continue;
+            }
+            if allow_drop
+                && !table
+                    .columns
+                    .iter()
+                    .any(|c| c.column_desc.as_ref().unwrap().column_id == column.column_id)
+            {
+                continue;
+            }
             sinks_by_column
                 .entry((&column.name, column.column_id))
                 .or_default()
@@ -2635,7 +2716,7 @@ fn reject_discarded_sink_columns(table: &PbTable, sinks: &[UpstreamSinkInfo]) ->
             .any(|c| c.column_desc.as_ref().unwrap().column_id == id);
         let action = if exists { "change the type of" } else { "drop" };
         let sinks = sinks.iter().map(|s| format!("\"{s}\"")).join(", ");
-        format!("failed to {action} column \"{name}\" because it's written by sink(s) {sinks}")
+        format!("failed to {action} column \"{name}\" because it's used by sink(s) {sinks}")
     });
     Err(MetaError::invalid_parameter(errors.into_iter().join("; ")))
 }
@@ -2666,9 +2747,6 @@ pub fn refill_upstream_sink_union_in_table(
 mod tests {
     use std::num::NonZeroUsize;
 
-    use risingwave_common::catalog::ColumnDesc;
-    use risingwave_common::types::DataType;
-
     use super::*;
 
     #[test]
@@ -2692,58 +2770,6 @@ mod tests {
             result,
             Err(ref e) if matches!(e.inner(), MetaErrorInner::InvalidParameter(_))
         ));
-    }
-
-    #[test]
-    fn test_discarded_sink_columns() {
-        let column = |id: i32, name: &str, ty: DataType| {
-            ColumnCatalog::visible(ColumnDesc::named(name, ColumnId::new(id), ty)).to_protobuf()
-        };
-        let int = || DataType::Int32;
-        let original = vec![
-            column(1, "a", int()),
-            column(2, "b", int()),
-            column(3, "c", int()),
-        ];
-        // The sink writes `a` and `b`, not `c`.
-        let discarded = |columns: Vec<PbColumnCatalog>| {
-            let table = PbTable {
-                columns,
-                ..Default::default()
-            };
-            let info = build_upstream_sink_info(
-                1.into(),
-                "s".to_owned(),
-                &[1, 2],
-                original.clone(),
-                1.into(),
-                &table,
-                2.into(),
-            )
-            .unwrap();
-            assert_eq!(info.project_exprs.len(), table.columns.len());
-            info.discarded_columns
-                .into_iter()
-                .map(|c| c.name)
-                .collect_vec()
-        };
-
-        assert!(discarded(original.clone()).is_empty());
-        // drop
-        assert!(discarded(vec![column(1, "a", int()), column(2, "b", int())]).is_empty());
-        assert_eq!(
-            discarded(vec![column(1, "a", int()), column(3, "c", int())]),
-            vec!["b"]
-        );
-        // drop and add a column with the same name
-        assert_eq!(
-            discarded(vec![column(1, "a", int()), column(4, "b", int())]),
-            vec!["b"]
-        );
-        // change the type
-        let with_types = |b, c| vec![column(1, "a", int()), column(2, "b", b), column(3, "c", c)];
-        assert!(discarded(with_types(int(), DataType::Int64)).is_empty());
-        assert_eq!(discarded(with_types(DataType::Int64, int())), vec!["b"]);
     }
 
     #[test]

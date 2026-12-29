@@ -15,12 +15,12 @@
 use educe::Educe;
 use pretty_xmlish::XmlNode;
 use risingwave_common::catalog::Schema;
-use risingwave_pb::stream_plan::UpstreamSinkUnionNode;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
+use risingwave_pb::stream_plan::{ProjectNode, UpstreamSinkUnionNode};
 
 use super::stream::prelude::*;
 use crate::OptimizerContextRef;
-use crate::expr::ExprImpl;
+use crate::expr::{Expr, ExprImpl};
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
 use crate::optimizer::plan_node::utils::{Distill, childless_record, watermark_pretty};
 use crate::optimizer::plan_node::{ExprRewritable, PlanBase, Stream, StreamNode};
@@ -40,8 +40,11 @@ struct UpstreamSinkUnionInner {
     dist: Distribution,
     stream_kind: StreamKind,
     // `generated_column` is used to generate the `watermark_columns` field and affects the derivation of subsequent
-    // operators. Since the project operator of `generated_column` is actually on the sink-fragment, not on the table,
-    // only expr can be retained here to determine the `watermark_columns`.
+    // operators. It is also the select list of the project executor that is nested in the executor of this
+    // operator: that executor computes the generated columns from the union of the sinks, and sends their
+    // watermarks, so a sink may leave these columns out. `None` if the table has no generated column.
+    // Otherwise the full list, with one expr for each column of the table over the columns of the table: a
+    // generated column has its expr, and every other column a reference to itself.
     generated_column_exprs: Option<Vec<ExprImpl>>,
 }
 
@@ -146,6 +149,17 @@ impl StreamNode for StreamUpstreamSinkUnion {
             // later, the actual upstreams in executor will increase, and during recovery, it will be filled with the
             // actual upstream infos.
             init_upstreams: vec![],
+            generated_column_project: self.generated_column_exprs.as_ref().map(|exprs| {
+                ProjectNode {
+                    select_list: exprs.iter().map(|expr| expr.to_expr_proto()).collect(),
+                    nondecreasing_exprs: self
+                        .watermark_columns()
+                        .indices()
+                        .map(|idx| idx as _)
+                        .collect(),
+                    ..Default::default()
+                }
+            }),
         }))
     }
 }

@@ -1213,6 +1213,10 @@ message UpstreamSinkUnionNode {
   // It is always empty in the persisted metadata, and get filled before we spawn the actors.
   // The actual upstream info may be added and removed dynamically at runtime.
   repeated UpstreamSinkInfo init_upstreams = 1;
+  // Computes the generated columns of the table from the union of the sinks, in a project
+  // executor nested in the executor of this node. A sink may leave these columns out. Not set
+  // if the table has no generated column.
+  ProjectNode generated_column_project = 2;
 }
 
 message LocalityProviderNode {

@@ -497,6 +497,9 @@ message ReplaceJobPlan {
     // Source catalog of table's associated source
     catalog.Source source = 2;
     TableJobType job_type = 3;
+    // Whether the new table may drop a column that a sink into the table emits. The values the
+    // sink sends for such a column are then discarded.
+    bool allow_drop_column_used_by_sink = 4;
   }
 
   message ReplaceSource {

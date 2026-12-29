@@ -73,7 +73,7 @@ mysql -e "
 "
 
 query T retry 4 backoff 1s
-select info->'autoSchemaChangeFail'->>'failInfo' like '%failed to drop column "amount" because it''s written by sink(s) "sink_orders"%'
+select info->'autoSchemaChangeFail'->>'failInfo' like '%failed to drop column "amount" because it''s used by sink(s) "sink_orders"%'
 from rw_catalog.rw_event_logs
 where event_type = 'AUTO_SCHEMA_CHANGE_FAIL' and info->'autoSchemaChangeFail'->>'tableName' = 'rw_orders'
 order by timestamp desc limit 1;

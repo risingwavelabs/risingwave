@@ -86,6 +86,7 @@ pub async fn handle_refresh_schema(
         }
     }?;
     let catalog_writer = session.catalog_writer()?;
+    let allow_drop_column_used_by_sink = session.config().unsafe_allow_drop_column_used_by_sink();
 
     catalog_writer
         .replace_table(
@@ -93,6 +94,7 @@ pub async fn handle_refresh_schema(
             table.to_prost(),
             graph,
             job_type,
+            allow_drop_column_used_by_sink,
         )
         .await?;
 

@@ -33,7 +33,6 @@ use super::{
 };
 use crate::catalog::{Field, ROW_ID_COLUMN_ID};
 use crate::types::DataType;
-use crate::util::iter_util::ZipEqFast;
 use crate::util::value_encoding::DatumToProtoExt;
 
 /// Column ID is the unique identifier of a column in a table. Different from table ID, column ID is
@@ -544,21 +543,6 @@ pub fn target_columns_to_visible_positions(
             dml_i += 1;
             position
         })
-        .collect()
-}
-
-/// The ids of the target columns written by a plan, in the order of its visible output columns,
-/// from the `positions` returned by [`target_columns_to_visible_positions`].
-pub fn written_target_column_ids(
-    target_columns: &[ColumnCatalog],
-    positions: &[Option<usize>],
-) -> Vec<ColumnId> {
-    target_columns
-        .iter()
-        .zip_eq_fast(positions)
-        .filter_map(|(column, position)| position.map(|position| (position, column.column_id())))
-        .sorted()
-        .map(|(_, column_id)| column_id)
         .collect()
 }
 

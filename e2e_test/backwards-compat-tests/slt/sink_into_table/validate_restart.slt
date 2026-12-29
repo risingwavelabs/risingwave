@@ -25,7 +25,7 @@ drop table sink_t1 cascade;
 query I
 select count(*) from rw_sinks;
 ----
-2
+3
 
 statement ok
 create table sink_t5 (v1 int primary key, v2 varchar);
@@ -69,3 +69,89 @@ drop table sink_t3;
 
 statement ok
 drop table sink_t4;
+
+# A table planned before `UpstreamSinkUnion` existed is replaced after the upgrade, and takes no
+# new sink until then.
+query I retry 30 backoff 5s
+select count(*) from rw_catalog.rw_unmigrated_tables;
+----
+0
+
+statement ok
+insert into sink_t6 values (3);
+
+query IIII rowsort
+select * from sink_t7;
+----
+1 7 8 9
+2 7 8 9
+3 7 8 9
+
+# A sink created before the upgrade emits every column of its target table.
+statement error failed to drop column "v4" because it's used by sink\(s\) "sink_s5"
+alter table sink_t7 drop column v4;
+
+# A sink created after the upgrade emits only the columns it writes. The tables keep the plans of
+# the old cluster, in which the migration put a project for their generated columns: `sink_t7`
+# computes `v3` and casts it to its type, and `sink_t8` computes `v3`, which carries a watermark.
+# `sink_t8` also fills `v2` from a default stored as `now()` by the old cluster.
+statement ok
+create sink sink_s6 into sink_t7 (v1) as select v1 + 100 from sink_t6;
+
+statement ok
+create sink sink_s7 into sink_t8 (v1) as select v1 from sink_t6;
+
+statement ok
+recover;
+
+statement ok
+insert into sink_t6 values (4);
+
+query IIII rowsort
+select * from sink_t7;
+----
+1 7 8 9
+101 7 8 9
+102 7 8 9
+103 7 8 9
+104 7 8 9
+2 7 8 9
+3 7 8 9
+4 7 8 9
+
+query I
+select count(*) from sink_t8 where v2 > date '2021-01-01' and v3 > date '2021-01-01';
+----
+4
+
+# `v4` can be dropped with `unsafe_allow_drop_column_used_by_sink`. `sink_s5` keeps emitting it,
+# which does not fail the next change of the table.
+statement ok
+set unsafe_allow_drop_column_used_by_sink = true;
+
+statement ok
+alter table sink_t7 drop column v4;
+
+statement ok
+set unsafe_allow_drop_column_used_by_sink = false;
+
+statement ok
+alter table sink_t7 add column v5 int default 1;
+
+statement ok
+insert into sink_t6 values (5);
+
+query IIII rowsort
+select * from sink_t7 where v1 in (5, 105);
+----
+105 7 8 1
+5 7 8 1
+
+statement ok
+drop table sink_t6 cascade;
+
+statement ok
+drop table sink_t7;
+
+statement ok
+drop table sink_t8;

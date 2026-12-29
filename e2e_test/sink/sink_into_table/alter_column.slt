@@ -64,7 +64,7 @@ select * from m_simple;
 4	NULL
 
 # Only `s_simple_2` writes `v2` (positional, two columns), so it is the only sink named.
-statement error failed to drop column "v2" because it's written by sink\(s\) "s_simple_2"
+statement error failed to drop column "v2" because it's used by sink\(s\) "s_simple_2"
 alter table m_simple drop column v2;
 
 statement ok
@@ -170,7 +170,7 @@ select * from t_row_id_as_primary_key;
 3	1000	NULL
 
 # `s1` writes `v1` only; `s11` writes all three columns.
-statement error failed to drop column "v3" because it's written by sink\(s\) "s11"
+statement error failed to drop column "v3" because it's used by sink\(s\) "s11"
 alter table t_row_id_as_primary_key drop column v3;
 
 statement ok
@@ -333,7 +333,7 @@ d 14 1000
 e 15 1000
 
 # `s_alter_1` names `(v2, v1)`, so `v2` is written and `v3` is not.
-statement error failed to drop column "v2" because it's written by sink\(s\) "s_alter_1"
+statement error failed to drop column "v2" because it's used by sink\(s\) "s_alter_1"
 alter table m_alter_1 drop column v2;
 
 statement ok
@@ -405,7 +405,7 @@ recover;
 statement ok
 insert into t_drop_1 values (1, 'a'), (2, 'b'), (3, 'c');
 
-statement error failed to drop column "v2" because it's written by sink\(s\) "s_drop_1"
+statement error failed to drop column "v2" because it's used by sink\(s\) "s_drop_1"
 alter table m_drop_1 drop column v2;
 
 statement ok
@@ -450,7 +450,7 @@ select * from m_drop_1;
 4 14 NULL
 5 15 NULL
 
-statement error failed to drop column "v3" because it's written by sink\(s\) "s_drop_1"
+statement error failed to drop column "v3" because it's used by sink\(s\) "s_drop_1"
 alter table m_drop_1 drop column v3;
 
 # `v2` existed when the new sink was created, but `(v1, v3)` does not name it.
@@ -496,6 +496,11 @@ select v1, v2 from t2;
 ----
 1 11
 2 12
+
+query I
+select count(*) from t2 where v3 > date '2021-01-01';
+----
+2
 
 statement ok
 alter table t2 add column v4 int default 100;
@@ -645,7 +650,7 @@ create sink s_multi_d1 into m_multi_d as select v1, v2 from t_multi_d1;
 statement ok
 create sink s_multi_d2 into m_multi_d as select v1, v2 from t_multi_d2;
 
-statement error failed to drop column "v2" because it's written by sink\(s\) "s_multi_d1", "s_multi_d2"
+statement error failed to drop column "v2" because it's used by sink\(s\) "s_multi_d1", "s_multi_d2"
 alter table m_multi_d drop column v2;
 
 statement ok
@@ -676,7 +681,7 @@ create sink s_type_1 into m_type_1 (v1, w) as select v1, w from t_type_1;
 statement ok
 alter table m_type_1 alter column s type struct<x int, y int>;
 
-statement error failed to change the type of column "w" because it's written by sink\(s\) "s_type_1"
+statement error failed to change the type of column "w" because it's used by sink\(s\) "s_type_1"
 alter table m_type_1 alter column w type struct<x int, y int>;
 
 statement ok
@@ -960,3 +965,327 @@ drop table m_now_1;
 
 statement ok
 drop table t_now_1;
+
+# A sink emits only the columns it writes. The target table fills the other columns and computes
+# its generated columns, so `b`, `g` and `h` can be dropped while the sink is running. `g` is
+# computed from a filled column and cast to its type, `h` from a column of the sink.
+statement ok
+create table t_emit_1 (v1 int);
+
+statement ok
+create table m_emit_1 (k int primary key, b int default 5, g bigint as b + 1, h int as k);
+
+statement ok
+create sink s_emit_1 into m_emit_1 (k) as select v1 from t_emit_1;
+
+statement ok
+insert into t_emit_1 values (1), (2);
+
+query IIII rowsort
+select * from m_emit_1;
+----
+1 5 6 1
+2 5 6 2
+
+statement ok
+recover;
+
+statement ok
+insert into t_emit_1 values (3);
+
+query IIII rowsort
+select * from m_emit_1;
+----
+1 5 6 1
+2 5 6 2
+3 5 6 3
+
+statement ok
+alter table m_emit_1 drop column g;
+
+statement ok
+alter table m_emit_1 drop column h;
+
+statement ok
+alter table m_emit_1 drop column b;
+
+statement ok
+insert into t_emit_1 values (4);
+
+query I rowsort
+select * from m_emit_1;
+----
+1
+2
+3
+4
+
+statement ok
+drop sink s_emit_1;
+
+statement ok
+drop table m_emit_1;
+
+# A sink also emits the primary key columns it does not write, filled with their defaults, to
+# distribute its rows: the point lookup finds the row.
+statement ok
+create table m_emit_2 (id int, region varchar default 'us', v int default 9, primary key (id, region));
+
+statement ok
+create sink s_emit_2 into m_emit_2 (id) as select v1 from t_emit_1 with (type = 'append-only', force_append_only = 'true');
+
+query ITI
+select * from m_emit_2 where id = 2 and region = 'us';
+----
+2 us 9
+
+statement ok
+alter table m_emit_2 drop column v;
+
+statement ok
+drop sink s_emit_2;
+
+statement ok
+drop table m_emit_2;
+
+# `v2` is filled by the sink, as a primary key column, and `v3` by the table. Both get the
+# `proctime()` of the same epoch.
+statement ok
+create table m_emit_4 (id int, v2 timestamptz default now(), v3 timestamptz default now(), primary key (id, v2));
+
+statement ok
+create sink s_emit_4 into m_emit_4 (id) as select v1 from t_emit_1 with (type = 'append-only', force_append_only = 'true');
+
+query I rowsort
+select id from m_emit_4 where v2 = v3;
+----
+1
+2
+3
+4
+
+statement ok
+drop sink s_emit_4;
+
+statement ok
+drop table m_emit_4;
+
+# The sink computes a generated primary key column itself to distribute its rows, so it emits that
+# column and the column it reads, but not `w`.
+statement ok
+create table m_emit_3 (v int, g int primary key as v + 1, w int default 7);
+
+statement ok
+create sink s_emit_3 into m_emit_3 (v) as select v1 from t_emit_1 with (type = 'append-only', force_append_only = 'true');
+
+query III rowsort
+select * from m_emit_3;
+----
+1 2 7
+2 3 7
+3 4 7
+4 5 7
+
+query III
+select * from m_emit_3 where g = 3;
+----
+2 3 7
+
+statement ok
+alter table m_emit_3 drop column w;
+
+query II
+select * from m_emit_3 where g = 3;
+----
+2 3
+
+statement ok
+drop sink s_emit_3;
+
+statement ok
+drop table m_emit_3;
+
+# The target table also computes a generated column that carries a watermark, as `proctime()` does,
+# and one that depends on the time zone of the session that created the table. The sink emits
+# neither, so both can be dropped.
+statement ok
+set timezone = 'Asia/Shanghai';
+
+statement ok
+create table m_emit_6 (
+    k int primary key,
+    g timestamptz as proctime(),
+    ts timestamptz default '2024-03-05 23:30:00+00',
+    d date as ts::date
+);
+
+statement ok
+set timezone = 'UTC';
+
+statement ok
+create sink s_emit_6 into m_emit_6 (k) as select v1 from t_emit_1;
+
+query IT rowsort
+select k, d from m_emit_6 where g > date '2021-01-01';
+----
+1 2024-03-06
+2 2024-03-06
+3 2024-03-06
+4 2024-03-06
+
+statement ok
+alter table m_emit_6 drop column g;
+
+statement ok
+alter table m_emit_6 drop column d;
+
+query I rowsort
+select k from m_emit_6;
+----
+1
+2
+3
+4
+
+statement ok
+drop sink s_emit_6;
+
+statement ok
+drop table m_emit_6;
+
+# A column that a sink writes can only be dropped with `unsafe_allow_drop_column_used_by_sink`.
+# The sink keeps running and the values it writes to the column are discarded.
+statement ok
+create table m_emit_5 (k int primary key, v int, w struct<x int>);
+
+statement ok
+create sink s_emit_5 into m_emit_5 (k, v, w) as select v1, v1 + 10, row(v1)::struct<x int> from t_emit_1;
+
+statement error failed to drop column "v" because it's used by sink\(s\) "s_emit_5"
+alter table m_emit_5 drop column v;
+
+statement ok
+set unsafe_allow_drop_column_used_by_sink = true;
+
+# The option allows neither dropping a primary key column nor changing the type of a column.
+statement error alter primary key of table is not supported
+alter table m_emit_5 drop column k;
+
+statement error failed to change the type of column "w" because it's used by sink\(s\) "s_emit_5"
+alter table m_emit_5 alter column w type struct<x int, y int>;
+
+statement ok
+alter table m_emit_5 drop column v;
+
+statement ok
+set unsafe_allow_drop_column_used_by_sink = false;
+
+statement ok
+insert into t_emit_1 values (5);
+
+query IT rowsort
+select * from m_emit_5;
+----
+1 (1)
+2 (2)
+3 (3)
+4 (4)
+5 (5)
+
+# The sink still emits the dropped column. This fails neither later changes of the table nor
+# recovery.
+statement ok
+alter table m_emit_5 add column x int default 3;
+
+statement ok
+recover;
+
+statement ok
+insert into t_emit_1 values (6);
+
+query ITI rowsort
+select * from m_emit_5 where k >= 5;
+----
+5 (5) 3
+6 (6) 3
+
+# A column added with the name of the dropped one is another column, which the sink does not
+# write.
+statement ok
+alter table m_emit_5 add column v int;
+
+statement ok
+insert into t_emit_1 values (7);
+
+query ITII
+select * from m_emit_5 where k = 7;
+----
+7 (7) 3 NULL
+
+statement ok
+drop sink s_emit_5;
+
+statement ok
+drop table m_emit_5;
+
+statement ok
+drop table t_emit_1;
+
+# The watermark that a sink sends for a column follows that column into the target table. The
+# watermark columns of the two sinks are at the same position in their rows and have different
+# types. Parallelism 1 makes every watermark reach the target table.
+statement ok
+set streaming_parallelism = 1;
+
+statement ok
+create table t_wm_1 (ts timestamptz, k int, watermark for ts as ts - interval '0 second') append only;
+
+statement ok
+create table t_wm_2 (ts timestamp, k int, watermark for ts as ts - interval '0 second') append only;
+
+statement ok
+create table m_wm (k int primary key, a timestamptz, b timestamp);
+
+statement ok
+create sink s_wm_1 into m_wm (a, k) as select ts, k from t_wm_1 with (type = 'append-only');
+
+statement ok
+create sink s_wm_2 into m_wm (b, k) as select ts, k from t_wm_2 with (type = 'append-only');
+
+statement ok
+set streaming_parallelism = 0;
+
+statement ok
+insert into t_wm_1 values ('2026-01-01 00:00:00+00:00', 1);
+
+statement ok
+insert into t_wm_2 values ('2026-01-01 00:00:00', 2);
+
+statement ok
+insert into t_wm_1 values ('2026-01-01 00:00:01+00:00', 3);
+
+statement ok
+insert into t_wm_2 values ('2026-01-01 00:00:01', 4);
+
+query ITT rowsort
+select * from m_wm;
+----
+1 2026-01-01 00:00:00+00:00 NULL
+2 NULL 2026-01-01 00:00:00
+3 2026-01-01 00:00:01+00:00 NULL
+4 NULL 2026-01-01 00:00:01
+
+statement ok
+drop sink s_wm_1;
+
+statement ok
+drop sink s_wm_2;
+
+statement ok
+drop table m_wm;
+
+statement ok
+drop table t_wm_1;
+
+statement ok
+drop table t_wm_2;

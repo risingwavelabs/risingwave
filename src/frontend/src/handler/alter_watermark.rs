@@ -89,6 +89,7 @@ pub async fn handle_alter_watermark(
             new_table.to_prost(),
             graph,
             job_type,
+            false,
         )
         .await?;
     Ok(PgResponse::empty_result(StatementType::ALTER_TABLE))

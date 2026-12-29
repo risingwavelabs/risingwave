@@ -555,6 +555,11 @@ pub struct SessionConfig {
     #[parameter(default = false)]
     unsafe_enable_storage_retention_for_non_append_only_tables: bool,
 
+    /// Unsafe: allow dropping a table column that is used by a sink into the table.
+    /// The sink keeps running, and the values it writes to the dropped column are discarded.
+    #[parameter(default = false)]
+    unsafe_allow_drop_column_used_by_sink: bool,
+
     /// Enable DataFusion Engine
     /// When enabled, queries involving Iceberg tables will be executed using the DataFusion engine.
     #[parameter(default = true)]

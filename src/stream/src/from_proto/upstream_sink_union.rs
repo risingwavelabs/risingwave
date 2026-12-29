@@ -14,6 +14,7 @@
 
 use risingwave_pb::stream_plan::UpstreamSinkUnionNode;
 
+use super::project::ProjectExecutorBuilder;
 use super::*;
 use crate::executor::{UpstreamFragmentInfo, UpstreamSinkUnionExecutor};
 
@@ -27,7 +28,7 @@ impl ExecutorBuilder for UpstreamSinkUnionExecutorBuilder {
     async fn new_boxed_executor(
         params: ExecutorParams,
         node: &Self::Node,
-        _store: impl StateStore,
+        store: impl StateStore,
     ) -> StreamResult<Executor> {
         let init_upstreams = node
             .get_init_upstreams()
@@ -45,15 +46,29 @@ impl ExecutorBuilder for UpstreamSinkUnionExecutorBuilder {
             .try_collect()?;
 
         let executor = UpstreamSinkUnionExecutor::new(
-            params.actor_context,
-            params.local_barrier_manager,
-            params.executor_stats,
+            params.actor_context.clone(),
+            params.local_barrier_manager.clone(),
+            params.executor_stats.clone(),
             params.config.developer.chunk_size,
             init_upstreams,
-            params.eval_error_report,
+            params.eval_error_report.clone(),
         )
         .await?;
+        let executor = (params.info.clone(), executor).into();
 
-        Ok((params.info, executor).into())
+        match &node.generated_column_project {
+            Some(generated_column_project) => {
+                ProjectExecutorBuilder::new_boxed_executor(
+                    ExecutorParams {
+                        input: vec![executor],
+                        ..params
+                    },
+                    generated_column_project,
+                    store,
+                )
+                .await
+            }
+            None => Ok(executor),
+        }
     }
 }

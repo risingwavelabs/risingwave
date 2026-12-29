@@ -29,7 +29,7 @@ use risingwave_meta_model::{StreamingParallelism, WorkerId, fragment, streaming_
 use risingwave_pb::catalog::{CreateType, PbSink, PbTable, Subscription};
 use risingwave_pb::ddl_service::streaming_job_resource_type;
 use risingwave_pb::expr::PbExprNode;
-use risingwave_pb::plan_common::{PbColumnCatalog, PbColumnDesc, PbField};
+use risingwave_pb::plan_common::{PbColumnCatalog, PbField};
 use risingwave_pb::serverless_backfill_controller::{
     ProvisionRequest, node_group_controller_service_client,
 };
@@ -139,9 +139,10 @@ pub struct CreateStreamingJobOption {
 pub struct UpstreamSinkInfo {
     pub sink_id: SinkId,
     pub sink_name: String,
-    /// Columns the sink writes but the target table does not take, because the column has been
-    /// dropped or its type has changed. A DDL that would lead to this must be rejected.
-    pub discarded_columns: Vec<PbColumnDesc>,
+    /// The `original_target_columns` of the sink, that is, the columns the sink emits. A DDL that
+    /// drops one of them from the target table or changes its type is rejected, except a drop with
+    /// `unsafe_allow_drop_column_used_by_sink`.
+    pub sink_original_target_columns: Vec<PbColumnCatalog>,
     pub sink_fragment_id: FragmentId,
     pub sink_output_fields: Vec<PbField>,
     pub project_exprs: Vec<PbExprNode>,

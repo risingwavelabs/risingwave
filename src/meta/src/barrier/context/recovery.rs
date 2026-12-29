@@ -1357,6 +1357,7 @@ mod tests {
                 node_body: Some(PbNodeBody::UpstreamSinkUnion(Box::new(
                     PbUpstreamSinkUnionNode {
                         init_upstreams: vec![],
+                        generated_column_project: None,
                     },
                 ))),
                 ..Default::default()
@@ -1379,7 +1380,7 @@ mod tests {
                 upstream_infos: vec![UpstreamSinkInfo {
                     sink_id: SinkId::new(1),
                     sink_name: "s".to_owned(),
-                    discarded_columns: vec![],
+                    sink_original_target_columns: vec![],
                     sink_fragment_id,
                     sink_output_fields: vec![],
                     project_exprs: vec![],

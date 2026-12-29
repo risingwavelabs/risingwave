@@ -26,3 +26,4 @@ We currently cover the following:
 8. Hummock stale SST table ids after dropping one table from a mixed-table SST (2.8.0 <= old version < 2.8.4)
 9. Decimal keys: vnode placement, point lookups, upserts, deletes and aggregation states
 10. MySQL, PostgreSQL and SQL Server CDC: DML upstream before the shutdown, while the cluster is down (read first by the new cluster), and after the upgrade. MySQL and PostgreSQL also change the table schema at each of those points
+11. Sink into table: sinks created by the old cluster keep running after the upgrade, and the new cluster creates sinks into the old tables, including a table with a generated column and a table with a `DEFAULT now()` column

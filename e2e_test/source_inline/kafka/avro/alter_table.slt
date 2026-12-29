@@ -137,7 +137,7 @@ statement ok
 ALTER TABLE t DROP COLUMN gen_col;
 
 # Refresh table schema should still fail: the sink writes `bar`
-statement error failed to drop column "bar" because it's written by sink\(s\) "sk"
+statement error failed to drop column "bar" because it's used by sink\(s\) "sk"
 ALTER TABLE t REFRESH SCHEMA;
 
 statement ok

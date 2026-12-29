@@ -86,7 +86,7 @@ use crate::TableCatalog;
 use crate::catalog::table_catalog::TableType;
 use crate::catalog::{DatabaseId, SchemaId};
 use crate::error::{ErrorCode, Result};
-use crate::expr::TimestamptzExprFinder;
+use crate::expr::{ExprRewriter, TimestamptzExprFinder};
 use crate::handler::create_table::{CreateTableInfo, CreateTableProps};
 use crate::optimizer::plan_node::generic::{GenericPlanRef, SourceNodeKind, Union};
 use crate::optimizer::plan_node::{
@@ -1040,6 +1040,20 @@ impl LogicalPlanRoot {
 
         let generated_column_exprs =
             LogicalSource::derive_output_exprs_from_generated_columns(&columns)?;
+        let generated_column_exprs = generated_column_exprs.map(|exprs| {
+            let mut dml_to_table = ColIndexMapping::new(
+                columns
+                    .iter()
+                    .positions(|column| !column.is_generated())
+                    .map(Some)
+                    .collect(),
+                columns.len(),
+            );
+            exprs
+                .into_iter()
+                .map(|expr| dml_to_table.rewrite_expr(expr))
+                .collect()
+        });
         let upstream_sink_union = StreamUpstreamSinkUnion::new(
             context.clone(),
             dml_node.schema(),
