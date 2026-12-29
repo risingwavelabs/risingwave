@@ -70,8 +70,12 @@ pub(in crate::source::cdc) fn mysql_connect_options(
         .host(host)
         .port(port)
         .username(username)
-        .password(password)
         .ssl_mode(sqlx_ssl_mode(mode));
+    // SQLx sends a nonempty authentication response even for password("").
+    // Passwordless MySQL accounts expect an empty response.
+    if !password.is_empty() {
+        options = options.password(password);
+    }
     if matches!(mode, SslMode::VerifyCa | SslMode::VerifyFull)
         && let Some(cert) = root_cert
     {
@@ -1140,12 +1144,18 @@ mod tests {
         let server = async {
             for tls in [false, true] {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut flags =
-                    CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_LONG_PASSWORD;
+                let mut flags = CapabilityFlags::CLIENT_PROTOCOL_41
+                    | CapabilityFlags::CLIENT_LONG_PASSWORD
+                    | CapabilityFlags::CLIENT_SECURE_CONNECTION
+                    | CapabilityFlags::CLIENT_PLUGIN_AUTH;
                 flags.set(CapabilityFlags::CLIENT_SSL, tls);
                 let mut greeting = b"\x0a8.0.0\0\x01\0\0\0abcdefgh\0".to_vec();
                 greeting.extend_from_slice(&(flags.bits() as u16).to_le_bytes());
-                greeting.extend_from_slice(&[0; 16]);
+                greeting.extend_from_slice(&[0; 3]); // collation and status
+                greeting.extend_from_slice(&((flags.bits() >> 16) as u16).to_le_bytes());
+                greeting.push(21); // auth plugin data length
+                greeting.extend_from_slice(&[0; 10]);
+                greeting.extend_from_slice(b"ijklmnopqrst\0caching_sha2_password\0");
                 socket.write_u32_le(greeting.len() as u32).await.unwrap();
                 socket.write_all(&greeting).await.unwrap();
 
@@ -1158,7 +1168,8 @@ mod tests {
                     assert_eq!(response.len(), 32);
                     return;
                 }
-                assert!(response[32..].starts_with(b"reader\0"));
+                // The reader has an empty password. Its auth response must have length zero.
+                assert!(response[32..].starts_with(b"reader\0\0"));
                 // Accept the login, session initialization and pooled connection pings.
                 socket
                     .write_all(b"\x07\0\0\x02\0\0\0\x02\0\0\0")

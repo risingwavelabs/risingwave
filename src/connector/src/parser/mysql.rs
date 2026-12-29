@@ -283,6 +283,16 @@ pub fn mysql_row_to_owned_row_with_strict_pk(
     )
 }
 
+fn mysql_snapshot_bool_key(value: i64) -> anyhow::Result<bool> {
+    // The next page binds the cursor as 0 or 1. Coercing any other value to true
+    // would move the cursor past unread keys or cause it to repeat a page.
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => bail!("MySQL Boolean primary key must be 0 or 1, got {value}"),
+    }
+}
+
 fn mysql_snapshot_time(time: MySqlTime) -> anyhow::Result<Time> {
     // SQLx's NaiveTime conversion discards the sign of negative MySQL durations.
     // Reject them before they can advance the snapshot cursor to a different key.
@@ -310,6 +320,14 @@ pub(crate) fn mysql_snapshot_row_to_owned_row(
             // SQLx requires the wire signedness even when RisingWave widens the integer.
             let unsigned = <u64 as Type<MySql>>::compatible(&value.type_info());
             let scalar = match &field.data_type {
+                DataType::Boolean if pk_indices.contains(&index) => {
+                    let key = if unsigned {
+                        i64::try_from(row.try_get::<u64, _>(index)?)?
+                    } else {
+                        row.try_get::<i64, _>(index)?
+                    };
+                    mysql_snapshot_bool_key(key)?.into()
+                }
                 DataType::Boolean => row.try_get::<bool, _>(index)?.into(),
                 DataType::Int16 if unsigned => i16::try_from(row.try_get::<u64, _>(index)?)?.into(),
                 DataType::Int16 => row.try_get::<i16, _>(index)?.into(),
@@ -388,7 +406,7 @@ mod tests {
     use sqlx::mysql::types::{MySqlTime, MySqlTimeSign};
     use tokio_stream::StreamExt;
 
-    use super::{mysql_new_row, mysql_snapshot_time};
+    use super::{mysql_new_row, mysql_snapshot_bool_key, mysql_snapshot_time};
     use crate::parser::{mysql_row_to_owned_row, mysql_row_to_owned_row_with_strict_pk};
 
     fn mysql_row(values: Vec<Value>, names: &[&str]) -> MySqlRow {
@@ -397,6 +415,14 @@ mod tests {
             .map(|name| Column::new(ColumnType::MYSQL_TYPE_VAR_STRING).with_name(name.as_bytes()))
             .collect::<Vec<_>>();
         mysql_new_row(values, Arc::from(columns))
+    }
+
+    #[test]
+    fn snapshot_boolean_key_must_round_trip_through_cursor() {
+        assert!(!mysql_snapshot_bool_key(0).unwrap());
+        assert!(mysql_snapshot_bool_key(1).unwrap());
+        assert!(mysql_snapshot_bool_key(-1).is_err());
+        assert!(mysql_snapshot_bool_key(2).is_err());
     }
 
     #[test]
