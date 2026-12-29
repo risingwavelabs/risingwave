@@ -45,6 +45,7 @@ use risingwave_batch::worker_manager::worker_node_manager::{
     WorkerNodeManager, WorkerNodeManagerRef,
 };
 use risingwave_common::acl::AclMode;
+use risingwave_common::catalog::{CatalogVersion, TableVersionId};
 #[cfg(test)]
 use risingwave_common::catalog::{
     DEFAULT_DATABASE_NAME, DEFAULT_SUPER_USER, DEFAULT_SUPER_USER_ID,
@@ -148,6 +149,7 @@ pub(crate) struct FrontendEnv {
     meta_client: Arc<dyn FrontendMetaClient>,
     catalog_writer: Arc<dyn CatalogWriter>,
     catalog_reader: CatalogReader,
+    catalog_updated_rx: watch::Receiver<CatalogVersion>,
     user_info_writer: Arc<dyn UserInfoWriter>,
     user_info_reader: UserInfoReader,
     worker_node_manager: WorkerNodeManagerRef,
@@ -265,6 +267,7 @@ impl FrontendEnv {
             meta_client,
             catalog_writer,
             catalog_reader,
+            catalog_updated_rx: watch::channel(0).1,
             user_info_writer,
             user_info_reader,
             worker_node_manager,
@@ -387,7 +390,7 @@ impl FrontendEnv {
         let user_info_reader = UserInfoReader::new(user_info_manager.clone());
         let user_info_writer = Arc::new(UserInfoWriterImpl::new(
             meta_client.clone(),
-            catalog_updated_rx,
+            catalog_updated_rx.clone(),
         ));
 
         let system_params_manager =
@@ -555,6 +558,7 @@ impl FrontendEnv {
         Ok((
             Self {
                 catalog_reader,
+                catalog_updated_rx,
                 catalog_writer,
                 user_info_reader,
                 user_info_writer,
@@ -597,6 +601,29 @@ impl FrontendEnv {
     /// prove that the write operations are permitted in the current transaction.
     fn catalog_writer(&self, _guard: transaction::WriteGuard) -> &dyn CatalogWriter {
         &*self.catalog_writer
+    }
+
+    /// Return the first observed snapshot at or above the requested table version.
+    /// A single notification can cover multiple changes, so the caller must check the version.
+    pub(crate) async fn wait_table_version(
+        &self,
+        table_id: TableId,
+        min_version: TableVersionId,
+    ) -> Result<Arc<TableCatalog>> {
+        let mut updates = self.catalog_updated_rx.clone();
+        // Mark before checking so an update racing with the read still wakes us.
+        updates.mark_unchanged();
+        loop {
+            if let Ok(table) = self
+                .catalog_reader
+                .read_guard()
+                .get_any_table_by_id(table_id)
+                && table.version_id().is_some_and(|v| v >= min_version)
+            {
+                return Ok(table.clone());
+            }
+            updates.changed().await.map_err(|e| anyhow!(e))?;
+        }
     }
 
     /// Get a reference to the frontend env's catalog reader.
@@ -1604,6 +1631,19 @@ impl SessionManager for SessionManagerImpl {
 }
 
 impl SessionManagerImpl {
+    #[cfg(test)]
+    pub(crate) fn mock(catalog_updated_rx: watch::Receiver<CatalogVersion>) -> Self {
+        Self {
+            env: FrontendEnv {
+                catalog_updated_rx,
+                ..FrontendEnv::mock()
+            },
+            _join_handles: vec![],
+            _shutdown_senders: vec![],
+            number: AtomicI32::new(0),
+        }
+    }
+
     pub async fn new(opts: FrontendOpts) -> Result<Self> {
         // TODO(shutdown): only save join handles that **need** to be shutdown
         let (env, join_handles, shutdown_senders) = FrontendEnv::init(opts).await?;

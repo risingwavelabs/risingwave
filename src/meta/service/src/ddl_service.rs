@@ -185,6 +185,7 @@ impl DdlServiceImpl {
                         database_id: table.database_id,
                         table_id: table.id,
                         cdc_table_change: None,
+                        expected_table_version: None,
                     };
                     let resp = client
                         .get_table_replace_plan(req)
@@ -1530,11 +1531,10 @@ impl DdlService for DdlServiceImpl {
                 // send a request to the frontend to get the ReplaceJobPlan
                 // will retry with exponential backoff if the request fails
                 let resp = client
-                    .get_table_replace_plan(GetTableReplacePlanRequest {
-                        database_id: table.database_id,
-                        table_id: table.id,
-                        cdc_table_change: Some(table_change.clone()),
-                    })
+                    .get_table_replace_plan(cdc_table_replace_plan_request(
+                        &table,
+                        table_change.clone(),
+                    ))
                     .await;
 
                 match resp {
@@ -2071,6 +2071,19 @@ fn add_auto_schema_change_fail_event_log(
     event_log_manager.add_event_logs(vec![event_log::Event::AutoSchemaChangeFail(event)]);
 }
 
+fn cdc_table_replace_plan_request(
+    table: &Table,
+    table_change: TableSchemaChange,
+) -> GetTableReplacePlanRequest {
+    GetTableReplacePlanRequest {
+        database_id: table.database_id,
+        table_id: table.id,
+        cdc_table_change: Some(table_change),
+        // Plan against the exact table schema used for validation.
+        expected_table_version: table.version.as_ref().map(|v| v.version),
+    }
+}
+
 fn cdc_auto_schema_change_comparable_column(column: &ColumnCatalog) -> Option<(String, DataType)> {
     if column.is_generated() || column.is_hidden() {
         None
@@ -2193,6 +2206,24 @@ mod tests {
             cdc_table_id: "1.db.t".to_owned(),
             columns,
             upstream_ddl: "ALTER TABLE t ADD COLUMN note VARCHAR(255)".to_owned(),
+        }
+    }
+
+    #[test]
+    fn test_cdc_auto_schema_change_uses_each_tables_own_version() {
+        // A previous replacement on another table must not raise the required version.
+        for (id, version) in [(1_u32, 7), (2, 0), (1, 8)] {
+            let table = Table {
+                id: TableId::from(id),
+                version: Some(risingwave_pb::catalog::table::TableVersion {
+                    version,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let request = cdc_table_replace_plan_request(&table, pb_table_change(vec![]));
+            assert_eq!(request.table_id, table.id);
+            assert_eq!(request.expected_table_version, Some(version));
         }
     }
 

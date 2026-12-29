@@ -11,6 +11,8 @@ message GetTableReplacePlanRequest {
   uint32 database_id = 1;
   uint32 table_id = 2;
   ddl_service.TableSchemaChange cdc_table_change = 3;
+  // Schema version of table_id validated by Meta for CDC planning. Zero is the initial version.
+  optional uint64 expected_table_version = 4;
 }
 
 message GetTableReplacePlanResponse {
