@@ -509,6 +509,10 @@ fn build_fragment(
                     .add(FragmentTypeFlag::Mview);
             }
 
+            NodeBody::SyncLogStore(_) => current_fragment
+                .fragment_type_mask
+                .add(FragmentTypeFlag::SyncLogStore),
+
             NodeBody::Sink(_) => current_fragment
                 .fragment_type_mask
                 .add(FragmentTypeFlag::Sink),
