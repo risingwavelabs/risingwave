@@ -60,8 +60,51 @@ pub(in crate::source::cdc) fn normalize_mysql_ssl_mode(mode: &str) -> String {
     }
 }
 
-/// Return the pool and its first connection so callers can use the negotiated
-/// transport immediately. Omit the database for server-wide queries.
+/// Each mysql_async pool has fixed TLS settings. Keep the TLS pool available
+/// after fallback so a later checkout can use TLS again after failover.
+pub(in crate::source::cdc) struct MysqlConnectionPool {
+    primary: mysql_async::Pool,
+    plaintext_fallback: Option<mysql_async::Pool>,
+}
+
+impl MysqlConnectionPool {
+    fn new(opts: mysql_async::OptsBuilder, mode: &SslMode, root_cert: Option<&str>) -> Self {
+        let plaintext_fallback = (*mode == SslMode::Preferred)
+            .then(|| mysql_async::Pool::new(opts.clone().ssl_opts(None)));
+        Self {
+            primary: mysql_async::Pool::new(opts.ssl_opts(mysql_ssl_opts(mode, root_cert))),
+            plaintext_fallback,
+        }
+    }
+
+    async fn get_conn(&self) -> mysql_async::Result<mysql_async::Conn> {
+        self.get_conn_with(async |pool| pool.get_conn().await).await
+    }
+
+    async fn get_conn_with<T>(
+        &self,
+        connect: impl AsyncFn(&mysql_async::Pool) -> mysql_async::Result<T>,
+    ) -> mysql_async::Result<T> {
+        // Retry only when the server greeting lacks CLIENT_SSL. TLS handshake
+        // and authentication failures must propagate without a plaintext retry.
+        match connect(&self.primary).await {
+            Err(mysql_async::Error::Driver(
+                mysql_async::DriverError::NoClientSslFlagFromServer,
+            )) if let Some(fallback) = &self.plaintext_fallback => connect(fallback).await,
+            result => result,
+        }
+    }
+
+    pub(in crate::source::cdc) async fn disconnect(self) -> mysql_async::Result<()> {
+        self.primary.disconnect().await?;
+        if let Some(fallback) = self.plaintext_fallback {
+            fallback.disconnect().await?;
+        }
+        Ok(())
+    }
+}
+
+/// Omit the database for server-wide queries such as SHOW BINARY LOGS.
 pub(in crate::source::cdc) async fn connect_mysql(
     host: &str,
     port: u16,
@@ -70,37 +113,16 @@ pub(in crate::source::cdc) async fn connect_mysql(
     database: Option<&str>,
     ssl_mode: SslMode,
     ssl_root_cert: Option<&str>,
-) -> mysql_async::Result<(mysql_async::Pool, mysql_async::Conn)> {
-    connect_with_mysql_ssl(ssl_mode, ssl_root_cert, async |ssl_opts| {
-        let opts = mysql_async::OptsBuilder::default()
-            .user(Some(username))
-            .pass(Some(password))
-            .ip_or_hostname(host)
-            .tcp_port(port)
-            .db_name(database)
-            .ssl_opts(ssl_opts);
-        let pool = mysql_async::Pool::new(opts);
-        let conn = pool.get_conn().await?;
-        Ok((pool, conn))
-    })
-    .await
-}
-
-async fn connect_with_mysql_ssl<T>(
-    ssl_mode: SslMode,
-    ssl_root_cert: Option<&str>,
-    connect: impl AsyncFn(Option<mysql_async::SslOpts>) -> mysql_async::Result<T>,
-) -> mysql_async::Result<T> {
-    // mysql_async requires TLS whenever SslOpts is set. Only retry in plaintext
-    // if the server greeting lacks CLIENT_SSL, never after a failed TLS handshake.
-    match connect(mysql_ssl_opts(&ssl_mode, ssl_root_cert)).await {
-        Err(mysql_async::Error::Driver(mysql_async::DriverError::NoClientSslFlagFromServer))
-            if ssl_mode == SslMode::Preferred =>
-        {
-            connect(None).await
-        }
-        result => result,
-    }
+) -> mysql_async::Result<(MysqlConnectionPool, mysql_async::Conn)> {
+    let opts = mysql_async::OptsBuilder::default()
+        .user(Some(username))
+        .pass(Some(password))
+        .ip_or_hostname(host)
+        .tcp_port(port)
+        .db_name(database);
+    let pool = MysqlConnectionPool::new(opts, &ssl_mode, ssl_root_cert);
+    let conn = pool.get_conn().await?;
+    Ok((pool, conn))
 }
 
 /// Build a `MariaDB` pool with certificate verification for `verify-ca` and `verify-full`.
@@ -159,7 +181,7 @@ fn mysql_ssl_opts(ssl_mode: &SslMode, ssl_root_cert: Option<&str>) -> Option<mys
 
 async fn connect_external_table(
     config: &ExternalTableConfig,
-) -> mysql_async::Result<(mysql_async::Pool, mysql_async::Conn)> {
+) -> mysql_async::Result<(MysqlConnectionPool, mysql_async::Conn)> {
     if config.connector == MARIADB_CDC_CONNECTOR {
         let pool = build_mariadb_connection_pool(
             &config.host,
@@ -170,6 +192,10 @@ async fn connect_external_table(
             config.ssl_mode.clone(),
             config.ssl_root_cert.as_deref(),
         );
+        let pool = MysqlConnectionPool {
+            primary: pool,
+            plaintext_fallback: None,
+        };
         let conn = pool.get_conn().await?;
         Ok((pool, conn))
     } else {
@@ -638,7 +664,7 @@ pub struct MysqlExternalTableReader {
     rw_schema: Schema,
     pk_indices: Vec<usize>,
     field_names: String,
-    pool: mysql_async::Pool,
+    pool: MysqlConnectionPool,
     upstream_mysql_pk_infos: Vec<MySqlPkInfo>,
     mysql_version: (u8, u8),
     is_mariadb: bool,
@@ -1173,7 +1199,7 @@ mod tests {
     use sea_schema::mysql::def::{ColumnType, IndexInfo, IndexOrder, IndexPart, IndexType};
 
     use super::{
-        MySqlPkInfo, MySqlTextOrdering, connect_with_mysql_ssl, mariadb_ssl_opts, mysql_ssl_opts,
+        MySqlPkInfo, MySqlTextOrdering, MysqlConnectionPool, mariadb_ssl_opts, mysql_ssl_opts,
         mysql_type_is_unsigned_bigint, mysql_type_to_rw_type, pk_column_comparisons_from_infos,
         primary_key_names, schema_ssl_mode, type_name_to_mysql_type,
     };
@@ -1224,31 +1250,57 @@ mod tests {
             (SslMode::VerifyCa, ServerTls::Unavailable, None),
             (SslMode::VerifyFull, ServerTls::Unavailable, None),
         ] {
-            let result = connect_with_mysql_ssl(mode.clone(), None, async |opts| {
-                match (server, opts.is_some()) {
-                    (ServerTls::Unavailable, true) => Err(NoClientSslFlagFromServer.into()),
-                    (ServerTls::Required, false) => {
-                        Err(mysql_async::Error::Server(mysql_async::ServerError {
-                            code: 3159,
-                            state: "HY000".to_owned(),
-                            message: "Insecure transport prohibited".to_owned(),
-                        }))
+            let pool = MysqlConnectionPool::new(Default::default(), &mode, None);
+            let result = pool
+                .get_conn_with(async |candidate| {
+                    let tls = mode != SslMode::Disabled && std::ptr::eq(candidate, &pool.primary);
+                    match (server, tls) {
+                        (ServerTls::Unavailable, true) => Err(NoClientSslFlagFromServer.into()),
+                        (ServerTls::Required, false) => {
+                            Err(mysql_async::Error::Server(mysql_async::ServerError {
+                                code: 3159,
+                                state: "HY000".to_owned(),
+                                message: "Insecure transport prohibited".to_owned(),
+                            }))
+                        }
+                        (_, tls) => Ok(tls),
                     }
-                    (_, tls) => Ok(tls),
-                }
-            })
-            .await;
+                })
+                .await;
             assert_eq!(result.ok(), expected, "{mode:?}, {server:?}");
         }
     }
 
     #[tokio::test]
+    async fn test_mysql_ssl_preferred_rechecks_tls_after_failover() {
+        let pool = MysqlConnectionPool::new(Default::default(), &SslMode::Preferred, None);
+        for supports_tls in [true, false, true] {
+            let used_tls = pool
+                .get_conn_with(async |candidate| {
+                    let tls = std::ptr::eq(candidate, &pool.primary);
+                    if tls && !supports_tls {
+                        return Err(mysql_async::DriverError::NoClientSslFlagFromServer.into());
+                    }
+                    Ok(tls)
+                })
+                .await
+                .unwrap();
+            assert_eq!(used_tls, supports_tls);
+        }
+    }
+
+    #[tokio::test]
     async fn test_mysql_ssl_preferred_propagates_other_errors() {
-        let result = connect_with_mysql_ssl(SslMode::Preferred, None, async |opts| {
-            assert!(opts.is_some(), "unexpected plaintext retry");
-            Err::<(), _>(mysql_async::DriverError::ConnectionClosed.into())
-        })
-        .await;
+        let pool = MysqlConnectionPool::new(Default::default(), &SslMode::Preferred, None);
+        let result = pool
+            .get_conn_with(async |candidate| {
+                assert!(
+                    std::ptr::eq(candidate, &pool.primary),
+                    "unexpected plaintext retry"
+                );
+                Err::<(), _>(mysql_async::DriverError::ConnectionClosed.into())
+            })
+            .await;
         assert!(matches!(
             result,
             Err(mysql_async::Error::Driver(
