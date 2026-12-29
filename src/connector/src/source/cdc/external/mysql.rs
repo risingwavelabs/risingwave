@@ -12,21 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
-
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, NaiveDateTime};
 use futures::stream::BoxStream;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
-use mysql_async::prelude::*;
-use mysql_async::{Params, Value};
 use risingwave_common::bail;
 use risingwave_common::catalog::{
     CDC_OFFSET_COLUMN_NAME, CdcKeyComparison, ColumnDesc, ColumnId, Field, Schema,
 };
-use risingwave_common::row::OwnedRow;
-use risingwave_common::types::{DataType, Datum, Decimal, F32, ScalarImpl};
+use risingwave_common::row::{OwnedRow, Row};
+use risingwave_common::types::{DataType, Datum, Decimal, F32, ScalarImpl, ScalarRefImpl};
 use risingwave_common::util::iter_util::ZipEqFast;
 use rw_futures_util::try_stream;
 use sea_schema::mysql::def::{ColumnDefault, ColumnType, IndexInfo, NumericAttr};
@@ -34,15 +30,15 @@ use sea_schema::mysql::discovery::SchemaDiscovery;
 use sea_schema::mysql::query::SchemaQueryBuilder;
 use sea_schema::sea_query::{Alias, IntoIden};
 use serde::{Deserialize, Serialize};
-use sqlx::MySqlPool;
-use sqlx::mysql::MySqlConnectOptions;
+use sqlx::mysql::{MySqlConnectOptions, MySqlConnection};
+use sqlx::{ConnectOptions, Connection, Executor, MySql, MySqlPool, QueryBuilder, Row as _};
 use thiserror_ext::AsReport;
 
 use crate::connector_common::SslMode;
 // Re-export SslMode for convenience
 pub use crate::connector_common::SslMode as MySqlSslMode;
 use crate::error::{ConnectorError, ConnectorResult};
-use crate::parser::mysql_row_to_owned_row_with_strict_pk;
+use crate::parser::mysql_snapshot_row_to_owned_row;
 use crate::source::CdcTableSnapshotSplit;
 use crate::source::cdc::MARIADB_CDC_CONNECTOR;
 use crate::source::cdc::external::{
@@ -60,69 +56,45 @@ pub(in crate::source::cdc) fn normalize_mysql_ssl_mode(mode: &str) -> String {
     }
 }
 
-/// Each mysql_async pool has fixed TLS settings. Keep the TLS pool available
-/// after fallback so a later checkout can use TLS again after failover.
-pub(in crate::source::cdc) struct MysqlConnectionPool {
-    primary: mysql_async::Pool,
-    plaintext_fallback: Option<mysql_async::Pool>,
-}
-
-impl MysqlConnectionPool {
-    fn new(opts: mysql_async::OptsBuilder, mode: &SslMode, root_cert: Option<&str>) -> Self {
-        let plaintext_fallback = (*mode == SslMode::Preferred)
-            .then(|| mysql_async::Pool::new(opts.clone().ssl_opts(None)));
-        Self {
-            primary: mysql_async::Pool::new(opts.ssl_opts(mysql_ssl_opts(mode, root_cert))),
-            plaintext_fallback,
-        }
-    }
-
-    async fn get_conn(&self) -> mysql_async::Result<mysql_async::Conn> {
-        self.get_conn_with(async |pool| pool.get_conn().await).await
-    }
-
-    async fn get_conn_with<T>(
-        &self,
-        connect: impl AsyncFn(&mysql_async::Pool) -> mysql_async::Result<T>,
-    ) -> mysql_async::Result<T> {
-        // Retry only when the server greeting lacks CLIENT_SSL. TLS handshake
-        // and authentication failures must propagate without a plaintext retry.
-        match connect(&self.primary).await {
-            Err(mysql_async::Error::Driver(
-                mysql_async::DriverError::NoClientSslFlagFromServer,
-            )) if let Some(fallback) = &self.plaintext_fallback => connect(fallback).await,
-            result => result,
-        }
-    }
-
-    pub(in crate::source::cdc) async fn disconnect(self) -> mysql_async::Result<()> {
-        self.primary.disconnect().await?;
-        if let Some(fallback) = self.plaintext_fallback {
-            fallback.disconnect().await?;
-        }
-        Ok(())
-    }
-}
-
-/// Omit the database for server-wide queries such as SHOW BINARY LOGS.
-pub(in crate::source::cdc) async fn connect_mysql(
+/// SQLx negotiates preferred TLS on the same socket that received the greeting.
+/// A separate plaintext retry could reach a different server behind a load balancer.
+pub(in crate::source::cdc) fn mysql_connect_options(
     host: &str,
     port: u16,
     username: &str,
     password: &str,
-    database: Option<&str>,
-    ssl_mode: SslMode,
-    ssl_root_cert: Option<&str>,
-) -> mysql_async::Result<(MysqlConnectionPool, mysql_async::Conn)> {
-    let opts = mysql_async::OptsBuilder::default()
-        .user(Some(username))
-        .pass(Some(password))
-        .ip_or_hostname(host)
-        .tcp_port(port)
-        .db_name(database);
-    let pool = MysqlConnectionPool::new(opts, &ssl_mode, ssl_root_cert);
-    let conn = pool.get_conn().await?;
-    Ok((pool, conn))
+    mode: &SslMode,
+    root_cert: Option<&str>,
+) -> MySqlConnectOptions {
+    let mut options = MySqlConnectOptions::new()
+        .host(host)
+        .port(port)
+        .username(username)
+        .password(password)
+        .ssl_mode(sqlx_ssl_mode(mode));
+    if matches!(mode, SslMode::VerifyCa | SslMode::VerifyFull)
+        && let Some(cert) = root_cert
+    {
+        options = options.ssl_ca(cert);
+    }
+    options
+}
+
+fn external_table_options(config: &ExternalTableConfig) -> ConnectorResult<MySqlConnectOptions> {
+    let mode = match (config.connector.as_str(), &config.ssl_mode) {
+        // Preserve the MariaDB reader's legacy plaintext default.
+        (MARIADB_CDC_CONNECTOR, SslMode::Preferred) => &SslMode::Disabled,
+        (_, mode) => mode,
+    };
+    Ok(mysql_connect_options(
+        &config.host,
+        config.port.parse().context("invalid MySQL port")?,
+        &config.username,
+        &config.password,
+        mode,
+        config.ssl_root_cert.as_deref(),
+    )
+    .database(&config.database))
 }
 
 /// Build a `MariaDB` pool with certificate verification for `verify-ca` and `verify-full`.
@@ -150,17 +122,9 @@ fn mariadb_ssl_opts(
     ssl_mode: SslMode,
     ssl_root_cert: Option<&str>,
 ) -> Option<mysql_async::SslOpts> {
-    // MariaDB does not negotiate preferred TLS. Preserve its existing default.
     match ssl_mode {
-        SslMode::Preferred => None,
-        _ => mysql_ssl_opts(&ssl_mode, ssl_root_cert),
-    }
-}
-
-fn mysql_ssl_opts(ssl_mode: &SslMode, ssl_root_cert: Option<&str>) -> Option<mysql_async::SslOpts> {
-    match ssl_mode {
-        SslMode::Disabled => None,
-        SslMode::Preferred | SslMode::Required => Some(
+        SslMode::Disabled | SslMode::Preferred => None,
+        SslMode::Required => Some(
             mysql_async::SslOpts::default()
                 .with_danger_accept_invalid_certs(true)
                 .with_danger_skip_domain_validation(true),
@@ -179,40 +143,7 @@ fn mysql_ssl_opts(ssl_mode: &SslMode, ssl_root_cert: Option<&str>) -> Option<mys
     }
 }
 
-async fn connect_external_table(
-    config: &ExternalTableConfig,
-) -> mysql_async::Result<(MysqlConnectionPool, mysql_async::Conn)> {
-    if config.connector == MARIADB_CDC_CONNECTOR {
-        let pool = build_mariadb_connection_pool(
-            &config.host,
-            config.port.parse::<u16>().unwrap(),
-            &config.username,
-            &config.password,
-            Some(&config.database),
-            config.ssl_mode.clone(),
-            config.ssl_root_cert.as_deref(),
-        );
-        let pool = MysqlConnectionPool {
-            primary: pool,
-            plaintext_fallback: None,
-        };
-        let conn = pool.get_conn().await?;
-        Ok((pool, conn))
-    } else {
-        connect_mysql(
-            &config.host,
-            config.port.parse::<u16>().unwrap(),
-            &config.username,
-            &config.password,
-            Some(&config.database),
-            config.ssl_mode.clone(),
-            config.ssl_root_cert.as_deref(),
-        )
-        .await
-    }
-}
-
-fn schema_ssl_mode(mode: &SslMode) -> sqlx::mysql::MySqlSslMode {
+fn sqlx_ssl_mode(mode: &SslMode) -> sqlx::mysql::MySqlSslMode {
     match mode {
         SslMode::Disabled => sqlx::mysql::MySqlSslMode::Disabled,
         SslMode::Preferred => sqlx::mysql::MySqlSslMode::Preferred,
@@ -261,21 +192,7 @@ pub struct MysqlExternalTable {
 impl MysqlExternalTable {
     pub async fn connect(config: ExternalTableConfig) -> ConnectorResult<Self> {
         tracing::debug!("connect to mysql");
-        let mut options = MySqlConnectOptions::new()
-            .username(&config.username)
-            .password(&config.password)
-            .host(&config.host)
-            .port(config.port.parse::<u16>().unwrap())
-            .database(&config.database)
-            .ssl_mode(schema_ssl_mode(&config.ssl_mode));
-
-        if matches!(config.ssl_mode, SslMode::VerifyCa | SslMode::VerifyFull)
-            && let Some(root_cert) = &config.ssl_root_cert
-        {
-            options = options.ssl_ca(root_cert);
-        }
-
-        let connection = MySqlPool::connect_with(options).await?;
+        let connection = MySqlPool::connect_with(external_table_options(&config)?).await?;
         let mut schema_discovery = SchemaDiscovery::new(connection, config.database.as_str());
 
         // discover system version first
@@ -374,15 +291,14 @@ impl MysqlExternalTable {
         config: &ExternalTableConfig,
         pk_names: &[String],
     ) -> ConnectorResult<Vec<CdcKeyComparison>> {
-        let (pool, mut conn) = connect_external_table(config).await?;
+        let mut conn = external_table_options(config)?.connect().await?;
         let pk_infos = MysqlExternalTableReader::query_upstream_pk_infos(
             &mut conn,
             &config.database,
             &config.table,
         )
         .await?;
-        drop(conn);
-        pool.disconnect().await?;
+        conn.close().await?;
 
         pk_column_comparisons_from_infos(&pk_infos, pk_names)
     }
@@ -664,7 +580,7 @@ pub struct MysqlExternalTableReader {
     rw_schema: Schema,
     pk_indices: Vec<usize>,
     field_names: String,
-    pool: MysqlConnectionPool,
+    pool: MySqlPool,
     upstream_mysql_pk_infos: Vec<MySqlPkInfo>,
     mysql_version: (u8, u8),
     is_mariadb: bool,
@@ -685,8 +601,6 @@ struct MySqlTextOrdering {
 
 impl ExternalTableReader for MysqlExternalTableReader {
     async fn current_cdc_offset(&self) -> ConnectorResult<CdcOffset> {
-        let mut conn = self.pool.get_conn().await?;
-
         // Choose SQL command based on MySQL version
         let sql = if !self.is_mariadb && self.is_mysql_8_4_or_later() {
             "SHOW BINARY LOG STATUS"
@@ -701,14 +615,14 @@ impl ExternalTableReader for MysqlExternalTableReader {
             self.mysql_version.1,
             self.is_mariadb
         );
-        let mut rs = conn.query::<mysql_async::Row, _>(sql).await?;
-        let row = Itertools::exactly_one(rs.iter_mut())
+        let rows = self.pool.fetch_all(sql).await?;
+        let row = Itertools::exactly_one(rows.iter())
             .ok()
             .context("expect exactly one row when reading binlog offset")?;
-        drop(conn);
         Ok(CdcOffset::Mysql(MysqlOffset {
-            filename: row.take("File").unwrap(),
-            position: row.take("Position").unwrap(),
+            filename: row.try_get("File")?,
+            // Server variants can report a signed or unsigned column for this counter.
+            position: row.try_get_unchecked("Position")?,
         }))
     }
 
@@ -723,7 +637,8 @@ impl ExternalTableReader for MysqlExternalTableReader {
     }
 
     async fn disconnect(self) -> ConnectorResult<()> {
-        self.pool.disconnect().await.map_err(|e| e.into())
+        self.pool.close().await;
+        Ok(())
     }
 
     fn get_parallel_cdc_splits(
@@ -747,8 +662,10 @@ impl ExternalTableReader for MysqlExternalTableReader {
 
 impl MysqlExternalTableReader {
     /// Get MySQL version from the connection
-    async fn get_mysql_version(conn: &mut mysql_async::Conn) -> ConnectorResult<(u8, u8, bool)> {
-        let result: Option<String> = conn.query_first("SELECT VERSION()").await?;
+    async fn get_mysql_version(conn: &mut MySqlConnection) -> ConnectorResult<(u8, u8, bool)> {
+        let result: Option<String> = sqlx::query_scalar("SELECT VERSION()")
+            .fetch_optional(conn)
+            .await?;
 
         if let Some(version_str) = result {
             let parts: Vec<&str> = version_str.split('.').collect();
@@ -779,7 +696,8 @@ impl MysqlExternalTableReader {
     ) -> ConnectorResult<Self> {
         let database = config.database.clone();
         let table = config.table.clone();
-        let (pool, mut conn) = connect_external_table(&config).await?;
+        let pool = MySqlPool::connect_lazy_with(external_table_options(&config)?);
+        let mut conn = pool.acquire().await?;
 
         let field_names = rw_schema
             .fields
@@ -835,7 +753,7 @@ impl MysqlExternalTableReader {
 
     /// Query upstream primary key data types, used for generating filter conditions with proper type casting.
     async fn query_upstream_pk_infos(
-        conn: &mut mysql_async::Conn,
+        conn: &mut MySqlConnection,
         database: &str,
         table: &str,
     ) -> ConnectorResult<Vec<MySqlPkInfo>> {
@@ -851,9 +769,23 @@ impl MysqlExternalTableReader {
               AND s.INDEX_NAME = 'PRIMARY'
             ORDER BY s.SEQ_IN_INDEX";
 
-        let rs: Vec<mysql_async::Row> = conn.exec(sql, (database, table)).await?;
-
-        rs.into_iter().map(Self::decode_pk_info).collect()
+        sqlx::query(sql)
+            .bind(database)
+            .bind(table)
+            .fetch_all(conn)
+            .await?
+            .iter()
+            .map(|row| {
+                // INFORMATION_SCHEMA can mark text such as COLUMN_TYPE as a binary blob.
+                // Decode its UTF-8 contents regardless of collation.
+                Self::decode_pk_info(
+                    row.try_get_unchecked(0)?,
+                    row.try_get_unchecked(1)?,
+                    row.try_get_unchecked(2)?,
+                    row.try_get_unchecked(3)?,
+                )
+            })
+            .collect()
     }
 
     fn validate_upstream_pk_columns(
@@ -895,16 +827,12 @@ impl MysqlExternalTableReader {
         Ok(())
     }
 
-    fn decode_pk_info(row: mysql_async::Row) -> ConnectorResult<MySqlPkInfo> {
-        // The catalog returns SQL NULL for charset/collation on non-character keys.
-        // Row::get::<String> panics on SQL NULL; its outer Option only means a missing cell.
-        let (column_name, column_type, character_set_name, collation_name): (
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-        ) = mysql_async::from_row_opt(row)
-            .context("failed to decode MySQL primary-key catalog metadata")?;
+    fn decode_pk_info(
+        column_name: String,
+        column_type: String,
+        character_set_name: Option<String>,
+        collation_name: Option<String>,
+    ) -> ConnectorResult<MySqlPkInfo> {
         let column_type =
             type_name_to_mysql_type(&column_type).unwrap_or(ColumnType::Unknown(column_type));
         let text_ordering = match (character_set_name, collation_name) {
@@ -1034,11 +962,6 @@ impl MysqlExternalTableReader {
         pk_column_comparisons_from_infos(&self.upstream_mysql_pk_infos, pk_names)
     }
 
-    /// Convert negative i64 to unsigned u64 based on column type
-    fn convert_negative_to_unsigned(&self, negative_val: i64) -> u64 {
-        negative_val as u64
-    }
-
     #[try_stream(boxed, ok = OwnedRow, error = ConnectorError)]
     async fn snapshot_read_inner(
         &self,
@@ -1051,135 +974,76 @@ impl MysqlExternalTableReader {
             .iter()
             .map(|col| Self::quote_column(col))
             .join(",");
-        let sql = if start_pk_row.is_none() {
-            format!(
-                "SELECT {} FROM {} ORDER BY {} LIMIT {limit}",
-                self.field_names,
-                Self::get_normalized_table_name(&table_name),
-                order_key,
-            )
-        } else {
-            let filter_expr = Self::filter_expression(&primary_keys);
-            format!(
-                "SELECT {} FROM {} WHERE {} ORDER BY {} LIMIT {limit}",
-                self.field_names,
-                Self::get_normalized_table_name(&table_name),
-                filter_expr,
-                order_key,
-            )
-        };
-        let mut conn = self.pool.get_conn().await?;
-        // Set session timezone to UTC
-        conn.exec_drop("SET time_zone = \"+00:00\"", ()).await?;
-
-        if let Some(start_pk_row) = start_pk_row {
-            let field_map = self
-                .rw_schema
-                .fields
-                .iter()
-                .map(|f| (f.name.as_str(), f.data_type.clone()))
-                .collect::<HashMap<_, _>>();
-
-            // fill in start primary key params
-            let params: Vec<_> = primary_keys
-                .iter()
-                .enumerate()
-                .zip_eq_fast(start_pk_row.into_iter())
-                .map(|((idx, pk), datum)| {
-                    if let Some(value) = datum {
-                        let ty = field_map.get(pk.as_str()).unwrap();
-                        let val = match ty {
-                            DataType::Boolean => Value::from(value.into_bool()),
-                            DataType::Int16 => Value::from(value.into_int16()),
-                            DataType::Int32 => Value::from(value.into_int32()),
-                            DataType::Int64 => {
-                                let int64_val = value.into_int64();
-                                if int64_val < 0 && self.needs_unsigned_i64_compare(pk.as_str())? {
-                                    Value::from(self.convert_negative_to_unsigned(int64_val))
-                                } else {
-                                    Value::from(int64_val)
-                                }
-                            }
-                            DataType::Float32 => Value::from(value.into_float32().into_inner()),
-                            DataType::Float64 => Value::from(value.into_float64().into_inner()),
-                            DataType::Varchar => Value::from(String::from(value.into_utf8())),
-                            DataType::Date => Value::from(value.into_date().0),
-                            DataType::Time => Value::from(value.into_time().0),
-                            DataType::Timestamp => Value::from(value.into_timestamp().0),
-                            DataType::Decimal => Value::from(value.into_decimal().to_string()),
-                            DataType::Timestamptz => {
-                                // Convert timestamptz to NaiveDateTime for MySQL TIMESTAMP comparison
-                                // MySQL expects NaiveDateTime for TIMESTAMP parameters
-                                let ts = value.into_timestamptz();
-                                let datetime_utc = ts.to_datetime_utc();
-                                let naive_datetime = datetime_utc.naive_utc();
-                                Value::from(naive_datetime)
-                            }
-                            _ => bail!("unsupported primary key data type: {}", ty),
-                        };
-                        ConnectorResult::Ok((format!("p{}", idx), val))
-                    } else {
-                        bail!("primary key {} cannot be null", pk);
-                    }
-                })
-                .try_collect::<_, _, ConnectorError>()?;
-
-            tracing::debug!("snapshot read params: {:?}", &params);
-            let rs_stream = sql
-                .with(Params::from(params))
-                .stream::<mysql_async::Row, _>(&mut conn)
-                .await?;
-
-            let row_stream = rs_stream.map(|row| {
-                // convert mysql row into OwnedRow
-                let mut row = row?;
-                mysql_row_to_owned_row_with_strict_pk(&mut row, &self.rw_schema, &self.pk_indices)
-                    .map_err(ConnectorError::from)
-            });
-            yield_from!(row_stream);
-        } else {
-            let rs_stream = sql.stream::<mysql_async::Row, _>(&mut conn).await?;
-            let row_stream = rs_stream.map(|row| {
-                // convert mysql row into OwnedRow
-                let mut row = row?;
-                mysql_row_to_owned_row_with_strict_pk(&mut row, &self.rw_schema, &self.pk_indices)
-                    .map_err(ConnectorError::from)
-            });
-            yield_from!(row_stream);
+        let mut query = QueryBuilder::<MySql>::new(format!(
+            "SELECT {} FROM {}",
+            self.field_names,
+            Self::get_normalized_table_name(&table_name),
+        ));
+        if let Some(start) = &start_pk_row {
+            query.push(" WHERE ");
+            Self::push_filter(&mut query, &primary_keys, start, |pk| {
+                self.needs_unsigned_i64_compare(pk)
+            })?;
         }
-        drop(conn);
+        query.push(format!(" ORDER BY {order_key} LIMIT {limit}"));
+
+        // SQLx initializes each session with time_zone = '+00:00'.
+        let rows = query.build().fetch(&self.pool).map(|row| {
+            mysql_snapshot_row_to_owned_row(&row?, &self.rw_schema, &self.pk_indices)
+                .map_err(ConnectorError::from)
+        });
+        yield_from!(rows);
     }
 
-    // mysql cannot leverage the given key to narrow down the range of scan,
-    // we need to rewrite the comparison conditions by our own.
-    // (a, b) > (x, y) => (`a` > x) OR ((`a` = x) AND (`b` > y))
-    fn filter_expression(columns: &[String]) -> String {
-        let mut conditions = vec![];
-        // push the first condition
-        conditions.push(format!("({} > :p0)", Self::quote_column(&columns[0])));
-        for i in 2..=columns.len() {
-            // '=' condition
-            let mut condition = String::new();
-            for (j, col) in columns.iter().enumerate().take(i - 1) {
-                if j == 0 {
-                    condition.push_str(&format!("({} = :p{})", Self::quote_column(col), j));
-                } else {
-                    condition.push_str(&format!(" AND ({} = :p{})", Self::quote_column(col), j));
-                }
+    // Expand (a, b) > (?, ?) into a > ? OR (a = ? AND b > ?) for index range scans.
+    fn push_filter<'a>(
+        query: &mut QueryBuilder<'a, MySql>,
+        columns: &[String],
+        start: &'a OwnedRow,
+        is_unsigned: impl Fn(&str) -> ConnectorResult<bool>,
+    ) -> ConnectorResult<()> {
+        if columns.len() != start.len() {
+            bail!("MySQL snapshot key length does not match primary key");
+        }
+        for end in 0..columns.len() {
+            if end != 0 {
+                query.push(" OR ");
             }
-            // '>' condition
-            condition.push_str(&format!(
-                " AND ({} > :p{})",
-                Self::quote_column(&columns[i - 1]),
-                i - 1
-            ));
-            conditions.push(format!("({})", condition));
+            query.push("(");
+            for (index, column) in columns[..=end].iter().enumerate() {
+                if index != 0 {
+                    query.push(" AND ");
+                }
+                query.push(Self::quote_column(column));
+                query.push(if index == end { " > " } else { " = " });
+                let Some(value) = start.datum_at(index) else {
+                    bail!("primary key {} cannot be null", column);
+                };
+                match value {
+                    ScalarRefImpl::Bool(v) => query.push_bind(v),
+                    ScalarRefImpl::Int16(v) => query.push_bind(v),
+                    ScalarRefImpl::Int32(v) => query.push_bind(v),
+                    ScalarRefImpl::Int64(v) if v < 0 && is_unsigned(column)? => {
+                        query.push_bind(v as u64)
+                    }
+                    ScalarRefImpl::Int64(v) => query.push_bind(v),
+                    ScalarRefImpl::Float32(v) => query.push_bind(v.into_inner()),
+                    ScalarRefImpl::Float64(v) => query.push_bind(v.into_inner()),
+                    ScalarRefImpl::Utf8(v) => query.push_bind(v),
+                    ScalarRefImpl::Bytea(v) => query.push_bind(v),
+                    ScalarRefImpl::Date(v) => query.push_bind(v.0),
+                    ScalarRefImpl::Time(v) => query.push_bind(v.0),
+                    ScalarRefImpl::Timestamp(v) => query.push_bind(v.0),
+                    ScalarRefImpl::Decimal(v) => query.push_bind(v.to_string()),
+                    ScalarRefImpl::Timestamptz(v) => {
+                        query.push_bind(v.to_datetime_utc().naive_utc())
+                    }
+                    _ => bail!("unsupported primary key value for column {}", column),
+                };
+            }
+            query.push(")");
         }
-        if columns.len() > 1 {
-            conditions.join(" OR ")
-        } else {
-            conditions.join("")
-        }
+        Ok(())
     }
 
     fn quote_column(column: &str) -> String {
@@ -1199,9 +1063,9 @@ mod tests {
     use sea_schema::mysql::def::{ColumnType, IndexInfo, IndexOrder, IndexPart, IndexType};
 
     use super::{
-        MySqlPkInfo, MySqlTextOrdering, MysqlConnectionPool, mariadb_ssl_opts, mysql_ssl_opts,
+        MySqlPkInfo, MySqlTextOrdering, mariadb_ssl_opts, mysql_connect_options,
         mysql_type_is_unsigned_bigint, mysql_type_to_rw_type, pk_column_comparisons_from_infos,
-        primary_key_names, schema_ssl_mode, type_name_to_mysql_type,
+        primary_key_names, type_name_to_mysql_type,
     };
     use crate::connector_common::SslMode;
     use crate::source::cdc::external::mysql::MysqlExternalTable;
@@ -1209,105 +1073,6 @@ mod tests {
         CdcOffset, ExternalTableConfig, ExternalTableReader, MysqlExternalTableReader, MysqlOffset,
         SchemaTableName,
     };
-
-    #[test]
-    fn test_mysql_ssl_modes() {
-        assert!(mysql_ssl_opts(&SslMode::Disabled, None).is_none());
-
-        for mode in [SslMode::Preferred, SslMode::Required] {
-            let opts = mysql_ssl_opts(&mode, None).unwrap();
-            assert!(opts.accept_invalid_certs());
-            assert!(opts.skip_domain_validation());
-            assert!(opts.root_certs().is_empty());
-        }
-        for (mode, skip_hostname) in [(SslMode::VerifyCa, true), (SslMode::VerifyFull, false)] {
-            let opts = mysql_ssl_opts(&mode, Some("/tmp/ca.pem")).unwrap();
-            assert!(!opts.accept_invalid_certs());
-            assert_eq!(opts.skip_domain_validation(), skip_hostname);
-            assert_eq!(opts.root_certs().len(), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_mysql_ssl_negotiation() {
-        use mysql_async::DriverError::NoClientSslFlagFromServer;
-
-        #[derive(Debug, Clone, Copy)]
-        enum ServerTls {
-            Required,
-            Optional,
-            Unavailable,
-        }
-
-        // A successful connection returns whether it used TLS.
-        for (mode, server, expected) in [
-            (SslMode::Disabled, ServerTls::Required, None),
-            (SslMode::Preferred, ServerTls::Required, Some(true)),
-            (SslMode::Preferred, ServerTls::Optional, Some(true)),
-            (SslMode::Preferred, ServerTls::Unavailable, Some(false)),
-            (SslMode::Required, ServerTls::Required, Some(true)),
-            (SslMode::Required, ServerTls::Unavailable, None),
-            (SslMode::VerifyCa, ServerTls::Unavailable, None),
-            (SslMode::VerifyFull, ServerTls::Unavailable, None),
-        ] {
-            let pool = MysqlConnectionPool::new(Default::default(), &mode, None);
-            let result = pool
-                .get_conn_with(async |candidate| {
-                    let tls = mode != SslMode::Disabled && std::ptr::eq(candidate, &pool.primary);
-                    match (server, tls) {
-                        (ServerTls::Unavailable, true) => Err(NoClientSslFlagFromServer.into()),
-                        (ServerTls::Required, false) => {
-                            Err(mysql_async::Error::Server(mysql_async::ServerError {
-                                code: 3159,
-                                state: "HY000".to_owned(),
-                                message: "Insecure transport prohibited".to_owned(),
-                            }))
-                        }
-                        (_, tls) => Ok(tls),
-                    }
-                })
-                .await;
-            assert_eq!(result.ok(), expected, "{mode:?}, {server:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_mysql_ssl_preferred_rechecks_tls_after_failover() {
-        let pool = MysqlConnectionPool::new(Default::default(), &SslMode::Preferred, None);
-        for supports_tls in [true, false, true] {
-            let used_tls = pool
-                .get_conn_with(async |candidate| {
-                    let tls = std::ptr::eq(candidate, &pool.primary);
-                    if tls && !supports_tls {
-                        return Err(mysql_async::DriverError::NoClientSslFlagFromServer.into());
-                    }
-                    Ok(tls)
-                })
-                .await
-                .unwrap();
-            assert_eq!(used_tls, supports_tls);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_mysql_ssl_preferred_propagates_other_errors() {
-        let pool = MysqlConnectionPool::new(Default::default(), &SslMode::Preferred, None);
-        let result = pool
-            .get_conn_with(async |candidate| {
-                assert!(
-                    std::ptr::eq(candidate, &pool.primary),
-                    "unexpected plaintext retry"
-                );
-                Err::<(), _>(mysql_async::DriverError::ConnectionClosed.into())
-            })
-            .await;
-        assert!(matches!(
-            result,
-            Err(mysql_async::Error::Driver(
-                mysql_async::DriverError::ConnectionClosed
-            ))
-        ));
-    }
 
     #[test]
     fn test_mariadb_ssl_modes() {
@@ -1329,7 +1094,7 @@ mod tests {
     }
 
     #[test]
-    fn test_schema_ssl_modes() {
+    fn test_mysql_ssl_modes() {
         for (mode, expected) in [
             (SslMode::Disabled, sqlx::mysql::MySqlSslMode::Disabled),
             (SslMode::Preferred, sqlx::mysql::MySqlSslMode::Preferred),
@@ -1341,10 +1106,105 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                std::mem::discriminant(&schema_ssl_mode(&mode)),
+                std::mem::discriminant(
+                    &mysql_connect_options("localhost", 3306, "user", "", &mode, None)
+                        .get_ssl_mode()
+                ),
                 std::mem::discriminant(&expected)
             );
         }
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn test_preferred_uses_one_socket_per_mysql_handshake() {
+        use std::time::Duration;
+
+        use mysql_async::consts::CapabilityFlags;
+        use sqlx::ConnectOptions;
+        use sqlx::mysql::MySqlPoolOptions;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn read_packet(socket: &mut TcpStream) -> Vec<u8> {
+            let len = socket.read_u32_le().await.unwrap() & 0xff_ffff;
+            let mut packet = vec![0; len as usize];
+            socket.read_exact(&mut packet).await.unwrap();
+            packet
+        }
+
+        // Minimal protocol 4.1 greeting. Alternate the backend's TLS capability on
+        // successive accepts, just as a load balancer can during failover.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = async {
+            for tls in [false, true] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut flags =
+                    CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_LONG_PASSWORD;
+                flags.set(CapabilityFlags::CLIENT_SSL, tls);
+                let mut greeting = b"\x0a8.0.0\0\x01\0\0\0abcdefgh\0".to_vec();
+                greeting.extend_from_slice(&(flags.bits() as u16).to_le_bytes());
+                greeting.extend_from_slice(&[0; 16]);
+                socket.write_u32_le(greeting.len() as u32).await.unwrap();
+                socket.write_all(&greeting).await.unwrap();
+
+                let response = read_packet(&mut socket).await;
+                let capabilities = u32::from_le_bytes(response[..4].try_into().unwrap());
+                assert_eq!(capabilities & CapabilityFlags::CLIENT_SSL.bits() != 0, tls);
+                if tls {
+                    // An SSLRequest contains only the fixed 32-byte header. Closing
+                    // here must propagate a handshake error without a plaintext retry.
+                    assert_eq!(response.len(), 32);
+                    return;
+                }
+                assert!(response[32..].starts_with(b"reader\0"));
+                // Accept the login, session initialization and pooled connection pings.
+                socket
+                    .write_all(b"\x07\0\0\x02\0\0\0\x02\0\0\0")
+                    .await
+                    .unwrap();
+                loop {
+                    let request = read_packet(&mut socket).await;
+                    if request[0] == 0x01 {
+                        // COM_QUIT
+                        break;
+                    }
+                    assert!(matches!(request[0], 0x03 | 0x0e)); // COM_QUERY or COM_PING
+                    socket
+                        .write_all(b"\x07\0\0\x01\0\0\0\x02\0\0\0")
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+        let client = async {
+            let config = ExternalTableConfig {
+                connector: "mysql-cdc".into(),
+                host: "127.0.0.1".into(),
+                port: port.to_string(),
+                username: "reader".into(),
+                database: "orders".into(),
+                ssl_mode: SslMode::Preferred,
+                ..Default::default()
+            };
+            let pool = MySqlPoolOptions::new()
+                .max_connections(1)
+                .connect_lazy_with(super::external_table_options(&config).unwrap());
+            for _ in 0..3 {
+                drop(pool.acquire().await.unwrap());
+            }
+            pool.close().await;
+            let monitor =
+                mysql_connect_options("127.0.0.1", port, "reader", "", &SslMode::Preferred, None);
+            assert!(monitor.get_database().is_none());
+            assert!(monitor.connect().await.is_err());
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .expect("unexpected extra MySQL connection");
     }
 
     fn parse_mysql_type_name(ty_name: &str) -> ColumnType {
@@ -1608,32 +1468,28 @@ mod tests {
 
     #[test]
     fn test_mysql_filter_expr() {
-        let cols = vec!["id".to_owned()];
-        let expr = MysqlExternalTableReader::filter_expression(&cols);
-        assert_eq!(expr, "(`id` > :p0)");
+        use risingwave_common::row::OwnedRow;
+        use sqlx::{MySql, QueryBuilder};
 
+        let start = OwnedRow::new(vec![Some(1.into()), Some(2.into()), Some(3.into())]);
+        let mut query = QueryBuilder::<MySql>::new("");
         let cols = vec!["aa".to_owned(), "bb".to_owned(), "cc".to_owned()];
-        let expr = MysqlExternalTableReader::filter_expression(&cols);
+        MysqlExternalTableReader::push_filter(&mut query, &cols, &start, |_| Ok(false)).unwrap();
         assert_eq!(
-            expr,
-            "(`aa` > :p0) OR ((`aa` = :p0) AND (`bb` > :p1)) OR ((`aa` = :p0) AND (`bb` = :p1) AND (`cc` > :p2))"
+            query.sql(),
+            "(`aa` > ?) OR (`aa` = ? AND `bb` > ?) OR (`aa` = ? AND `bb` = ? AND `cc` > ?)"
         );
     }
 
     #[test]
     fn test_mysql_pk_catalog_nullable_metadata() {
-        use std::sync::Arc;
-
-        use mysql_async::consts::ColumnType as MySqlColumnType;
-        use mysql_async::{Column, Value};
-
-        use crate::parser::mysql_new_row;
-
-        let decode = |values: Vec<Value>| {
-            let columns = (0..values.len())
-                .map(|_| Column::new(MySqlColumnType::MYSQL_TYPE_VAR_STRING))
-                .collect::<Vec<_>>();
-            MysqlExternalTableReader::decode_pk_info(mysql_new_row(values, Arc::from(columns)))
+        let decode = |ty: &str, charset: Option<&str>, collation: Option<&str>| {
+            MysqlExternalTableReader::decode_pk_info(
+                "id".to_owned(),
+                ty.to_owned(),
+                charset.map(str::to_owned),
+                collation.map(str::to_owned),
+            )
         };
         for key_type in [
             "int",
@@ -1642,25 +1498,13 @@ mod tests {
             "datetime",
             "varbinary(16)",
         ] {
-            let info = decode(vec![
-                Value::from("id"),
-                Value::from(key_type),
-                Value::NULL,
-                Value::NULL,
-            ])
-            .unwrap();
+            let info = decode(key_type, None, None).unwrap();
             assert_eq!(info.column_name, "id");
             assert!(info.text_ordering.is_none());
             MysqlExternalTableReader::validate_pk_ordering(&[info], false).unwrap();
         }
         for (collation, accepted) in [("utf8mb4_0900_bin", true), ("utf8mb4_0900_ai_ci", false)] {
-            let info = decode(vec![
-                Value::from("id"),
-                Value::from("varchar(40)"),
-                Value::from("utf8mb4"),
-                Value::from(collation),
-            ])
-            .unwrap();
+            let info = decode("varchar(40)", Some("utf8mb4"), Some(collation)).unwrap();
             let ordering = info.text_ordering.as_ref().unwrap();
             assert_eq!(ordering.character_set_name, "utf8mb4");
             assert_eq!(ordering.collation_name, collation);
@@ -1669,31 +1513,8 @@ mod tests {
                 accepted
             );
         }
-        for (charset, collation) in [
-            (Value::from("utf8mb4"), Value::NULL),
-            (Value::NULL, Value::from("utf8mb4_0900_bin")),
-        ] {
-            assert!(
-                decode(vec![
-                    Value::from("id"),
-                    Value::from("varchar(40)"),
-                    charset,
-                    collation,
-                ])
-                .is_err()
-            );
-        }
-        // Malformed required fields return an error rather than aborting the executor.
-        assert!(
-            decode(vec![
-                Value::NULL,
-                Value::from("int"),
-                Value::NULL,
-                Value::NULL
-            ])
-            .is_err()
-        );
-        assert!(decode(vec![Value::from("id")]).is_err());
+        assert!(decode("varchar(40)", Some("utf8mb4"), None).is_err());
+        assert!(decode("varchar(40)", None, Some("utf8mb4_0900_bin")).is_err());
     }
 
     #[test]

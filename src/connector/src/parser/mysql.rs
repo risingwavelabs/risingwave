@@ -19,6 +19,7 @@ use mysql_async::consts::ColumnFlags;
 use risingwave_common::catalog::Schema;
 use risingwave_common::log::LogSuppressor;
 use risingwave_common::row::OwnedRow;
+use sqlx::{MySql, Row as _, Type, ValueRef};
 use thiserror_ext::AsReport;
 
 use crate::parser::utils::log_error;
@@ -281,6 +282,63 @@ pub fn mysql_row_to_owned_row_with_strict_pk(
     )
 }
 
+/// Decode SQLx snapshot rows using the same strict primary-key policy as other CDC readers.
+pub(crate) fn mysql_snapshot_row_to_owned_row(
+    row: &sqlx::mysql::MySqlRow,
+    schema: &Schema,
+    pk_indices: &[usize],
+) -> anyhow::Result<OwnedRow> {
+    super::decode_row_with_strict_pk(
+        "MySQL",
+        schema,
+        pk_indices,
+        |index, field| {
+            let value = row.try_get_raw(index)?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            // SQLx requires the wire signedness even when RisingWave widens the integer.
+            let unsigned = <u64 as Type<MySql>>::compatible(&value.type_info());
+            let scalar = match &field.data_type {
+                DataType::Boolean => row.try_get::<bool, _>(index)?.into(),
+                DataType::Int16 if unsigned => i16::try_from(row.try_get::<u64, _>(index)?)?.into(),
+                DataType::Int16 => row.try_get::<i16, _>(index)?.into(),
+                DataType::Int32 if unsigned => i32::try_from(row.try_get::<u64, _>(index)?)?.into(),
+                DataType::Int32 => row.try_get::<i32, _>(index)?.into(),
+                // Legacy BIGINT UNSIGNED keys use the signed bit representation.
+                DataType::Int64 if unsigned => (row.try_get::<u64, _>(index)? as i64).into(),
+                DataType::Int64 => row.try_get::<i64, _>(index)?.into(),
+                DataType::Float32 => row.try_get::<f32, _>(index)?.into(),
+                DataType::Float64 => row.try_get::<f64, _>(index)?.into(),
+                DataType::Decimal if unsigned => {
+                    Decimal::from(row.try_get::<u64, _>(index)?).into()
+                }
+                DataType::Decimal if <i64 as Type<MySql>>::compatible(&value.type_info()) => {
+                    Decimal::from(row.try_get::<i64, _>(index)?).into()
+                }
+                DataType::Decimal => Decimal::from(row.try_get::<RustDecimal, _>(index)?).into(),
+                // A binary collation can set the BINARY flag even for UTF-8 text.
+                DataType::Varchar => std::str::from_utf8(row.try_get::<&[u8], _>(index)?)?.into(),
+                DataType::Bytea => row.try_get::<Vec<u8>, _>(index)?.into(),
+                DataType::Date => Date(row.try_get(index)?).into(),
+                DataType::Time => Time(row.try_get(index)?).into(),
+                DataType::Timestamp => Timestamp(row.try_get(index)?).into(),
+                DataType::Timestamptz => Timestamptz::from_micros_uncheck(
+                    row.try_get::<chrono::DateTime<chrono::Utc>, _>(index)?
+                        .timestamp_micros(),
+                )
+                .into(),
+                DataType::Jsonb => {
+                    JsonbVal::from(row.try_get::<serde_json::Value, _>(index)?).into()
+                }
+                ty => bail!("unsupported MySQL snapshot type: {ty}"),
+            };
+            Ok(Some(scalar))
+        },
+        |name, err| log_error!(name, err, "parse column failed"),
+    )
+}
+
 /// `mysql_async` neither re-exports `mysql_common::row::new_row` nor its row
 /// deserializers, and a `mysql_common` of a different version than the one
 /// `mysql_async` pins produces a distinct `Row` type. `BinlogRow`, behind the
@@ -314,9 +372,8 @@ mod tests {
     use risingwave_common::types::DataType;
     use tokio_stream::StreamExt;
 
-    use crate::parser::{
-        mysql_new_row, mysql_row_to_owned_row, mysql_row_to_owned_row_with_strict_pk,
-    };
+    use super::mysql_new_row;
+    use crate::parser::{mysql_row_to_owned_row, mysql_row_to_owned_row_with_strict_pk};
 
     fn mysql_row(values: Vec<Value>, names: &[&str]) -> MySqlRow {
         let columns = names

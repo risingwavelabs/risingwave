@@ -39,8 +39,7 @@ use risingwave_common::util::tracing::InstrumentStream;
 use risingwave_connector_codec::decoder::avro::MapHandling;
 use thiserror_ext::AsReport;
 
-#[cfg(test)]
-pub(crate) use self::mysql::mysql_new_row;
+pub(crate) use self::mysql::mysql_snapshot_row_to_owned_row;
 pub use self::mysql::{
     mysql_datum_to_rw_datum, mysql_row_to_owned_row, mysql_row_to_owned_row_with_strict_pk,
 };
