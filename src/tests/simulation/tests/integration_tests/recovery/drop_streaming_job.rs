@@ -63,6 +63,53 @@ async fn run_until_meta_ready(session: &mut Session, sql: &str) -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_database_recovery_after_drop_barrier_injection_failure() -> Result<()> {
+    let mut cluster = Cluster::start(Configuration {
+        compute_nodes: 2,
+        ..Default::default()
+    })
+    .await?;
+    let mut session = cluster.start_session();
+    session
+        .run("alter system set per_database_isolation = true")
+        .await?;
+    session.run("set streaming_parallelism = 2").await?;
+
+    // Fail before the first send, then after sending the stop request to one worker.
+    for (action, recoveries) in [("1*return", "1"), ("1*off->1*return", "2")] {
+        session.run("create table t(v int)").await?;
+        session.flush().await?;
+        let id = session
+            .run("select id from rw_tables where name = 't'")
+            .await?;
+        let snapshot = format!("select count(*) from rw_hummock_snapshot where table_id = {id}");
+        assert_eq!(session.run(&snapshot).await?, "1");
+
+        fail::cfg("inject_stop_barrier_err", action).unwrap();
+        let result = session.run("drop table t").await;
+        fail::remove("inject_stop_barrier_err");
+        result?;
+
+        wait_until(
+            &mut session,
+            "select count(*) from rw_event_logs where event_type = 'DATABASE_RECOVERY_START'",
+            recoveries,
+        )
+        .await?;
+        // Dropping the last job leaves no graph to emit DATABASE_RECOVERY_SUCCESS.
+        // FLUSH can only be scheduled once the database is ready again.
+        wait_until(&mut session, "flush", "").await?;
+        assert_eq!(session.run(&snapshot).await?, "0");
+    }
+    // A fallback to global recovery would also purge the tables and mask the leak.
+    let global_recoveries = session
+        .run("select count(*) from rw_event_logs where event_type = 'GLOBAL_RECOVERY_START'")
+        .await?;
+    assert_eq!(global_recoveries, "1", "expected only bootstrap recovery");
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_drop_streaming_job_after_meta_restart_without_compute_node() -> Result<()> {
     let mut config = Configuration::for_auto_parallelism(MAX_HEARTBEAT_INTERVAL_SEC, true);
     config.compute_nodes = 3;

@@ -1286,17 +1286,6 @@ impl CatalogController {
             .as_ref()
             .is_some_and(|job| job.job_status != JobStatus::Initial);
 
-        if is_cancelled {
-            let dropped_tables = object_models.iter().filter_map(|object_info| {
-                if let PbObjectInfo::Table(table) = object_info {
-                    Some((table.id, table.clone()))
-                } else {
-                    None
-                }
-            });
-            inner.dropped_tables.extend(dropped_tables);
-        }
-
         let objs = if need_notify {
             objects_to_abort
                 .iter()
@@ -1341,6 +1330,18 @@ impl CatalogController {
             }
         }
         txn.commit().await?;
+
+        // Database recovery may unregister any table recorded here.
+        if is_cancelled {
+            let dropped_tables = object_models.into_iter().filter_map(|object_info| {
+                if let PbObjectInfo::Table(table) = object_info {
+                    Some((table.id, table))
+                } else {
+                    None
+                }
+            });
+            inner.dropped_tables.extend(dropped_tables);
+        }
 
         // Notify serving module about deleted fragments from the aborted job.
         self.env
