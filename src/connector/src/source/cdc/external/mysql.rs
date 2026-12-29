@@ -46,16 +46,6 @@ use crate::source::cdc::external::{
     ExternalTableConfig, ExternalTableReader, SchemaTableName,
 };
 
-/// Map Debezium's MySQL mode names to the spellings accepted by the shared `SslMode`.
-pub(in crate::source::cdc) fn normalize_mysql_ssl_mode(mode: &str) -> String {
-    let mode = mode.trim().to_ascii_lowercase();
-    match mode.as_str() {
-        "verify_ca" => "verify-ca".to_owned(),
-        "verify_identity" => "verify-full".to_owned(),
-        _ => mode,
-    }
-}
-
 /// SQLx negotiates preferred TLS on the same socket that received the greeting.
 /// A separate plaintext retry could reach a different server behind a load balancer.
 pub(in crate::source::cdc) fn mysql_connect_options(

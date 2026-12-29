@@ -314,6 +314,25 @@ Bypassing validation does not make incompatible orders equivalent: snapshot/CDC 
 can produce incorrect results if the upstream key order differs. It also does not make
 previously persisted snapshot positions compatible with a changed ordering contract.
 
+### MySQL CDC TLS compatibility
+
+For `mysql-cdc`, `ssl.mode = 'preferred'` negotiates TLS when MySQL advertises
+support, including for sources created before the upgrade. A failed TLS handshake
+does not trigger a plaintext retry. Omitting `ssl.mode` keeps TLS disabled.
+
+New sources store the internal `rw.mysql.ssl.mode.version` property. Their Rust
+monitoring, schema discovery, and snapshot connections validate the server
+certificate for `verify_ca` and also check the hostname for `verify_identity`.
+For a private CA, make the `ssl.root.cert` file available on the relevant nodes
+and configure JVM trust separately for JDBC and Debezium.
+
+Sources created before this property was introduced retain encrypted connections
+without certificate or hostname checks in Rust for both verification modes.
+Tables inherit the source policy, including during backfill recovery and when
+adding tables to an existing source. To enforce verification, create a new
+source with the desired verification mode. The compatibility setting does not
+change Java validation or Debezium streaming.
+
 ### PostgreSQL CDC from a physical standby
 
 A `postgres-cdc` source can read both the initial snapshot and the logical change
