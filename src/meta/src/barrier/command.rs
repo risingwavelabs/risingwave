@@ -734,6 +734,7 @@ impl Command {
 #[derive(Debug)]
 pub enum PostCollectCommand {
     Command(String),
+    SetPaused(bool),
     DropStreamingJobs,
     CreateStreamingJob {
         info: CreateStreamingJobCommandInfo,
@@ -782,6 +783,7 @@ impl PostCollectCommand {
 
     pub fn should_checkpoint(&self) -> bool {
         match self {
+            PostCollectCommand::SetPaused(paused) => *paused,
             PostCollectCommand::DropStreamingJobs
             | PostCollectCommand::CreateStreamingJob { .. }
             | PostCollectCommand::Reschedule { .. }
@@ -799,6 +801,8 @@ impl PostCollectCommand {
     pub fn command_name(&self) -> &str {
         match self {
             PostCollectCommand::Command(name) => name.as_str(),
+            PostCollectCommand::SetPaused(true) => "Pause",
+            PostCollectCommand::SetPaused(false) => "Resume",
             PostCollectCommand::DropStreamingJobs => "DropStreamingJobs",
             PostCollectCommand::CreateStreamingJob { .. } => "CreateStreamingJob",
             PostCollectCommand::Reschedule { .. } => "Reschedule",

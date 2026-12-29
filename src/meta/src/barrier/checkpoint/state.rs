@@ -1175,7 +1175,7 @@ impl DatabaseCheckpointControl {
                     table_ids,
                     None,
                     node_actors,
-                    PostCollectCommand::Command("Pause".to_owned()),
+                    PostCollectCommand::SetPaused(true),
                 )
             }
 
@@ -1189,7 +1189,7 @@ impl DatabaseCheckpointControl {
                     table_ids,
                     None,
                     node_actors,
-                    PostCollectCommand::Command("Resume".to_owned()),
+                    PostCollectCommand::SetPaused(false),
                 )
             }
 

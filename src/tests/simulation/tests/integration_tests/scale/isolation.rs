@@ -119,6 +119,57 @@ async fn test_adhoc_database_recovery_preserves_pause() -> Result<()> {
     assert!(timeout(Duration::from_secs(3), &mut insert).await.is_err());
     cluster.resume().await?;
     timeout(Duration::from_secs(10), insert).await??;
+    // A completed Resume must also survive a reset, even on a non-checkpoint barrier.
+    session.run("recover group1").await?;
+    timeout(
+        Duration::from_secs(10),
+        session.run("insert into t1 values (2)"),
+    )
+    .await??;
+    assert_eq!(session.run("select count(*) from t1").await?, "3");
+    Ok(())
+}
+
+#[cfg(madsim)]
+#[tokio::test]
+async fn test_adhoc_database_recovery_discards_uncollected_pause_changes() -> Result<()> {
+    use madsim::runtime::Handle;
+
+    let (mut cluster, mut session) = prepare_isolation_env().await?;
+    let mut admin = cluster.start_session();
+    session.run("use group1").await?;
+    session.run("create table t1 (v int)").await?;
+
+    for was_paused in [false, true] {
+        if was_paused {
+            cluster.pause().await?;
+        }
+        // Keep the pause change in flight until RECOVER discards its barrier.
+        Handle::current().pause("compute-1");
+        let mut change = Box::pin(async {
+            if was_paused {
+                cluster.resume().await
+            } else {
+                cluster.pause().await
+            }
+        });
+        assert!(timeout(Duration::from_secs(1), &mut change).await.is_err());
+        let mut recovery = Box::pin(admin.run("recover group1"));
+        tokio::select! {
+            result = &mut recovery => panic!("RECOVER finished before reset: {result:?}"),
+            result = &mut change => assert!(result.is_err()),
+        }
+        drop(change);
+        Handle::current().resume("compute-1");
+        timeout(Duration::from_secs(15), recovery).await??;
+
+        let mut insert = Box::pin(session.run("insert into t1 values (1)"));
+        if was_paused {
+            assert!(timeout(Duration::from_secs(3), &mut insert).await.is_err());
+            cluster.resume().await?;
+        }
+        timeout(Duration::from_secs(10), insert).await??;
+    }
     assert_eq!(session.run("select count(*) from t1").await?, "2");
     Ok(())
 }

@@ -285,7 +285,7 @@ impl DatabaseStatusAction<'_, EnterReset> {
             },
             defer_drop_cleanup: false,
             is_adhoc_reset,
-            is_paused: is_adhoc_reset && database.state.is_paused(),
+            is_paused: is_adhoc_reset && database.collected_is_paused,
             retry_backoff_strategy: get_retry_backoff_strategy(),
             metrics: DatabaseRecoveryMetrics::new(self.database_id),
             waiters: vec![],
