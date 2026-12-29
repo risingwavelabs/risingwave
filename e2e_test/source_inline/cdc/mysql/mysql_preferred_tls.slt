@@ -1,0 +1,60 @@
+control substitution on
+
+statement ok
+drop source if exists s_mysql_preferred_tls cascade;
+
+# Require TLS for this account only so other CDC tests can still use plaintext.
+system ok
+mysql -e "
+    DROP USER IF EXISTS 'rw_preferred_tls'@'%';
+    DROP DATABASE IF EXISTS rw_preferred_tls;
+    CREATE DATABASE rw_preferred_tls;
+    CREATE TABLE rw_preferred_tls.orders (id INT PRIMARY KEY);
+    INSERT INTO rw_preferred_tls.orders VALUES (1);
+    CREATE USER 'rw_preferred_tls'@'%' IDENTIFIED BY 'tls_test_pwd' REQUIRE SSL;
+    GRANT SELECT, RELOAD, SHOW DATABASES, REPLICATION SLAVE, REPLICATION CLIENT
+        ON *.* TO 'rw_preferred_tls'@'%';
+"
+
+statement ok
+create source s_mysql_preferred_tls with (
+    ${RISEDEV_MYSQL_WITH_OPTIONS_COMMON},
+    username = 'rw_preferred_tls',
+    password = 'tls_test_pwd',
+    database.name = 'rw_preferred_tls',
+    ssl.mode = 'PREFERRED'
+);
+
+statement ok
+create table mysql_tls_orders (*)
+from s_mysql_preferred_tls table 'rw_preferred_tls.orders';
+
+query I retry 30 backoff 1s
+select id from mysql_tls_orders;
+----
+1
+
+system ok
+mysql -e "INSERT INTO rw_preferred_tls.orders VALUES (2);"
+
+query I retry 30 backoff 1s
+select id from mysql_tls_orders order by id;
+----
+1
+2
+
+# Debezium can ingest successfully even when the separate SHOW BINARY LOGS connection fails.
+system ok
+source_id=$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$__DATABASE__" -U root -At -v ON_ERROR_STOP=1 -c "SELECT id FROM rw_catalog.rw_sources WHERE name = 's_mysql_preferred_tls'")
+python3 e2e_test/source_legacy/cdc/wait_mysql_binlog_metrics.py \
+    --source-id "$source_id" \
+    --metrics-url "${RW_META_METRICS_URL:-http://127.0.0.1:1250/metrics}"
+
+statement ok
+drop source s_mysql_preferred_tls cascade;
+
+system ok
+mysql -e "
+    DROP USER 'rw_preferred_tls'@'%';
+    DROP DATABASE rw_preferred_tls;
+"

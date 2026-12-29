@@ -50,39 +50,57 @@ use crate::source::cdc::external::{
     ExternalTableConfig, ExternalTableReader, SchemaTableName,
 };
 
-/// Build MySQL connection pool with proper SSL configuration.
-///
-/// This helper function creates a `mysql_async::Pool` with all necessary configurations
-/// including SSL settings. Use this function to ensure consistent MySQL connection setup
-/// across the codebase.
-///
-/// # Arguments
-/// * `host` - MySQL server hostname or IP address
-/// * `port` - MySQL server port
-/// * `username` - MySQL username
-/// * `password` - MySQL password
-/// * `database` - Optional default database; omit for server-wide queries
-/// * `ssl_mode` - SSL mode configuration (disabled, preferred, required, verify-ca, verify-full)
-///
-/// # Returns
-/// Returns a configured `mysql_async::Pool` ready for use
-pub fn build_mysql_connection_pool(
+/// Map Debezium's MySQL mode names to the spellings accepted by the shared `SslMode`.
+pub(in crate::source::cdc) fn normalize_mysql_ssl_mode(mode: &str) -> String {
+    let mode = mode.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "verify_ca" => "verify-ca".to_owned(),
+        "verify_identity" => "verify-full".to_owned(),
+        _ => mode,
+    }
+}
+
+/// Return the pool and its first connection so callers can use the negotiated
+/// transport immediately. Omit the database for server-wide queries.
+pub(in crate::source::cdc) async fn connect_mysql(
     host: &str,
     port: u16,
     username: &str,
     password: &str,
     database: Option<&str>,
     ssl_mode: SslMode,
-) -> mysql_async::Pool {
-    let opts_builder = mysql_async::OptsBuilder::default()
-        .user(Some(username))
-        .pass(Some(password))
-        .ip_or_hostname(host)
-        .tcp_port(port)
-        .db_name(database)
-        .ssl_opts(mysql_ssl_opts(ssl_mode));
+    ssl_root_cert: Option<&str>,
+) -> mysql_async::Result<(mysql_async::Pool, mysql_async::Conn)> {
+    connect_with_mysql_ssl(ssl_mode, ssl_root_cert, async |ssl_opts| {
+        let opts = mysql_async::OptsBuilder::default()
+            .user(Some(username))
+            .pass(Some(password))
+            .ip_or_hostname(host)
+            .tcp_port(port)
+            .db_name(database)
+            .ssl_opts(ssl_opts);
+        let pool = mysql_async::Pool::new(opts);
+        let conn = pool.get_conn().await?;
+        Ok((pool, conn))
+    })
+    .await
+}
 
-    mysql_async::Pool::new(opts_builder)
+async fn connect_with_mysql_ssl<T>(
+    ssl_mode: SslMode,
+    ssl_root_cert: Option<&str>,
+    connect: impl AsyncFn(Option<mysql_async::SslOpts>) -> mysql_async::Result<T>,
+) -> mysql_async::Result<T> {
+    // mysql_async requires TLS whenever SslOpts is set. Only retry in plaintext
+    // if the server greeting lacks CLIENT_SSL, never after a failed TLS handshake.
+    match connect(mysql_ssl_opts(&ssl_mode, ssl_root_cert)).await {
+        Err(mysql_async::Error::Driver(mysql_async::DriverError::NoClientSslFlagFromServer))
+            if ssl_mode == SslMode::Preferred =>
+        {
+            connect(None).await
+        }
+        result => result,
+    }
 }
 
 /// Build a `MariaDB` pool with certificate verification for `verify-ca` and `verify-full`.
@@ -106,25 +124,21 @@ pub fn build_mariadb_connection_pool(
     mysql_async::Pool::new(opts_builder)
 }
 
-fn mysql_ssl_opts(ssl_mode: SslMode) -> Option<mysql_async::SslOpts> {
-    match ssl_mode {
-        SslMode::Disabled | SslMode::Preferred => None,
-        // Preserve the existing MySQL behavior: all TLS modes skip verification.
-        SslMode::Required | SslMode::VerifyCa | SslMode::VerifyFull => Some(
-            mysql_async::SslOpts::default()
-                .with_danger_accept_invalid_certs(true)
-                .with_danger_skip_domain_validation(true),
-        ),
-    }
-}
-
 fn mariadb_ssl_opts(
     ssl_mode: SslMode,
     ssl_root_cert: Option<&str>,
 ) -> Option<mysql_async::SslOpts> {
+    // MariaDB does not negotiate preferred TLS. Preserve its existing default.
     match ssl_mode {
-        SslMode::Disabled | SslMode::Preferred => None,
-        SslMode::Required => Some(
+        SslMode::Preferred => None,
+        _ => mysql_ssl_opts(&ssl_mode, ssl_root_cert),
+    }
+}
+
+fn mysql_ssl_opts(ssl_mode: &SslMode, ssl_root_cert: Option<&str>) -> Option<mysql_async::SslOpts> {
+    match ssl_mode {
+        SslMode::Disabled => None,
+        SslMode::Preferred | SslMode::Required => Some(
             mysql_async::SslOpts::default()
                 .with_danger_accept_invalid_certs(true)
                 .with_danger_skip_domain_validation(true),
@@ -143,9 +157,23 @@ fn mariadb_ssl_opts(
     }
 }
 
-fn build_external_table_connection_pool(config: &ExternalTableConfig) -> mysql_async::Pool {
+async fn connect_external_table(
+    config: &ExternalTableConfig,
+) -> mysql_async::Result<(mysql_async::Pool, mysql_async::Conn)> {
     if config.connector == MARIADB_CDC_CONNECTOR {
-        build_mariadb_connection_pool(
+        let pool = build_mariadb_connection_pool(
+            &config.host,
+            config.port.parse::<u16>().unwrap(),
+            &config.username,
+            &config.password,
+            Some(&config.database),
+            config.ssl_mode.clone(),
+            config.ssl_root_cert.as_deref(),
+        );
+        let conn = pool.get_conn().await?;
+        Ok((pool, conn))
+    } else {
+        connect_mysql(
             &config.host,
             config.port.parse::<u16>().unwrap(),
             &config.username,
@@ -154,31 +182,18 @@ fn build_external_table_connection_pool(config: &ExternalTableConfig) -> mysql_a
             config.ssl_mode.clone(),
             config.ssl_root_cert.as_deref(),
         )
-    } else {
-        build_mysql_connection_pool(
-            &config.host,
-            config.port.parse::<u16>().unwrap(),
-            &config.username,
-            &config.password,
-            Some(&config.database),
-            config.ssl_mode.clone(),
-        )
+        .await
     }
 }
 
-fn schema_ssl_mode(config: &ExternalTableConfig) -> ConnectorResult<sqlx::mysql::MySqlSslMode> {
-    Ok(match config.ssl_mode {
+fn schema_ssl_mode(mode: &SslMode) -> sqlx::mysql::MySqlSslMode {
+    match mode {
         SslMode::Disabled => sqlx::mysql::MySqlSslMode::Disabled,
         SslMode::Preferred => sqlx::mysql::MySqlSslMode::Preferred,
         SslMode::Required => sqlx::mysql::MySqlSslMode::Required,
-        SslMode::VerifyCa if config.connector == MARIADB_CDC_CONNECTOR => {
-            sqlx::mysql::MySqlSslMode::VerifyCa
-        }
-        SslMode::VerifyFull if config.connector == MARIADB_CDC_CONNECTOR => {
-            sqlx::mysql::MySqlSslMode::VerifyIdentity
-        }
-        _ => return Err(anyhow!("unsupported SSL mode").into()),
-    })
+        SslMode::VerifyCa => sqlx::mysql::MySqlSslMode::VerifyCa,
+        SslMode::VerifyFull => sqlx::mysql::MySqlSslMode::VerifyIdentity,
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -226,10 +241,9 @@ impl MysqlExternalTable {
             .host(&config.host)
             .port(config.port.parse::<u16>().unwrap())
             .database(&config.database)
-            .ssl_mode(schema_ssl_mode(&config)?);
+            .ssl_mode(schema_ssl_mode(&config.ssl_mode));
 
-        if config.connector == MARIADB_CDC_CONNECTOR
-            && matches!(config.ssl_mode, SslMode::VerifyCa | SslMode::VerifyFull)
+        if matches!(config.ssl_mode, SslMode::VerifyCa | SslMode::VerifyFull)
             && let Some(root_cert) = &config.ssl_root_cert
         {
             options = options.ssl_ca(root_cert);
@@ -334,13 +348,14 @@ impl MysqlExternalTable {
         config: &ExternalTableConfig,
         pk_names: &[String],
     ) -> ConnectorResult<Vec<CdcKeyComparison>> {
-        let pool = build_external_table_connection_pool(config);
+        let (pool, mut conn) = connect_external_table(config).await?;
         let pk_infos = MysqlExternalTableReader::query_upstream_pk_infos(
-            &pool,
+            &mut conn,
             &config.database,
             &config.table,
         )
         .await?;
+        drop(conn);
         pool.disconnect().await?;
 
         pk_column_comparisons_from_infos(&pk_infos, pk_names)
@@ -706,8 +721,7 @@ impl ExternalTableReader for MysqlExternalTableReader {
 
 impl MysqlExternalTableReader {
     /// Get MySQL version from the connection
-    async fn get_mysql_version(pool: &mysql_async::Pool) -> ConnectorResult<(u8, u8, bool)> {
-        let mut conn = pool.get_conn().await?;
+    async fn get_mysql_version(conn: &mut mysql_async::Conn) -> ConnectorResult<(u8, u8, bool)> {
         let result: Option<String> = conn.query_first("SELECT VERSION()").await?;
 
         if let Some(version_str) = result {
@@ -739,7 +753,7 @@ impl MysqlExternalTableReader {
     ) -> ConnectorResult<Self> {
         let database = config.database.clone();
         let table = config.table.clone();
-        let pool = build_external_table_connection_pool(&config);
+        let (pool, mut conn) = connect_external_table(&config).await?;
 
         let field_names = rw_schema
             .fields
@@ -750,10 +764,10 @@ impl MysqlExternalTableReader {
 
         // Query MySQL primary key infos for type casting.
         let upstream_mysql_pk_infos =
-            Self::query_upstream_pk_infos(&pool, &database, &table).await?;
+            Self::query_upstream_pk_infos(&mut conn, &database, &table).await?;
         Self::validate_upstream_pk_columns(&upstream_mysql_pk_infos, &rw_schema, &pk_indices)?;
         // Get MySQL version
-        let (major_version, minor_version, is_mariadb) = Self::get_mysql_version(&pool).await?;
+        let (major_version, minor_version, is_mariadb) = Self::get_mysql_version(&mut conn).await?;
         if !config.bypass_pk_order_validation {
             Self::validate_pk_ordering(&upstream_mysql_pk_infos, is_mariadb)?;
         }
@@ -795,12 +809,10 @@ impl MysqlExternalTableReader {
 
     /// Query upstream primary key data types, used for generating filter conditions with proper type casting.
     async fn query_upstream_pk_infos(
-        pool: &mysql_async::Pool,
+        conn: &mut mysql_async::Conn,
         database: &str,
         table: &str,
     ) -> ConnectorResult<Vec<MySqlPkInfo>> {
-        let mut conn = pool.get_conn().await?;
-
         // Query primary key columns and their data types.
         let sql = "SELECT s.COLUMN_NAME, c.COLUMN_TYPE, c.CHARACTER_SET_NAME, c.COLLATION_NAME
             FROM INFORMATION_SCHEMA.STATISTICS AS s
@@ -815,14 +827,7 @@ impl MysqlExternalTableReader {
 
         let rs: Vec<mysql_async::Row> = conn.exec(sql, (database, table)).await?;
 
-        let column_infos = rs
-            .into_iter()
-            .map(Self::decode_pk_info)
-            .collect::<ConnectorResult<Vec<_>>>()?;
-
-        drop(conn);
-
-        Ok(column_infos)
+        rs.into_iter().map(Self::decode_pk_info).collect()
     }
 
     fn validate_upstream_pk_columns(
@@ -1168,7 +1173,7 @@ mod tests {
     use sea_schema::mysql::def::{ColumnType, IndexInfo, IndexOrder, IndexPart, IndexType};
 
     use super::{
-        MySqlPkInfo, MySqlTextOrdering, mariadb_ssl_opts, mysql_ssl_opts,
+        MySqlPkInfo, MySqlTextOrdering, connect_with_mysql_ssl, mariadb_ssl_opts, mysql_ssl_opts,
         mysql_type_is_unsigned_bigint, mysql_type_to_rw_type, pk_column_comparisons_from_infos,
         primary_key_names, schema_ssl_mode, type_name_to_mysql_type,
     };
@@ -1181,15 +1186,75 @@ mod tests {
 
     #[test]
     fn test_mysql_ssl_modes() {
-        assert!(mysql_ssl_opts(SslMode::Disabled).is_none());
-        assert!(mysql_ssl_opts(SslMode::Preferred).is_none());
+        assert!(mysql_ssl_opts(&SslMode::Disabled, None).is_none());
 
-        for mode in [SslMode::Required, SslMode::VerifyCa, SslMode::VerifyFull] {
-            let opts = mysql_ssl_opts(mode).unwrap();
+        for mode in [SslMode::Preferred, SslMode::Required] {
+            let opts = mysql_ssl_opts(&mode, None).unwrap();
             assert!(opts.accept_invalid_certs());
             assert!(opts.skip_domain_validation());
             assert!(opts.root_certs().is_empty());
         }
+        for (mode, skip_hostname) in [(SslMode::VerifyCa, true), (SslMode::VerifyFull, false)] {
+            let opts = mysql_ssl_opts(&mode, Some("/tmp/ca.pem")).unwrap();
+            assert!(!opts.accept_invalid_certs());
+            assert_eq!(opts.skip_domain_validation(), skip_hostname);
+            assert_eq!(opts.root_certs().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mysql_ssl_negotiation() {
+        use mysql_async::DriverError::NoClientSslFlagFromServer;
+
+        #[derive(Debug, Clone, Copy)]
+        enum ServerTls {
+            Required,
+            Optional,
+            Unavailable,
+        }
+
+        // A successful connection returns whether it used TLS.
+        for (mode, server, expected) in [
+            (SslMode::Disabled, ServerTls::Required, None),
+            (SslMode::Preferred, ServerTls::Required, Some(true)),
+            (SslMode::Preferred, ServerTls::Optional, Some(true)),
+            (SslMode::Preferred, ServerTls::Unavailable, Some(false)),
+            (SslMode::Required, ServerTls::Required, Some(true)),
+            (SslMode::Required, ServerTls::Unavailable, None),
+            (SslMode::VerifyCa, ServerTls::Unavailable, None),
+            (SslMode::VerifyFull, ServerTls::Unavailable, None),
+        ] {
+            let result = connect_with_mysql_ssl(mode.clone(), None, async |opts| {
+                match (server, opts.is_some()) {
+                    (ServerTls::Unavailable, true) => Err(NoClientSslFlagFromServer.into()),
+                    (ServerTls::Required, false) => {
+                        Err(mysql_async::Error::Server(mysql_async::ServerError {
+                            code: 3159,
+                            state: "HY000".to_owned(),
+                            message: "Insecure transport prohibited".to_owned(),
+                        }))
+                    }
+                    (_, tls) => Ok(tls),
+                }
+            })
+            .await;
+            assert_eq!(result.ok(), expected, "{mode:?}, {server:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mysql_ssl_preferred_propagates_other_errors() {
+        let result = connect_with_mysql_ssl(SslMode::Preferred, None, async |opts| {
+            assert!(opts.is_some(), "unexpected plaintext retry");
+            Err::<(), _>(mysql_async::DriverError::ConnectionClosed.into())
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(mysql_async::Error::Driver(
+                mysql_async::DriverError::ConnectionClosed
+            ))
+        ));
     }
 
     #[test]
@@ -1212,7 +1277,7 @@ mod tests {
     }
 
     #[test]
-    fn test_schema_ssl_modes_preserve_mysql_behavior() {
+    fn test_schema_ssl_modes() {
         for (mode, expected) in [
             (SslMode::Disabled, sqlx::mysql::MySqlSslMode::Disabled),
             (SslMode::Preferred, sqlx::mysql::MySqlSslMode::Preferred),
@@ -1223,26 +1288,9 @@ mod tests {
                 sqlx::mysql::MySqlSslMode::VerifyIdentity,
             ),
         ] {
-            let expected = std::mem::discriminant(&expected);
-            let config = ExternalTableConfig {
-                connector: "mysql-cdc".to_owned(),
-                ssl_mode: mode.clone(),
-                ..Default::default()
-            };
-            let mysql_mode = schema_ssl_mode(&config);
-            if matches!(mode, SslMode::VerifyCa | SslMode::VerifyFull) {
-                assert!(mysql_mode.is_err());
-            } else {
-                assert_eq!(std::mem::discriminant(&mysql_mode.unwrap()), expected);
-            }
-
-            let mariadb_config = ExternalTableConfig {
-                connector: "mariadb-cdc".to_owned(),
-                ..config
-            };
             assert_eq!(
-                std::mem::discriminant(&schema_ssl_mode(&mariadb_config).unwrap()),
-                expected
+                std::mem::discriminant(&schema_ssl_mode(&mode)),
+                std::mem::discriminant(&expected)
             );
         }
     }

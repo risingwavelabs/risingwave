@@ -36,7 +36,7 @@ use crate::connector_common::{SslMode, create_pg_client, pg_connection_config_fr
 use crate::error::ConnectorResult;
 use crate::sink::sqlserver::SqlServerClient;
 use crate::source::cdc::external::mysql::{
-    build_mariadb_connection_pool, build_mysql_connection_pool,
+    build_mariadb_connection_pool, connect_mysql, normalize_mysql_ssl_mode,
 };
 use crate::source::cdc::external::sql_server::SqlServerCdcTimeouts;
 use crate::source::cdc::postgres::CURRENT_LSN;
@@ -407,6 +407,13 @@ impl<T: CdcSourceTypeTrait> CdcMonitor for DebeziumSplitEnumerator<T> {
     }
 }
 
+fn mysql_ssl_mode(value: Option<&str>) -> ConnectorResult<SslMode> {
+    // Match the default in the Debezium MySQL properties template.
+    Ok(normalize_mysql_ssl_mode(value.unwrap_or("disabled"))
+        .parse()
+        .context("invalid MySQL `ssl.mode`")?)
+}
+
 impl DebeziumSplitEnumerator<Mysql> {
     async fn monitor_mysql_binlog_files(&mut self) -> ConnectorResult<()> {
         // Get hostname and port for metrics labels
@@ -511,20 +518,24 @@ impl DebeziumSplitEnumerator<Mysql> {
             .properties
             .get("password")
             .ok_or_else(|| anyhow::anyhow!("missing `password` in CDC properties"))?;
-        // Get SSL mode configuration (default to Disabled if not specified)
-        let ssl_mode = self
-            .properties
-            .get("ssl.mode")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(SslMode::Preferred);
+        let ssl_mode = mysql_ssl_mode(self.properties.get("ssl.mode").map(String::as_str))?;
 
         // SHOW BINARY LOGS is server-wide. Do not select a default database: database.name
         // can be a comma-separated list for a shared source.
-        let pool = build_mysql_connection_pool(hostname, port, username, password, None, ssl_mode);
-        let mut conn = pool
-            .get_conn()
-            .await
-            .context("failed to connect to MySQL")?;
+        let (pool, mut conn) = connect_mysql(
+            hostname,
+            port,
+            username,
+            password,
+            None,
+            ssl_mode,
+            self.properties
+                .get("ssl.root.cert")
+                .or_else(|| self.properties.get("debezium.database.sslrootcert"))
+                .map(String::as_str),
+        )
+        .await
+        .context("failed to connect to MySQL")?;
 
         // Query binlog files using SHOW BINARY LOGS.
         // MySQL 8.0+ may return 3 columns (Log_name, File_size, Encrypted), while some variants
@@ -775,7 +786,28 @@ mod tests {
     use prometheus::core::Collector;
     use risingwave_common::metrics::LabelGuardedIntGaugeVec;
 
-    use super::get_or_create_guarded_int_gauge;
+    use super::{SslMode, get_or_create_guarded_int_gauge, mysql_ssl_mode};
+
+    #[test]
+    fn test_mysql_ssl_mode_parsing() {
+        assert_eq!(mysql_ssl_mode(None).unwrap(), SslMode::Disabled);
+        for (value, expected) in [
+            ("disabled", SslMode::Disabled),
+            ("PREFERRED", SslMode::Preferred),
+            ("Prefer", SslMode::Preferred),
+            ("ReQuIrEd", SslMode::Required),
+            ("VERIFY_CA", SslMode::VerifyCa),
+            ("verify_identity", SslMode::VerifyFull),
+            (" Verify_Identity ", SslMode::VerifyFull),
+            ("VERIFY-CA", SslMode::VerifyCa),
+            ("verify-full", SslMode::VerifyFull),
+        ] {
+            assert_eq!(mysql_ssl_mode(Some(value)).unwrap(), expected);
+        }
+        for value in ["", "typo"] {
+            assert!(mysql_ssl_mode(Some(value)).is_err());
+        }
+    }
 
     #[test]
     fn cached_guarded_metric_survives_repeated_collections() {

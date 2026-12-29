@@ -36,7 +36,6 @@ use crate::WithPropertiesExt;
 use crate::connector_common::{PgConnectionConfig, PostgresExternalTable, SslMode};
 use crate::error::{ConnectorError, ConnectorResult};
 use crate::source::CdcTableSnapshotSplit;
-use crate::source::cdc::CdcSourceType;
 use crate::source::cdc::external::mock_external_table::MockExternalTableReader;
 use crate::source::cdc::external::mysql::{
     MysqlExternalTable, MysqlExternalTableReader, MysqlOffset,
@@ -48,6 +47,7 @@ use crate::source::cdc::external::postgres::{PostgresExternalTableReader, Postgr
 use crate::source::cdc::external::sql_server::{
     SqlServerCdcTimeouts, SqlServerExternalTable, SqlServerExternalTableReader, SqlServerOffset,
 };
+use crate::source::cdc::{CdcSourceType, MYSQL_CDC_CONNECTOR};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ExternalCdcTableType {
@@ -330,7 +330,7 @@ pub struct ExternalTableConfig {
     pub table: String,
     /// `ssl.mode` specifies the SSL/TLS encryption level for secure CDC connections.
     /// Choices include `disabled`, `preferred`, `required`, `verify-ca`, and `verify-full`.
-    /// This field is optional.
+    /// MySQL also accepts `verify_ca` and `verify_identity`.
     #[serde(rename = "ssl.mode", default = "postgres_ssl_mode_default")]
     #[serde(alias = "debezium.database.sslmode")]
     pub ssl_mode: SslMode,
@@ -360,8 +360,13 @@ impl ExternalTableConfig {
         connect_properties: BTreeMap<String, String>,
         secret_refs: BTreeMap<String, PbSecretRef>,
     ) -> ConnectorResult<Self> {
-        let options_with_secret =
+        let mut options_with_secret =
             LocalSecretManager::global().fill_secrets(connect_properties, secret_refs)?;
+        if options_with_secret.get_connector().as_deref() == Some(MYSQL_CDC_CONNECTOR)
+            && let Some(mode) = options_with_secret.get_mut("ssl.mode")
+        {
+            *mode = mysql::normalize_mysql_ssl_mode(mode);
+        }
         let json_value = serde_json::to_value(options_with_secret)?;
         let config = serde_json::from_value::<ExternalTableConfig>(json_value)?;
         if config.bypass_pk_order_validation {
@@ -647,6 +652,29 @@ mod tests {
         let offset = CdcOffset::Mysql(MysqlOffset::new("binlog.000001".to_owned(), 4));
         assert_eq!(serde_json::to_string(&offset).unwrap(), json);
         assert_eq!(serde_json::from_str::<CdcOffset>(json).unwrap(), offset);
+    }
+
+    #[test]
+    fn test_mysql_ssl_mode_in_external_table_config() {
+        for (value, expected) in [
+            ("PREFERRED", SslMode::Preferred),
+            ("verify_ca", SslMode::VerifyCa),
+            ("VERIFY_IDENTITY", SslMode::VerifyFull),
+        ] {
+            let properties = BTreeMap::from([
+                ("connector".into(), "mysql-cdc".into()),
+                ("hostname".into(), "localhost".into()),
+                ("port".into(), "3306".into()),
+                ("username".into(), "user".into()),
+                ("password".into(), String::new()),
+                ("database.name".into(), "db".into()),
+                ("table.name".into(), "t".into()),
+                ("ssl.mode".into(), value.into()),
+            ]);
+            let config =
+                ExternalTableConfig::try_from_btreemap(properties, BTreeMap::new()).unwrap();
+            assert_eq!(config.ssl_mode, expected);
+        }
     }
 
     #[test]
