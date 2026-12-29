@@ -312,6 +312,7 @@ impl<S: StateStore> StreamConsumer for SyncLogStoreDispatchExecutor<S> {
                 SyncedKvLogStoreExecutor::<S>::init_local_log_store_state(
                     &log_store_config,
                     first_write_epoch,
+                    &read_limiter,
                 )
                 .await?;
 

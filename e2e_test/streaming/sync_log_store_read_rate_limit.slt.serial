@@ -63,16 +63,9 @@ WHERE fragment_id = ${log_fragment} AND node_name = 'SYNC_LOG_STORE_READ';
 ----
 1
 
-# The first checkpoint can overtake even unlimited replay. Give the recovered
-# actors another checkpoint to publish what they read before checking the backlog.
-statement ok
-FLUSH;
-
-statement ok
-FLUSH;
-
-query I
-SELECT (count(*) < 100)::int FROM sync_rate_mv;
+# Verify partial progress with the original limit still active.
+query I retry 20 backoff 1s
+SELECT (count(*) BETWEEN 1 AND 99)::int FROM sync_rate_mv;
 ----
 1
 
@@ -85,20 +78,26 @@ WHERE fragment_id = ${log_fragment} AND node_name = 'SYNC_LOG_STORE_READ';
 ----
 1
 
+# Require new progress after rescaling at the same one-row/s limit.
+let rescaled_count
+SELECT count(*) FROM sync_rate_mv;
+
+query I retry 20 backoff 1s
+SELECT (count(*) > ${rescaled_count} AND count(*) < 100)::int FROM sync_rate_mv;
+----
+1
+
 statement ok
 UPDATE sync_rate_left SET v = v + 1;
 
-# Rescaled actors must also keep the backlog throttled until the reset.
+# Finish replay and the updates without disabling the limiter.
 statement ok
-FLUSH;
+ALTER FRAGMENT ${log_fragment} SET SYNC_LOG_STORE_READ_RATE_LIMIT = 100;
 
-statement ok
-FLUSH;
-
-query I
-SELECT (count(*) < 100)::int FROM sync_rate_mv;
+query II retry 30 backoff 1s
+SELECT count(*), sum(v) FROM sync_rate_mv;
 ----
-1
+100 5150
 
 statement ok
 ALTER FRAGMENT ${log_fragment} SET SYNC_LOG_STORE_READ_RATE_LIMIT = DEFAULT;
@@ -108,14 +107,6 @@ SELECT count(*) FROM rw_rate_limit
 WHERE fragment_id = ${log_fragment} AND node_name = 'SYNC_LOG_STORE_READ';
 ----
 0
-
-statement ok
-FLUSH;
-
-query II retry 30 backoff 1s
-SELECT count(*), sum(v) FROM sync_rate_mv;
-----
-100 5150
 
 statement ok
 DROP MATERIALIZED VIEW sync_rate_mv;

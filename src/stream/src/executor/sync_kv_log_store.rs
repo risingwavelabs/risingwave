@@ -18,8 +18,9 @@
 //!
 //! `ALTER FRAGMENT ... SET SYNC_LOG_STORE_READ_RATE_LIMIT` limits visible rows
 //! per second per actor across replay, spilled chunks, and in-memory chunks.
-//! Chunks stay intact, so an update costs two rows and a large chunk can wait
-//! for more than one second. Unaligned barriers can pass a waiting read.
+//! Persisted replay batches are sized for the initial rate, with room for an
+//! update pair. Buffered and spilled chunks stay intact and can wait longer
+//! than one second. Unaligned barriers can pass a waiting read.
 //! Aligned mode preserves input order, including during replay.
 //!
 //! The synced kv log store polls two futures:
@@ -656,6 +657,7 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
     pub(crate) async fn init_local_log_store_state(
         context: &SyncKvLogStoreContext<S>,
         first_write_epoch: EpochPair,
+        read_limiter: &SyncLogStoreReadLimiter,
     ) -> StreamExecutorResult<(LocalLogStoreReadState<S>, LocalLogStoreWriteState<S>)> {
         let local_state_store = context
             .state_store
@@ -672,11 +674,17 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
             })
             .await;
 
+        // A recreated actor starts with no credit. Build persisted chunks from about
+        // one second of quota so replay can checkpoint progress between rescalings.
+        // The decoder needs at least two slots to keep an update pair together.
+        let replay_chunk_size = read_limiter.rate.map_or(context.chunk_size, |rate| {
+            context.chunk_size.min((rate as usize).max(2))
+        });
         let (read_state, mut initial_write_state) = new_log_store_state(
             context.table_id,
             local_state_store,
             context.serde.clone(),
-            context.chunk_size,
+            replay_chunk_size,
         );
         initial_write_state.init(first_write_epoch).await?;
         Ok((read_state, initial_write_state))
@@ -856,8 +864,12 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
         let first_write_epoch = first_barrier.epoch;
         yield Message::Barrier(first_barrier.clone());
 
-        let (read_state, initial_write_state) =
-            Self::init_local_log_store_state(&self.logstore_context, first_write_epoch).await?;
+        let (read_state, initial_write_state) = Self::init_local_log_store_state(
+            &self.logstore_context,
+            first_write_epoch,
+            &read_limiter,
+        )
+        .await?;
 
         let mut pause_stream = first_barrier.is_pause_on_startup();
         let initial_write_epoch = first_write_epoch;
@@ -1527,16 +1539,6 @@ mod tests {
         aligned: bool,
         rate: Option<u32>,
     ) -> (MessageSender, BoxedMessageStream) {
-        test_reader_with_chunk_size(store, buffer_size, aligned, rate, 256)
-    }
-
-    fn test_reader_with_chunk_size(
-        store: MemoryStateStore,
-        buffer_size: usize,
-        aligned: bool,
-        rate: Option<u32>,
-        chunk_size: usize,
-    ) -> (MessageSender, BoxedMessageStream) {
         let pk = &KV_LOG_STORE_V2_INFO;
         let table = gen_test_log_store_table(pk);
         let schema = Schema {
@@ -1557,7 +1559,7 @@ mod tests {
             ),
             store,
             buffer_size,
-            chunk_size,
+            256,
             source.into_executor(schema, vec![0]),
             Duration::from_millis(256),
             aligned,
@@ -1607,19 +1609,61 @@ mod tests {
             }
             tx.send_barrier(throttle(6, 0, SyncLogStoreRead, None));
             output.expect_barrier().await;
-            let replay = timeout(Duration::from_secs(1), output.expect_chunk())
-                .await
-                .unwrap();
+            // Replay at one row/s builds a batch for the update and one for the insert.
+            let replay = timeout(Duration::from_secs(1), async {
+                StreamChunk::concat(vec![
+                    output.expect_chunk().await,
+                    output.expect_chunk().await,
+                ])
+            })
+            .await
+            .unwrap();
             assert_stream_chunk_eq!(replay, chunk);
             output.next_unwrap_pending();
         }
     }
 
     #[tokio::test(start_paused = true)]
+    async fn test_throttled_replay_progress_across_restarts() {
+        let store = MemoryStateStore::new();
+        let chunk =
+            StreamChunk::from_pretty("I T\n + 1 10\n + 2 20\n + 3 30\n + 4 40\n + 5 50\n + 6 60");
+        let (mut tx, mut output) = test_reader(store.clone(), 1024, false, Some(2));
+        tx.push_barrier(test_epoch(1), false);
+        output.expect_barrier().await;
+        tx.push_chunk(chunk.clone());
+        tx.push_barrier(test_epoch(2), false);
+        output.expect_barrier().await;
+        output.next_unwrap_pending();
+        drop(output);
+
+        // Recreate the actor before it could earn quota for the full six-row chunk.
+        // Each checkpoint must retain just the unread suffix of the backlog.
+        let mut replayed = Vec::new();
+        for epoch in 2..=4 {
+            let (mut tx, mut output) = test_reader(store.clone(), 1024, false, Some(2));
+            tx.push_barrier(test_epoch(epoch), false);
+            output.expect_barrier().await;
+            let start = Instant::now();
+            let batch = tokio::time::timeout(Duration::from_millis(1500), output.expect_chunk())
+                .await
+                .expect("replay should progress before the next restart");
+            assert_eq!(batch.cardinality(), 2);
+            assert!(start.elapsed() >= Duration::from_millis(990));
+            replayed.push(batch);
+            tx.push_barrier(test_epoch(epoch + 1), false);
+            output.expect_barrier().await;
+            output.next_unwrap_pending();
+        }
+        let replayed = StreamChunk::concat(replayed);
+        assert_stream_chunk_eq!(replayed, chunk);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_throttled_replay_checkpoint_between_updates() {
         let store = MemoryStateStore::new();
-        // Both updates use the same vnode. With only one slot left after the
-        // first pair, replay must start a new chunk for the second pair.
+        // With a three-row replay batch, the second update on the same vnode
+        // cannot fit next to the first pair. Its progress must stay with it.
         let first = StreamChunk::from_pretty("I T\n U- 1 10\n U+ 1 20");
         let second = StreamChunk::from_pretty("I T\n U- 1 20\n U+ 1 30");
         let (mut tx, mut output) = test_reader(store.clone(), 1024, false, Some(1));
@@ -1632,8 +1676,7 @@ mod tests {
         output.next_unwrap_pending();
         drop(output);
 
-        let (mut tx, mut output) =
-            test_reader_with_chunk_size(store.clone(), 1024, false, Some(1), 3);
+        let (mut tx, mut output) = test_reader(store.clone(), 1024, false, Some(3));
         tx.push_barrier(test_epoch(2), false);
         output.expect_barrier().await;
         let replay = output.expect_chunk().await;
