@@ -61,6 +61,7 @@ describe rw_orders;
 id bigint false NULL
 amount integer false NULL
 _rw_timestamp timestamp with time zone true NULL
+_rw_vnode smallint true NULL
 primary key id NULL NULL
 distribution key id NULL NULL
 table description rw_orders NULL NULL
@@ -86,6 +87,7 @@ describe rw_orders;
 id bigint false NULL
 amount integer false NULL
 _rw_timestamp timestamp with time zone true NULL
+_rw_vnode smallint true NULL
 primary key id NULL NULL
 distribution key id NULL NULL
 table description rw_orders NULL NULL
@@ -120,6 +122,7 @@ describe rw_orders;
 id bigint false NULL
 v1 integer false NULL
 _rw_timestamp timestamp with time zone true NULL
+_rw_vnode smallint true NULL
 primary key id NULL NULL
 distribution key id NULL NULL
 table description rw_orders NULL NULL
