@@ -734,7 +734,7 @@ for_all_wrapped_id_fields! (
             object_id: ObjectId,
             referenced_object_id: ObjectId,
         }
-        RecoverDatabaseRequest {
+        RecoverRequest {
             database_id: DatabaseId,
         }
         RefreshRequest {

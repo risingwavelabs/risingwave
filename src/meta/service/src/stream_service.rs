@@ -612,29 +612,22 @@ impl StreamManagerService for StreamServiceImpl {
 
     async fn recover(
         &self,
-        _request: Request<RecoverRequest>,
+        request: Request<RecoverRequest>,
     ) -> Result<Response<RecoverResponse>, Status> {
-        self.barrier_manager.adhoc_recovery(None).await?;
-        Ok(Response::new(RecoverResponse {}))
-    }
-
-    async fn recover_database(
-        &self,
-        request: Request<RecoverDatabaseRequest>,
-    ) -> Result<Response<RecoverDatabaseResponse>, Status> {
-        let params = self.env.system_params_reader().await;
-        if !params.per_database_isolation() {
-            return Err(Status::failed_precondition(
-                "database-scoped RECOVER requires per_database_isolation to be enabled",
-            ));
+        let database_id = request.into_inner().database_id;
+        if database_id.is_some() {
+            let params = self.env.system_params_reader().await;
+            if !params.per_database_isolation() {
+                return Err(Status::failed_precondition(
+                    "database-scoped RECOVER requires per_database_isolation to be enabled",
+                ));
+            }
+            Feature::DatabaseFailureIsolation
+                .check_available()
+                .map_err(|error| Status::permission_denied(error.to_report_string()))?;
         }
-        Feature::DatabaseFailureIsolation
-            .check_available()
-            .map_err(|error| Status::permission_denied(error.to_report_string()))?;
-        self.barrier_manager
-            .adhoc_recovery(Some(request.into_inner().database_id))
-            .await?;
-        Ok(Response::new(RecoverDatabaseResponse {}))
+        self.barrier_manager.adhoc_recovery(database_id).await?;
+        Ok(Response::new(RecoverResponse {}))
     }
 
     async fn list_actor_splits(
