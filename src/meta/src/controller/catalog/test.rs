@@ -243,14 +243,41 @@ mod tests {
             }
         }
 
-        // A backfill in the same fragment keeps its own independent limit.
+        // An upstream-only scan shares the fragment but has no backfill to throttle.
         plan.input.push(PbStreamNode {
-            node_body: Some(PbNodeBody::StreamScan(Box::default())),
+            node_body: Some(PbNodeBody::StreamScan(Box::new(StreamScanNode {
+                stream_scan_type: StreamScanType::UpstreamOnly as i32,
+                ..Default::default()
+            }))),
             ..Default::default()
         });
         fragment::ActiveModel {
             fragment_id: Set(id),
-            fragment_type_mask: Set(FragmentTypeFlag::StreamScan as i32),
+            fragment_type_mask: Set(FragmentTypeFlag::raw_flag([
+                FragmentTypeFlag::StreamScan,
+                FragmentTypeFlag::SyncLogStore,
+            ]) as i32),
+            stream_node: Set(StreamNode::from(&plan)),
+            ..Default::default()
+        }
+        .update(&mgr.inner.read().await.db)
+        .await?;
+        let (resolved, _) = mgr
+            .update_fragment_rate_limit_by_fragment_id(id, FragmentDefault, Some(5))
+            .await?;
+        assert_eq!(resolved, SyncLogStoreRead);
+        let limits = mgr.list_rate_limits().await?;
+        assert_eq!(limits.len(), 1);
+        assert_eq!(limits[0].node_name, "SYNC_LOG_STORE_READ");
+        assert_eq!(limits[0].rate_limit, 5);
+
+        // A real backfill in the same fragment keeps its own independent limit.
+        let Some(PbNodeBody::StreamScan(scan)) = plan.input[0].node_body.as_mut() else {
+            unreachable!()
+        };
+        scan.stream_scan_type = StreamScanType::SnapshotBackfill as i32;
+        fragment::ActiveModel {
+            fragment_id: Set(id),
             stream_node: Set(StreamNode::from(&plan)),
             ..Default::default()
         }

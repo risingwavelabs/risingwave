@@ -62,6 +62,60 @@ drop sink sync_throttle_sink;
 statement ok
 drop table sync_throttle_target;
 
+# Matching distribution keys keep the upstream-only scan in the log store
+# fragment. With snapshot disabled, the scan has no backfill to throttle.
+statement ok
+create table sync_throttle_live_target (a int, b int primary key);
+
+statement ok
+create sink sync_throttle_live_sink into sync_throttle_live_target
+from sync_throttle_source with (snapshot = 'false');
+
+let live_fragment
+select f.fragment_id from rw_fragments f join rw_streaming_jobs j on f.table_id = j.id
+where j.name = 'sync_throttle_live_sink' and f.flags @> array['SYNC_LOG_STORE', 'STREAM_SCAN'];
+
+statement error sync log store read rate limit must be greater than 0
+alter fragment ${live_fragment} set rate_limit = 0;
+
+statement ok
+alter fragment ${live_fragment} set rate_limit = 1;
+
+query TI
+select node_name, rate_limit from rw_rate_limit where fragment_id = ${live_fragment};
+----
+SYNC_LOG_STORE_READ 1
+
+statement ok
+insert into sync_throttle_source select x, x from generate_series(101, 200) as t(x);
+
+statement ok
+flush;
+
+query I
+select (count(*) < 100)::int from sync_throttle_live_target;
+----
+1
+
+statement ok
+alter fragment ${live_fragment} set rate_limit = default;
+
+query I
+select count(*) from rw_rate_limit where fragment_id = ${live_fragment};
+----
+0
+
+query I retry 20 backoff 1s
+select count(*) from sync_throttle_live_target;
+----
+100
+
+statement ok
+drop sink sync_throttle_live_sink;
+
+statement ok
+drop table sync_throttle_live_target;
+
 statement ok
 drop table sync_throttle_source;
 

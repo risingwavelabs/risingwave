@@ -83,6 +83,7 @@ mod m20261103_000000_function_purity_options;
 mod m20261117_000000_implicit_cross_db_subscription;
 mod m20261201_000000_user_privilege_indexes;
 mod m20261221_000000_streaming_job_finish_epoch;
+mod m20261229_000000_backfill_sync_log_store_fragment_flag;
 mod utils;
 
 pub struct Migrator;
@@ -203,6 +204,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261117_000000_implicit_cross_db_subscription::Migration),
             Box::new(m20261201_000000_user_privilege_indexes::Migration),
             Box::new(m20261221_000000_streaming_job_finish_epoch::Migration),
+            Box::new(m20261229_000000_backfill_sync_log_store_fragment_flag::Migration),
         ]
     }
 }

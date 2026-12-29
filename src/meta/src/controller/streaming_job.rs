@@ -236,6 +236,36 @@ impl From<streaming_job::Model> for ReplaceOriginalJobInfo {
     }
 }
 
+fn default_fragment_throttle_type(stream_node: &PbStreamNode) -> ThrottleType {
+    // STREAM_SCAN also covers snapshot-free sinks. Their upstream-only scans
+    // forward changes without a backfill executor to consume the limit.
+    let mut has_sync_log_store = false;
+    let mut has_backfill = false;
+    visit_stream_node_body(stream_node, |node| match node {
+        PbNodeBody::SyncLogStore(_) => has_sync_log_store = true,
+        PbNodeBody::StreamCdcScan(_)
+        | PbNodeBody::SourceBackfill(_)
+        | PbNodeBody::LocalityProvider(_) => has_backfill = true,
+        PbNodeBody::StreamScan(scan) => {
+            #[expect(deprecated)]
+            let backfills = matches!(
+                scan.stream_scan_type(),
+                StreamScanType::Backfill
+                    | StreamScanType::ArrangementBackfill
+                    | StreamScanType::SnapshotBackfill
+                    | StreamScanType::CrossDbSnapshotBackfill
+            );
+            has_backfill |= backfills;
+        }
+        _ => {}
+    });
+    if has_sync_log_store && !has_backfill {
+        ThrottleType::SyncLogStoreRead
+    } else {
+        ThrottleType::Backfill
+    }
+}
+
 fn update_source_node_rate_limit(
     node: &mut PbNodeBody,
     rate_limit: Option<u32>,
@@ -3901,16 +3931,8 @@ impl CatalogController {
     ) -> MetaResult<(ThrottleType, PbStreamNode)> {
         let update_rate_limit = |fragment_type_mask: &mut FragmentTypeMask,
                                  stream_node: &mut PbStreamNode| {
-            // Preserve the historical RATE_LIMIT alias for backfill, including on
-            // fragments that also have a sync log store.
             if throttle_type == ThrottleType::FragmentDefault {
-                throttle_type = if fragment_type_mask
-                    .contains_any(FragmentTypeFlag::backfill_rate_limit_fragments())
-                {
-                    ThrottleType::Backfill
-                } else {
-                    ThrottleType::SyncLogStoreRead
-                };
+                throttle_type = default_fragment_throttle_type(stream_node);
             }
             let mut found = Ok(false);
             match throttle_type {
