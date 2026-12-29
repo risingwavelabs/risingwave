@@ -167,6 +167,30 @@
     select 4 + 5 as a group by b;
   expected_outputs:
   - binder_error
+- name: group by parenthesized list
+  sql: |
+    create table t(v1 int, v2 int);
+    select v1, v2, count(*) from t group by 3 + 2, (v1, v2);
+  expected_outputs:
+  - logical_plan
+- name: group by nested parenthesized list
+  sql: |
+    create table t(v1 int, v2 int, v3 int);
+    select v1, v2, v3, count(*) from t group by (v1, (v2, v3));
+  expected_outputs:
+  - logical_plan
+- name: group by explicit row
+  sql: |
+    create table t(v1 int, v2 int);
+    select v1, count(*) from t group by row(v1, v2);
+  expected_outputs:
+  - planner_error
+- name: group by rollup parenthesized sublist
+  sql: |
+    create table t(v1 int, v2 int, v3 int);
+    select v1, v2, v3, count(*) from t group by rollup(v1, (v2, v3));
+  expected_outputs:
+  - logical_plan
 - sql: |
     create table t(v1 int, v2 int);
     select count(v1 + v2) as cnt, sum(v1 + v2) as sum from t;

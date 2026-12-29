@@ -257,6 +257,38 @@
 
     Caused by:
       Item not found: Invalid column: b
+- name: group by parenthesized list
+  sql: |
+    create table t(v1 int, v2 int);
+    select v1, v2, count(*) from t group by 3 + 2, (v1, v2);
+  logical_plan: |-
+    LogicalProject { exprs: [t.v1, t.v2, count] }
+    └─LogicalAgg { group_key: [$expr1, t.v1, t.v2], aggs: [count] }
+      └─LogicalProject { exprs: [(3:Int32 + 2:Int32) as $expr1, t.v1, t.v2] }
+        └─LogicalScan { table: t, columns: [t.v1, t.v2, t._row_id, t._rw_timestamp, t._rw_vnode] }
+- name: group by nested parenthesized list
+  sql: |
+    create table t(v1 int, v2 int, v3 int);
+    select v1, v2, v3, count(*) from t group by (v1, (v2, v3));
+  logical_plan: |-
+    LogicalProject { exprs: [t.v1, t.v2, t.v3, count] }
+    └─LogicalAgg { group_key: [t.v1, t.v2, t.v3], aggs: [count] }
+      └─LogicalProject { exprs: [t.v1, t.v2, t.v3] }
+        └─LogicalScan { table: t, columns: [t.v1, t.v2, t.v3, t._row_id, t._rw_timestamp, t._rw_vnode] }
+- name: group by explicit row
+  sql: |
+    create table t(v1 int, v2 int);
+    select v1, count(*) from t group by row(v1, v2);
+  planner_error: 'Invalid input syntax: column must appear in the GROUP BY clause or be used in an aggregate function'
+- name: group by rollup parenthesized sublist
+  sql: |
+    create table t(v1 int, v2 int, v3 int);
+    select v1, v2, v3, count(*) from t group by rollup(v1, (v2, v3));
+  logical_plan: |-
+    LogicalProject { exprs: [t.v1, t.v2, t.v3, count] }
+    └─LogicalAgg { group_key: [t.v1, t.v2, t.v3], aggs: [count] }
+      └─LogicalProject { exprs: [t.v1, t.v2, t.v3] }
+        └─LogicalScan { table: t, columns: [t.v1, t.v2, t.v3, t._row_id, t._rw_timestamp, t._rw_vnode] }
 - sql: |
     create table t(v1 int, v2 int);
     select count(v1 + v2) as cnt, sum(v1 + v2) as sum from t;

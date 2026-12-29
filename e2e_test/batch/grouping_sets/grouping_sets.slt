@@ -22,5 +22,24 @@ SELECT count(*) FROM items_sold GROUP BY GROUPING SETS ((), ());
 4
 4
 
+query TTI rowsort
+SELECT brand, size, sum(sales) FROM items_sold GROUP BY 3 + 2, (brand, size);
+----
+Bar L 5
+Bar M 15
+Foo L 10
+Foo M 20
+
+query TTI rowsort
+SELECT brand AS label, size, sum(sales) FROM items_sold GROUP BY (((label), size));
+----
+Bar L 5
+Bar M 15
+Foo L 10
+Foo M 20
+
+statement error column must appear in the GROUP BY clause or be used in an aggregate function
+SELECT brand, sum(sales) FROM items_sold GROUP BY ROW(brand, size);
+
 statement ok
 drop table items_sold;
