@@ -4942,7 +4942,10 @@ impl Parser<'_> {
         };
 
         let body = self.parse_query_body(0)?;
+        self.parse_query_tail(with, body)
+    }
 
+    fn parse_query_tail(&mut self, with: Option<With>, body: SetExpr) -> ModalResult<Query> {
         let order_by = if self.parse_keywords(&[Keyword::ORDER, Keyword::BY]) {
             self.parse_comma_separated(Parser::parse_order_by_expr)?
         } else {
@@ -5049,7 +5052,7 @@ impl Parser<'_> {
     fn parse_query_body(&mut self, precedence: u8) -> ModalResult<SetExpr> {
         // We parse the expression using a Pratt parser, as in `parse_expr()`.
         // Start by parsing a restricted SELECT or a `(subquery)`:
-        let mut expr = if self.parse_keyword(Keyword::SELECT) {
+        let expr = if self.parse_keyword(Keyword::SELECT) {
             SetExpr::Select(Box::new(self.parse_select()?))
         } else if self.consume_token(&Token::LParen) {
             // CTEs are not allowed here, but the parser currently accepts them
@@ -5061,7 +5064,10 @@ impl Parser<'_> {
         } else {
             return self.expected("SELECT, VALUES, or a subquery in the query body");
         };
+        self.parse_set_operations(expr, precedence)
+    }
 
+    fn parse_set_operations(&mut self, mut expr: SetExpr, precedence: u8) -> ModalResult<SetExpr> {
         loop {
             // The query can be optionally followed by a set operator:
             let op = self.parse_set_operator(&self.peek_token().token);
@@ -5693,58 +5699,31 @@ impl Parser<'_> {
             }
             self.parse_derived_table_factor(Lateral)
         } else if self.consume_token(&Token::LParen) {
-            // A left paren introduces either a derived table (i.e., a subquery)
-            // or a nested join. It's nearly impossible to determine ahead of
-            // time which it is... so we just try to parse both.
-            //
-            // Here's an example that demonstrates the complexity:
-            //                     /-------------------------------------------------------\
-            //                     | /-----------------------------------\                 |
-            //     SELECT * FROM ( ( ( (SELECT 1) UNION (SELECT 2) ) AS t1 NATURAL JOIN t2 ) )
-            //                   ^ ^ ^ ^
-            //                   | | | |
-            //                   | | | |
-            //                   | | | (4) belongs to a SetExpr::Query inside the subquery
-            //                   | | (3) starts a derived table (subquery)
-            //                   | (2) starts a nested join
-            //                   (1) an additional set of parens around a nested join
-            //
-
-            // It can only be a subquery. We don't use `maybe_parse` so that a meaningful error can
-            // be returned.
-            match self.peek_token().token {
-                Token::Word(w)
-                    if [Keyword::SELECT, Keyword::WITH, Keyword::VALUES].contains(&w.keyword) =>
-                {
-                    return self.parse_derived_table_factor(NotLateral);
-                }
-                _ => {}
-            };
-            // It can still be a subquery, e.g., the case (3) in the example above:
-            // (SELECT 1) UNION (SELECT 2)
-            // TODO: how to produce a good error message here?
-            if self.peek_token() == Token::LParen {
-                return_ok_if_some!(
-                    self.maybe_parse(|parser| parser.parse_derived_table_factor(NotLateral))
-                );
+            if let Token::Word(w) = self.peek_token().token
+                && [Keyword::SELECT, Keyword::WITH, Keyword::VALUES].contains(&w.keyword)
+            {
+                return self.parse_derived_table_factor(NotLateral);
             }
 
-            // A parsing error from `parse_derived_table_factor` indicates that the '(' we've
-            // recently consumed does not start a derived table (cases 1, 2, or 4).
-            // `maybe_parse` will ignore such an error and rewind to be after the opening '('.
-
-            // Inside the parentheses we expect to find an (A) table factor
-            // followed by some joins or (B) another level of nesting.
+            // Both `((SELECT 1) JOIN t ON true)` and `((SELECT 1) UNION SELECT 2)`
+            // start with a parenthesized query. Parse it once: trying a query and
+            // then backtracking to a join would repeat the work at every level.
             let table_and_joins = self.parse_table_and_joins()?;
-
-            if !table_and_joins.joins.is_empty() {
-                self.expect_token(&Token::RParen)?;
-                Ok(TableFactor::NestedJoin(Box::new(table_and_joins))) // (A)
-            } else if let TableFactor::NestedJoin(_) = &table_and_joins.relation {
-                // (B): `table_and_joins` (what we found inside the parentheses)
-                // is a nested join `(foo JOIN bar)`, not followed by other joins.
+            if !table_and_joins.joins.is_empty()
+                || matches!(table_and_joins.relation, TableFactor::NestedJoin(_))
+            {
                 self.expect_token(&Token::RParen)?;
                 Ok(TableFactor::NestedJoin(Box::new(table_and_joins)))
+            } else if let TableFactor::Derived {
+                lateral: false,
+                subquery,
+                alias: None,
+            } = table_and_joins.relation
+            {
+                // A lone unaliased subquery is the first operand of the outer query.
+                let body = self.parse_set_operations(SetExpr::Query(subquery), 0)?;
+                let query = self.parse_query_tail(None, body)?;
+                self.finish_derived_table_factor(NotLateral, query)
             } else {
                 // The SQL spec prohibits derived tables and bare tables from
                 // appearing alone in parentheses (e.g. `FROM (mytable)`)
@@ -5788,7 +5767,15 @@ impl Parser<'_> {
     }
 
     pub fn parse_derived_table_factor(&mut self, lateral: IsLateral) -> ModalResult<TableFactor> {
-        let subquery = Box::new(self.parse_query()?);
+        let query = self.parse_query()?;
+        self.finish_derived_table_factor(lateral, query)
+    }
+
+    fn finish_derived_table_factor(
+        &mut self,
+        lateral: IsLateral,
+        query: Query,
+    ) -> ModalResult<TableFactor> {
         self.expect_token(&Token::RParen)?;
         let alias = self.parse_optional_table_alias(keywords::RESERVED_FOR_TABLE_ALIAS)?;
         Ok(TableFactor::Derived {
@@ -5796,7 +5783,7 @@ impl Parser<'_> {
                 Lateral => true,
                 NotLateral => false,
             },
-            subquery,
+            subquery: Box::new(query),
             alias,
         })
     }
