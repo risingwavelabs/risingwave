@@ -404,6 +404,14 @@ pub struct SessionConfig {
     #[parameter(default = DISABLE_SINK_RATE_LIMIT)]
     sink_rate_limit: i32,
 
+    /// Limit expiration retractions per actor per ordinary epoch for eligible `>=` temporal filters
+    /// in streaming jobs created in this session. Expired rows may remain visible downstream
+    /// until the scan catches up. Vnode handoff drains outstanding work before reassignment.
+    /// The default of 0 disables the limit.
+    #[serde(default)]
+    #[parameter(default = 0u32)]
+    streaming_temporal_filter_scan_rows_per_epoch: u32,
+
     /// Cache policy for partition cache in streaming over window.
     /// Can be `full`, `recent`, `recent_first_n` or `recent_last_n`.
     ///
@@ -798,6 +806,25 @@ mod test {
             .reset("batch_read_latest_committed", &mut ())
             .unwrap();
         assert!(!config.batch_read_latest_committed());
+    }
+
+    #[test]
+    fn test_temporal_filter_scan_rows_per_epoch() {
+        let name = "streaming_temporal_filter_scan_rows_per_epoch";
+        let mut config = SessionConfig::default();
+        assert_eq!(config.streaming_temporal_filter_scan_rows_per_epoch(), 0);
+        config.set(name, "128".to_owned(), &mut ()).unwrap();
+        assert_eq!(config.streaming_temporal_filter_scan_rows_per_epoch(), 128);
+        assert!(config.set(name, "-1".to_owned(), &mut ()).is_err());
+        assert_eq!(config.get(name).unwrap(), "128");
+        config.reset(name, &mut ()).unwrap();
+        assert_eq!(config.streaming_temporal_filter_scan_rows_per_epoch(), 0);
+
+        // Session defaults serialized by older versions omit this setting.
+        let mut old = serde_json::to_value(&config).unwrap();
+        old.as_object_mut().unwrap().remove(name).unwrap();
+        let restored: SessionConfig = serde_json::from_value(old).unwrap();
+        assert_eq!(restored.streaming_temporal_filter_scan_rows_per_epoch(), 0);
     }
 
     #[test]
