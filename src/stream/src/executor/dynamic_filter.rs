@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::ops::Bound::{self, *};
 
 use futures::stream;
 use risingwave_common::array::{Array, ArrayImpl, Op};
 use risingwave_common::bitmap::{Bitmap, BitmapBuilder};
-use risingwave_common::hash::VnodeBitmapExt;
-use risingwave_common::row::{RowExt, once};
+use risingwave_common::hash::{VirtualNode, VnodeBitmapExt};
+use risingwave_common::row::RowExt;
 use risingwave_common::types::{DefaultOrd, ToDatumRef, ToOwnedDatum};
 use risingwave_common::util::iter_util::ZipEqDebug;
 use risingwave_expr::expr::{
@@ -286,21 +287,30 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
         }
     }
 
-    fn to_row_bound(bound: Bound<ScalarImpl>) -> Bound<impl Row> {
-        bound.map(|s| once(Some(s)))
-    }
-
-    async fn scan_range(
-        table: &StateTable<S>,
+    async fn scan_range<'a>(
+        table: &'a StateTable<S>,
         range: (Bound<ScalarImpl>, Bound<ScalarImpl>),
-    ) -> StreamExecutorResult<impl Stream<Item = StreamExecutorResult<OwnedRow>> + '_> {
-        let range = (Self::to_row_bound(range.0), Self::to_row_bound(range.1));
+        resume_after: &HashMap<VirtualNode, OwnedRow>,
+    ) -> StreamExecutorResult<impl Stream<Item = (VirtualNode, StreamExecutorResult<OwnedRow>)> + 'a>
+    {
+        let start = range.0.map(|s| OwnedRow::new(vec![Some(s)]));
+        let end = range.1.map(|s| [Some(s)]);
         let streams = futures::future::try_join_all(table.vnodes().iter_vnodes().map(|vnode| {
-            table.iter_with_vnode(
-                vnode,
-                &range,
-                PrefetchOptions::prefetch_for_small_range_scan(),
-            )
+            let lower = resume_after
+                .get(&vnode)
+                .cloned()
+                .map_or_else(|| start.clone(), Excluded);
+            let bounds = (lower, end.clone());
+            async move {
+                let rows = table
+                    .iter_with_vnode(
+                        vnode,
+                        &bounds,
+                        PrefetchOptions::prefetch_for_small_range_scan(),
+                    )
+                    .await?;
+                Ok::<_, StreamExecutorError>(rows.map(move |row| (vnode, row)))
+            }
         }))
         .await?;
         Ok(stream::select_all(streams.into_iter().map(Box::pin)))
@@ -370,6 +380,10 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
         // DATE_TRUNC leaves the RHS unchanged for many subsequent epochs.
         let bounded = self.temporal_filter_scan_limit != 0;
         let mut pending = bounded && matches!(committed_rhs_value, Some(Some(_)));
+        // A seek hint per vnode avoids walking our own tombstones on every barrier.
+        // It is safe to forget on recovery: committed deletes are authoritative, at
+        // the cost of scanning the already deleted prefix once after a restart.
+        let mut resume_after = HashMap::new();
         let mut staging_state_watermark = None;
         let mut watermark_to_propagate = None;
         let can_propagate_watermark = matches!(self.comparator, GreaterThan | GreaterThanOrEqual);
@@ -478,8 +492,11 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
                         };
                         pending = false;
                         let mut expired = Vec::new();
+                        let mut last_by_vnode = HashMap::new();
                         #[for_await]
-                        for res in Self::scan_range(&self.left_table, range).await? {
+                        for (vnode, res) in
+                            Self::scan_range(&self.left_table, range, &resume_after).await?
+                        {
                             let row = res?;
                             // One row of lookahead avoids deferring the watermark
                             // when the range size is an exact multiple of the limit.
@@ -495,6 +512,7 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
                                 yield Message::Chunk(chunk);
                             }
                             if expiring {
+                                last_by_vnode.insert(vnode, expired.len());
                                 expired.push(row);
                             }
                         }
@@ -504,6 +522,14 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
                         }
 
                         if pending {
+                            // Per-vnode order is preserved by select_all. Only advance past
+                            // emitted keys, never the lookahead or an unvisited vnode.
+                            for (vnode, idx) in last_by_vnode {
+                                let pk = (&expired[idx])
+                                    .project(self.left_table.pk_indices())
+                                    .into_owned_row();
+                                resume_after.insert(vnode, pk);
+                            }
                             // Only a partial range needs individual tombstones.
                             // The table and RHS are sealed with the same barrier.
                             for row in expired {
@@ -511,16 +537,19 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
                             }
                             staging_state_watermark = None;
                             watermark_to_propagate = None;
-                        } else if bounded && let Some(cutoff) = &curr {
-                            // NOW() is monotone. Once drained, the inclusive lower
-                            // bound is safe for both cleanup and downstream, even
-                            // if the triggering watermark predated a restart.
-                            staging_state_watermark = Some(cutoff.clone());
-                            watermark_to_propagate = Some(Watermark::new(
-                                self.key_l,
-                                r_data_type.clone(),
-                                cutoff.clone(),
-                            ));
+                        } else {
+                            resume_after.clear();
+                            if bounded && let Some(cutoff) = &curr {
+                                // NOW() is monotone. Once drained, the inclusive lower
+                                // bound is safe for both cleanup and downstream, even
+                                // if the triggering watermark predated a restart.
+                                staging_state_watermark = Some(cutoff.clone());
+                                watermark_to_propagate = Some(Watermark::new(
+                                    self.key_l,
+                                    r_data_type.clone(),
+                                    cutoff.clone(),
+                                ));
+                            }
                         }
                     }
 
@@ -665,7 +694,7 @@ mod tests {
             Self::with_limit(store, 3, 2).await
         }
 
-        async fn with_limit(store: MemoryStateStore, limit: u32, chunk_size: usize) -> Self {
+        async fn left_table(store: MemoryStateStore) -> StateTable<MemoryStateStore> {
             use crate::common::table::test_utils::gen_pbtable_with_dist_key;
 
             // Storage is ordered by (created_at, id), but only id identifies a stream row.
@@ -682,17 +711,19 @@ mod tests {
             );
             catalog.maybe_vnode_count = Some(4);
             catalog.clean_watermark_indices = vec![0];
-            let left_table = StateTable::from_table_catalog(
-                &catalog,
-                store.clone(),
-                Some(Arc::new(Bitmap::ones(4))),
-            )
-            .await;
+            let left_table =
+                StateTable::from_table_catalog(&catalog, store, Some(Arc::new(Bitmap::ones(4))))
+                    .await;
             let vnode = |id| {
                 left_table
                     .compute_vnode_by_pk([Some(ScalarImpl::Int64(10)), Some(ScalarImpl::Int64(id))])
             };
             assert!((2..=8).any(|id| vnode(id) != vnode(1)));
+            left_table
+        }
+
+        async fn with_limit(store: MemoryStateStore, limit: u32, chunk_size: usize) -> Self {
+            let left_table = Self::left_table(store.clone()).await;
             let right_table = StateTable::from_table_catalog(
                 &gen_pbtable(
                     TableId::new(11),
@@ -806,6 +837,46 @@ mod tests {
                 })
                 .collect())
         }
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_filter_temporal_seek_per_vnode() -> StreamExecutorResult<()> {
+        let mut table = TemporalFilter::left_table(MemoryStateStore::new()).await;
+        table
+            .init_epoch(Barrier::new_test_barrier(test_epoch(1)).epoch)
+            .await?;
+        let key = |id| {
+            OwnedRow::new(vec![
+                Some(ScalarImpl::Int64(10)),
+                Some(ScalarImpl::Int64(id)),
+            ])
+        };
+        // Leave the prefix live so restarting from the beginning is observable.
+        // Pick a vnode with keys on both sides of the cursor at the same timestamp.
+        let vnode = table.compute_vnode_by_pk(key(1));
+        let same = (1..=64)
+            .filter(|&id| table.compute_vnode_by_pk(key(id)) == vnode)
+            .collect::<Vec<_>>();
+        assert!(same.len() >= 3);
+        let cursor = same[1];
+        let mut expected = vec![];
+        for id in 1..=64 {
+            if id > cursor || table.compute_vnode_by_pk(key(id)) != vnode {
+                expected.push(id);
+            }
+            table.insert(key(id));
+        }
+        table.insert([Some(ScalarImpl::Int64(20)), Some(ScalarImpl::Int64(65))]);
+        let resume_after = HashMap::from([(vnode, key(cursor))]);
+        let range = (Unbounded, Excluded(ScalarImpl::Int64(20)));
+        let mut actual = vec![];
+        #[for_await]
+        for (_, row) in DynamicFilterExecutor::scan_range(&table, range, &resume_after).await? {
+            actual.push(row?.datum_at(1).unwrap().into_int64());
+        }
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        Ok(())
     }
 
     #[tokio::test]
