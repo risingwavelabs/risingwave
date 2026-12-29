@@ -374,6 +374,9 @@ impl AggregatorWrapper<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use risingwave_common::row::OwnedRow;
     use risingwave_common::types::ScalarImpl;
     use risingwave_common::util::memcmp_encoding;
@@ -390,6 +393,19 @@ mod tests {
         typed_session(kind, exclusion, DataType::Int64)
     }
 
+    fn session_bounds() -> SessionFrameBounds {
+        SessionFrameBounds {
+            order_data_type: DataType::Int64,
+            order_type: OrderType::ascending(),
+            gap_data_type: DataType::Int64,
+            gap: SessionFrameGap::new_for_test(
+                ScalarImpl::Int64(5),
+                &DataType::Int64,
+                &DataType::Int64,
+            ),
+        }
+    }
+
     fn typed_session(kind: PbAggKind, exclusion: FrameExclusion, ty: DataType) -> BoxedWindowState {
         let call = WindowFuncCall {
             kind: WindowFuncKind::Aggregate(kind.into()),
@@ -397,16 +413,7 @@ mod tests {
             args: AggArgs::from_iter([(ty, 0)]),
             ignore_nulls: false,
             frame: Frame {
-                bounds: FrameBounds::Session(SessionFrameBounds {
-                    order_data_type: DataType::Int64,
-                    order_type: OrderType::ascending(),
-                    gap_data_type: DataType::Int64,
-                    gap: SessionFrameGap::new_for_test(
-                        ScalarImpl::Int64(5),
-                        &DataType::Int64,
-                        &DataType::Int64,
-                    ),
-                }),
+                bounds: FrameBounds::Session(session_bounds()),
                 exclusion,
             },
         };
@@ -447,6 +454,79 @@ mod tests {
         assert_eq!(slide(&mut state), 35);
         assert_eq!(slide(&mut state), 15);
         assert_eq!(slide(&mut state), 15);
+    }
+
+    struct CountingAggregate {
+        inner: BoxedAggregateFunction,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl AggregateFunction for CountingAggregate {
+        fn return_type(&self) -> DataType {
+            self.inner.return_type()
+        }
+
+        fn create_state(&self) -> Result<AggImplState> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.create_state()
+        }
+
+        async fn update(&self, state: &mut AggImplState, input: &StreamChunk) -> Result<()> {
+            self.inner.update(state, input).await
+        }
+
+        async fn update_range(
+            &self,
+            state: &mut AggImplState,
+            input: &StreamChunk,
+            range: std::ops::Range<usize>,
+        ) -> Result<()> {
+            self.inner.update_range(state, input, range).await
+        }
+
+        async fn get_result(&self, state: &AggImplState) -> Result<Datum> {
+            self.inner.get_result(state).await
+        }
+    }
+
+    #[test]
+    fn test_session_aggregate_skips_recomputation() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sum = CountingAggregate {
+            inner: build_append_only(&AggCall::from_pretty("(sum:int8 $0:int8)")).unwrap(),
+            calls: calls.clone(),
+        };
+        let mut state: BoxedWindowState = Box::new(AggregateState {
+            agg_impl: AggImpl::Session(Box::new(sum), None),
+            arg_data_types: vec![DataType::Int64],
+            ignore_nulls: false,
+            buffer: WindowBuffer::new(
+                SessionWindow::<StateValue>::new(session_bounds()),
+                FrameExclusion::NoOthers,
+                false,
+            ),
+            buffer_heap_size: KvSize::new(),
+        });
+
+        // Each full aggregation creates one state, even if the sum stays the same.
+        append(&mut state, 1, 10);
+        append(&mut state, 2, 20);
+        assert_eq!(slide(&mut state), 30);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        append(&mut state, 3, 0);
+        assert_eq!(slide(&mut state), 30);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        for order in 20..23 {
+            append(&mut state, order, 10);
+        }
+        assert_eq!(slide(&mut state), 30);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        // The next session has the same length and sum, but needs its own result.
+        for _ in 0..3 {
+            assert_eq!(slide(&mut state), 30);
+            assert_eq!(calls.load(Ordering::Relaxed), 3);
+        }
     }
 
     #[test]
