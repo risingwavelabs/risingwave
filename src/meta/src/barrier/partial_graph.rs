@@ -206,10 +206,11 @@ impl ResetPartialGraphCollector {
             self.reset_resps.contains_key(id)
                 || (!self.remaining_workers.contains(id) && !waiting_for_init(*id))
         };
-        for drop in self
-            .pending_drops
-            .extract_if(.., |drop| drop.required_workers.iter().all(worker_done))
-        {
+        for drop in self.pending_drops.extract_if(.., |drop| {
+            // Global recovery may take over before the last worker acknowledges.
+            drop.required_workers.retain(|id| !worker_done(id));
+            drop.required_workers.is_empty()
+        }) {
             drop.notifier.notify_collected();
         }
         let had_actors = !self.required_workers.is_empty();
@@ -979,6 +980,36 @@ mod tests {
             collector.poll_reset(|_| false),
             Some(PartialGraphEvent::Reset(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn test_global_recovery_only_waits_for_outstanding_drop_workers() {
+        use crate::barrier::rpc::to_partial_graph_id;
+        use crate::notification::Notifier;
+
+        let (notifier, _started) = Notifier::new();
+        let workers = HashSet::from([1.into(), 2.into()]);
+        let mut collector = ResetPartialGraphCollector {
+            remaining_workers: workers.clone(),
+            required_workers: workers.clone(),
+            reset_resps: HashMap::new(),
+            pending_drops: vec![PendingDrop {
+                required_workers: workers,
+                notifier: notifier.start().add_notify(),
+            }],
+        };
+        collector.collect(1.into(), ResetPartialGraphResponse::default());
+        assert!(collector.poll_reset(|_| false).is_none());
+
+        // Worker 1 disconnects after reset while worker 2 still owes an acknowledgement.
+        let mut manager = PartialGraphManager::uninitialized(MetaSrvEnv::for_test().await);
+        let id = to_partial_graph_id(DatabaseId::new(1), None);
+        manager
+            .graphs
+            .insert(id, PartialGraphStatus::Resetting(collector));
+        let drops = manager.abort_for_global_recovery(&anyhow::anyhow!("global recovery").into());
+        assert_eq!(drops.required_workers, HashSet::from([2.into()]));
+        assert_eq!(drops.notifiers.len(), 1);
     }
 
     #[tokio::test]
