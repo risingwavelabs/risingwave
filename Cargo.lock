@@ -13259,7 +13259,7 @@ dependencies = [
  "risingwave_common_secret",
  "risingwave_error",
  "risingwave_license",
- "risingwave_pb",
+ "risingwave_pb_shared",
  "risingwave_sqlparser",
  "risingwave_telemetry_event",
  "rust_decimal",
@@ -13416,7 +13416,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "prost 0.14.3",
  "reqwest 0.13.4",
- "risingwave_pb",
+ "risingwave_pb_shared",
  "serde",
  "serde_json",
  "serde_with",
@@ -13846,7 +13846,7 @@ dependencies = [
  "risingwave_common",
  "risingwave_common_estimate_size",
  "risingwave_expr_macro",
- "risingwave_pb",
+ "risingwave_pb_shared",
  "serde_json",
  "smallvec",
  "static_assertions",
@@ -13901,7 +13901,7 @@ dependencies = [
  "risingwave_common",
  "risingwave_common_estimate_size",
  "risingwave_expr",
- "risingwave_pb",
+ "risingwave_pb_shared",
  "risingwave_sqlparser",
  "rust_decimal",
  "self_cell",
@@ -14167,7 +14167,7 @@ dependencies = [
  "humansize",
  "jsonbb",
  "jsonwebtoken",
- "risingwave_pb",
+ "risingwave_pb_shared",
  "risingwave_telemetry_event",
  "serde",
  "serde_json",
@@ -14431,6 +14431,28 @@ dependencies = [
 
 [[package]]
 name = "risingwave_pb"
+version = "3.3.0-alpha"
+dependencies = [
+ "enum-as-inner 0.7.0",
+ "fs-err",
+ "madsim-tonic",
+ "madsim-tonic-build",
+ "paste",
+ "pbjson",
+ "pbjson-build",
+ "prost 0.14.3",
+ "prost-build 0.14.3",
+ "prost-helpers",
+ "risingwave_pb_shared",
+ "serde",
+ "strum 0.28.0",
+ "tonic-prost",
+ "walkdir 3.1.0",
+ "workspace-hack",
+]
+
+[[package]]
+name = "risingwave_pb_shared"
 version = "3.3.0-alpha"
 dependencies = [
  "enum-as-inner 0.7.0",
@@ -14846,7 +14868,7 @@ dependencies = [
  "prost 0.14.3",
  "reqwest 0.13.4",
  "risingwave_common_log",
- "risingwave_pb",
+ "risingwave_pb_shared",
  "thiserror-ext",
  "tracing",
 ]

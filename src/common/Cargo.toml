@@ -83,7 +83,7 @@ risingwave_common_proc_macro = { workspace = true }
 risingwave_common_secret = { path = "./secret" }
 risingwave_error = { workspace = true }
 risingwave_license = { workspace = true }
-risingwave_pb = { workspace = true }
+risingwave_pb = { package = "risingwave_pb_shared", path = "../prost/shared" }
 risingwave_sqlparser = { workspace = true }
 risingwave_telemetry_event = { workspace = true }
 rust_decimal = { version = "1", features = ["db-postgres", "maths"] }

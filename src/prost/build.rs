@@ -1091,41 +1091,54 @@ fn check_declared_wrapped_fields_sorted() {
     }
 }
 
+// Both packages use the same generator so field wrappers, boxing and derives stay
+// consistent. SHARED must be closed under imports. Changes to the remaining
+// schemas then only invalidate the public RPC facade and its consumers.
+const SHARED: &[&str] = &[
+    "backup_service",
+    "batch_plan",
+    "catalog",
+    "common",
+    "connector_service",
+    "data",
+    "expr",
+    "hummock",
+    "iceberg_compaction",
+    "meta",
+    "monitor_service",
+    "plan_common",
+    "secret",
+    "source",
+    "stream_plan",
+    "telemetry",
+    "user",
+    "window_function",
+];
+const SERVICES: &[&str] = &[
+    "cloud_service",
+    "compactor",
+    "compute",
+    "ddl_service",
+    "frontend_service",
+    "health",
+    "java_binding",
+    "serverless_backfill_controller",
+    "stream_service",
+    "task_service",
+];
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let proto_dir = "../../proto";
-
-    println!("cargo:rerun-if-changed={}", proto_dir);
-
-    let proto_files = vec![
-        "backup_service",
-        "batch_plan",
-        "catalog",
-        "cloud_service",
-        "common",
-        "compactor",
-        "compute",
-        "connector_service",
-        "data",
-        "ddl_service",
-        "expr",
-        "health",
-        "hummock",
-        "iceberg_compaction",
-        "java_binding",
-        "meta",
-        "monitor_service",
-        "plan_common",
-        "source",
-        "stream_plan",
-        "stream_service",
-        "task_service",
-        "telemetry",
-        "user",
-        "serverless_backfill_controller",
-        "secret",
-        "frontend_service",
-        "window_function",
-    ];
+    let shared = env!("CARGO_PKG_NAME") == "risingwave_pb_shared";
+    let (proto_dir, proto_files) = if shared {
+        ("../../../proto", SHARED)
+    } else {
+        ("../../proto", SERVICES)
+    };
+    // The service descriptors also include imports. Never watch the whole
+    // directory in the shared build, even via tonic's include paths.
+    for name in SHARED.iter().chain(SERVICES.iter().filter(|_| !shared)) {
+        println!("cargo:rerun-if-changed={proto_dir}/{name}.proto");
+    }
     let protos: Vec<String> = proto_files
         .iter()
         .map(|f| format!("{}/{}.proto", proto_dir, f))
@@ -1166,7 +1179,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR envvar is missing"));
     let file_descriptor_set_path: PathBuf = out_dir.join("file_descriptor_set.bin");
 
-    let tonic_config = tonic_build::configure()
+    let mut tonic_config = tonic_build::configure()
+        .protoc_arg(format!("--proto_path={proto_dir}"))
         .file_descriptor_set_path(file_descriptor_set_path.as_path())
         .compile_well_known_types(true)
         .protoc_arg("--experimental_allow_proto3_optional")
@@ -1323,25 +1337,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             prost_config.field_wrapper(format!("{wrapped_type}.{field_name}"), field_wrapper);
         }
     }
+    if !shared {
+        for name in SHARED {
+            tonic_config = tonic_config.extern_path(
+                format!(".{name}"),
+                format!("::risingwave_pb_shared::{name}"),
+            );
+        }
+    }
+
     // Compile the proto files.
     tonic_config
         .out_dir(out_dir.as_path())
-        .compile_protos_with_config(prost_config, &protos, &[proto_dir.to_owned()])
+        .compile_protos_with_config(prost_config, &protos, &[] as &[String])
         .expect("Failed to compile grpc!");
 
     // Implement `serde::Serialize` on those structs.
     let descriptor_set = fs_err::read(file_descriptor_set_path)?;
+    // Do not implement serde for external types imported from the shared crate.
+    let packages: Vec<_> = proto_files.iter().map(|name| format!(".{name}")).collect();
+    let prefixes: Vec<_> = packages.iter().map(String::as_str).collect();
     pbjson_build::Builder::new()
         .btree_map(btree_map_paths)
         .register_descriptors(&descriptor_set)?
         .out_dir(out_dir.as_path())
-        .build(&["."])
+        .build(&prefixes)
         .expect("Failed to compile serde");
 
     // Tweak the serde files so that they can be compiled in our project.
     // By adding a `use crate::module::*`
-    let rewrite_files = proto_files;
-    for serde_proto_file in &rewrite_files {
+    for serde_proto_file in proto_files {
         let out_file = out_dir.join(format!("{}.serde.rs", serde_proto_file));
         let file_content = String::from_utf8(fs_err::read(&out_file)?)?;
         let file_content = file_content.replace(

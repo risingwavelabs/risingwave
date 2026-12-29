@@ -39,6 +39,10 @@ src/prost/src/sim/*.rs
 !src/prost/src/lib.rs
 !src/prost/src/id.rs
 !src/prost/src/imp.rs
+src/prost/shared/src/*.rs
+src/prost/shared/src/sim/*.rs
+!src/prost/shared/src/lib.rs
+!src/prost/shared/src/id.rs
 **/file_descriptor_set.bin
 
 ## Rust - Build Outputs & Binaries

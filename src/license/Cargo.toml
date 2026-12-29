@@ -13,7 +13,7 @@ auto_enums = { workspace = true }
 humansize = "2.1.3"
 jsonbb = { workspace = true }
 jsonwebtoken = { workspace = true }
-risingwave_pb = { workspace = true }
+risingwave_pb = { package = "risingwave_pb_shared", path = "../prost/shared" }
 risingwave_telemetry_event = { workspace = true }
 serde = { workspace = true }
 strum = { version = "0.28", features = ["derive"] }
