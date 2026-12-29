@@ -693,7 +693,7 @@ impl PostCollectCommand {
         epoch: EpochPair,
     ) -> MetaResult<()> {
         match self {
-            PostCollectCommand::Command(_) | PostCollectCommand::SetPaused(_) => {}
+            PostCollectCommand::Command(_) | PostCollectCommand::SetPaused { .. } => {}
             PostCollectCommand::SourceChangeSplit {
                 split_assignment: assignment,
             } => {

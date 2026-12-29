@@ -296,30 +296,7 @@ impl DatabaseStatusAction<'_, EnterReset> {
             .expect("should exist");
         match database_status {
             DatabaseCheckpointControlStatus::Running(database) => {
-                let mut resetting_partial_graphs = HashSet::new();
-                let new_reset_partial_graphs: HashSet<_> = database
-                    .independent_checkpoint_job_controls
-                    .drain()
-                    .filter_map(|(job_id, job)| {
-                        let partial_graph_id = to_partial_graph_id(self.database_id, Some(job_id));
-                        if job.reset() {
-                            resetting_partial_graphs.insert(partial_graph_id);
-                            None
-                        } else {
-                            Some(partial_graph_id)
-                        }
-                    })
-                    .chain([to_partial_graph_id(self.database_id, None)])
-                    .collect();
-                resetting_partial_graphs
-                    .iter()
-                    .for_each(|partial_graph_id| {
-                        partial_graph_manager.assert_resetting(*partial_graph_id)
-                    });
-                partial_graph_manager
-                    .reset_partial_graphs(new_reset_partial_graphs.iter().copied());
-                resetting_partial_graphs.extend(new_reset_partial_graphs);
-
+                let resetting_partial_graphs = database.reset_partial_graphs(partial_graph_manager);
                 let is_adhoc_reset = matches!(self.action, EnterReset::Adhoc);
                 let metrics = DatabaseRecoveryMetrics::new(self.database_id);
                 event_log_manager_ref.add_event_logs(vec![Event::Recovery(
@@ -346,13 +323,13 @@ impl DatabaseStatusAction<'_, EnterReset> {
                 DatabaseRecoveringStage::Initializing {
                     initial_barrier_collector,
                 } => {
-                    let partial_graphs: HashSet<_> =
-                        initial_barrier_collector.all_partial_graphs().collect();
+                    let partial_graphs = initial_barrier_collector
+                        .database
+                        .reset_partial_graphs(partial_graph_manager);
                     event_log_manager_ref.add_event_logs(vec![Event::Recovery(
                         EventRecovery::database_recovery_failure(self.database_id.as_raw_id()),
                     )]);
                     let backoff_future = state.next_retry();
-                    partial_graph_manager.reset_partial_graphs(partial_graphs.iter().copied());
                     state.metrics.recovery_failure_cnt.inc();
                     state.stage = DatabaseRecoveringStage::Resetting {
                         resetting_partial_graphs: partial_graphs,
@@ -437,10 +414,10 @@ impl CheckpointControl {
                     initial_barrier_collector,
                 } => {
                     warn!(database_id = %database_id, "failed to initialize database");
-                    let partial_graphs: HashSet<_> =
-                        initial_barrier_collector.all_partial_graphs().collect();
+                    let partial_graphs = initial_barrier_collector
+                        .database
+                        .reset_partial_graphs(partial_graph_manager);
                     let backoff_future = state.next_retry();
-                    partial_graph_manager.reset_partial_graphs(partial_graphs.iter().copied());
                     state.metrics.recovery_failure_cnt.inc();
                     state.stage = DatabaseRecoveringStage::Resetting {
                         resetting_partial_graphs: partial_graphs,

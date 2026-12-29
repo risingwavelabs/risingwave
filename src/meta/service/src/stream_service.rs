@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
+use std::mem::DropGuard;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::DateTime;
@@ -1007,9 +1008,18 @@ impl StreamManagerService for StreamServiceImpl {
 
         // Step 1: Pause the stream (already commits state)
         tracing::info!(source_id = source_id, "Pausing stream");
-        self.barrier_scheduler
-            .run_command(database_id, Command::Pause)
-            .await?;
+        let (pause, resume) = Command::source_change_pause();
+        let paused = self
+            .barrier_scheduler
+            .schedule_command(database_id, pause)?;
+        // The RPC can be cancelled even while the pause barrier is in flight.
+        // A reset that blocks the matching resume also discards this temporary pause.
+        let resume = DropGuard::new(resume, |resume| {
+            let _ = self
+                .barrier_scheduler
+                .run_command_no_wait(database_id, resume);
+        });
+        paused.await?;
 
         // Step 2: Update catalog and get the new properties
         let result = async {
@@ -1067,7 +1077,7 @@ impl StreamManagerService for StreamServiceImpl {
         tracing::info!(source_id = source_id, "Resuming stream");
         let resume_result = self
             .barrier_scheduler
-            .run_command(database_id, Command::Resume)
+            .run_command(database_id, DropGuard::dismiss(resume))
             .await;
 
         // Return the first error if any

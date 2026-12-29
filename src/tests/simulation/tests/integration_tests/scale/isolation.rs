@@ -183,6 +183,235 @@ async fn test_adhoc_database_recovery_discards_uncollected_pause_changes() -> Re
     Ok(())
 }
 
+#[cfg(madsim)]
+#[tokio::test]
+async fn test_adhoc_database_recovery_interrupts_source_change() -> Result<()> {
+    use madsim::runtime::Handle;
+
+    let (mut cluster, mut session) = prepare_isolation_env().await?;
+    let mut admin = cluster.start_session();
+    session.run("use group1").await?;
+    session.run("create table t (v int)").await?;
+    session.run("create source src (v int) with (connector='datagen', datagen.rows.per.second='1') format native encode native").await?;
+    let source_id = session
+        .run("select id from rw_sources where name='src'")
+        .await?
+        .parse()?;
+
+    // Stop collection after the temporary pause has committed. The update's
+    // matching Resume will be rejected while the database is resetting.
+    let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+    let failpoint = std::mem::DropGuard::new("before_connector_props_change", |name| {
+        fail::remove(name);
+    });
+    fail::cfg_callback(*failpoint, {
+        let reached = reached.clone();
+        move || {
+            Handle::current().pause("compute-1");
+            reached.notify_one();
+        }
+    })
+    .unwrap();
+    let mut update = Box::pin(cluster.run_on_client(async move {
+        risingwave_ctl::cmd_impl::meta::alter_source_properties_safe(
+            &risingwave_ctl::common::CtlContext::default(),
+            source_id,
+            r#"{"datagen.rows.per.second":"2"}"#.into(),
+            false,
+        )
+        .await
+    }));
+    let result = tokio::select! {
+        result = &mut update => panic!("source update finished before interruption: {result:?}"),
+        result = timeout(Duration::from_secs(10), reached.notified()) => result,
+    };
+    drop(failpoint);
+    result?;
+    let mut recovery = Box::pin(admin.run("recover group1"));
+    tokio::select! {
+        result = &mut recovery => panic!("RECOVER finished before reset: {result:?}"),
+        result = timeout(Duration::from_secs(5), update) => assert!(result?.is_err()),
+    }
+    Handle::current().resume("compute-1");
+    timeout(Duration::from_secs(15), recovery).await??;
+    timeout(
+        Duration::from_secs(10),
+        session.run("insert into t values (1)"),
+    )
+    .await??;
+    Ok(())
+}
+
+#[cfg(madsim)]
+#[tokio::test]
+async fn test_adhoc_database_recovery_during_last_drop() -> Result<()> {
+    use madsim::runtime::Handle;
+
+    let (mut cluster, mut session) = prepare_isolation_env().await?;
+    let mut admin = cluster.start_session();
+    let mut observer = cluster.start_session();
+    session.run("use group1").await?;
+    session.run("create table t (v int)").await?;
+    session.run("flush").await?;
+    let id = session
+        .run("select id from rw_tables where name='t'")
+        .await?;
+    let state = format!("select count(*) from rw_hummock_snapshot where table_id = {id}");
+    assert_eq!(observer.run(&state).await?, "1");
+    let before = global_recovery_events(&mut observer).await?;
+
+    // DROP removes the last actors at injection, but the worker still owns their state.
+    Handle::current().pause("compute-1");
+    let mut dropping = Box::pin(session.run("drop table t"));
+    tokio::select! {
+        result = &mut dropping => panic!("DROP finished before collection: {result:?}"),
+        result = wait_until(&mut observer, "select count(*) from rw_actors", "0") => result?,
+    }
+    let mut recovery = Box::pin(admin.run("recover group1"));
+    tokio::select! {
+        result = &mut recovery => panic!("RECOVER finished before reset: {result:?}"),
+        result = &mut dropping => panic!("DROP finished before reset: {result:?}"),
+        result = wait_until(&mut observer, "select count(*) from rw_event_logs where event_type = 'DATABASE_RECOVERY_START'", "1") => result?,
+    }
+    assert!(
+        timeout(Duration::from_secs(1), &mut dropping)
+            .await
+            .is_err()
+    );
+    assert_eq!(observer.run(&state).await?, "1");
+    Handle::current().resume("compute-1");
+    timeout(Duration::from_secs(15), recovery).await??;
+    timeout(Duration::from_secs(15), dropping).await??;
+    assert_eq!(observer.run(&state).await?, "0");
+    assert_eq!(global_recovery_events(&mut observer).await?, before);
+    Ok(())
+}
+
+#[cfg(madsim)]
+#[tokio::test]
+async fn test_adhoc_database_recovery_during_independent_drop() -> Result<()> {
+    recover_during_independent_drop(false).await
+}
+
+#[cfg(madsim)]
+#[tokio::test]
+async fn test_independent_drop_with_worker_reconnect() -> Result<()> {
+    recover_during_independent_drop(true).await
+}
+
+#[cfg(madsim)]
+async fn recover_during_independent_drop(restart_worker: bool) -> Result<()> {
+    use madsim::runtime::Handle;
+
+    let (mut cluster, mut session) = prepare_isolation_env().await?;
+    let mut admin = cluster.start_session();
+    let mut observer = cluster.start_session();
+    session.run("use group1").await?;
+    session.run("create table t1 (v int)").await?;
+    session
+        .run("insert into t1 select * from generate_series(1, 1000)")
+        .await?;
+    session
+        .run("create materialized view mv_up as select * from t1")
+        .await?;
+    session.run("set background_ddl = true").await?;
+    session.run("set backfill_rate_limit = 1").await?;
+    session.run("create materialized view mv_batch with (refresh.interval.sec = 5) as select * from mv_up").await?;
+    wait_until(
+        &mut session,
+        "select count(*) from rw_ddl_progress where progress like 'BatchRefresh Snapshot%'",
+        "1",
+    )
+    .await?;
+    let id = session
+        .run("select id from rw_materialized_views where name = 'mv_batch'")
+        .await?;
+    let state = format!("select count(*) from rw_hummock_snapshot where table_id = {id}");
+    wait_until(&mut observer, &state, "1").await?;
+
+    // DROP starts a reset of the independent graph before the database reset.
+    Handle::current().pause("compute-1");
+    let mut dropping = Box::pin(session.run("drop materialized view mv_batch"));
+    tokio::select! {
+        result = &mut dropping => panic!("DROP finished before reset: {result:?}"),
+        result = wait_until(&mut observer, "select count(*) from rw_ddl_progress", "0") => result?,
+    }
+    let mut recovery = Box::pin(admin.run("recover group1"));
+    tokio::select! {
+        result = &mut recovery => panic!("RECOVER finished before reset: {result:?}"),
+        result = &mut dropping => panic!("DROP finished before reset: {result:?}"),
+        result = wait_until(&mut observer, "select count(*) from rw_event_logs where event_type = 'DATABASE_RECOVERY_START'", "1") => result?,
+    }
+    assert_eq!(observer.run(&state).await?, "1");
+    if restart_worker {
+        cluster.simple_kill_nodes(["compute-1"]).await;
+        // The worker is still registered. A stream error must not release its tables.
+        assert!(
+            timeout(Duration::from_secs(1), &mut dropping)
+                .await
+                .is_err()
+        );
+        assert_eq!(observer.run(&state).await?, "1");
+        cluster.simple_restart_nodes(["compute-1"]).await;
+    } else {
+        Handle::current().resume("compute-1");
+    }
+    timeout(Duration::from_secs(30), recovery).await??;
+    timeout(Duration::from_secs(30), dropping).await??;
+    assert_eq!(observer.run(&state).await?, "0");
+    Ok(())
+}
+
+#[cfg(madsim)]
+#[tokio::test]
+async fn test_drop_queued_during_database_reset() -> Result<()> {
+    use madsim::runtime::Handle;
+
+    let (mut cluster, mut session) = prepare_isolation_env().await?;
+    let mut admin = cluster.start_session();
+    let mut observer = cluster.start_session();
+    session.run("use group1").await?;
+    session.run("create table t1 (v int)").await?;
+    let id = session
+        .run("select id from rw_tables where name = 't1'")
+        .await?;
+    let state = format!("select count(*) from rw_hummock_snapshot where table_id = {id}");
+
+    Handle::current().pause("compute-1");
+    let mut recovery = Box::pin(admin.run("recover group1"));
+    tokio::select! {
+        result = &mut recovery => panic!("RECOVER finished before reset: {result:?}"),
+        result = wait_until(&mut observer, "select count(*) from rw_event_logs where event_type = 'DATABASE_RECOVERY_START'", "1") => result?,
+    }
+    // This DROP is queued after the reset has started, so it has no barrier to collect.
+    let mut dropping = Box::pin(session.run("drop table t1"));
+    assert!(
+        timeout(Duration::from_secs(1), &mut dropping)
+            .await
+            .is_err()
+    );
+    assert_eq!(observer.run(&state).await?, "1");
+    cluster.simple_kill_nodes(["compute-1"]).await;
+    assert!(
+        timeout(Duration::from_secs(2), &mut dropping)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        observer
+            .run("select count(*) from rw_worker_nodes where host = '192.168.3.1'")
+            .await?,
+        "1"
+    );
+    assert_eq!(observer.run(&state).await?, "1");
+
+    // Worker expiry allows runtime reload to apply the queued DROP.
+    timeout(Duration::from_secs(30), recovery).await??;
+    timeout(Duration::from_secs(30), dropping).await??;
+    assert_eq!(observer.run(&state).await?, "0");
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_adhoc_database_recovery_requires_isolation() -> Result<()> {
     let (_cluster, mut session) = prepare_isolation_env().await?;

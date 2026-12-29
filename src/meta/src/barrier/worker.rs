@@ -39,14 +39,15 @@ use tokio::task::JoinHandle;
 use tonic::Status;
 use tracing::{Instrument, debug, error, info, warn};
 
-use crate::barrier::checkpoint::{CheckpointControl, CheckpointControlEvent};
+use crate::barrier::checkpoint::{
+    CheckpointControl, CheckpointControlEvent, DatabaseCheckpointControl,
+};
 use crate::barrier::complete_task::{BarrierCompleteOutput, CompletingTask};
 use crate::barrier::context::recovery::{RenderedDatabaseRuntimeInfo, render_runtime_info};
 use crate::barrier::context::{GlobalBarrierWorkerContext, GlobalBarrierWorkerContextImpl};
 use crate::barrier::info::InflightDatabaseInfo;
 use crate::barrier::rpc::{
-    DatabaseInitialBarrierCollector, RecoveryPause, database_partial_graphs, from_partial_graph_id,
-    merge_node_rpc_errors,
+    DatabaseInitialBarrierCollector, RecoveryPause, from_partial_graph_id, merge_node_rpc_errors,
 };
 use crate::barrier::schedule::{MarkReadyOptions, PeriodicBarriers};
 use crate::barrier::{
@@ -1411,12 +1412,18 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                 database_id
                             }).collect();
                             warn!(%worker_id, err = %err.as_report(), "worker node failure during recovery");
-                            for (failed_database_id, collector) in collecting_databases.extract_if(|database_id, collector| {
-                                !collector.is_valid_after_worker_err(worker_id) || affected_databases.contains(database_id)
-                            }) {
-                                warn!(%failed_database_id, %worker_id, "database failed to recovery in global recovery due to worker node err");
-                                let resetting_partial_graphs: HashSet<_> = collector.all_partial_graphs().collect();
-                                partial_graph_manager.reset_partial_graphs(resetting_partial_graphs.iter().copied());
+                            // A worker can disconnect after its database initialized while
+                            // another database is still collecting its initial barrier.
+                            let affected = |id: &DatabaseId, database: &DatabaseCheckpointControl| {
+                                affected_databases.contains(id) || !database.is_valid_after_worker_err(worker_id)
+                            };
+                            let collecting = collecting_databases
+                                .extract_if(|id, collector| affected(id, &collector.database))
+                                .map(|(id, collector)| (id, collector.database));
+                            let collected = collected_databases.extract_if(|id, database| affected(id, database));
+                            for (failed_database_id, database) in collecting.chain(collected) {
+                                warn!(%failed_database_id, %worker_id, "worker failure during global recovery, resetting database");
+                                let resetting_partial_graphs = database.reset_partial_graphs(&mut partial_graph_manager);
                                 assert!(failed_databases.insert(failed_database_id, resetting_partial_graphs).is_none());
                             }
                         }
@@ -1440,15 +1447,12 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                 }
                                 PartialGraphEvent::Error(worker_id) => {
                                     let (database_id, _) = from_partial_graph_id(partial_graph_id);
-                                    if let Some(collector) = collecting_databases.remove(&database_id) {
+                                    let database = collecting_databases.remove(&database_id)
+                                        .map(|collector| collector.database)
+                                        .or_else(|| collected_databases.remove(&database_id));
+                                    if let Some(database) = database {
                                         warn!(%database_id, %worker_id, "database reset during global recovery");
-                                        let resetting_partial_graphs: HashSet<_> = collector.all_partial_graphs().collect();
-                                        partial_graph_manager.reset_partial_graphs(resetting_partial_graphs.iter().copied());
-                                        assert!(failed_databases.insert(database_id, resetting_partial_graphs).is_none());
-                                    } else if let Some(database) = collected_databases.remove(&database_id) {
-                                        warn!(%database_id, %worker_id, "database initialized but later reset during global recovery");
-                                        let resetting_partial_graphs: HashSet<_> = database_partial_graphs(database_id, database.independent_checkpoint_job_controls.keys().copied()).collect();
-                                        partial_graph_manager.reset_partial_graphs(resetting_partial_graphs.iter().copied());
+                                        let resetting_partial_graphs = database.reset_partial_graphs(&mut partial_graph_manager);
                                         assert!(failed_databases.insert(database_id, resetting_partial_graphs).is_none());
                                     } else {
                                         assert!(failed_databases.contains_key(&database_id));

@@ -31,8 +31,8 @@ use risingwave_pb::hummock::HummockVersionStats;
 use risingwave_pb::source::{ConnectorSplit, ConnectorSplits};
 use risingwave_pb::stream_plan::barrier_mutation::{Mutation, PbMutation};
 use risingwave_pb::stream_plan::{
-    AddMutation, PbDropSubscriptionsMutation, PbStartFragmentBackfillMutation,
-    PbSubscriptionUpstreamInfo, PbUpdateMutation, PbUpstreamSinkInfo,
+    AddMutation, PauseMutation, PbDropSubscriptionsMutation, PbStartFragmentBackfillMutation,
+    PbSubscriptionUpstreamInfo, PbUpdateMutation, PbUpstreamSinkInfo, ResumeMutation,
 };
 use tracing::warn;
 
@@ -55,7 +55,8 @@ use crate::barrier::partial_graph::{PartialGraphBarrierInfo, PartialGraphManager
 use crate::barrier::rpc::to_partial_graph_id;
 use crate::barrier::schedule::PeriodicBarriers;
 use crate::barrier::{
-    BarrierKind, Command, CreateStreamingJobType, IndependentStreamingJobType, TracedEpoch,
+    BarrierKind, Command, CreateStreamingJobType, IndependentStreamingJobType, PauseReason,
+    TracedEpoch,
 };
 use crate::controller::fragment::{InflightActorInfo, InflightFragmentInfo};
 use crate::controller::scale::{
@@ -85,8 +86,7 @@ pub(in crate::barrier) struct BarrierWorkerState {
     /// The `prev_epoch` of pending non checkpoint barriers
     pending_non_checkpoint_barriers: Vec<u64>,
 
-    /// Whether the cluster is paused.
-    is_paused: bool,
+    pause_reasons: HashSet<PauseReason>,
 }
 
 impl BarrierWorkerState {
@@ -94,7 +94,7 @@ impl BarrierWorkerState {
         Self {
             in_flight_prev_epoch: TracedEpoch::new(Epoch::now()),
             pending_non_checkpoint_barriers: vec![],
-            is_paused: false,
+            pause_reasons: HashSet::new(),
         }
     }
 
@@ -102,22 +102,28 @@ impl BarrierWorkerState {
         Self {
             in_flight_prev_epoch,
             pending_non_checkpoint_barriers: vec![],
-            is_paused,
+            pause_reasons: is_paused
+                .then_some(PauseReason::Manual)
+                .into_iter()
+                .collect(),
         }
     }
 
     pub fn is_paused(&self) -> bool {
-        self.is_paused
+        !self.pause_reasons.is_empty()
     }
 
-    fn set_is_paused(&mut self, is_paused: bool) {
-        if self.is_paused != is_paused {
-            tracing::info!(
-                currently_paused = self.is_paused,
-                newly_paused = is_paused,
-                "update paused state"
-            );
-            self.is_paused = is_paused;
+    fn set_paused(&mut self, reason: PauseReason, paused: bool) -> Option<Mutation> {
+        let was_paused = self.is_paused();
+        if paused {
+            self.pause_reasons.insert(reason);
+        } else {
+            self.pause_reasons.remove(&reason);
+        }
+        match (was_paused, self.is_paused()) {
+            (false, true) => Some(Mutation::Pause(PauseMutation {})),
+            (true, false) => Some(Mutation::Resume(ResumeMutation {})),
+            _ => None,
         }
     }
 
@@ -1165,31 +1171,16 @@ impl DatabaseCheckpointControl {
 
             Some(Command::Flush) => self.apply_simple_command(None, "Flush"),
 
-            Some(Command::Pause) => {
-                let prev_is_paused = self.state.is_paused();
-                self.state.set_is_paused(true);
-                let mutation = Command::pause_to_mutation(prev_is_paused);
+            Some(cmd @ (Command::Pause(reason) | Command::Resume(reason))) => {
+                let paused = matches!(cmd, Command::Pause(_));
+                let mutation = self.state.set_paused(reason, paused);
                 let (table_ids, node_actors) = self.collect_base_info();
                 (
                     mutation,
                     table_ids,
                     None,
                     node_actors,
-                    PostCollectCommand::SetPaused(true),
-                )
-            }
-
-            Some(Command::Resume) => {
-                let prev_is_paused = self.state.is_paused();
-                self.state.set_is_paused(false);
-                let mutation = Command::resume_to_mutation(prev_is_paused);
-                let (table_ids, node_actors) = self.collect_base_info();
-                (
-                    mutation,
-                    table_ids,
-                    None,
-                    node_actors,
-                    PostCollectCommand::SetPaused(false),
+                    PostCollectCommand::SetPaused { reason, paused },
                 )
             }
 
@@ -1592,6 +1583,7 @@ impl DatabaseCheckpointControl {
             }
 
             Some(Command::ConnectorPropsChange(config)) => {
+                fail::fail_point!("before_connector_props_change");
                 // PK-index commit pacing lives in Meta rather than in the sink executor.
                 for (object_id, properties) in &config {
                     if let Some(IndependentCheckpointJob::IcebergV3(job)) = self
@@ -2097,6 +2089,23 @@ mod tests {
     use crate::manager::MetaSrvEnv;
     use crate::model::{Fragment, StreamJobFragments};
     use crate::stream::rendered_layout_matches_current;
+
+    #[test]
+    fn temporary_resume_does_not_release_another_pause() {
+        let mut state = BarrierWorkerState::new();
+        let temporary = PauseReason::SourceChange(uuid::Uuid::new_v4());
+        assert!(matches!(
+            state.set_paused(temporary, true),
+            Some(Mutation::Pause(_))
+        ));
+        assert!(state.set_paused(PauseReason::Manual, true).is_none());
+        assert!(state.set_paused(temporary, false).is_none());
+        assert!(state.is_paused());
+        assert!(matches!(
+            state.set_paused(PauseReason::Manual, false),
+            Some(Mutation::Resume(_))
+        ));
+    }
 
     #[tokio::test]
     async fn replacement_layout_matches_reschedule_preview() {

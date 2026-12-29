@@ -45,10 +45,10 @@ use risingwave_pb::stream_plan::throttle_mutation::ThrottleConfig;
 use risingwave_pb::stream_plan::update_mutation::{DispatcherUpdate, MergeUpdate};
 use risingwave_pb::stream_plan::{
     AddMutation, ConnectorPropsChangeMutation, Dispatcher, DropSubscriptionsMutation,
-    LoadFinishMutation, LoadId, LoadMutation, PauseMutation, PbSinkAddColumnsOp,
-    PbSinkDropColumnsOp, PbSinkSchemaChange, PbStreamNode, PbUpstreamSinkInfo, ResumeMutation,
-    SourceChangeSplitMutation, StartFragmentBackfillMutation, StopMutation,
-    SubscriptionUpstreamInfo, ThrottleMutation, UpdateMutation,
+    LoadFinishMutation, LoadId, LoadMutation, PbSinkAddColumnsOp, PbSinkDropColumnsOp,
+    PbSinkSchemaChange, PbStreamNode, PbUpstreamSinkInfo, SourceChangeSplitMutation,
+    StartFragmentBackfillMutation, StopMutation, SubscriptionUpstreamInfo, ThrottleMutation,
+    UpdateMutation,
 };
 use risingwave_pb::stream_service::BarrierCompleteResponse;
 use tracing::warn;
@@ -459,6 +459,14 @@ pub enum CreateStreamingJobType {
     },
 }
 
+/// An administrative pause survives manual recovery. Each source update owns
+/// a separate temporary pause so a late resume cannot release another pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PauseReason {
+    Manual,
+    SourceChange(uuid::Uuid),
+}
+
 /// [`Command`] is the input of [`crate::barrier::worker::GlobalBarrierWorker`]. For different commands,
 /// it will build different barriers to send via corresponding `*_to_mutation` helpers,
 /// and may [do different stuffs after the barrier is collected](PostCollectCommand::post_collect).
@@ -471,12 +479,12 @@ pub enum Command {
 
     /// `Pause` command generates a `Pause` barrier **only if**
     /// the cluster is not already paused. Otherwise, a barrier with no mutation will be generated.
-    Pause,
+    Pause(PauseReason),
 
     /// `Resume` command generates a `Resume` barrier **only
     /// if** the cluster is paused with the same reason. Otherwise, a barrier with no mutation
     /// will be generated.
-    Resume,
+    Resume(PauseReason),
 
     /// `DropStreamingJobs` command generates a `Stop` barrier to stop the given
     /// [`Vec<ActorId>`]. The catalog has ensured that these streaming jobs are safe to be
@@ -629,8 +637,8 @@ impl std::fmt::Display for Command {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Command::Flush => write!(f, "Flush"),
-            Command::Pause => write!(f, "Pause"),
-            Command::Resume => write!(f, "Resume"),
+            Command::Pause(_) => write!(f, "Pause"),
+            Command::Resume(_) => write!(f, "Resume"),
             Command::DropStreamingJobs {
                 streaming_job_ids, ..
             } => {
@@ -718,23 +726,31 @@ impl std::fmt::Display for Command {
 
 impl Command {
     pub fn pause() -> Self {
-        Self::Pause
+        Self::Pause(PauseReason::Manual)
     }
 
     pub fn resume() -> Self {
-        Self::Resume
+        Self::Resume(PauseReason::Manual)
+    }
+
+    pub fn source_change_pause() -> (Self, Self) {
+        let reason = PauseReason::SourceChange(uuid::Uuid::new_v4());
+        (Self::Pause(reason), Self::Resume(reason))
     }
 
     pub fn need_checkpoint(&self) -> bool {
         // todo! Reviewing the flow of different command to reduce the amount of checkpoint
-        !matches!(self, Command::Resume)
+        !matches!(self, Command::Resume(_))
     }
 }
 
 #[derive(Debug)]
 pub enum PostCollectCommand {
     Command(String),
-    SetPaused(bool),
+    SetPaused {
+        reason: PauseReason,
+        paused: bool,
+    },
     DropStreamingJobs,
     CreateStreamingJob {
         info: CreateStreamingJobCommandInfo,
@@ -783,7 +799,7 @@ impl PostCollectCommand {
 
     pub fn should_checkpoint(&self) -> bool {
         match self {
-            PostCollectCommand::SetPaused(paused) => *paused,
+            PostCollectCommand::SetPaused { paused, .. } => *paused,
             PostCollectCommand::DropStreamingJobs
             | PostCollectCommand::CreateStreamingJob { .. }
             | PostCollectCommand::Reschedule { .. }
@@ -801,8 +817,8 @@ impl PostCollectCommand {
     pub fn command_name(&self) -> &str {
         match self {
             PostCollectCommand::Command(name) => name.as_str(),
-            PostCollectCommand::SetPaused(true) => "Pause",
-            PostCollectCommand::SetPaused(false) => "Resume",
+            PostCollectCommand::SetPaused { paused: true, .. } => "Pause",
+            PostCollectCommand::SetPaused { paused: false, .. } => "Resume",
             PostCollectCommand::DropStreamingJobs => "DropStreamingJobs",
             PostCollectCommand::CreateStreamingJob { .. } => "CreateStreamingJob",
             PostCollectCommand::Reschedule { .. } => "Reschedule",
@@ -1007,35 +1023,6 @@ impl Command {
 }
 
 impl Command {
-    /// Build the `Pause` mutation.
-    pub(super) fn pause_to_mutation(is_currently_paused: bool) -> Option<Mutation> {
-        {
-            {
-                // Only pause when the cluster is not already paused.
-                // XXX: what if pause(r1) - pause(r2) - resume(r1) - resume(r2)??
-                if !is_currently_paused {
-                    Some(Mutation::Pause(PauseMutation {}))
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    /// Build the `Resume` mutation.
-    pub(super) fn resume_to_mutation(is_currently_paused: bool) -> Option<Mutation> {
-        {
-            {
-                // Only resume when the cluster is paused with the same reason.
-                if is_currently_paused {
-                    Some(Mutation::Resume(ResumeMutation {}))
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
     /// Build the `Splits` mutation for `SourceChangeSplit`.
     pub(super) fn source_change_split_to_mutation(split_assignment: &SplitAssignment) -> Mutation {
         {
