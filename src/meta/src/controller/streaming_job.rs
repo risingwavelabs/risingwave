@@ -592,6 +592,7 @@ impl CatalogController {
             specific_resource_group: job_initial_catalog_resource_group(&resource_type, job_id),
             is_serverless_backfill,
             refresh_interval_sec: refresh_interval_sec.map(|s| s as i64),
+            finish_epoch: None,
         };
         let job = model.clone().into_active_model();
         StreamingJobModel::insert(job).exec(txn).await?;
@@ -1816,12 +1817,22 @@ impl CatalogController {
     }
 
     /// `finish_streaming_job` marks job related objects as `Created` and notify frontend.
-    pub async fn finish_streaming_job(&self, job_id: JobId) -> MetaResult<()> {
+    pub async fn finish_streaming_job(&self, job_id: JobId, finish_epoch: u64) -> MetaResult<()> {
         let mut inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
 
+        StreamingJobModel::update_many()
+            .col_expr(
+                streaming_job::Column::FinishEpoch,
+                Expr::value(finish_epoch as i64),
+            )
+            .filter(streaming_job::Column::JobId.eq(job_id))
+            .exec(&txn)
+            .await?;
+
         // Check if the job belongs to iceberg table.
         if check_if_belongs_to_iceberg_table(&txn, job_id).await? {
+            txn.commit().await?;
             tracing::info!(
                 "streaming job {} is for iceberg table, wait for manual finish operation",
                 job_id

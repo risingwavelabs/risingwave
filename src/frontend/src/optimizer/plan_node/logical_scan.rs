@@ -19,10 +19,11 @@ use itertools::Itertools;
 use pretty_xmlish::{Pretty, XmlNode};
 use risingwave_common::catalog::{ColumnDesc, Schema};
 use risingwave_common::util::sort_util::{ColumnOrder, OrderType};
+use risingwave_expr::expr_context::TIME_ZONE;
 use risingwave_sqlparser::ast::AsOf;
 
 use super::generic::{GenericPlanNode, GenericPlanRef};
-use super::utils::{Distill, childless_record};
+use super::utils::{Distill, childless_record, to_unix_timestamp_sec, unix_timestamp_sec_to_epoch};
 use super::{
     BackfillType, BatchFilter, BatchPlanRef, BatchProject, ColPrunable, ExprRewritable, Logical,
     LogicalPlanRef as PlanRef, PlanBase, PlanNodeId, PredicatePushdown, StreamFilter,
@@ -118,12 +119,32 @@ impl LogicalScan {
         base_table: &BoundBaseTable,
         ctx: OptimizerContextRef,
         as_of: Option<AsOf>,
-    ) -> Self {
+    ) -> Result<Self> {
         let table_catalog = base_table.table_catalog.clone();
         let output_col_idx: Vec<usize> = (0..table_catalog.columns().len()).collect();
+        // The time is evaluated only here, so that the indexes are chosen for the time that is read.
+        let (as_of, time_travel_epoch) = match as_of {
+            Some(
+                as_of @ (AsOf::ProcessTimeWithInterval(_)
+                | AsOf::TimestampNum(_)
+                | AsOf::TimestampString(_)),
+            ) => {
+                let timestamp = TIME_ZONE::sync_scope(ctx.get_session_timezone(), || {
+                    to_unix_timestamp_sec(&as_of)
+                })?;
+                (
+                    Some(AsOf::TimestampNum(timestamp)),
+                    Some(unix_timestamp_sec_to_epoch(timestamp)?),
+                )
+            }
+            as_of => (as_of, None),
+        };
         let mut table_indexes = vec![];
         let mut vector_indexes = vec![];
         for index in &base_table.table_indexes {
+            if time_travel_epoch.is_some_and(|epoch| !index.is_complete_at(epoch)) {
+                continue;
+            }
             match &index.index_type {
                 IndexType::Table(index) => table_indexes.push(index.clone()),
                 IndexType::Vector(index) => vector_indexes.push(index.clone()),
@@ -132,7 +153,7 @@ impl LogicalScan {
         let table_scan_stream_key = table_catalog
             .supports_streaming_scan()
             .then(|| table_catalog.stream_key());
-        generic::TableScan::new(
+        Ok(generic::TableScan::new(
             output_col_idx,
             table_catalog,
             table_indexes,
@@ -142,7 +163,7 @@ impl LogicalScan {
             as_of,
             table_scan_stream_key,
         )
-        .into()
+        .into())
     }
 
     pub fn table_name(&self) -> &str {
