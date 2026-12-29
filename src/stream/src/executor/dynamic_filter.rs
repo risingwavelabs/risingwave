@@ -103,6 +103,7 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
         chunk: &StreamChunk,
         filter_condition: Option<NonStrictExpression>,
         below_watermark_condition: Option<NonStrictExpression>,
+        pending: bool,
     ) -> Result<(Vec<Op>, Bitmap), StreamExecutorError> {
         let mut new_ops = Vec::with_capacity(chunk.capacity());
         let mut new_visibility = BitmapBuilder::with_capacity(chunk.capacity());
@@ -149,10 +150,15 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
             // can be waiting for its retraction. Check its full key before applying
             // a concurrent delete or the old half of an update.
             let track_visible = self.temporal_filter_scan_limit != 0 && filter_results.is_some();
-            if track_visible && !satisfied_dyn_filter_cond && left_val.is_some()
+            if pending
+                && !satisfied_dyn_filter_cond
+                && left_val.is_some()
                 && matches!(op, Op::Delete | Op::UpdateDelete)
             {
-                satisfied_dyn_filter_cond = self.left_table.exists(row.project(self.left_table.pk_indices())).await?;
+                satisfied_dyn_filter_cond = self
+                    .left_table
+                    .exists(row.project(self.left_table.pk_indices()))
+                    .await?;
             }
 
             match op {
@@ -289,15 +295,13 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
         range: (Bound<ScalarImpl>, Bound<ScalarImpl>),
     ) -> StreamExecutorResult<impl Stream<Item = StreamExecutorResult<OwnedRow>> + '_> {
         let range = (Self::to_row_bound(range.0), Self::to_row_bound(range.1));
-        let streams = futures::future::try_join_all(
-            table.vnodes().iter_vnodes().map(|vnode| {
-                table.iter_with_vnode(
-                    vnode,
-                    &range,
-                    PrefetchOptions::prefetch_for_small_range_scan(),
-                )
-            }),
-        )
+        let streams = futures::future::try_join_all(table.vnodes().iter_vnodes().map(|vnode| {
+            table.iter_with_vnode(
+                vnode,
+                &range,
+                PrefetchOptions::prefetch_for_small_range_scan(),
+            )
+        }))
         .await?;
         Ok(stream::select_all(streams.into_iter().map(Box::pin)))
     }
@@ -398,7 +402,7 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
                     };
 
                     let (new_ops, new_visibility) = self
-                        .apply_batch(&chunk, filter_condition, below_watermark_condition)
+                        .apply_batch(&chunk, filter_condition, below_watermark_condition, pending)
                         .await?;
 
                     let columns = chunk.into_parts().0.into_parts().0;
@@ -464,6 +468,9 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
                             (Some(_), Some(cutoff)) if bounded => {
                                 ((Unbounded, Excluded(cutoff.clone())), false, !handoff)
                             }
+                            // A NULL predicate hides every visible row, including the
+                            // pending suffix below the previous cutoff.
+                            (Some(_), None) if pending => ((Unbounded, Unbounded), false, false),
                             _ => {
                                 let (range, _, is_insert) = self.get_range(&curr, prev);
                                 (range, is_insert, false)
@@ -655,6 +662,10 @@ mod tests {
 
     impl TemporalFilter {
         async fn new(store: MemoryStateStore) -> Self {
+            Self::with_limit(store, 3, 2).await
+        }
+
+        async fn with_limit(store: MemoryStateStore, limit: u32, chunk_size: usize) -> Self {
             use crate::common::table::test_utils::gen_pbtable_with_dist_key;
 
             // Storage is ordered by (created_at, id), but only id identifies a stream row.
@@ -678,10 +689,8 @@ mod tests {
             )
             .await;
             let vnode = |id| {
-                left_table.compute_vnode_by_pk([
-                    Some(ScalarImpl::Int64(10)),
-                    Some(ScalarImpl::Int64(id)),
-                ])
+                left_table
+                    .compute_vnode_by_pk([Some(ScalarImpl::Int64(10)), Some(ScalarImpl::Int64(id))])
             };
             assert!((2..=8).any(|id| vnode(id) != vnode(1)));
             let right_table = StateTable::from_table_catalog(
@@ -722,10 +731,10 @@ mod tests {
                 left_table,
                 right_table,
                 Arc::new(StreamingMetrics::unused()),
-                2,
+                chunk_size,
                 true,
             )
-            .with_temporal_filter_scan_limit(3)
+            .with_temporal_filter_scan_limit(limit)
             .boxed()
             .execute();
             Self {
@@ -737,20 +746,23 @@ mod tests {
         }
 
         async fn epoch(&mut self, n: u64) -> StreamExecutorResult<Vec<(Op, i64, i64)>> {
-            self.left.push_barrier(test_epoch(n), false);
-            self.right.push_barrier(test_epoch(n), false);
+            self.barrier(Barrier::new_test_barrier(test_epoch(n))).await
+        }
+
+        async fn barrier(&mut self, barrier: Barrier) -> StreamExecutorResult<Vec<(Op, i64, i64)>> {
+            let expected_epoch = barrier.epoch.curr;
+            self.left.send_barrier(barrier.clone());
+            self.right.send_barrier(barrier);
             let mut changes = vec![];
             loop {
-                let msg = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    self.output.next(),
-                )
-                .await
-                .expect("timed out waiting for the barrier")
-                .expect("dynamic filter terminated")?;
+                let msg =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), self.output.next())
+                        .await
+                        .expect("timed out waiting for the barrier")
+                        .expect("dynamic filter terminated")?;
                 match msg {
                     Message::Barrier(b) => {
-                        assert_eq!(b.epoch.curr, test_epoch(n));
+                        assert_eq!(b.epoch.curr, expected_epoch);
                         return Ok(changes);
                     }
                     Message::Chunk(chunk) => {
@@ -780,7 +792,8 @@ mod tests {
                 "I I\n+ 10 1\n+ 10 2\n+ 10 3\n+ 10 4\n+ 10 5\n+ 10 6\n+ 10 7\n+ 10 8\n+ 20 9",
             ));
             assert_eq!(self.epoch(3).await?.len(), 9);
-            self.right.push_chunk(StreamChunk::from_pretty("I\n- 0\n+ 20"));
+            self.right
+                .push_chunk(StreamChunk::from_pretty("I\n- 0\n+ 20"));
             self.right.push_int64_watermark(0, 20);
             let first = self.epoch(4).await?;
             assert!((1..=3).contains(&first.len()));
@@ -823,8 +836,98 @@ mod tests {
         assert!(filter.epoch(n).await?.is_empty());
         assert_eq!(filter.watermark, Some(20));
         // The row exactly at the inclusive cutoff must still be visible.
-        filter.left.push_chunk(StreamChunk::from_pretty("I I\n- 20 9"));
+        filter
+            .left
+            .push_chunk(StreamChunk::from_pretty("I I\n- 20 9"));
         assert_eq!(filter.epoch(n + 1).await?, vec![(Op::Delete, 20, 9)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_filter_temporal_handoff() -> StreamExecutorResult<()> {
+        use crate::executor::UpdateMutation;
+
+        let mut filter = TemporalFilter::new(MemoryStateStore::new()).await;
+        let mut deleted = filter.start_expiration().await?;
+        let bitmap = Bitmap::from_iter([true, true, false, false]);
+        let mut update = UpdateMutation::default();
+        update.vnode_bitmaps.insert(124.into(), Arc::new(bitmap));
+        let handoff =
+            Barrier::new_test_barrier(test_epoch(5)).with_mutation(Mutation::Update(update));
+        for (op, ts, id) in filter.barrier(handoff).await? {
+            assert_eq!((op, ts), (Op::Delete, 10));
+            deleted.push(id);
+        }
+        deleted.sort_unstable();
+        assert_eq!(deleted, (1..=8).collect::<Vec<_>>());
+        assert_eq!(filter.watermark, Some(20));
+        assert!(filter.epoch(6).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_filter_temporal_exact_retractions() -> StreamExecutorResult<()> {
+        use std::collections::BTreeSet;
+        use std::fmt::Write;
+
+        let mut filter = TemporalFilter::with_limit(MemoryStateStore::new(), 1024, 1024).await;
+        assert!(filter.epoch(1).await?.is_empty());
+        filter.right.push_chunk(StreamChunk::from_pretty("I\n+ 0"));
+        filter.right.push_int64_watermark(0, 0);
+        assert!(filter.epoch(2).await?.is_empty());
+        let mut data = String::from("I I\n");
+        for id in 1..=5000 {
+            writeln!(&mut data, "+ {id} {id}").unwrap();
+        }
+        filter.left.push_chunk(StreamChunk::from_pretty(&data));
+        let mut visible = BTreeSet::new();
+        for (op, ts, id) in filter.epoch(3).await? {
+            assert_eq!((op, ts), (Op::Insert, id));
+            assert!(visible.insert(id));
+        }
+        assert_eq!(visible, (1..=5000).collect());
+        filter
+            .right
+            .push_chunk(StreamChunk::from_pretty("I\n- 0\n+ 5001"));
+        filter.right.push_int64_watermark(0, 5001);
+        let mut deletes = vec![0_u8; 5000];
+        for n in 4..=10 {
+            if n == 5 {
+                // A change of stream key is a delete followed by an insert.
+                filter.left.push_chunk(StreamChunk::from_pretty(
+                    "I I\n- 5000 5000\n- 4999 4999\n+ 9999 9999",
+                ));
+            }
+            let changes = filter.epoch(n).await?;
+            if n == 4 {
+                assert_eq!(changes.len(), 1024);
+            }
+            if n == 10 {
+                assert!(changes.is_empty());
+            }
+            for (op, ts, id) in changes {
+                assert_eq!(ts, id);
+                match op {
+                    Op::Delete => {
+                        assert!((1..=5000).contains(&id));
+                        let count = &mut deletes[id as usize - 1];
+                        *count += 1;
+                        assert_eq!(*count, 1, "duplicate retraction for {id}");
+                        assert!(visible.remove(&id));
+                    }
+                    Op::Insert => {
+                        assert_eq!(id, 9999);
+                        assert!(visible.insert(id));
+                    }
+                    _ => panic!("unexpected change {op:?}"),
+                }
+            }
+        }
+        for (index, count) in deletes.into_iter().enumerate() {
+            assert_eq!(count, 1, "missing retraction for {}", index + 1);
+        }
+        assert_eq!(visible, BTreeSet::from([9999]));
+        assert_eq!(filter.watermark, Some(5001));
         Ok(())
     }
 
@@ -853,7 +956,9 @@ mod tests {
              U+ 50 {already_deleted}
              + 5 99"
         )));
-        filter.right.push_chunk(StreamChunk::from_pretty("I\n- 20\n+ 30"));
+        filter
+            .right
+            .push_chunk(StreamChunk::from_pretty("I\n- 20\n+ 30"));
         filter.right.push_int64_watermark(0, 30);
 
         for n in 5..=12 {
@@ -871,7 +976,10 @@ mod tests {
                 assert!(visible.values().all(|&ts| w <= ts));
             }
         }
-        assert_eq!(visible, BTreeMap::from([(moved, 40), (already_deleted, 50)]));
+        assert_eq!(
+            visible,
+            BTreeMap::from([(moved, 40), (already_deleted, 50)])
+        );
         assert_eq!(filter.watermark, Some(30));
         Ok(())
     }
