@@ -105,140 +105,29 @@ async fn test_adhoc_database_recovery() -> Result<()> {
 
 #[cfg(madsim)]
 #[tokio::test]
-async fn test_adhoc_database_recovery_preserves_pause() -> Result<()> {
+async fn test_adhoc_database_recovery_resumes_only_target() -> Result<()> {
     let (mut cluster, mut session) = prepare_isolation_env().await?;
     session.run("use group1").await?;
     session.run("create table t1 (v int)").await?;
-    // Keep an independent snapshot backfill active during the reset.
-    session.run("insert into t1 values (0)").await?;
-    session
-        .run("set streaming_use_snapshot_backfill = true")
-        .await?;
-    session.run("set background_ddl = true").await?;
-    session.run("set backfill_rate_limit = 0").await?;
-    session
-        .run("create materialized view mv as select * from t1")
-        .await?;
-    wait_until(&mut session, "select count(*) from rw_ddl_progress", "1").await?;
+    session.run("use group2").await?;
+    session.run("create table t2 (v int)").await?;
 
     cluster.pause().await?;
     timeout(Duration::from_secs(20), session.run("recover group1")).await??;
 
-    let mut insert = Box::pin(session.run("insert into t1 values (1)"));
+    // Recovery restarts group1 unpaused. Other databases still need an explicit resume.
+    session.run("use group1").await?;
+    timeout(
+        Duration::from_secs(10),
+        session.run("insert into t1 values (1)"),
+    )
+    .await??;
+
+    session.run("use group2").await?;
+    let mut insert = Box::pin(session.run("insert into t2 values (2)"));
     assert!(timeout(Duration::from_secs(3), &mut insert).await.is_err());
     cluster.resume().await?;
     timeout(Duration::from_secs(10), insert).await??;
-    // A completed Resume must also survive a reset, even on a non-checkpoint barrier.
-    session.run("recover group1").await?;
-    timeout(
-        Duration::from_secs(10),
-        session.run("insert into t1 values (2)"),
-    )
-    .await??;
-    assert_eq!(session.run("select count(*) from t1").await?, "3");
-    Ok(())
-}
-
-#[cfg(madsim)]
-#[tokio::test]
-async fn test_adhoc_database_recovery_discards_uncollected_pause_changes() -> Result<()> {
-    use madsim::runtime::Handle;
-
-    let (mut cluster, mut session) = prepare_isolation_env().await?;
-    let mut admin = cluster.start_session();
-    session.run("use group1").await?;
-    session.run("create table t1 (v int)").await?;
-
-    for was_paused in [false, true] {
-        if was_paused {
-            cluster.pause().await?;
-        }
-        // Keep the pause change in flight until RECOVER discards its barrier.
-        Handle::current().pause("compute-1");
-        let mut change = Box::pin(async {
-            if was_paused {
-                cluster.resume().await
-            } else {
-                cluster.pause().await
-            }
-        });
-        assert!(timeout(Duration::from_secs(1), &mut change).await.is_err());
-        let mut recovery = Box::pin(admin.run("recover group1"));
-        tokio::select! {
-            result = &mut recovery => panic!("RECOVER finished before reset: {result:?}"),
-            result = &mut change => assert!(result.is_err()),
-        }
-        drop(change);
-        Handle::current().resume("compute-1");
-        timeout(Duration::from_secs(15), recovery).await??;
-
-        let mut insert = Box::pin(session.run("insert into t1 values (1)"));
-        if was_paused {
-            assert!(timeout(Duration::from_secs(3), &mut insert).await.is_err());
-            cluster.resume().await?;
-        }
-        timeout(Duration::from_secs(10), insert).await??;
-    }
-    assert_eq!(session.run("select count(*) from t1").await?, "2");
-    Ok(())
-}
-
-#[cfg(madsim)]
-#[tokio::test]
-async fn test_adhoc_database_recovery_interrupts_source_change() -> Result<()> {
-    use madsim::runtime::Handle;
-
-    let (mut cluster, mut session) = prepare_isolation_env().await?;
-    let mut admin = cluster.start_session();
-    session.run("use group1").await?;
-    session.run("create table t (v int)").await?;
-    session.run("create source src (v int) with (connector='datagen', datagen.rows.per.second='1') format native encode native").await?;
-    let source_id = session
-        .run("select id from rw_sources where name='src'")
-        .await?
-        .parse()?;
-
-    // Stop collection after the temporary pause has committed. The update's
-    // matching Resume will be rejected while the database is resetting.
-    let reached = std::sync::Arc::new(tokio::sync::Notify::new());
-    let failpoint = std::mem::DropGuard::new("before_connector_props_change", |name| {
-        fail::remove(name);
-    });
-    fail::cfg_callback(*failpoint, {
-        let reached = reached.clone();
-        move || {
-            Handle::current().pause("compute-1");
-            reached.notify_one();
-        }
-    })
-    .unwrap();
-    let mut update = Box::pin(cluster.run_on_client(async move {
-        risingwave_ctl::cmd_impl::meta::alter_source_properties_safe(
-            &risingwave_ctl::common::CtlContext::default(),
-            source_id,
-            r#"{"datagen.rows.per.second":"2"}"#.into(),
-            false,
-        )
-        .await
-    }));
-    let result = tokio::select! {
-        result = &mut update => panic!("source update finished before interruption: {result:?}"),
-        result = timeout(Duration::from_secs(10), reached.notified()) => result,
-    };
-    drop(failpoint);
-    result?;
-    let mut recovery = Box::pin(admin.run("recover group1"));
-    tokio::select! {
-        result = &mut recovery => panic!("RECOVER finished before reset: {result:?}"),
-        result = timeout(Duration::from_secs(5), update) => assert!(result?.is_err()),
-    }
-    Handle::current().resume("compute-1");
-    timeout(Duration::from_secs(15), recovery).await??;
-    timeout(
-        Duration::from_secs(10),
-        session.run("insert into t values (1)"),
-    )
-    .await??;
     Ok(())
 }
 

@@ -47,7 +47,7 @@ use crate::barrier::context::recovery::{RenderedDatabaseRuntimeInfo, render_runt
 use crate::barrier::context::{GlobalBarrierWorkerContext, GlobalBarrierWorkerContextImpl};
 use crate::barrier::info::InflightDatabaseInfo;
 use crate::barrier::rpc::{
-    DatabaseInitialBarrierCollector, RecoveryPause, from_partial_graph_id, merge_node_rpc_errors,
+    DatabaseInitialBarrierCollector, from_partial_graph_id, merge_node_rpc_errors,
 };
 use crate::barrier::schedule::{MarkReadyOptions, PeriodicBarriers};
 use crate::barrier::{
@@ -1370,7 +1370,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                             &mut source_splits,
                             &mut creating_jobs,
                             &mut mv_depended_subscriptions,
-                            is_paused.then_some(RecoveryPause::OnBootstrap),
+                            is_paused,
                             &hummock_version_stats,
                             &mut cdc_table_snapshot_splits,
                             batch_refresh,

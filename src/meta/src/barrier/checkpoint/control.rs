@@ -47,7 +47,6 @@ use crate::barrier::checkpoint::recovery::{
     RecoveringStateAction,
 };
 use crate::barrier::checkpoint::state::{ApplyCommandInfo, BarrierWorkerState};
-use crate::barrier::command::{PauseReason, PostCollectCommand};
 use crate::barrier::complete_task::{BarrierCompleteOutput, CompleteBarrierTask};
 use crate::barrier::info::{InflightDatabaseInfo, SharedActorInfos};
 use crate::barrier::load_progress::LoadReport;
@@ -347,8 +346,8 @@ impl CheckpointControl {
                             .expect_running("just initialized as running")
                     }
                     Command::Flush
-                    | Command::Pause(_)
-                    | Command::Resume(_)
+                    | Command::Pause
+                    | Command::Resume
                     | Command::DropStreamingJobs { .. }
                     | Command::DropSubscription { .. } => {
                         warn!(?command, "skip command for empty database");
@@ -791,9 +790,6 @@ pub(in crate::barrier) struct DatabaseCheckpointControl {
     pub(super) term_id: String,
     partial_graph_id: PartialGraphId,
     pub(super) state: BarrierWorkerState,
-    /// Only collected administrative pauses survive manual recovery. The injection
-    /// state may also include temporary pauses and unfinished commands.
-    pub(super) collected_is_paused: bool,
 
     finishing_jobs_collector:
         BarrierItemCollector<JobId, (Vec<BarrierCompleteResponse>, TrackingJob), ()>,
@@ -818,7 +814,6 @@ impl DatabaseCheckpointControl {
             term_id: Uuid::new_v4().to_string(),
             partial_graph_id: to_partial_graph_id(database_id, None),
             state: BarrierWorkerState::new(),
-            collected_is_paused: false,
             finishing_jobs_collector: BarrierItemCollector::new(false),
             completing_barrier: None,
             committed_epoch: None,
@@ -841,7 +836,6 @@ impl DatabaseCheckpointControl {
             database_id,
             term_id,
             partial_graph_id: to_partial_graph_id(database_id, None),
-            collected_is_paused: state.is_paused(),
             state,
             finishing_jobs_collector: BarrierItemCollector::new(false),
             completing_barrier: None,
@@ -1147,16 +1141,16 @@ impl DatabaseCheckpointControl {
             epoch_end_bound,
             |_, resps, post_collect_command| {
                 observed_non_checkpoint = true;
-                self.apply_collected_barrier(
-                    task,
+                self.handle_refresh_table_info(task, &resps);
+                self.database_info.apply_collected_command(
                     &post_collect_command,
                     &resps,
                     hummock_version_stats,
                 );
             },
         ) {
-            self.apply_collected_barrier(
-                task,
+            self.handle_refresh_table_info(task, &resps);
+            self.database_info.apply_collected_command(
                 &info.post_collect_command,
                 &resps,
                 hummock_version_stats,
@@ -1253,25 +1247,11 @@ impl DatabaseCheckpointControl {
         Ok(())
     }
 
-    fn apply_collected_barrier(
-        &mut self,
+    fn handle_refresh_table_info(
+        &self,
         task: &mut Option<CompleteBarrierTask>,
-        command: &PostCollectCommand,
         resps: &HashMap<WorkerId, BarrierCompleteResponse>,
-        hummock_version_stats: &HummockVersionStats,
     ) {
-        // Resume can be a non-checkpoint barrier. For checkpoints, recovery drains
-        // the completing task before reading this value.
-        if let PostCollectCommand::SetPaused {
-            reason: PauseReason::Manual,
-            paused,
-        } = command
-        {
-            self.collected_is_paused = *paused;
-        }
-        self.database_info
-            .apply_collected_command(command, resps, hummock_version_stats);
-
         let refresh_load_progress = LoadReport::from_responses(resps).collect::<Vec<_>>();
         if !refresh_load_progress.is_empty() {
             let task = task.get_or_insert_default();

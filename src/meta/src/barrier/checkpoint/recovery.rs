@@ -34,7 +34,7 @@ use crate::barrier::checkpoint::control::DatabaseCheckpointControlStatus;
 use crate::barrier::complete_task::BarrierCompleteOutput;
 use crate::barrier::context::recovery::RenderedDatabaseRuntimeInfo;
 use crate::barrier::partial_graph::PartialGraphManager;
-use crate::barrier::rpc::{DatabaseInitialBarrierCollector, RecoveryPause, to_partial_graph_id};
+use crate::barrier::rpc::{DatabaseInitialBarrierCollector, to_partial_graph_id};
 use crate::barrier::worker::{
     RetryBackoffFuture, RetryBackoffStrategy, get_retry_backoff_strategy,
 };
@@ -84,8 +84,6 @@ pub(crate) struct DatabaseRecoveringState {
     stage: DatabaseRecoveringStage,
     /// Only the initial manual reset can complete without a preceding failure.
     is_adhoc_reset: bool,
-    /// Preserve a live pause across retries of a manual recovery.
-    is_paused: bool,
     retry_backoff_strategy: RetryBackoffStrategy,
     metrics: DatabaseRecoveryMetrics,
     /// Explicit RECOVER requests stay pending across reset and initialization retries.
@@ -135,7 +133,6 @@ impl DatabaseRecoveringState {
                 backoff_future: Some(backoff_future),
             },
             is_adhoc_reset: false,
-            is_paused: false,
             retry_backoff_strategy,
             metrics,
             waiters: vec![],
@@ -310,7 +307,6 @@ impl DatabaseStatusAction<'_, EnterReset> {
                             backoff_future: None,
                         },
                         is_adhoc_reset,
-                        is_paused: is_adhoc_reset && database.collected_is_paused,
                         retry_backoff_strategy: get_retry_backoff_strategy(),
                         metrics,
                         waiters: vec![],
@@ -488,7 +484,7 @@ impl DatabaseStatusAction<'_, EnterInitializing> {
                 &mut source_splits,
                 &mut creating_jobs,
                 &mut mv_depended_subscriptions,
-                status.is_paused.then_some(RecoveryPause::AlreadyPaused),
+                false,
                 &self.control.hummock_version_stats,
                 &mut cdc_table_snapshot_splits,
                 batch_refresh,
