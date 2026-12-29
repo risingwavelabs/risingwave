@@ -609,12 +609,14 @@ impl FrontendEnv {
         &self,
         table_id: TableId,
         min_version: TableVersionId,
+        visible_by: Option<CatalogVersion>,
     ) -> Result<Arc<TableCatalog>> {
         let mut updates = self.catalog_updated_rx.clone();
-        // Mark before checking so an update racing with the read still wakes us.
-        updates.mark_unchanged();
         let mut seen_table = false;
         loop {
+            // Sample before the lookup. A racing CREATE must wake us, not make
+            // an earlier lookup miss look like a DROP.
+            let observed = *updates.borrow_and_update();
             match self
                 .catalog_reader
                 .read_guard()
@@ -626,8 +628,11 @@ impl FrontendEnv {
                     }
                     seen_table = true;
                 }
-                // CREATE may still be in flight, but a table that disappeared was dropped.
-                Err(err) if seen_table => return Err(err.into()),
+                // A missing table is definitive once we have seen it or passed
+                // the snapshot in which Meta saw it created.
+                Err(err) if seen_table || visible_by.is_some_and(|v| observed >= v) => {
+                    return Err(err.into());
+                }
                 Err(_) => {}
             }
             updates.changed().await.map_err(|e| anyhow!(e))?;

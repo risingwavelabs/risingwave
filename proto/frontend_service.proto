@@ -13,6 +13,8 @@ message GetTableReplacePlanRequest {
   ddl_service.TableSchemaChange cdc_table_change = 3;
   // Schema version of table_id validated by Meta for CDC planning. Zero is the initial version.
   optional uint64 expected_table_version = 4;
+  // The table's ADD is visible by this catalog version. Only used on a lookup miss.
+  optional uint64 table_visible_by_catalog_version = 5;
 }
 
 message GetTableReplacePlanResponse {

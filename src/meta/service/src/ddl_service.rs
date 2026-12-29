@@ -22,7 +22,7 @@ use rand::rng as thread_rng;
 use rand::seq::IndexedRandom;
 use replace_job_plan::{ReplaceSource, ReplaceTable};
 use risingwave_common::catalog::cdc_type_compatibility::cdc_auto_schema_change_existing_type_compatible;
-use risingwave_common::catalog::{AlterDatabaseParam, ColumnCatalog};
+use risingwave_common::catalog::{AlterDatabaseParam, CatalogVersion, ColumnCatalog};
 use risingwave_common::id::{ObjectId, TableId};
 use risingwave_common::system_param::adaptive_parallelism_strategy::parse_strategy;
 use risingwave_common::types::DataType;
@@ -38,7 +38,7 @@ use risingwave_meta::{MetaResult, bail_invalid_parameter, bail_unavailable};
 use risingwave_meta_model::StreamingParallelism;
 use risingwave_pb::catalog::connection::Info as ConnectionInfo;
 use risingwave_pb::catalog::table::{CdcTableType as PbCdcTableType, OptionalAssociatedSourceId};
-use risingwave_pb::catalog::{Connection, PbCreateType, Secret, Table};
+use risingwave_pb::catalog::{Connection, PbCreateType, PbStreamJobStatus, Secret, Table};
 use risingwave_pb::common::WorkerType;
 use risingwave_pb::common::worker_node::State;
 use risingwave_pb::ddl_service::auto_schema_change_result::Outcome as SchemaChangeOutcome;
@@ -47,7 +47,7 @@ use risingwave_pb::ddl_service::ddl_service_server::DdlService;
 use risingwave_pb::ddl_service::drop_table_request::PbSourceId;
 use risingwave_pb::ddl_service::replace_job_plan::ReplaceMaterializedView;
 use risingwave_pb::ddl_service::{streaming_job_resource_type, *};
-use risingwave_pb::frontend_service::GetTableReplacePlanRequest;
+use risingwave_pb::frontend_service::{GetTableReplacePlanRequest, GetTableReplacePlanResponse};
 use risingwave_pb::meta::event_log;
 use risingwave_pb::meta::table_parallelism::{FixedParallelism, Parallelism};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
@@ -186,6 +186,7 @@ impl DdlServiceImpl {
                         table_id: table.id,
                         cdc_table_change: None,
                         expected_table_version: None,
+                        table_visible_by_catalog_version: None,
                     };
                     let resp = client
                         .get_table_replace_plan(req)
@@ -1377,7 +1378,7 @@ impl DdlService for DdlServiceImpl {
             }
 
             // get the table catalog corresponding to the cdc table
-            let tables: Vec<Table> = self
+            let (tables, catalog_version) = self
                 .metadata_manager
                 .get_table_catalog_by_cdc_table_id(&table_change.cdc_table_id)
                 .await?;
@@ -1391,94 +1392,11 @@ impl DdlService for DdlServiceImpl {
             }
 
             for table in tables {
-                // Since we only support `ADD` and `DROP` column, we check whether the new columns and the original columns
-                // is a subset of the other.
-                let original_columns_by_name: HashMap<String, ColumnCatalog> = table
-                    .columns
-                    .iter()
-                    .filter_map(|col| {
-                        let col = ColumnCatalog::from(col.clone());
-                        cdc_auto_schema_change_comparable_column(&col).map(|(name, _)| (name, col))
-                    })
-                    .collect();
-
-                let original_column_types: HashMap<String, DataType> = original_columns_by_name
-                    .iter()
-                    .map(|(name, col)| (name.clone(), col.data_type().clone()))
-                    .collect();
-
-                let original_column_names: HashSet<String> =
-                    HashSet::from_iter(original_column_types.keys().cloned());
-
-                let cdc_table_type =
-                    PbCdcTableType::try_from(table.cdc_table_type.unwrap_or_default())
-                        .unwrap_or(PbCdcTableType::Unspecified);
-                let table_change = normalize_cdc_auto_schema_change_column_names(
-                    table_change.clone(),
-                    cdc_table_type,
-                    &original_columns_by_name,
-                );
-
-                let excluded_columns =
-                    extract_cdc_excluded_columns_from_definition(&table.definition);
-
-                let collect_new_columns = |table_change: &TableSchemaChange| {
-                    let mut new_columns: HashSet<(String, DataType)> =
-                        HashSet::from_iter(table_change.columns.iter().filter_map(|col| {
-                            let col = ColumnCatalog::from(col.clone());
-                            cdc_auto_schema_change_comparable_column(&col)
-                                .filter(|(name, _)| !excluded_columns.contains(name))
-                        }));
-
-                    // For subset/superset check, we need to add visible connector additional columns defined by INCLUDE in the original table to new_columns.
-                    // This includes both _rw columns and user-defined INCLUDE columns (e.g., INCLUDE TIMESTAMP AS xxx).
-                    for col in &table.columns {
-                        let col = ColumnCatalog::from(col.clone());
-                        if col.is_connector_additional_column()
-                            && !col.is_hidden()
-                            && !col.is_generated()
-                        {
-                            new_columns
-                                .insert((col.column_desc.name.clone(), col.data_type().clone()));
-                        }
-                    }
-
-                    new_columns
-                };
-
-                let new_columns = collect_new_columns(&table_change);
-
-                let new_column_names: HashSet<String> =
-                    HashSet::from_iter(new_columns.iter().map(|(name, _)| name.clone()));
-                let is_add_or_drop_by_name = original_column_names.is_subset(&new_column_names)
-                    || original_column_names.is_superset(&new_column_names);
-
-                // Debezium schema change events carry the full table schema. Preserve existing
-                // validator-compatible RW types before both validation and replacement planning.
-                let table_change =
-                    if original_column_names != new_column_names && is_add_or_drop_by_name {
-                        normalize_cdc_auto_schema_change_existing_column_types(
-                            table_change,
-                            cdc_table_type,
-                            &original_columns_by_name,
-                        )
-                    } else {
-                        // Keep the schema change without type normalization for non-add/drop-only
-                        // cases, such as a mixed add-and-drop change. Existing validation below
-                        // should reject unsupported schema changes without masking them.
-                        table_change
-                    };
-
-                let original_columns: HashSet<(String, DataType)> = HashSet::from_iter(
-                    original_column_types
-                        .iter()
-                        .map(|(name, data_type)| (name.clone(), data_type.clone())),
-                );
-
-                let new_columns = collect_new_columns(&table_change);
-
-                if !(original_columns.is_subset(&new_columns)
-                    || original_columns.is_superset(&new_columns))
+                let change = prepare_cdc_table_change(&table, &table_change);
+                let original_columns = &change.original_columns;
+                let new_columns = &change.new_columns;
+                if !(original_columns.is_subset(new_columns)
+                    || original_columns.is_superset(new_columns))
                 {
                     tracing::warn!(target: "auto_schema_change",
                                     table_id = %table.id,
@@ -1528,17 +1446,21 @@ impl DdlService for DdlServiceImpl {
                     .auto_schema_change_latency
                     .with_label_values(&[&table.id.to_string(), &table.name])
                     .start_timer();
-                // send a request to the frontend to get the ReplaceJobPlan
-                // will retry with exponential backoff if the request fails
-                let resp = client
-                    .get_table_replace_plan(cdc_table_replace_plan_request(
-                        &table,
-                        table_change.clone(),
-                    ))
-                    .await;
+                let resp = plan_cdc_table_change(
+                    &table,
+                    catalog_version,
+                    &table_change,
+                    change,
+                    self.metadata_manager
+                        .catalog_controller
+                        .get_table_by_id(table.id),
+                    async |req| client.get_table_replace_plan(req).await,
+                )
+                .await;
 
                 match resp {
-                    Ok(resp) => {
+                    Ok(None) => outcome = SchemaChangeOutcome::Noop,
+                    Ok(Some(resp)) => {
                         let resp = resp.into_inner();
                         if let Some(plan) = resp.replace_plan {
                             let plan = Self::extract_replace_table_info(plan);
@@ -2071,8 +1993,142 @@ fn add_auto_schema_change_fail_event_log(
     event_log_manager.add_event_logs(vec![event_log::Event::AutoSchemaChangeFail(event)]);
 }
 
+struct CdcTableChange {
+    original_columns: HashSet<(String, DataType)>,
+    new_columns: HashSet<(String, DataType)>,
+    normalized: TableSchemaChange,
+}
+
+fn prepare_cdc_table_change(table: &Table, table_change: &TableSchemaChange) -> CdcTableChange {
+    let original_columns_by_name: HashMap<String, ColumnCatalog> = table
+        .columns
+        .iter()
+        .filter_map(|col| {
+            let col = ColumnCatalog::from(col.clone());
+            cdc_auto_schema_change_comparable_column(&col).map(|(name, _)| (name, col))
+        })
+        .collect();
+
+    let original_column_names: HashSet<_> = original_columns_by_name.keys().cloned().collect();
+
+    let cdc_table_type = PbCdcTableType::try_from(table.cdc_table_type.unwrap_or_default())
+        .unwrap_or(PbCdcTableType::Unspecified);
+    let table_change = normalize_cdc_auto_schema_change_column_names(
+        table_change.clone(),
+        cdc_table_type,
+        &original_columns_by_name,
+    );
+
+    let excluded_columns = extract_cdc_excluded_columns_from_definition(&table.definition);
+
+    let collect_new_columns = |table_change: &TableSchemaChange| {
+        let mut new_columns: HashSet<(String, DataType)> =
+            HashSet::from_iter(table_change.columns.iter().filter_map(|col| {
+                let col = ColumnCatalog::from(col.clone());
+                cdc_auto_schema_change_comparable_column(&col)
+                    .filter(|(name, _)| !excluded_columns.contains(name))
+            }));
+
+        // Preserve visible INCLUDE columns, which are absent from Debezium events.
+        for col in &table.columns {
+            let col = ColumnCatalog::from(col.clone());
+            if col.is_connector_additional_column() && !col.is_hidden() && !col.is_generated() {
+                new_columns.insert((col.column_desc.name.clone(), col.data_type().clone()));
+            }
+        }
+
+        new_columns
+    };
+
+    let new_columns = collect_new_columns(&table_change);
+
+    let new_column_names: HashSet<String> =
+        HashSet::from_iter(new_columns.iter().map(|(name, _)| name.clone()));
+    let is_add_or_drop_by_name = original_column_names.is_subset(&new_column_names)
+        || original_column_names.is_superset(&new_column_names);
+
+    // Debezium schema change events carry the full table schema. Preserve existing
+    // validator-compatible RW types before both validation and replacement planning.
+    let table_change = if original_column_names != new_column_names && is_add_or_drop_by_name {
+        normalize_cdc_auto_schema_change_existing_column_types(
+            table_change,
+            cdc_table_type,
+            &original_columns_by_name,
+        )
+    } else {
+        // Keep the schema change without type normalization for non-add/drop-only
+        // cases, such as a mixed add-and-drop change. Existing validation below
+        // should reject unsupported schema changes without masking them.
+        table_change
+    };
+
+    let original_columns = original_columns_by_name
+        .into_iter()
+        .map(|(name, col)| (name, col.data_type().clone()))
+        .collect();
+
+    let new_columns = collect_new_columns(&table_change);
+
+    CdcTableChange {
+        original_columns,
+        new_columns,
+        normalized: table_change,
+    }
+}
+
+/// Retry planning once if a concurrent replacement left the validated change compatible.
+/// A concurrent ALTER may already have applied part or all of the upstream change.
+async fn plan_cdc_table_change(
+    table: &Table,
+    catalog_version: CatalogVersion,
+    event: &TableSchemaChange,
+    change: CdcTableChange,
+    reload: impl Future<Output = MetaResult<Table>>,
+    mut plan: impl AsyncFnMut(
+        GetTableReplacePlanRequest,
+    ) -> Result<Response<GetTableReplacePlanResponse>, Status>,
+) -> Result<Option<Response<GetTableReplacePlanResponse>>, Status> {
+    let request = cdc_table_replace_plan_request(table, catalog_version, change.normalized);
+    let err = match plan(request).await {
+        Err(err) if err.code() == tonic::Code::FailedPrecondition => err,
+        result => return result.map(Some),
+    };
+
+    let latest = reload.await?;
+    if latest.cdc_table_id != table.cdc_table_id
+        || !matches!((&table.version, &latest.version), (Some(old), Some(new)) if new.version > old.version)
+    {
+        return Err(err);
+    }
+
+    // Normalize the original event again against the newly read catalog. Only allow
+    // movement toward the same target: a fresh subset check alone could restore a
+    // locally dropped column when processing an upstream ADD (or vice versa).
+    let fresh = prepare_cdc_table_change(&latest, event);
+    let before = &change.original_columns;
+    let current = &fresh.original_columns;
+    let target = &change.new_columns;
+    let compatible_add = before.is_subset(current) && current.is_subset(target);
+    let compatible_drop = before.is_superset(current) && current.is_superset(target);
+    if fresh.new_columns != *target || !(compatible_add || compatible_drop) {
+        return Err(err);
+    }
+    if current == target {
+        return Ok(None);
+    }
+
+    plan(cdc_table_replace_plan_request(
+        &latest,
+        catalog_version,
+        fresh.normalized,
+    ))
+    .await
+    .map(Some)
+}
+
 fn cdc_table_replace_plan_request(
     table: &Table,
+    catalog_version: CatalogVersion,
     table_change: TableSchemaChange,
 ) -> GetTableReplacePlanRequest {
     GetTableReplacePlanRequest {
@@ -2081,6 +2137,11 @@ fn cdc_table_replace_plan_request(
         cdc_table_change: Some(table_change),
         // Plan against the exact table schema used for validation.
         expected_table_version: table.version.as_ref().map(|v| v.version),
+        // Initial jobs have no ADD notification yet. CDC tables become visible
+        // when the first barrier moves the job to Creating.
+        table_visible_by_catalog_version: (table.stream_job_status()
+            != PbStreamJobStatus::Unspecified)
+            .then_some(catalog_version),
     }
 }
 
@@ -2209,21 +2270,152 @@ mod tests {
         }
     }
 
+    fn cdc_table(version: u64, names: &[&str]) -> Table {
+        Table {
+            id: TableId::from(1),
+            cdc_table_id: Some("1.db.t".into()),
+            stream_job_status: PbStreamJobStatus::Created as _,
+            columns: names
+                .iter()
+                .map(|name| pb_column(name, DataType::Int32))
+                .collect(),
+            version: Some(risingwave_pb::catalog::table::TableVersion {
+                version,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn test_cdc_auto_schema_change_uses_each_tables_own_version() {
         // A previous replacement on another table must not raise the required version.
         for (id, version) in [(1_u32, 7), (2, 0), (1, 8)] {
-            let table = Table {
-                id: TableId::from(id),
-                version: Some(risingwave_pb::catalog::table::TableVersion {
-                    version,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let request = cdc_table_replace_plan_request(&table, pb_table_change(vec![]));
+            let mut table = cdc_table(version, &["id"]);
+            table.id = TableId::from(id);
+            let request = cdc_table_replace_plan_request(&table, 99, pb_table_change(vec![]));
             assert_eq!(request.table_id, table.id);
             assert_eq!(request.expected_table_version, Some(version));
+            assert_eq!(request.table_visible_by_catalog_version, Some(99));
+
+            table.stream_job_status = PbStreamJobStatus::Creating as _;
+            let request = cdc_table_replace_plan_request(&table, 99, pb_table_change(vec![]));
+            assert_eq!(request.table_visible_by_catalog_version, Some(99));
+
+            table.stream_job_status = PbStreamJobStatus::Unspecified as _;
+            let request = cdc_table_replace_plan_request(&table, 99, pb_table_change(vec![]));
+            assert_eq!(request.table_visible_by_catalog_version, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cdc_revalidates_a_compatible_alter_once() {
+        let table = cdc_table(0, &["id", "ts"]);
+        let mut latest = cdc_table(1, &["id", "ts"]);
+        latest.definition =
+            "CREATE TABLE t (id INT PRIMARY KEY, ts INT, WATERMARK FOR ts AS ts - 10 WITH TTL)"
+                .into();
+        let event = pb_table_change(cdc_table(0, &["id", "ts", "c1"]).columns);
+        for race_again in [false, true] {
+            let mut attempts = vec![];
+            let result = plan_cdc_table_change(
+                &table,
+                99,
+                &event,
+                prepare_cdc_table_change(&table, &event),
+                async { Ok(latest.clone()) },
+                async |req| {
+                    attempts.push(req.expected_table_version);
+                    assert_eq!(req.cdc_table_change.as_ref(), Some(&event));
+                    if attempts.len() == 1 || race_again {
+                        return Err(Status::failed_precondition("schema advanced"));
+                    }
+                    Ok(Response::new(GetTableReplacePlanResponse {
+                        replace_plan: Some(ReplaceJobPlan::default()),
+                    }))
+                },
+            )
+            .await;
+            assert_eq!(attempts, [Some(0), Some(1)]);
+            if race_again {
+                assert_eq!(result.unwrap_err().code(), tonic::Code::FailedPrecondition);
+            } else {
+                assert!(result.unwrap().is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cdc_does_not_revalidate_a_timeout() {
+        let table = cdc_table(0, &["id"]);
+        let event = pb_table_change(cdc_table(0, &["id", "c1"]).columns);
+        let err = plan_cdc_table_change(
+            &table,
+            99,
+            &event,
+            prepare_cdc_table_change(&table, &event),
+            async { panic!("a timeout should not reload the table") },
+            async |_| Err(Status::deadline_exceeded("observer stalled")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+    }
+
+    #[tokio::test]
+    async fn test_cdc_revalidation_respects_concurrent_column_changes() {
+        let table = cdc_table(1, &["id", "b"]);
+        let event = pb_table_change(cdc_table(0, &["id", "b", "c1", "c2"]).columns);
+        for (latest, expected) in [
+            // Revalidating only the subset relation would silently undo DROP b.
+            (cdc_table(2, &["id"]), SchemaChangeOutcome::Failed),
+            (
+                cdc_table(2, &["id", "b", "local"]),
+                SchemaChangeOutcome::Failed,
+            ),
+            (
+                cdc_table(2, &["id", "b", "c1"]),
+                SchemaChangeOutcome::Applied,
+            ),
+            (
+                cdc_table(2, &["id", "b", "c1", "c2"]),
+                SchemaChangeOutcome::Noop,
+            ),
+        ] {
+            let mut attempts = 0;
+            let result = plan_cdc_table_change(
+                &table,
+                99,
+                &event,
+                prepare_cdc_table_change(&table, &event),
+                async { Ok(latest) },
+                async |req| {
+                    attempts += 1;
+                    if req.expected_table_version == Some(1) {
+                        return Err(Status::failed_precondition("schema advanced"));
+                    }
+                    Ok(Response::new(GetTableReplacePlanResponse {
+                        replace_plan: Some(ReplaceJobPlan::default()),
+                    }))
+                },
+            )
+            .await;
+            match expected {
+                SchemaChangeOutcome::Applied => assert!(result.unwrap().is_some()),
+                SchemaChangeOutcome::Noop => assert!(result.unwrap().is_none()),
+                SchemaChangeOutcome::Failed => {
+                    assert_eq!(result.unwrap_err().code(), tonic::Code::FailedPrecondition)
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                attempts,
+                if expected == SchemaChangeOutcome::Applied {
+                    2
+                } else {
+                    1
+                }
+            );
         }
     }
 

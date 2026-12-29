@@ -166,7 +166,11 @@ async fn get_new_table_plan(
     let table_catalog = if let Some(expected) = req.expected_table_version {
         let table = tokio::time::timeout(
             CDC_TABLE_VERSION_WAIT_TIMEOUT,
-            session_mgr.env().wait_table_version(req.table_id, expected),
+            session_mgr.env().wait_table_version(
+                req.table_id,
+                expected,
+                req.table_visible_by_catalog_version,
+            ),
         )
         .await
         .map_err(|_| {
@@ -283,6 +287,7 @@ mod tests {
             database_id: table.database_id,
             table_id: table.id,
             expected_table_version,
+            table_visible_by_catalog_version: None,
             cdc_table_change: Some(TableSchemaChange {
                 columns: names
                     .iter()
@@ -330,12 +335,10 @@ mod tests {
             request(&a, Some(a.version_id().unwrap() + 1), &["id", "c1", "c2"]),
         ));
         assert!(waiting.as_mut().now_or_never().is_none());
-        let plan = Box::pin(get_new_table_plan(
-            &frontend,
-            request(&b, b.version_id(), &["id", "c1"]),
-        ))
-        .await
-        .unwrap();
+        // B is present, so unrelated pending catalog updates must not delay it.
+        let mut req = request(&b, b.version_id(), &["id", "c1"]);
+        req.table_visible_by_catalog_version = Some(101);
+        let plan = Box::pin(get_new_table_plan(&frontend, req)).await.unwrap();
         assert_eq!(replacement(plan.replace_job).table.unwrap().id, b.id);
 
         // Advancing the catalog alone cannot satisfy A's table version requirement.
@@ -424,6 +427,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replacement_planning_waits_for_an_unobserved_create() {
+        let (tx, rx) = watch::channel(1);
+        let frontend = SessionManagerImpl::mock(rx);
+        let first = SessionManagerImpl::mock(watch::channel(3).1);
+        let database_id = 0.into();
+        let sql = "create table t (id int primary key)";
+        let session = first.create_dummy_session(database_id).unwrap();
+        session
+            .clone()
+            .run_statement(sql.into(), vec![])
+            .await
+            .unwrap();
+        let table = session
+            .get_table_by_name("t", database_id, 1.into())
+            .unwrap();
+        first.end_session(&session);
+
+        let mut req = request(&table, table.version_id(), &["id", "c1"]);
+        req.table_visible_by_catalog_version = Some(3);
+        let mut waiting = Box::pin(get_new_table_plan(&frontend, req));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        tx.send(2).unwrap();
+        assert!(waiting.as_mut().now_or_never().is_none());
+
+        let session = frontend.create_dummy_session(database_id).unwrap();
+        session
+            .clone()
+            .run_statement(sql.into(), vec![])
+            .await
+            .unwrap();
+        frontend.end_session(&session);
+        tx.send(3).unwrap();
+        let plan = waiting.await.unwrap();
+        assert_eq!(replacement(plan.replace_job).table.unwrap().id, table.id);
+    }
+
+    #[tokio::test]
     async fn replacement_planning_stops_waiting_when_the_table_is_dropped() {
         let (tx, rx) = watch::channel(1);
         let frontend = SessionManagerImpl::mock(rx);
@@ -453,6 +493,15 @@ mod tests {
         let err = waiting
             .now_or_never()
             .expect("the drop notification should end the wait immediately")
+            .unwrap_err();
+        assert!(err.message().contains("table id not found"));
+
+        // The DROP can also arrive before the first poll, after Meta's lookup.
+        let mut req = request(&table, table.version_id(), &["id", "c1"]);
+        req.table_visible_by_catalog_version = Some(1);
+        let err = Box::pin(get_new_table_plan(&frontend, req))
+            .now_or_never()
+            .expect("an already observed DROP must not wait for another notification")
             .unwrap_err();
         assert!(err.message().contains("table id not found"));
     }
@@ -489,6 +538,48 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
+    async fn replacement_planning_preserves_a_revalidated_watermark() {
+        let (_tx, rx) = watch::channel(1);
+        let frontend = SessionManagerImpl::mock(rx);
+        let db = 0.into();
+        let session = frontend.create_dummy_session(db).unwrap();
+        session.clone().run_statement(
+            "create table t (id int primary key, ts int, watermark for ts as ts - 1000 with ttl)".into(),
+            vec![],
+        ).await.unwrap();
+        let table = session.get_table_by_name("t", db, 1.into()).unwrap();
+        let mut req = request(&table, table.version_id(), &["id", "ts", "c1"]);
+        session
+            .clone()
+            .run_statement(
+                "alter table t alter watermark for ts as ts - 10 with ttl".into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let current = session.get_table_by_name("t", db, 1.into()).unwrap();
+        frontend.end_session(&session);
+
+        let err = Box::pin(get_new_table_plan(&frontend, req.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        req.expected_table_version = current.version_id();
+        let plan = Box::pin(get_new_table_plan(&frontend, req)).await.unwrap();
+        let planned = replacement(plan.replace_job).table.unwrap();
+        assert_eq!(
+            planned.version.unwrap().version,
+            current.version_id().unwrap() + 1
+        );
+        assert!(
+            planned
+                .definition
+                .contains("WATERMARK FOR ts AS ts - 10 WITH TTL")
+        );
+        assert!(planned.definition.contains("c1 INT"));
     }
 
     #[cfg(not(madsim))]
