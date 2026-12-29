@@ -1193,6 +1193,9 @@ impl DatabaseCheckpointControl {
                 )
             }
 
+            Some(Command::ThrottleIntent(_)) => {
+                unreachable!("throttle intent must be resolved before injection")
+            }
             Some(Command::Throttle { mut config }) => {
                 let mutation = self.database_info.pre_apply_throttle(&mut config);
                 notify_database_graph = mutation.is_some();

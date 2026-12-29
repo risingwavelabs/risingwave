@@ -25,10 +25,11 @@ use risingwave_common::util::epoch::EpochPair;
 use risingwave_hummock_sdk::change_log::TableChangeLogs;
 use risingwave_meta_model::ActorId;
 use risingwave_meta_model::streaming_job::BackfillOrders;
-use risingwave_pb::common::WorkerNode;
+use risingwave_pb::common::{ThrottleType, WorkerNode};
 use risingwave_pb::hummock::HummockVersionStats;
-use risingwave_pb::meta::PbTableRefillRuntimeConfig;
 use risingwave_pb::meta::subscribe_response::{Info, Operation};
+use risingwave_pb::meta::{ApplyThrottleRequest, PbTableRefillRuntimeConfig, ThrottleTarget};
+use risingwave_pb::stream_plan::throttle_mutation::ThrottleConfig;
 use risingwave_pb::stream_service::barrier_complete_response::PbRefreshFinishedActor;
 use risingwave_rpc_client::StreamingControlHandle;
 use thiserror_ext::AsReport;
@@ -36,7 +37,7 @@ use thiserror_ext::AsReport;
 use crate::barrier::cdc_progress::CdcTableBackfillTracker;
 use crate::barrier::checkpoint::independent_job::BatchRefreshJobTriggerContext;
 use crate::barrier::command::{
-    PostCollectCommand, ResumeBackfillTarget, SinceTimestampResolvedEpoch,
+    PostCollectCommand, ResumeBackfillTarget, SinceTimestampResolvedEpoch, ThrottleConfigMap,
 };
 use crate::barrier::context::{GlobalBarrierWorkerContext, GlobalBarrierWorkerContextImpl};
 use crate::barrier::load_progress::{LoadProgress, LoadReport};
@@ -168,6 +169,60 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
     #[await_tree::instrument("next_scheduled_barrier")]
     async fn next_scheduled(&self) -> Scheduled {
         self.scheduled_barriers.next_scheduled().await
+    }
+
+    async fn apply_throttle(&self, request: ApplyThrottleRequest) -> MetaResult<ThrottleConfigMap> {
+        let metadata = &self.metadata_manager;
+        let mut kind = request.throttle_type();
+        let target = request.throttle_target();
+        let rate = request.rate;
+        let id = request.id;
+        let fragments = match (kind, target) {
+            (ThrottleType::Source, ThrottleTarget::Source | ThrottleTarget::Table) => {
+                metadata
+                    .update_source_rate_limit_by_source_id(id.into(), rate)
+                    .await?
+            }
+            (
+                ThrottleType::Backfill,
+                ThrottleTarget::Mv | ThrottleTarget::Sink | ThrottleTarget::Table,
+            ) => {
+                metadata
+                    .update_backfill_rate_limit_by_job_id(id.into(), rate)
+                    .await?
+            }
+            (ThrottleType::Dml, ThrottleTarget::Table) => {
+                metadata
+                    .update_dml_rate_limit_by_job_id(id.into(), rate)
+                    .await?
+            }
+            (ThrottleType::Sink, ThrottleTarget::Sink) => {
+                metadata
+                    .update_sink_rate_limit_by_sink_id(id.into(), rate)
+                    .await?
+            }
+            (_, ThrottleTarget::Fragment) => {
+                let fragment_id = id.into();
+                let (resolved_type, node) = metadata
+                    .update_fragment_rate_limit_by_fragment_id(fragment_id, kind, rate)
+                    .await?;
+                kind = resolved_type;
+                HashMap::from([(fragment_id, node)])
+            }
+            _ => {
+                return Err(MetaError::invalid_parameter(format!(
+                    "unsupported throttle target/type: {target:?}/{kind:?}"
+                )));
+            }
+        };
+        let throttle = ThrottleConfig {
+            rate_limit: rate,
+            throttle_type: kind.into(),
+        };
+        Ok(fragments
+            .into_iter()
+            .map(|(id, node)| (id, (throttle, node)))
+            .collect())
     }
 
     async fn abort_and_mark_blocked(

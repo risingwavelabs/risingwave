@@ -77,6 +77,13 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
         pending().await
     }
 
+    async fn apply_throttle(
+        &self,
+        _request: risingwave_pb::meta::ApplyThrottleRequest,
+    ) -> MetaResult<crate::barrier::command::ThrottleConfigMap> {
+        unreachable!()
+    }
+
     async fn abort_and_mark_blocked(
         &self,
         recovery: crate::manager::sink_coordination::RecoveryStart,
