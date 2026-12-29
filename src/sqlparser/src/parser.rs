@@ -1008,29 +1008,47 @@ impl Parser<'_> {
         }
     }
 
-    /// In a grouping list, (a, b) denotes two keys, while ROW(a, b) is a single
-    /// expression. Only expand parentheses that cover the entire item.
-    fn parse_grouping_item(&mut self, allow_empty: bool) -> ModalResult<Vec<Expr>> {
-        let checkpoint = *self;
-        if self.consume_token(&Token::LParen) {
-            if allow_empty && self.consume_token(&Token::RParen) {
-                return Ok(vec![]);
-            }
-            if !matches!(self.peek_token().token, Token::Word(w) if matches!(w.keyword, Keyword::SELECT | Keyword::WITH))
-            {
-                let items = self.parse_comma_separated(|p| p.parse_grouping_item(false))?;
-                self.expect_token(&Token::RParen)?;
-                if self.get_next_precedence()? == Precedence::Zero
-                    && self.peek_token() != Token::Period
-                    && !matches!(self.peek_token().token, Token::Word(w) if w.keyword == Keyword::COLLATE)
-                {
-                    return Ok(items.into_iter().flatten().collect());
-                }
-            }
-            // Parse a subquery or a prefix such as (a, b)::my_type normally.
-            *self = checkpoint;
+    /// Check whether parentheses cover a whole grouping item. Scan tokens on a
+    /// copy of the cursor so a suffix never forces us to reparse a subquery.
+    fn starts_grouping_list(&self) -> ModalResult<bool> {
+        let mut lookahead = *self;
+        if !lookahead.consume_token(&Token::LParen)
+            || lookahead.peek_nth_any_of_keywords(0, &[Keyword::SELECT, Keyword::WITH])
+        {
+            return Ok(false);
         }
-        Ok(vec![self.parse_expr()?])
+
+        let mut depth = 1;
+        while let Some(token) = lookahead.next_token_no_skip() {
+            match token.token {
+                Token::LParen => depth += 1,
+                Token::RParen if depth == 1 => {
+                    // Field selection and COLLATE are handled by parse_prefix.
+                    return Ok(lookahead.get_next_precedence()? == Precedence::Zero
+                        && lookahead.peek_token() != Token::Period
+                        && !lookahead.peek_nth_any_of_keywords(0, &[Keyword::COLLATE]));
+                }
+                Token::RParen => depth -= 1,
+                _ => {}
+            }
+        }
+        // Let the expression parser report an unmatched parenthesis.
+        Ok(false)
+    }
+
+    /// In a grouping list, (a, b) denotes two keys, while ROW(a, b) is a single
+    /// expression.
+    fn parse_grouping_item(&mut self, allow_empty: bool) -> ModalResult<Vec<Expr>> {
+        if !self.starts_grouping_list()? {
+            return Ok(vec![self.parse_expr()?]);
+        }
+        self.expect_token(&Token::LParen)?;
+        if allow_empty && self.consume_token(&Token::RParen) {
+            return Ok(vec![]);
+        }
+        let items = self.parse_comma_separated(|p| p.parse_grouping_item(false))?;
+        self.expect_token(&Token::RParen)?;
+        Ok(items.into_iter().flatten().collect())
     }
 
     pub fn parse_case_expr(&mut self) -> ModalResult<Expr> {
@@ -6928,6 +6946,36 @@ impl Word {
 mod tests {
     use super::*;
     use crate::test_utils::run_parser_method;
+
+    #[test]
+    fn test_grouping_list_lookahead() {
+        for sql in [
+            "(a, (b, c)), d",
+            "(a, ')') HAVING true",
+            "()",
+            "(ROW(a, b))",
+        ] {
+            run_parser_method(sql, |parser| {
+                assert!(parser.starts_grouping_list().unwrap(), "{sql}");
+                assert_eq!(parser.peek_token(), Token::LParen);
+            });
+        }
+        for sql in [
+            "((SELECT 1))::int",
+            "((SELECT 2)) /* ) */ + 1",
+            "((a, b), c)::my_type",
+            "(a).field",
+            "(a) COLLATE \"de_DE\"",
+            "(SELECT 1)",
+            "(WITH t AS (SELECT 1) SELECT * FROM t)",
+            "(a, b",
+        ] {
+            run_parser_method(sql, |parser| {
+                assert!(!parser.starts_grouping_list().unwrap(), "{sql}");
+                assert_eq!(parser.peek_token(), Token::LParen);
+            });
+        }
+    }
 
     #[test]
     fn test_parse_integer_min() {
