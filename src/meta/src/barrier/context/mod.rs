@@ -45,7 +45,7 @@ use crate::manager::iceberg_pk_index_sink::{
     IcebergPkIndexPreCommitMetadata, IcebergPkIndexSinkManager,
 };
 use crate::manager::sink_coordination::{RecoveryStart, SinkCoordinatorManager};
-use crate::manager::{ActiveStreamingWorkerNodes, MetaSrvEnv, MetadataManager};
+use crate::manager::{MetaSrvEnv, MetadataManager};
 use crate::serving::ServingVnodeMappingRef;
 use crate::stream::source_manager::SplitAssignment;
 use crate::stream::{GlobalRefreshManagerRef, ScaleControllerRef, SourceManagerRef};
@@ -91,14 +91,11 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
     ) -> impl Future<Output = MetaResult<HummockVersionStats>> + Send + '_;
 
     async fn next_scheduled(&self) -> Scheduled;
-    async fn next_buffered_drop(&self, databases: &[DatabaseId]) -> DatabaseId;
-    async fn apply_buffered_drops(&self, database_id: DatabaseId) -> MetaResult<()>;
-    fn abort_and_mark_blocked(
+    async fn abort_and_mark_blocked(
         &self,
-        database_id: Option<DatabaseId>,
+        recovery: RecoveryStart,
         recovery_reason: &RecoveryReason,
-    );
-    async fn start_sink_recovery(&self, recovery: RecoveryStart) -> MetaResult<()>;
+    ) -> MetaResult<()>;
     async fn mark_ready(
         &self,
         options: MarkReadyOptions,
@@ -143,11 +140,8 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
         node: &'a WorkerNode,
     ) -> impl Future<Output = MetaResult<StreamingControlHandle>> + Send + 'a;
 
-    async fn active_streaming_nodes(&self) -> MetaResult<ActiveStreamingWorkerNodes>;
-
     fn reload_runtime_info(
         &self,
-        unfenced_databases: HashSet<DatabaseId>,
     ) -> impl Future<Output = MetaResult<BarrierWorkerRuntimeInfoSnapshot>> + Send + '_;
 
     async fn reload_database_runtime_info(

@@ -37,7 +37,7 @@ use tracing::{info, warn};
 use super::{Command, Scheduled};
 use crate::barrier::context::GlobalBarrierWorkerContext;
 use crate::hummock::HummockManagerRef;
-use crate::notification::{CommandCompletion, Notifier, wait_collection};
+use crate::notification::{Notifier, wait_collection};
 use crate::rpc::metrics::GLOBAL_META_METRICS;
 use crate::{MetaError, MetaResult};
 
@@ -253,21 +253,13 @@ impl BarrierScheduler {
         }
     }
 
-    /// Run a command and return when it is completely finished.
-    pub async fn run_command(&self, database_id: DatabaseId, command: Command) -> MetaResult<()> {
-        self.run_command_with_completion(database_id, command)
-            .await
-            .map(|_| ())
-    }
-
-    /// DROP callers need to know whether recovery already released their state.
+    /// Run multiple commands and return when they're all completely finished (i.e., collected). It's ensured that
+    /// multiple commands are executed continuously.
+    ///
+    /// Run a command and return when it's completely finished (i.e., collected).
     #[await_tree::instrument("run_command({})", command)]
-    pub(crate) async fn run_command_with_completion(
-        &self,
-        database_id: DatabaseId,
-        command: Command,
-    ) -> MetaResult<CommandCompletion> {
-        self.schedule_command_inner(database_id, command)?.await
+    pub async fn run_command(&self, database_id: DatabaseId, command: Command) -> MetaResult<()> {
+        self.schedule_command(database_id, command)?.await
     }
 
     /// Schedule a command and return a future that resolves once it is collected.
@@ -276,15 +268,6 @@ impl BarrierScheduler {
         database_id: DatabaseId,
         command: Command,
     ) -> MetaResult<impl Future<Output = MetaResult<()>> + use<>> {
-        let completion = self.schedule_command_inner(database_id, command)?;
-        Ok(async move { completion.await.map(|_| ()) })
-    }
-
-    fn schedule_command_inner(
-        &self,
-        database_id: DatabaseId,
-        command: Command,
-    ) -> MetaResult<impl Future<Output = MetaResult<CommandCompletion>> + use<>> {
         tracing::trace!("schedule_command: {:?}", command);
         let (notifier, started_rx) = Notifier::new();
         self.push(database_id, vec![(command, notifier)])?;
@@ -574,26 +557,6 @@ impl PeriodicBarriers {
 }
 
 impl ScheduledBarriers {
-    /// Only observe the queue here. The worker applies cleanup outside select!
-    /// so cancellation cannot interrupt it between unregistering and notifying.
-    pub(super) async fn next_buffered_drop(&self, databases: &[DatabaseId]) -> DatabaseId {
-        let mut rx = self.inner.changed_tx.subscribe();
-        loop {
-            {
-                let queue = self.inner.queue.lock();
-                for &id in databases {
-                    if let Some(db) = queue.queue.get(&id)
-                        && db.status.is_blocked()
-                        && !db.queue.is_empty()
-                    {
-                        return id;
-                    }
-                }
-            }
-            rx.changed().await.unwrap();
-        }
-    }
-
     pub(super) async fn next_scheduled(&self) -> Scheduled {
         'outer: loop {
             let mut rx = self.inner.changed_tx.subscribe();
@@ -631,11 +594,19 @@ pub(super) enum MarkReadyOptions {
 pub(super) struct PreApplyDropCancel {
     pub streaming_job_ids: Vec<JobId>,
     pub dropped_state_table_ids: Vec<TableId>,
-    pub queue_lengths: Vec<(DatabaseId, usize)>,
 }
 
 impl ScheduledBarriers {
-    /// Block scheduling and abort queued commands, preserving DROP cleanup across recovery.
+    /// Pre buffered drop and cancel command, return all dropped state tables if any.
+    pub(super) fn pre_apply_drop_cancel(
+        &self,
+        database_id: Option<DatabaseId>,
+    ) -> PreApplyDropCancel {
+        self.pre_apply_drop_cancel_scheduled(database_id)
+    }
+
+    /// Mark command scheduler as blocked and abort all queued scheduled command and notify with
+    /// specific reason.
     pub(super) fn abort_and_mark_blocked(
         &self,
         database_id: Option<DatabaseId>,
@@ -653,14 +624,8 @@ impl ScheduledBarriers {
             let reason = database_blocked_reason(database_id, reason);
             let err: MetaError = anyhow!("{}", reason).into();
             queue.mark_blocked(reason);
-            // Catalog deletion has committed. Keep the caller waiting for cleanup
-            // even when global recovery takes over a blocked database queue.
-            for item in std::mem::take(&mut queue.queue) {
-                if matches!(item.command, Command::DropStreamingJobs { .. }) {
-                    queue.queue.push_back(item);
-                } else {
-                    item.notifier.notify_start_failed(err.clone());
-                }
+            while let Some(ScheduledQueueItem { notifier, .. }) = queue.queue.pop_front() {
+                notifier.notify_start_failed(err.clone());
             }
         }
         if let Some(database_id) = database_id {
@@ -764,24 +729,24 @@ impl ScheduledBarriers {
         }
     }
 
-    /// Snapshot blocked queues without consuming commands. Failed cleanup can then retry.
-    pub(super) fn pre_apply_drop_cancel(
+    /// Try to pre apply drop and cancel scheduled command and return all dropped state tables if any.
+    /// It should only be called in recovery.
+    pub(super) fn pre_apply_drop_cancel_scheduled(
         &self,
         database_id: Option<DatabaseId>,
     ) -> PreApplyDropCancel {
-        let queue = self.inner.queue.lock();
+        let mut queue = self.inner.queue.lock();
         let mut drop_cancel = PreApplyDropCancel {
             streaming_job_ids: vec![],
             dropped_state_table_ids: vec![],
-            queue_lengths: vec![],
         };
-        let mut snapshot = |id, queue: &DatabaseScheduledQueue| {
-            if queue.queue.is_empty() {
-                return;
-            }
-            drop_cancel.queue_lengths.push((id, queue.queue.len()));
-            for item in &queue.queue {
-                match &item.command {
+
+        let mut pre_apply_drop_cancel = |queue: &mut DatabaseScheduledQueue| {
+            while let Some(ScheduledQueueItem {
+                notifier, command, ..
+            }) = queue.queue.pop_front()
+            {
+                match command {
                     Command::DropStreamingJobs {
                         streaming_job_ids,
                         unregistered_state_table_ids,
@@ -793,34 +758,29 @@ impl ScheduledBarriers {
                             .extend(unregistered_state_table_ids);
                     }
                     Command::DropSubscription { .. } => {}
-                    _ => unreachable!("only drop and cancel commands should be buffered"),
+                    _ => {
+                        unreachable!("only drop and cancel streaming jobs should be buffered");
+                    }
                 }
+                // These buffered commands are pre-applied without injecting a real barrier.
+                notifier.start().started();
             }
         };
+
         if let Some(database_id) = database_id {
             assert_matches!(queue.status, QueueStatus::Ready);
-            if let Some(queue) = queue.queue.get(&database_id) {
+            if let Some(queue) = queue.queue.get_mut(&database_id) {
                 assert_matches!(queue.status, QueueStatus::Blocked(_));
-                snapshot(database_id, queue);
+                pre_apply_drop_cancel(queue);
             }
         } else {
             assert_matches!(queue.status, QueueStatus::Blocked(_));
-            for (&id, queue) in &queue.queue {
-                snapshot(id, queue);
+            for queue in queue.queue.values_mut() {
+                pre_apply_drop_cancel(queue);
             }
         }
-        drop_cancel
-    }
 
-    /// Only the barrier worker drains a blocked queue. New DROPs can append during cleanup.
-    pub(super) fn finish_pre_applied_drops(&self, queue_lengths: Vec<(DatabaseId, usize)>) {
-        let mut queue = self.inner.queue.lock();
-        for (id, len) in queue_lengths {
-            let db_queue = queue.queue.get_mut(&id).expect("blocked queue must exist");
-            for item in db_queue.queue.drain(..len) {
-                item.notifier.notify_pre_applied();
-            }
-        }
+        drop_cancel
     }
 }
 
@@ -831,62 +791,6 @@ mod tests {
 
     use super::*;
     use crate::barrier::RescheduleContext;
-
-    #[tokio::test]
-    async fn test_scoped_recovery_preserves_queued_drop() {
-        let (_, hummock, _, _) = crate::hummock::test_utils::setup_compute_env(1234).await;
-        let (scheduler, scheduled) = BarrierScheduler::new_pair(hummock);
-        let database_id = DatabaseId::new(1);
-        let job_id = JobId::new(2);
-        let table_id = TableId::new(3);
-        let flush = scheduler
-            .schedule_command(database_id, Command::Flush)
-            .unwrap();
-        let mut dropping = Box::pin(
-            scheduler
-                .schedule_command_inner(
-                    database_id,
-                    Command::DropStreamingJobs {
-                        streaming_job_ids: HashSet::from([job_id]),
-                        unregistered_state_table_ids: HashSet::from([table_id]),
-                        dropped_sink_fragment_by_targets: HashMap::new(),
-                    },
-                )
-                .unwrap(),
-        );
-        scheduled.abort_and_mark_blocked(Some(database_id), "test recovery");
-        assert!(flush.await.is_err());
-        assert!(dropping.as_mut().now_or_never().is_none());
-
-        // A failed attempt leaves the DROP buffered for the next runtime reload.
-        let first = scheduled.pre_apply_drop_cancel(Some(database_id));
-        assert_eq!(first.streaming_job_ids, vec![job_id]);
-        assert!(dropping.as_mut().now_or_never().is_none());
-        let cleanup = scheduled.pre_apply_drop_cancel(Some(database_id));
-        assert_eq!(cleanup.streaming_job_ids, vec![job_id]);
-        assert_eq!(cleanup.dropped_state_table_ids, vec![table_id]);
-
-        // A DROP appended while cleanup is running belongs to the next batch.
-        let mut later = Box::pin(
-            scheduler
-                .schedule_command_inner(
-                    database_id,
-                    Command::DropStreamingJobs {
-                        streaming_job_ids: HashSet::from([JobId::new(4)]),
-                        unregistered_state_table_ids: HashSet::new(),
-                        dropped_sink_fragment_by_targets: HashMap::new(),
-                    },
-                )
-                .unwrap(),
-        );
-        scheduled.finish_pre_applied_drops(cleanup.queue_lengths);
-        assert_eq!(dropping.await.unwrap(), CommandCompletion::PreApplied);
-        assert!(later.as_mut().now_or_never().is_none());
-        let next = scheduled.pre_apply_drop_cancel(Some(database_id));
-        assert_eq!(next.streaming_job_ids, vec![JobId::new(4)]);
-        scheduled.finish_pre_applied_drops(next.queue_lengths);
-        assert_eq!(later.await.unwrap(), CommandCompletion::PreApplied);
-    }
 
     fn create_test_database(
         id: u32,
@@ -944,25 +848,10 @@ mod tests {
             unimplemented!()
         }
 
-        async fn next_buffered_drop(&self, _databases: &[DatabaseId]) -> DatabaseId {
-            std::future::pending().await
-        }
-
-        async fn apply_buffered_drops(&self, _database_id: DatabaseId) -> MetaResult<()> {
-            unreachable!()
-        }
-
-        fn abort_and_mark_blocked(
-            &self,
-            _database_id: Option<DatabaseId>,
-            _recovery_reason: &crate::barrier::RecoveryReason,
-        ) {
-            unimplemented!()
-        }
-
-        async fn start_sink_recovery(
+        async fn abort_and_mark_blocked(
             &self,
             _recovery: crate::manager::sink_coordination::RecoveryStart,
+            _recovery_reason: &crate::barrier::RecoveryReason,
         ) -> MetaResult<()> {
             unimplemented!()
         }
@@ -1009,15 +898,8 @@ mod tests {
             unimplemented!()
         }
 
-        async fn active_streaming_nodes(
-            &self,
-        ) -> MetaResult<crate::manager::ActiveStreamingWorkerNodes> {
-            unimplemented!()
-        }
-
         async fn reload_runtime_info(
             &self,
-            _unfenced_databases: HashSet<DatabaseId>,
         ) -> MetaResult<crate::barrier::BarrierWorkerRuntimeInfoSnapshot> {
             unimplemented!()
         }

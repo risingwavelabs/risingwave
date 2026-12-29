@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use arc_swap::ArcSwap;
-use futures::TryFutureExt;
+use futures::{TryFutureExt, pin_mut};
 use itertools::Itertools;
 use risingwave_common::catalog::DatabaseId;
 use risingwave_common::id::JobId;
@@ -39,15 +39,14 @@ use tokio::task::JoinHandle;
 use tonic::Status;
 use tracing::{Instrument, debug, error, info, warn};
 
-use crate::barrier::checkpoint::{
-    CheckpointControl, CheckpointControlEvent, DatabaseCheckpointControl,
-};
+use crate::barrier::checkpoint::{CheckpointControl, CheckpointControlEvent};
 use crate::barrier::complete_task::{BarrierCompleteOutput, CompletingTask};
 use crate::barrier::context::recovery::{RenderedDatabaseRuntimeInfo, render_runtime_info};
 use crate::barrier::context::{GlobalBarrierWorkerContext, GlobalBarrierWorkerContextImpl};
 use crate::barrier::info::InflightDatabaseInfo;
 use crate::barrier::rpc::{
-    DatabaseInitialBarrierCollector, RecoveryPause, from_partial_graph_id, merge_node_rpc_errors,
+    DatabaseInitialBarrierCollector, RecoveryPause, database_partial_graphs, from_partial_graph_id,
+    merge_node_rpc_errors,
 };
 use crate::barrier::schedule::{MarkReadyOptions, PeriodicBarriers};
 use crate::barrier::{
@@ -437,21 +436,29 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
         let Some(entering_recovery) = action else {
             return Ok(());
         };
+        // A manual reset can interrupt a healthy checkpoint that still needs its sink
+        // coordinator. No new barriers can be injected while this worker waits.
+        let manual = matches!(reason, RecoveryReason::Adhoc);
+        let mut output = None;
+        if manual {
+            output = self.completing_task.wait_completing_task().await?;
+        }
         self.context
-            .abort_and_mark_blocked(Some(database_id), &reason);
-        // A checkpoint may still need its Iceberg coordinator after committing to Hummock.
-        // Drain it before removing coordinators, while new commands are blocked.
-        let output = self.completing_task.wait_completing_task().await?;
-        self.context
-            .start_sink_recovery(RecoveryStart::Database {
-                database_id,
-                job_ids: entering_recovery.job_ids(),
-            })
+            .abort_and_mark_blocked(
+                RecoveryStart::Database {
+                    database_id,
+                    job_ids: entering_recovery.job_ids(),
+                },
+                &reason,
+            )
             .await?;
         if let Some(error) = creating_job_error {
             self.context
                 .notify_creating_job_failed(Some(database_id), error)
                 .await;
+        }
+        if !manual {
+            output = self.completing_task.wait_completing_task().await?;
         }
         entering_recovery.enter(output, &mut self.partial_graph_manager)
     }
@@ -610,9 +617,6 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
 
         // Start the event loop.
         loop {
-            let ready_for_drop = self
-                .checkpoint_control
-                .databases_ready_for_drop(&self.partial_graph_manager);
             tokio::select! {
                 biased;
 
@@ -819,12 +823,6 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                         self.failure_recovery(e).await;
                     }
                 }
-                database_id = self.context.next_buffered_drop(&ready_for_drop), if !ready_for_drop.is_empty() => {
-                    if let Err(err) = self.context.apply_buffered_drops(database_id).await {
-                        warn!(%database_id, error = %err.as_report(), "buffered DROP cleanup failed, retry during runtime reload");
-                        self.checkpoint_control.defer_drop_cleanup(database_id);
-                    }
-                }
                 event = self.partial_graph_manager.next_event(&self.context) => {
                     let result: MetaResult<()> = try {
                         match event {
@@ -885,8 +883,6 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                             None,
                                         ).await?;
                                     }
-                                    // Re-evaluate ready_for_drop on the next iteration.
-                                    PartialGraphEvent::ActorsStopped => {}
                                     PartialGraphEvent::Reset(reset_resps) => {
                                         self.checkpoint_control.on_partial_graph_reset(partial_graph_id, reset_resps);
                                     }
@@ -987,8 +983,8 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
 }
 
 impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
-    /// Drain the last commit and transfer any pending DROP cleanup to global recovery.
-    async fn clear_on_err(&mut self, err: &MetaError) -> GlobalRecoveryDrops {
+    /// We need to make sure there are no changes when doing recovery
+    pub async fn clear_on_err(&mut self, err: &MetaError) {
         // join spawned completing command to finish no matter it succeeds or not.
         match replace(&mut self.completing_task, CompletingTask::None) {
             CompletingTask::None | CompletingTask::Err(_) => {}
@@ -1018,7 +1014,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                         ) {
                             // `clear_on_err` is already running inside recovery. Starting failure
                             // recovery recursively would skip the remaining cleanup; report this
-                            // secondary error and continue to abort the old graphs below.
+                            // secondary error and continue to `notify_all_err` below.
                             warn!(
                                 err = %e.as_report(),
                                 "failed to acknowledge completed barrier during clear"
@@ -1028,7 +1024,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                 }
             }
         };
-        self.partial_graph_manager.abort_for_global_recovery(err)
+        self.partial_graph_manager.notify_all_err(err);
     }
 }
 
@@ -1074,6 +1070,8 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
 impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
     /// Set barrier manager status.
     async fn failure_recovery(&mut self, err: MetaError) {
+        self.clear_on_err(&err).await;
+
         if self.enable_recovery {
             let span = tracing::info_span!(
                 "failure_recovery",
@@ -1103,7 +1101,9 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
     }
 
     async fn adhoc_recovery(&mut self) {
-        let err: MetaError = MetaErrorInner::AdhocRecovery.into();
+        let err = MetaErrorInner::AdhocRecovery.into();
+        self.clear_on_err(&err).await;
+
         let span = tracing::info_span!(
             "adhoc_recovery",
             error = %err.as_report(),
@@ -1199,8 +1199,7 @@ use risingwave_common::error::tonic::extra::{Score, ScoredError};
 use risingwave_pb::meta::event_log::{Event, EventRecovery};
 
 use crate::barrier::partial_graph::{
-    GlobalRecoveryDrops, PartialGraphEvent, PartialGraphManager, PartialGraphManagerEvent,
-    WorkerEvent,
+    PartialGraphEvent, PartialGraphManager, PartialGraphManagerEvent, WorkerEvent,
 };
 
 impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
@@ -1212,23 +1211,15 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
     ///
     /// Returns the new state of the barrier manager after recovery.
     pub async fn recovery(&mut self, is_paused: bool, recovery_reason: RecoveryReason) {
-        let (reason_str, drops) = match &recovery_reason {
-            RecoveryReason::Bootstrap(_) => {
-                ("bootstrap".to_owned(), GlobalRecoveryDrops::default())
+        let reason_str = match &recovery_reason {
+            RecoveryReason::Bootstrap(_) => "bootstrap".to_owned(),
+            RecoveryReason::Failover(err) => {
+                format!("failed over: {}", err.as_report())
             }
-            RecoveryReason::Failover(err) => (
-                format!("failed over: {}", err.as_report()),
-                self.clear_on_err(err).await,
-            ),
-            RecoveryReason::Adhoc => (
-                "adhoc recovery".to_owned(),
-                self.clear_on_err(&MetaErrorInner::AdhocRecovery.into())
-                    .await,
-            ),
+            RecoveryReason::Adhoc => "adhoc recovery".to_owned(),
         };
-        self.context.abort_and_mark_blocked(None, &recovery_reason);
         self.context
-            .start_sink_recovery(RecoveryStart::Global)
+            .abort_and_mark_blocked(RecoveryStart::Global, &recovery_reason)
             .await
             .expect("sink coordinator manager should be running during global recovery");
 
@@ -1238,13 +1229,8 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
 
         let mut recover_txs = self.checkpoint_control.take_recovery_waiters();
         let (failed_databases, running_job_ids) = self
-            .recovery_inner(is_paused, reason_str, &mut recover_txs, &drops)
+            .recovery_inner(is_paused, reason_str, &mut recover_txs)
             .await;
-        // Global reload has purged the dropped tables. The original callers
-        // must not unregister them a second time.
-        for notifier in drops.notifiers {
-            notifier.notify_pre_applied();
-        }
         self.context
             .mark_ready(
                 MarkReadyOptions::Global { failed_databases },
@@ -1271,7 +1257,6 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
         is_paused: bool,
         recovery_reason: String,
         recover_txs: &mut Vec<(Option<DatabaseId>, Sender<()>)>,
-        drops: &GlobalRecoveryDrops,
     ) -> (HashMap<DatabaseId, HashSet<JobId>>, HashSet<JobId>) {
         let event_log_manager_ref = self.env.event_log_manager_ref();
 
@@ -1299,42 +1284,12 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                 .notify_creating_job_failed(None, recovery_reason.clone())
                 .await;
 
-            // Init stops the old actors. Do this before runtime reload can release
-            // state via buffered DROPs or the global Hummock purge. A worker missing
-            // from the fresh snapshot has already left the cluster.
-            let active_streaming_nodes = self.context.active_streaming_nodes().await?;
-            let mut partial_graph_manager = PartialGraphManager::recover(
-                self.env.clone(),
-                active_streaming_nodes.current(),
-                self.context.clone(),
-            ).await;
-            let mut unfenced_databases = HashSet::new();
-            for &worker_id in active_streaming_nodes.current().keys() {
-                if !partial_graph_manager.control_stream_manager().waiting_for_init(worker_id) {
-                    continue;
-                }
-                if drops.required_workers.contains(&worker_id) {
-                    return Err(anyhow!(
-                        "waiting for worker {worker_id} to stop old actors before DROP cleanup"
-                    ).into());
-                }
-                // An unavailable host only blocks reload if its database has a
-                // queued DROP. Check both live placement and graphs already resetting.
-                unfenced_databases.extend(
-                    self.checkpoint_control.databases_failed_at_worker_err(worker_id),
-                );
-                unfenced_databases.extend(
-                    drops.resetting_workers.iter().filter_map(|(&id, workers)| {
-                        workers.contains(&worker_id).then_some(id)
-                    }),
-                );
-            }
-
             let runtime_info_snapshot = self
                 .context
-                .reload_runtime_info(unfenced_databases)
+                .reload_runtime_info()
                 .await?;
             let BarrierWorkerRuntimeInfoSnapshot {
+                active_streaming_nodes,
                 recovery_context,
                 mut state_table_committed_epochs,
                 mut state_table_log_epochs,
@@ -1359,6 +1314,12 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                         .insert(*job_id);
                     job_ids
                 });
+            let mut partial_graph_manager = PartialGraphManager::recover(
+                    self.env.clone(),
+                    active_streaming_nodes.current(),
+                    self.context.clone(),
+                )
+                .await;
             {
                 let mut empty_databases = HashSet::new();
                 let mut collected_databases = HashMap::new();
@@ -1450,19 +1411,12 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                 database_id
                             }).collect();
                             warn!(%worker_id, err = %err.as_report(), "worker node failure during recovery");
-                            // A worker can fail after its database initialized but before the
-                            // other databases finish. Keep its RECOVER waiters pending too.
-                            let is_affected = |id: &DatabaseId, database: &DatabaseCheckpointControl| {
-                                affected_databases.contains(id) || !database.is_valid_after_worker_err(worker_id)
-                            };
-                            let collecting = collecting_databases
-                                .extract_if(|id, collector| is_affected(id, &collector.database))
-                                .map(|(id, collector)| (id, collector.database));
-                            let collected = collected_databases
-                                .extract_if(|id, database| is_affected(id, database));
-                            for (failed_database_id, database) in collecting.chain(collected) {
-                                warn!(%failed_database_id, %worker_id, "worker failure during global recovery, resetting database");
-                                let resetting_partial_graphs = database.reset_partial_graphs(&mut partial_graph_manager);
+                            for (failed_database_id, collector) in collecting_databases.extract_if(|database_id, collector| {
+                                !collector.is_valid_after_worker_err(worker_id) || affected_databases.contains(database_id)
+                            }) {
+                                warn!(%failed_database_id, %worker_id, "database failed to recovery in global recovery due to worker node err");
+                                let resetting_partial_graphs: HashSet<_> = collector.all_partial_graphs().collect();
+                                partial_graph_manager.reset_partial_graphs(resetting_partial_graphs.iter().copied());
                                 assert!(failed_databases.insert(failed_database_id, resetting_partial_graphs).is_none());
                             }
                         }
@@ -1471,8 +1425,6 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                 PartialGraphEvent::BarrierCollected(_) => {
                                     unreachable!("no barrier collected event on initializing")
                                 }
-                                // Global recovery pre-applies buffered DROPs during runtime reload.
-                                PartialGraphEvent::ActorsStopped => {}
                                 PartialGraphEvent::Reset(_) => {
                                     // Reset responses only carry diagnostic root errors. Recovery
                                     // itself only needs to track the partial graphs still resetting.
@@ -1490,11 +1442,13 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
                                     let (database_id, _) = from_partial_graph_id(partial_graph_id);
                                     if let Some(collector) = collecting_databases.remove(&database_id) {
                                         warn!(%database_id, %worker_id, "database reset during global recovery");
-                                        let resetting_partial_graphs = collector.database.reset_partial_graphs(&mut partial_graph_manager);
+                                        let resetting_partial_graphs: HashSet<_> = collector.all_partial_graphs().collect();
+                                        partial_graph_manager.reset_partial_graphs(resetting_partial_graphs.iter().copied());
                                         assert!(failed_databases.insert(database_id, resetting_partial_graphs).is_none());
                                     } else if let Some(database) = collected_databases.remove(&database_id) {
                                         warn!(%database_id, %worker_id, "database initialized but later reset during global recovery");
-                                        let resetting_partial_graphs = database.reset_partial_graphs(&mut partial_graph_manager);
+                                        let resetting_partial_graphs: HashSet<_> = database_partial_graphs(database_id, database.independent_checkpoint_job_controls.keys().copied()).collect();
+                                        partial_graph_manager.reset_partial_graphs(resetting_partial_graphs.iter().copied());
                                         assert!(failed_databases.insert(database_id, resetting_partial_graphs).is_none());
                                     } else {
                                         assert!(failed_databases.contains_key(&database_id));
@@ -1596,7 +1550,7 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
         .instrument(tracing::info_span!("recovery_attempt"));
 
         let mut update_barrier_requests = vec![];
-        let mut recovery_future = Box::pin(recovery_future);
+        pin_mut!(recovery_future);
         let mut request_rx_closed = false;
         let new_state = loop {
             select! {
@@ -1634,7 +1588,6 @@ impl<C: GlobalBarrierWorkerContext> GlobalBarrierWorker<C> {
             }
         };
 
-        drop(recovery_future);
         let duration = recovery_timer.stop_and_record();
 
         let (

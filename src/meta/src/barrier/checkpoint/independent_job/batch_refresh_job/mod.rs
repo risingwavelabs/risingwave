@@ -553,9 +553,8 @@ impl BatchRefreshJobCheckpointControl {
                 create_info,
             },
         ) {
-            graph_adder.failed(node_actors.keys().copied());
+            graph_adder.failed();
             entry.insert(IndependentCheckpointJobControl::resetting(
-                partial_graph_id,
                 control.info.snapshot_backfill_upstream_tables,
             ));
             return Err(e);

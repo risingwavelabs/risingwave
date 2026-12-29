@@ -1472,16 +1472,16 @@ impl DdlController {
         drop_mode: DropMode,
     ) -> MetaResult<NotificationVersion> {
         let object_id = object_id.into();
+        // Fence reschedule and source tick before catalog deletion so post-collect split updates
+        // cannot race with dropped fragments.
         let _reschedule_job_lock = self.stream_manager.reschedule_lock_read_guard().await;
-        let (release_ctx, version) = {
-            // Drain in-flight split updates before deletion. Subsequent ticks filter
-            // out deleted fragments, so other databases need not wait for actor shutdown.
-            let _source_tick_pause_guard = self.source_manager.pause_tick().await;
-            self.metadata_manager
-                .catalog_controller
-                .drop_object(object_type, object_id, drop_mode)
-                .await?
-        };
+        let _source_tick_pause_guard = self.source_manager.pause_tick().await;
+
+        let (release_ctx, version) = self
+            .metadata_manager
+            .catalog_controller
+            .drop_object(object_type, object_id, drop_mode)
+            .await?;
 
         if object_type == ObjectType::Source {
             self.env

@@ -53,7 +53,7 @@ use crate::manager::iceberg_pk_index_sink::{
     is_iceberg_pk_index_sink,
 };
 use crate::manager::sink_coordination::{RecoveryStart, RecoverySucceeded};
-use crate::manager::{ActiveStreamingWorkerNodes, LocalNotification, StreamingJob};
+use crate::manager::{LocalNotification, StreamingJob};
 use crate::model::FragmentDownstreamRelation;
 use crate::serving::{fetch_serving_infos, sync_serving_table_vnode_mappings_to_hummock};
 use crate::stream::{RefreshStage, SourceChange, cleanup_dropped_streaming_jobs};
@@ -170,21 +170,18 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         self.scheduled_barriers.next_scheduled().await
     }
 
-    async fn next_buffered_drop(&self, databases: &[DatabaseId]) -> DatabaseId {
-        self.scheduled_barriers.next_buffered_drop(databases).await
-    }
-
-    async fn apply_buffered_drops(&self, database_id: DatabaseId) -> MetaResult<()> {
-        self.apply_pre_applied_drop_cancel(Some(database_id), &HashSet::new())
-            .await?;
-        Ok(())
-    }
-
-    fn abort_and_mark_blocked(
+    async fn abort_and_mark_blocked(
         &self,
-        database_id: Option<DatabaseId>,
+        recovery: RecoveryStart,
         recovery_reason: &RecoveryReason,
-    ) {
+    ) -> MetaResult<()> {
+        let (database_id, database_job_ids) = match &recovery {
+            RecoveryStart::Global => (None, None),
+            RecoveryStart::Database {
+                database_id,
+                job_ids,
+            } => (Some(*database_id), Some(job_ids.clone())),
+        };
         if database_id.is_none() {
             self.set_status(BarrierManagerStatus::Recovering(recovery_reason.into()));
         }
@@ -192,15 +189,8 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         // Mark blocked and abort buffered schedules, they might be dirty already.
         self.scheduled_barriers
             .abort_and_mark_blocked(database_id, "cluster is under recovering");
-    }
-
-    async fn start_sink_recovery(&self, recovery: RecoveryStart) -> MetaResult<()> {
-        let database_job_ids = match &recovery {
-            RecoveryStart::Global => None,
-            RecoveryStart::Database { job_ids, .. } => Some(job_ids),
-        };
         self.iceberg_pk_index_sink_manager
-            .start_recovery(database_job_ids);
+            .start_recovery(database_job_ids.as_ref());
         self.sink_manager.start_recovery(recovery).await?;
         Ok(())
     }
@@ -347,15 +337,8 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         self.new_control_stream_impl(node).await
     }
 
-    async fn active_streaming_nodes(&self) -> MetaResult<ActiveStreamingWorkerNodes> {
-        ActiveStreamingWorkerNodes::new_snapshot(self.metadata_manager.clone()).await
-    }
-
-    async fn reload_runtime_info(
-        &self,
-        unfenced_databases: HashSet<DatabaseId>,
-    ) -> MetaResult<BarrierWorkerRuntimeInfoSnapshot> {
-        self.reload_runtime_info_impl(unfenced_databases).await
+    async fn reload_runtime_info(&self) -> MetaResult<BarrierWorkerRuntimeInfoSnapshot> {
+        self.reload_runtime_info_impl().await
     }
 
     async fn reload_database_runtime_info(

@@ -163,6 +163,7 @@ pub(crate) enum BarrierManagerRequest {
 
 #[derive(Debug)]
 struct BarrierWorkerRuntimeInfoSnapshot {
+    active_streaming_nodes: ActiveStreamingWorkerNodes,
     recovery_context: LoadedRecoveryContext,
     state_table_committed_epochs: HashMap<TableId, u64>,
     /// `table_id` -> (`Vec<non-checkpoint epoch>`, checkpoint epoch)

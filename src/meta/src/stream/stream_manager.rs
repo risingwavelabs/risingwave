@@ -63,7 +63,6 @@ use crate::model::{
     FragmentReplaceUpstream, StreamActor, StreamContext, StreamJobFragments,
     StreamJobFragmentsToCreate, SubscriptionId,
 };
-use crate::notification::CommandCompletion;
 use crate::stream::cdc::is_parallelized_backfill_enabled_cdc_scan_fragment;
 use crate::stream::{ReplaceJobSplitPlan, SourceManagerRef};
 use crate::{MetaError, MetaResult};
@@ -874,49 +873,9 @@ impl GlobalStreamManager {
         Ok(())
     }
 
-    /// Release state after collection, unless recovery already cleaned the buffered command.
-    #[await_tree::instrument(boxed)]
-    async fn run_drop_command(
-        &self,
-        database_id: DatabaseId,
-        command: Command,
-        streaming_job_ids: Vec<JobId>,
-        state_table_ids: Vec<TableId>,
-        progress_status: &str,
-    ) -> MetaResult<()> {
-        match self
-            .barrier_scheduler
-            .run_command_with_completion(database_id, command)
-            .await
-        {
-            Ok(CommandCompletion::PreApplied) => Ok(()),
-            Ok(CommandCompletion::Collected) => {
-                cleanup_dropped_streaming_jobs(
-                    &self.refresh_manager,
-                    &self.hummock_manager,
-                    &self.metadata_manager,
-                    &self.sink_manager,
-                    &self.iceberg_pk_index_sink_manager,
-                    streaming_job_ids,
-                    state_table_ids,
-                    progress_status,
-                )
-                .await
-            }
-            Err(err) => {
-                // Catalog deletion has committed. Stop coordinators even if the barrier failed.
-                cleanup_dropped_sink_runtimes(
-                    &self.sink_manager,
-                    &self.iceberg_pk_index_sink_manager,
-                    streaming_job_ids,
-                )
-                .await;
-                Err(err)
-            }
-        }
-    }
-
-    /// Drop streaming jobs and clean up all related resources.
+    /// Drop streaming jobs by barrier manager, and clean up all related resources. The error will
+    /// be ignored because the recovery process will take over it in cleaning part. Check
+    /// [`Command::DropStreamingJobs`] for details.
     pub async fn drop_streaming_jobs(
         &self,
         database_id: DatabaseId,
@@ -925,23 +884,46 @@ impl GlobalStreamManager {
         dropped_sink_fragment_by_targets: HashMap<FragmentId, Vec<FragmentId>>,
     ) {
         if !streaming_job_ids.is_empty() || !state_table_ids.is_empty() {
-            let command = Command::DropStreamingJobs {
-                streaming_job_ids: streaming_job_ids.iter().copied().collect(),
-                unregistered_state_table_ids: state_table_ids.iter().copied().collect(),
-                dropped_sink_fragment_by_targets,
-            };
-            if let Err(err) = self
-                .run_drop_command(
+            let cleanup_streaming_job_ids = streaming_job_ids.clone();
+            let cleanup_state_table_ids = state_table_ids.clone();
+            let run_result = self
+                .barrier_scheduler
+                .run_command(
                     database_id,
-                    command,
-                    streaming_job_ids,
-                    state_table_ids,
-                    "drop_streaming_jobs",
+                    Command::DropStreamingJobs {
+                        streaming_job_ids: streaming_job_ids.into_iter().collect(),
+                        unregistered_state_table_ids: state_table_ids.iter().copied().collect(),
+                        dropped_sink_fragment_by_targets,
+                    },
                 )
-                .await
-            {
+                .await;
+            let result = match run_result {
+                Ok(()) => {
+                    cleanup_dropped_streaming_jobs(
+                        &self.refresh_manager,
+                        &self.hummock_manager,
+                        &self.metadata_manager,
+                        &self.sink_manager,
+                        &self.iceberg_pk_index_sink_manager,
+                        cleanup_streaming_job_ids,
+                        cleanup_state_table_ids,
+                        "drop_streaming_jobs",
+                    )
+                    .await
+                }
+                Err(err) => {
+                    cleanup_dropped_sink_runtimes(
+                        &self.sink_manager,
+                        &self.iceberg_pk_index_sink_manager,
+                        cleanup_streaming_job_ids,
+                    )
+                    .await;
+                    Err(err)
+                }
+            };
+            let _ = result.inspect_err(|err| {
                 tracing::error!(error = ?err.as_report(), "failed to run drop command");
-            }
+            });
         }
     }
 
@@ -965,14 +947,33 @@ impl GlobalStreamManager {
             .retire_sinks(aborted_sink_ids.iter().copied());
         let cleanup_result =
             if let (Some(database_id), Some(cancel_info)) = (database_id, cancel_info) {
-                self.run_drop_command(
-                    database_id,
-                    cancel_info.command,
-                    cancel_info.streaming_job_ids,
-                    cancel_info.state_table_ids,
-                    "cancel_streaming_job",
-                )
-                .await
+                let result = self
+                    .barrier_scheduler
+                    .run_command(database_id, cancel_info.command)
+                    .await;
+                if let Err(err) = result {
+                    // Catalog deletion has committed. Recovery will release state, but must not be
+                    // required to stop the coordinator of a job no longer present in the catalog.
+                    cleanup_dropped_sink_runtimes(
+                        &self.sink_manager,
+                        &self.iceberg_pk_index_sink_manager,
+                        cancel_info.streaming_job_ids,
+                    )
+                    .await;
+                    Err(err)
+                } else {
+                    cleanup_dropped_streaming_jobs(
+                        &self.refresh_manager,
+                        &self.hummock_manager,
+                        &self.metadata_manager,
+                        &self.sink_manager,
+                        &self.iceberg_pk_index_sink_manager,
+                        cancel_info.streaming_job_ids,
+                        cancel_info.state_table_ids,
+                        "cancel_streaming_job",
+                    )
+                    .await
+                }
             } else {
                 cleanup_dropped_sink_runtimes(
                     &self.sink_manager,

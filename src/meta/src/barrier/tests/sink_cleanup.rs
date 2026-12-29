@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::anyhow;
-use futures::FutureExt;
 use prometheus::Registry;
 use risingwave_common::catalog::TableId;
 use risingwave_common::id::{JobId, SchemaId, SinkId, UserId};
@@ -203,28 +202,6 @@ async fn dropped_job_drains_coordinator_before_releasing_state() {
             fail_barrier,
         );
     }
-}
-
-#[tokio::test]
-async fn pre_applied_drop_does_not_repeat_cleanup() {
-    let (manager, scheduled, mut stops) = test_manager().await;
-    let database_id = 1.into();
-    let job_id = JobId::new(100);
-    let mut dropping = Box::pin(manager.drop_streaming_jobs(
-        database_id,
-        vec![job_id],
-        vec![TableId::new(101)],
-        HashMap::new(),
-    ));
-    assert!(dropping.as_mut().now_or_never().is_none());
-    scheduled.abort_and_mark_blocked(Some(database_id), "test recovery");
-    let cleanup = scheduled.pre_apply_drop_cancel(Some(database_id));
-    assert_eq!(cleanup.streaming_job_ids, vec![job_id]);
-    assert!(dropping.as_mut().now_or_never().is_none());
-    // Simulate recovery finishing cleanup. The caller must not stop the coordinator again.
-    scheduled.finish_pre_applied_drops(cleanup.queue_lengths);
-    assert!(dropping.now_or_never().is_some());
-    assert!(matches!(stops.try_recv(), Err(TryRecvError::Empty)));
 }
 
 #[tokio::test]

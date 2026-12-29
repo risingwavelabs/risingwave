@@ -390,21 +390,6 @@ impl CheckpointControl {
                 },
             };
 
-            // A cross-database DROP unregisters its subscription only after the
-            // downstream actors stop. The upstream job may already be gone by then.
-            if let Command::DropSubscription {
-                upstream_mv_table_id,
-                ..
-            } = command
-                && !database
-                    .database_info
-                    .contains_job(upstream_mv_table_id.as_job_id())
-            {
-                let (_, notifier) = new_barrier.command.expect("matched subscription drop");
-                notifier.start().started();
-                return Ok(());
-            }
-
             database.handle_new_barrier(
                 new_barrier,
                 partial_graph_manager,
@@ -495,27 +480,29 @@ impl CheckpointControl {
     }
 
     pub(crate) fn databases_failed_at_worker_err(
-        &self,
+        &mut self,
         worker_id: WorkerId,
     ) -> impl Iterator<Item = DatabaseId> + '_ {
-        self.databases.iter().filter_map(
-            move |(database_id, database_status)| match database_status {
-                DatabaseCheckpointControlStatus::Running(control) => {
-                    if !control.is_valid_after_worker_err(worker_id) {
-                        Some(*database_id)
-                    } else {
-                        None
+        self.databases
+            .iter_mut()
+            .filter_map(
+                move |(database_id, database_status)| match database_status {
+                    DatabaseCheckpointControlStatus::Running(control) => {
+                        if !control.is_valid_after_worker_err(worker_id) {
+                            Some(*database_id)
+                        } else {
+                            None
+                        }
                     }
-                }
-                DatabaseCheckpointControlStatus::Recovering(state) => {
-                    if !state.is_valid_after_worker_err(worker_id) {
-                        Some(*database_id)
-                    } else {
-                        None
+                    DatabaseCheckpointControlStatus::Recovering(state) => {
+                        if !state.is_valid_after_worker_err(worker_id) {
+                            Some(*database_id)
+                        } else {
+                            None
+                        }
                     }
-                }
-            },
-        )
+                },
+            )
     }
 
     // ── Batch refresh trigger helpers (delegating to DatabaseCheckpointControl) ──
@@ -867,29 +854,6 @@ impl DatabaseCheckpointControl {
 
     pub(super) fn term_id(&self) -> &str {
         &self.term_id
-    }
-
-    /// Capture the old actor placement before discarding this database. Even a DROP
-    /// queued after reset starts must wait for these workers before releasing state.
-    pub(in crate::barrier) fn reset_partial_graphs(
-        &self,
-        manager: &mut PartialGraphManager,
-    ) -> HashSet<PartialGraphId> {
-        let mut resetting = HashSet::from([self.partial_graph_id]);
-        let mut graphs = vec![(
-            self.partial_graph_id,
-            InflightFragmentInfo::workers(self.database_info.fragment_infos()).collect(),
-        )];
-        for (&job_id, job) in &self.independent_checkpoint_job_controls {
-            let id = to_partial_graph_id(self.database_id, Some(job_id));
-            resetting.insert(id);
-            // An existing reset already owns its workers and DROP notifications.
-            if job.running().is_some() {
-                graphs.push((id, job.actor_workers()));
-            }
-        }
-        manager.reset_partial_graphs(graphs);
-        resetting
     }
 
     pub(crate) fn is_valid_after_worker_err(&self, worker_id: WorkerId) -> bool {
@@ -1583,10 +1547,11 @@ mod tests {
                     // DROP has started resetting the target, but its acknowledgment is pending.
                     database.independent_checkpoint_job_controls.insert(
                         sink_id.as_job_id(),
-                        IndependentCheckpointJobControl::resetting(
-                            to_partial_graph_id(database_id, Some(sink_id.as_job_id())),
-                            HashSet::new(),
-                        ),
+                        IndependentCheckpointJobControl::Resetting {
+                            pinned_upstream_tables: HashSet::new(),
+                            subscriptions_to_drop: vec![],
+                            notifiers: vec![],
+                        },
                     );
                 }
                 let prev_epoch = database.state.in_flight_prev_epoch().value();
