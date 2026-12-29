@@ -613,14 +613,22 @@ impl FrontendEnv {
         let mut updates = self.catalog_updated_rx.clone();
         // Mark before checking so an update racing with the read still wakes us.
         updates.mark_unchanged();
+        let mut seen_table = false;
         loop {
-            if let Ok(table) = self
+            match self
                 .catalog_reader
                 .read_guard()
                 .get_any_table_by_id(table_id)
-                && table.version_id().is_some_and(|v| v >= min_version)
             {
-                return Ok(table.clone());
+                Ok(table) => {
+                    if table.version_id().is_some_and(|v| v >= min_version) {
+                        return Ok(table.clone());
+                    }
+                    seen_table = true;
+                }
+                // CREATE may still be in flight, but a table that disappeared was dropped.
+                Err(err) if seen_table => return Err(err.into()),
+                Err(_) => {}
             }
             updates.changed().await.map_err(|e| anyhow!(e))?;
         }

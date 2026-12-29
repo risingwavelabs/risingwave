@@ -424,6 +424,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replacement_planning_stops_waiting_when_the_table_is_dropped() {
+        let (tx, rx) = watch::channel(1);
+        let frontend = SessionManagerImpl::mock(rx);
+        let database_id = 0.into();
+        let session = frontend.create_dummy_session(database_id).unwrap();
+        session
+            .clone()
+            .run_statement("create table t (id int primary key)".into(), vec![])
+            .await
+            .unwrap();
+        let table = session
+            .get_table_by_name("t", database_id, 1.into())
+            .unwrap();
+        let mut waiting = Box::pin(get_new_table_plan(
+            &frontend,
+            request(&table, Some(table.version_id().unwrap() + 1), &["id", "c1"]),
+        ));
+        assert!(waiting.as_mut().now_or_never().is_none());
+
+        session
+            .clone()
+            .run_statement("drop table t".into(), vec![])
+            .await
+            .unwrap();
+        frontend.end_session(&session);
+        tx.send(2).unwrap();
+        let err = waiting
+            .now_or_never()
+            .expect("the drop notification should end the wait immediately")
+            .unwrap_err();
+        assert!(err.message().contains("table id not found"));
+    }
+
+    #[tokio::test]
     async fn replacement_planning_rejects_a_schema_newer_than_meta_validated() {
         let (_tx, rx) = watch::channel(1);
         let frontend = SessionManagerImpl::mock(rx);
