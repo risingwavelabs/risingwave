@@ -124,16 +124,16 @@ select count(*) from sink_t8 where v2 > date '2021-01-01' and v3 > date '2021-01
 ----
 4
 
-# `v4` can be dropped with `unsafe_allow_drop_column_used_by_sink`. `sink_s5` keeps emitting it,
-# which does not fail the next change of the table.
+# `v4` can be dropped with `unsafe_allow_drop_or_alter_column_used_by_sink`. `sink_s5` keeps
+# emitting it, which does not fail the next change of the table.
 statement ok
-set unsafe_allow_drop_column_used_by_sink = true;
+set unsafe_allow_drop_or_alter_column_used_by_sink = true;
 
 statement ok
 alter table sink_t7 drop column v4;
 
 statement ok
-set unsafe_allow_drop_column_used_by_sink = false;
+set unsafe_allow_drop_or_alter_column_used_by_sink = false;
 
 statement ok
 alter table sink_t7 add column v5 int default 1;

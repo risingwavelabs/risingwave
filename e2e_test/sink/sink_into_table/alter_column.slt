@@ -1153,8 +1153,9 @@ drop sink s_emit_6;
 statement ok
 drop table m_emit_6;
 
-# A column that a sink writes can only be dropped with `unsafe_allow_drop_column_used_by_sink`.
-# The sink keeps running and the values it writes to the column are discarded.
+# A column that a sink writes can only be dropped, or have its type changed, with
+# `unsafe_allow_drop_or_alter_column_used_by_sink`. The sink keeps running and the values it writes
+# to the column are discarded.
 statement ok
 create table m_emit_5 (k int primary key, v int, w struct<x int>);
 
@@ -1165,20 +1166,17 @@ statement error failed to drop column "v" because it's used by sink\(s\) "s_emit
 alter table m_emit_5 drop column v;
 
 statement ok
-set unsafe_allow_drop_column_used_by_sink = true;
+set unsafe_allow_drop_or_alter_column_used_by_sink = true;
 
-# The option allows neither dropping a primary key column nor changing the type of a column.
+# The option does not allow dropping a primary key column.
 statement error alter primary key of table is not supported
 alter table m_emit_5 drop column k;
-
-statement error failed to change the type of column "w" because it's used by sink\(s\) "s_emit_5"
-alter table m_emit_5 alter column w type struct<x int, y int>;
 
 statement ok
 alter table m_emit_5 drop column v;
 
 statement ok
-set unsafe_allow_drop_column_used_by_sink = false;
+set unsafe_allow_drop_or_alter_column_used_by_sink = false;
 
 statement ok
 insert into t_emit_1 values (5);
@@ -1222,11 +1220,74 @@ select * from m_emit_5 where k = 7;
 ----
 7 (7) 3 NULL
 
+# With the option, the type of a column that the sink writes can change too. The column keeps the
+# values it has. In the rows that the sink sends from then on it is NULL, as it has no default.
+statement error failed to change the type of column "w" because it's used by sink\(s\) "s_emit_5"
+alter table m_emit_5 alter column w type struct<x int, y int>;
+
+statement ok
+set unsafe_allow_drop_or_alter_column_used_by_sink = true;
+
+statement ok
+alter table m_emit_5 alter column w type struct<x int, y int>;
+
+statement ok
+set unsafe_allow_drop_or_alter_column_used_by_sink = false;
+
+statement ok
+insert into t_emit_1 values (8);
+
+query ITII rowsort
+select * from m_emit_5 where k >= 7;
+----
+7 (7,) 3 NULL
+8 NULL 3 NULL
+
+# The sink still emits the column with its old type. This fails neither later changes of the table
+# nor recovery.
+statement ok
+alter table m_emit_5 drop column x;
+
+statement ok
+recover;
+
+statement ok
+insert into t_emit_1 values (9);
+
+query ITI rowsort
+select * from m_emit_5 where k >= 8;
+----
+8 NULL NULL
+9 NULL NULL
+
 statement ok
 drop sink s_emit_5;
 
 statement ok
 drop table m_emit_5;
+
+# The option does not allow changing the type of a primary key column that a sink writes: the
+# table would get a NULL key in all the rows of the sink.
+statement ok
+create table m_emit_7 (k struct<x int> primary key, v int);
+
+statement ok
+create sink s_emit_7 into m_emit_7 as select row(v1)::struct<x int>, v1 from t_emit_1;
+
+statement ok
+set unsafe_allow_drop_or_alter_column_used_by_sink = true;
+
+statement error failed to change the type of column "k" because it's used by sink\(s\) "s_emit_7"
+alter table m_emit_7 alter column k type struct<x int, y int>;
+
+statement ok
+set unsafe_allow_drop_or_alter_column_used_by_sink = false;
+
+statement ok
+drop sink s_emit_7;
+
+statement ok
+drop table m_emit_7;
 
 statement ok
 drop table t_emit_1;

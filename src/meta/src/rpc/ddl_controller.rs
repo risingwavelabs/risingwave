@@ -152,8 +152,8 @@ impl StreamingJobId {
 pub struct ReplaceStreamJobInfo {
     pub streaming_job: StreamingJob,
     pub fragment_graph: StreamFragmentGraphProto,
-    /// Whether a new table may drop a column that a sink into the table emits.
-    pub allow_drop_column_used_by_sink: bool,
+    /// Whether a new table may drop a column that a sink into the table emits, or change its type.
+    pub allow_drop_or_alter_column_used_by_sink: bool,
 }
 
 #[derive(Display)]
@@ -504,12 +504,12 @@ impl DdlController {
                 DdlCommand::ReplaceStreamJob(ReplaceStreamJobInfo {
                     streaming_job,
                     fragment_graph,
-                    allow_drop_column_used_by_sink,
+                    allow_drop_or_alter_column_used_by_sink,
                 }) => {
                     ctrl.replace_job(
                         streaming_job,
                         fragment_graph,
-                        allow_drop_column_used_by_sink,
+                        allow_drop_or_alter_column_used_by_sink,
                     )
                     .await
                 }
@@ -1606,7 +1606,7 @@ impl DdlController {
         &self,
         mut streaming_job: StreamingJob,
         fragment_graph: StreamFragmentGraphProto,
-        allow_drop_column_used_by_sink: bool,
+        allow_drop_or_alter_column_used_by_sink: bool,
     ) -> MetaResult<NotificationVersion> {
         match &streaming_job {
             StreamingJob::Table(..)
@@ -1849,7 +1849,7 @@ impl DdlController {
                     &original_columns,
                     table,
                     &upstream_infos,
-                    allow_drop_column_used_by_sink,
+                    allow_drop_or_alter_column_used_by_sink,
                 )?;
                 refill_upstream_sink_union_in_table(&mut union_fragment.nodes, &upstream_infos);
 
@@ -2684,14 +2684,17 @@ fn takes_sink_column(table_columns: &[PbColumnCatalog], sink_column: &PbColumnDe
 /// incoming sink, or changes its type.
 ///
 /// Only the columns that the table takes from the sink before the change, as `original_columns`
-/// tells, are checked: a column that was dropped earlier with `allow_drop` stays in the row of the
-/// sink and must not fail later changes. `allow_drop` lets a column be dropped, but never lets
-/// its type change.
+/// tells, are checked: a column that was dropped or altered earlier with `allow_drop_or_alter`
+/// stays in the row of the sink and must not fail later changes.
+///
+/// `allow_drop_or_alter` lets a column be dropped or its type be changed, except the type of a
+/// primary key column. The sink sends its rows by the key it emits, and the table would then fill
+/// the key with NULL, which belongs to another vnode.
 fn reject_sink_column_changes(
     original_columns: &[ColumnCatalog],
     table: &PbTable,
     sinks: &[UpstreamSinkInfo],
-    allow_drop: bool,
+    allow_drop_or_alter: bool,
 ) -> MetaResult<()> {
     let mut sinks_by_column: BTreeMap<(&str, i32), BTreeSet<&str>> = BTreeMap::new();
     for sink in sinks {
@@ -2707,11 +2710,11 @@ fn reject_sink_column_changes(
             }) {
                 continue;
             }
-            if allow_drop
-                && !table
-                    .columns
-                    .iter()
-                    .any(|c| c.column_desc.as_ref().unwrap().column_id == column.column_id)
+            if allow_drop_or_alter
+                && !table.pk.iter().any(|order| {
+                    let pk_column = &table.columns[order.column_index as usize];
+                    pk_column.column_desc.as_ref().unwrap().column_id == column.column_id
+                })
             {
                 continue;
             }

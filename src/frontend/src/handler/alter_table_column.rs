@@ -341,7 +341,9 @@ pub async fn handle_alter_table_column(
     .await?;
 
     let catalog_writer = session.catalog_writer()?;
-    let allow_drop_column_used_by_sink = session.config().unsafe_allow_drop_column_used_by_sink();
+    let allow_drop_or_alter_column_used_by_sink = session
+        .config()
+        .unsafe_allow_drop_or_alter_column_used_by_sink();
 
     catalog_writer
         .replace_table(
@@ -349,7 +351,7 @@ pub async fn handle_alter_table_column(
             table.to_prost(),
             graph,
             job_type,
-            allow_drop_column_used_by_sink,
+            allow_drop_or_alter_column_used_by_sink,
         )
         .await?;
     Ok(PgResponse::empty_result(StatementType::ALTER_TABLE))

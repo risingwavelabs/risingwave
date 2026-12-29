@@ -116,10 +116,10 @@ impl DdlServiceImpl {
             replace_job,
         }: ReplaceJobPlan,
     ) -> ReplaceStreamJobInfo {
-        let allow_drop_column_used_by_sink = matches!(
+        let allow_drop_or_alter_column_used_by_sink = matches!(
             &replace_job,
             Some(replace_job_plan::ReplaceJob::ReplaceTable(ReplaceTable {
-                allow_drop_column_used_by_sink: true,
+                allow_drop_or_alter_column_used_by_sink: true,
                 ..
             }))
         );
@@ -146,7 +146,7 @@ impl DdlServiceImpl {
         ReplaceStreamJobInfo {
             streaming_job: replace_streaming_job,
             fragment_graph: fragment_graph.unwrap(),
-            allow_drop_column_used_by_sink,
+            allow_drop_or_alter_column_used_by_sink,
         }
     }
 

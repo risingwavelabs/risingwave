@@ -121,7 +121,7 @@ pub trait CatalogWriter: Send + Sync {
         table: PbTable,
         graph: StreamFragmentGraph,
         job_type: TableJobType,
-        allow_drop_column_used_by_sink: bool,
+        allow_drop_or_alter_column_used_by_sink: bool,
     ) -> Result<()>;
 
     async fn replace_source(&self, source: PbSource, graph: StreamFragmentGraph) -> Result<()>;
@@ -447,7 +447,7 @@ impl CatalogWriter for CatalogWriterImpl {
         table: PbTable,
         graph: StreamFragmentGraph,
         job_type: TableJobType,
-        allow_drop_column_used_by_sink: bool,
+        allow_drop_or_alter_column_used_by_sink: bool,
     ) -> Result<()> {
         let version = self
             .meta_client
@@ -457,7 +457,7 @@ impl CatalogWriter for CatalogWriterImpl {
                     source,
                     table: Some(table),
                     job_type: job_type as _,
-                    allow_drop_column_used_by_sink,
+                    allow_drop_or_alter_column_used_by_sink,
                 }),
             )
             .await?;

@@ -363,9 +363,9 @@ pub struct SinkCatalog {
 
     /// Only for the sink whose target is a table. The columns of the target table that the sink
     /// emits, in order. The target table maps them to its own columns by id and fills the columns
-    /// that are not here. A change of the target table that changes the type of one of them is
-    /// rejected. So is one that drops one of them, unless `unsafe_allow_drop_column_used_by_sink`
-    /// is set: the sink then keeps emitting the column.
+    /// that are not here. A change of the target table that drops one of them or changes its type
+    /// is rejected, unless `unsafe_allow_drop_or_alter_column_used_by_sink` is set: the sink then
+    /// keeps emitting the column, and the target table discards it.
     pub original_target_columns: Vec<ColumnCatalog>,
 }
 

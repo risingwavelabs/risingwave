@@ -140,8 +140,8 @@ pub struct UpstreamSinkInfo {
     pub sink_id: SinkId,
     pub sink_name: String,
     /// The `original_target_columns` of the sink, that is, the columns the sink emits. A DDL that
-    /// drops one of them from the target table or changes its type is rejected, except a drop with
-    /// `unsafe_allow_drop_column_used_by_sink`.
+    /// drops one of them from the target table or changes its type is rejected, unless
+    /// `unsafe_allow_drop_or_alter_column_used_by_sink` is set.
     pub sink_original_target_columns: Vec<PbColumnCatalog>,
     pub sink_fragment_id: FragmentId,
     pub sink_output_fields: Vec<PbField>,
