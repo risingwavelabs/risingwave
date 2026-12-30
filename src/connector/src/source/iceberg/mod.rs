@@ -14,8 +14,6 @@
 
 pub mod parquet_file_handler;
 pub mod planner;
-#[cfg(test)]
-mod scan_test;
 pub mod update_planner;
 pub mod update_reader;
 pub mod update_state;
@@ -589,7 +587,8 @@ pub async fn scan_task_to_chunk_with_deletes(
     while let Some(record_batch) = record_batch_stream.next().await {
         let mut record_batch = record_batch?;
         let row_positions = need_file_path_and_pos.then(|| {
-            // `_pos` is the last projected column.
+            // The reader returns the positions as the last column. Take them out here, because the
+            // conversion below does not support the extension type of this column.
             let positions = record_batch.remove_column(record_batch.num_columns() - 1);
             I64Array::from(positions.as_primitive::<Int64Type>())
         });

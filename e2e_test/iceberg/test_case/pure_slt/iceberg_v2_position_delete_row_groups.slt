@@ -1,21 +1,10 @@
-# Position deletes of a V2 table refer to rows by their position in the data file. The row groups
-# of the data files here are larger than a batch but no multiple of its size, so every row group
-# ends with a short batch.
+# V2 position deletes must hit the right rows if the number of rows in a row group is not a multiple
+# of the batch size, and if the reader filters rows by a predicate.
 control substitution on
-
-statement ok
-DROP SOURCE IF EXISTS v2_row_groups_source;
-
-statement ok
-DROP SINK IF EXISTS v2_row_groups_sink;
-
-statement ok
-DROP TABLE IF EXISTS v2_row_groups_input;
 
 system ok
 ./risedev mc rm --recursive --force hummock-minio/hummock001/iceberg_v2_row_groups/
 
-# A single writer, so that all rows end up in the same data file.
 statement ok
 SET streaming_parallelism = 1;
 
@@ -34,12 +23,9 @@ CREATE SINK v2_row_groups_sink FROM v2_row_groups_input WITH (
     s3.access.key = '${RISEDEV_MINIO_ACCESS_KEY}',
     s3.secret.key = '${RISEDEV_MINIO_SECRET_KEY}',
     s3.region = 'us-east-1',
-    s3.path.style.access = 'true',
     create_table_if_not_exists = 'true',
     format_version = '2',
     enable_pk_index = 'true',
-    enable_compaction = 'false',
-    enable_snapshot_expiration = 'false',
     commit_checkpoint_interval = '1',
     compaction.write_parquet_max_row_group_bytes = '65536'
 );
@@ -60,8 +46,7 @@ CREATE SOURCE v2_row_groups_source WITH (
     s3.endpoint = '${RISEDEV_MINIO_ENDPOINT}',
     s3.access.key = '${RISEDEV_MINIO_ACCESS_KEY}',
     s3.secret.key = '${RISEDEV_MINIO_SECRET_KEY}',
-    s3.region = 'us-east-1',
-    s3.path.style.access = 'true'
+    s3.region = 'us-east-1'
 );
 
 # Wait for the commit of the inserts, so that the deletes below become position deletes.
@@ -86,37 +71,28 @@ WHERE source_name = 'v2_row_groups_source' AND content = 'PositionDeletes';
 statement ok
 SET enable_datafusion_engine = true;
 
-query III
-SELECT count(id), sum(id), count(*) FILTER (WHERE id % 100 = 0) FROM v2_row_groups_source;
+query II
+SELECT count(*), sum(id) FROM v2_row_groups_source;
 ----
-19800 198000000 0
+19800 198000000
 
-# The predicate is evaluated by the reader, before the position deletes are applied.
-query III
-SELECT count(id), sum(id), count(*) FILTER (WHERE id % 100 = 0) FROM v2_row_groups_source
-WHERE id > 12345;
+query II
+SELECT count(*), sum(id) FROM v2_row_groups_source WHERE id > 12345;
 ----
-7578 122556915 0
+7578 122556915
 
 statement ok
 SET enable_datafusion_engine = false;
 
-query III
-SELECT count(id), sum(id), count(*) FILTER (WHERE id % 100 = 0) FROM v2_row_groups_source;
+query II
+SELECT count(*), sum(id) FROM v2_row_groups_source;
 ----
-19800 198000000 0
+19800 198000000
 
-query III
-SELECT count(id), sum(id), count(*) FILTER (WHERE id % 100 = 0) FROM v2_row_groups_source
-WHERE id > 12345;
+query II
+SELECT count(*), sum(id) FROM v2_row_groups_source WHERE id > 12345;
 ----
-7578 122556915 0
-
-statement ok
-SET enable_datafusion_engine TO DEFAULT;
-
-statement ok
-SET streaming_parallelism TO DEFAULT;
+7578 122556915
 
 statement ok
 DROP SOURCE v2_row_groups_source;

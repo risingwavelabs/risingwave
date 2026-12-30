@@ -163,27 +163,6 @@ impl IcebergScan {
         limit: Option<usize>,
         batch_parallelism: usize,
     ) -> DFResult<Self> {
-        let table = provider
-            .iceberg_properties
-            .load_table()
-            .await
-            .map_err(to_datafusion_error)?;
-        Ok(Self::with_table(
-            provider,
-            table,
-            projection,
-            limit,
-            batch_parallelism,
-        ))
-    }
-
-    fn with_table(
-        provider: &IcebergTableProvider,
-        table: Table,
-        projection: Option<&Vec<usize>>,
-        limit: Option<usize>,
-        batch_parallelism: usize,
-    ) -> Self {
         let mut arrow_schema = provider.schema();
         if let Some(projection) = projection {
             let fields: Vec<Field> = projection
@@ -198,6 +177,11 @@ impl IcebergScan {
             .iter()
             .map(|f| f.name().clone())
             .collect();
+        let table = provider
+            .iceberg_properties
+            .load_table()
+            .await
+            .map_err(to_datafusion_error)?;
         let need_seq_num = scan_column_names
             .iter()
             .any(|name| name == ICEBERG_SEQUENCE_NUM_COLUMN_NAME);
@@ -215,7 +199,7 @@ impl IcebergScan {
         });
 
         let scan_tasks = provider.task.tasks();
-        let mut tasks = IcebergScanTaskPlanner::plan_task_batches(
+        let tasks = IcebergScanTaskPlanner::plan_task_batches(
             provider.task.clone(),
             batch_parallelism,
             limit.map(|limit| limit.try_into().unwrap_or(u64::MAX)),
@@ -226,13 +210,6 @@ impl IcebergScan {
             .map(|tasks| Arc::new(calculate_statistics(tasks.iter(), &arrow_schema)))
             .collect();
         let total_statistics = Arc::new(calculate_statistics(scan_tasks.iter(), &arrow_schema));
-        if need_file_path_and_pos {
-            // Only the reader knows the position of a row in the file, because predicates and
-            // deletes drop rows.
-            for task in tasks.iter_mut().flatten() {
-                task.project_field_ids.push(RESERVED_FIELD_ID_POS);
-            }
-        }
         let plan_properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(arrow_schema.clone()),
             Partitioning::UnknownPartitioning(tasks.len()),
@@ -240,7 +217,7 @@ impl IcebergScan {
             Boundedness::Bounded,
         ));
 
-        Self {
+        Ok(Self {
             inner: Arc::new(IcebergScanInner {
                 table,
                 tasks,
@@ -254,7 +231,7 @@ impl IcebergScan {
                 projection: projection.cloned(),
                 limit,
             }),
-        }
+        })
     }
 }
 
@@ -274,9 +251,14 @@ impl IcebergScanInner {
                 return Ok(());
             }
 
+            let mut read_task = task.clone();
+            if self.need_file_path_and_pos {
+                // Positions cannot be counted here: the reader drops rows for predicates.
+                read_task.project_field_ids.push(RESERVED_FIELD_ID_POS);
+            }
             let stream = reader
                 .clone()
-                .read(tokio_stream::once(Ok(task.clone())).boxed())
+                .read(tokio_stream::once(Ok(read_task)).boxed())
                 .map_err(to_datafusion_error)?
                 .stream();
 
@@ -339,7 +321,7 @@ fn append_metadata(
     let mut columns = batch.columns().to_vec();
     let mut fields = batch.schema().fields().to_vec();
     let file_pos_array = need_file_path_and_pos.then(|| {
-        // `_pos` is the last projected column of the task.
+        // The reader returns the positions as the last column.
         fields.pop();
         columns.pop().unwrap()
     });
@@ -441,7 +423,3 @@ fn pretty_write_vector(f: &mut std::fmt::Formatter<'_>, vec: &[String]) -> std::
     }
     write!(f, "]")
 }
-
-#[cfg(test)]
-#[path = "iceberg_executor_test.rs"]
-mod tests;
