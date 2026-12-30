@@ -30,6 +30,7 @@ use datafusion_common::stats::Precision;
 use datafusion_common::{DataFusionError, Statistics, exec_err};
 use futures::StreamExt;
 use futures_async_stream::try_stream;
+use iceberg::metadata_columns::RESERVED_FIELD_ID_POS;
 use iceberg::scan::FileScanTask;
 use iceberg::table::Table;
 use risingwave_common::catalog::{
@@ -162,6 +163,27 @@ impl IcebergScan {
         limit: Option<usize>,
         batch_parallelism: usize,
     ) -> DFResult<Self> {
+        let table = provider
+            .iceberg_properties
+            .load_table()
+            .await
+            .map_err(to_datafusion_error)?;
+        Ok(Self::with_table(
+            provider,
+            table,
+            projection,
+            limit,
+            batch_parallelism,
+        ))
+    }
+
+    fn with_table(
+        provider: &IcebergTableProvider,
+        table: Table,
+        projection: Option<&Vec<usize>>,
+        limit: Option<usize>,
+        batch_parallelism: usize,
+    ) -> Self {
         let mut arrow_schema = provider.schema();
         if let Some(projection) = projection {
             let fields: Vec<Field> = projection
@@ -176,11 +198,6 @@ impl IcebergScan {
             .iter()
             .map(|f| f.name().clone())
             .collect();
-        let table = provider
-            .iceberg_properties
-            .load_table()
-            .await
-            .map_err(to_datafusion_error)?;
         let need_seq_num = scan_column_names
             .iter()
             .any(|name| name == ICEBERG_SEQUENCE_NUM_COLUMN_NAME);
@@ -198,7 +215,7 @@ impl IcebergScan {
         });
 
         let scan_tasks = provider.task.tasks();
-        let tasks = IcebergScanTaskPlanner::plan_task_batches(
+        let mut tasks = IcebergScanTaskPlanner::plan_task_batches(
             provider.task.clone(),
             batch_parallelism,
             limit.map(|limit| limit.try_into().unwrap_or(u64::MAX)),
@@ -209,6 +226,13 @@ impl IcebergScan {
             .map(|tasks| Arc::new(calculate_statistics(tasks.iter(), &arrow_schema)))
             .collect();
         let total_statistics = Arc::new(calculate_statistics(scan_tasks.iter(), &arrow_schema));
+        if need_file_path_and_pos {
+            // Only the reader knows the position of a row in the file, because predicates and
+            // deletes drop rows.
+            for task in tasks.iter_mut().flatten() {
+                task.project_field_ids.push(RESERVED_FIELD_ID_POS);
+            }
+        }
         let plan_properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(arrow_schema.clone()),
             Partitioning::UnknownPartitioning(tasks.len()),
@@ -216,7 +240,7 @@ impl IcebergScan {
             Boundedness::Bounded,
         ));
 
-        Ok(Self {
+        Self {
             inner: Arc::new(IcebergScanInner {
                 table,
                 tasks,
@@ -230,7 +254,7 @@ impl IcebergScan {
                 projection: projection.cloned(),
                 limit,
             }),
-        })
+        }
     }
 }
 
@@ -255,7 +279,6 @@ impl IcebergScanInner {
                 .read(tokio_stream::once(Ok(task.clone())).boxed())
                 .map_err(to_datafusion_error)?
                 .stream();
-            let mut pos_start: i64 = 0;
 
             #[for_await]
             for batch in stream {
@@ -266,7 +289,6 @@ impl IcebergScanInner {
                         self.need_seq_num,
                         self.need_file_path_and_pos,
                         task,
-                        pos_start,
                     )?;
                 }
                 if let Some(projection) = &self.projection {
@@ -281,14 +303,12 @@ impl IcebergScanInner {
                     }
 
                     *remaining -= batch.num_rows();
-                    pos_start += i64::try_from(batch.num_rows()).unwrap();
                     yield batch;
 
                     if *remaining == 0 {
                         return Ok(());
                     }
                 } else {
-                    pos_start += i64::try_from(batch.num_rows()).unwrap();
                     yield batch;
                 }
             }
@@ -315,10 +335,14 @@ fn append_metadata(
     need_seq_num: bool,
     need_file_path_and_pos: bool,
     task: &FileScanTask,
-    pos_start: i64,
 ) -> Result<RecordBatch, DataFusionError> {
     let mut columns = batch.columns().to_vec();
     let mut fields = batch.schema().fields().to_vec();
+    let file_pos_array = need_file_path_and_pos.then(|| {
+        // `_pos` is the last projected column of the task.
+        fields.pop();
+        columns.pop().unwrap()
+    });
 
     if need_seq_num {
         let seq_num_array = Int64Array::from_value(task.sequence_number, batch.num_rows());
@@ -330,14 +354,13 @@ fn append_metadata(
         )));
     }
 
-    if need_file_path_and_pos {
+    if let Some(file_pos_array) = file_pos_array {
         let file_path_array = StringArray::from_iter_values(std::iter::repeat_n(
             task.data_file_path(),
             batch.num_rows(),
         ));
-        let file_pos_array = Int64Array::from_iter((pos_start..).take(batch.num_rows()));
         columns.push(Arc::new(file_path_array));
-        columns.push(Arc::new(file_pos_array));
+        columns.push(file_pos_array);
         fields.push(Arc::new(Field::new(
             ICEBERG_FILE_PATH_COLUMN_NAME,
             DataType::Utf8,
@@ -418,3 +441,7 @@ fn pretty_write_vector(f: &mut std::fmt::Formatter<'_>, vec: &[String]) -> std::
     }
     write!(f, "]")
 }
+
+#[cfg(test)]
+#[path = "iceberg_executor_test.rs"]
+mod tests;
