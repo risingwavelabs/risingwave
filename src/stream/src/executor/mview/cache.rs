@@ -84,6 +84,7 @@ impl MaterializeCache {
     /// Create a new `MaterializeCache`.
     ///
     /// Returns `None` if the conflict behavior is `NoCheck`.
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         watermark_sequence: AtomicU64Ref,
         metrics_info: MetricsInfo,
