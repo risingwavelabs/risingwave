@@ -158,6 +158,10 @@ public abstract class DbzConnectorConfig {
         return isCdcSourceJob;
     }
 
+    public int getWaitStreamingStartTimeout() {
+        return this.waitStreamingStartTimeout;
+    }
+
     public boolean isBackfillSource() {
         return isBackfillSource;
     }

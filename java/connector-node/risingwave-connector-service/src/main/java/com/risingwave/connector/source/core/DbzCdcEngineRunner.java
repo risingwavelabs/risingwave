@@ -21,8 +21,11 @@ import com.risingwave.connector.source.common.DbzConnectorConfig;
 import com.risingwave.java.binding.CdcSourceChannel;
 import com.risingwave.proto.ConnectorServiceProto.GetEventStreamResponse;
 import io.grpc.stub.StreamObserver;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import org.slf4j.Logger;
@@ -33,6 +36,7 @@ public class DbzCdcEngineRunner {
     static final Logger LOG = LoggerFactory.getLogger(DbzCdcEngineRunner.class);
 
     private final ExecutorService executor;
+    private final CompletableFuture<Void> termination = new CompletableFuture<>();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private DbzCdcEngine engine;
     private final DbzConnectorConfig config;
@@ -64,22 +68,16 @@ public class DbzCdcEngineRunner {
                                 }
                             });
 
-            runner = new DbzCdcEngineRunner(config);
-            runner.withEngine(engine);
+            runner = new DbzCdcEngineRunner(config, engine);
         } catch (Exception e) {
             LOG.error("failed to create the CDC engine", e);
         }
         return runner;
     }
 
-    /**
-     * Creates the runner for the JNI path. A failure to build the engine propagates to the caller.
-     */
-    public static DbzCdcEngineRunner create(
-            CdcSource source, DbzConnectorConfig config, CdcSourceChannel channel) {
-        var runner = new DbzCdcEngineRunner(config);
-        var sourceId = config.getSourceId();
-        var engine =
+    void initializeJNI(CdcSource source, CdcSourceChannel channel) {
+        var sourceId = this.config.getSourceId();
+        this.engine =
                 new DbzCdcEngine(
                         source,
                         config,
@@ -102,7 +100,7 @@ public class DbzCdcEngineRunner {
                                 }
                                 // We need to stop the engine runner on debezium engine failure
                                 try {
-                                    runner.stop();
+                                    this.stop();
                                 } catch (Exception e) {
                                     LOG.warn("failed to stop the engine#{}", sourceId, e);
                                 }
@@ -110,21 +108,25 @@ public class DbzCdcEngineRunner {
                                 LOG.info("engine#{} stopped normally. {}", sourceId, message);
                             }
                         });
-
-        runner.withEngine(engine);
-        return runner;
     }
 
-    // private constructor
-    private DbzCdcEngineRunner(DbzConnectorConfig config) {
-        this.executor =
-                Executors.newSingleThreadExecutor(
-                        r -> new Thread(r, "rw-dbz-engine-runner-" + config.getSourceId()));
+    DbzCdcEngineRunner(DbzConnectorConfig config) {
         this.config = config;
-    }
-
-    private void withEngine(DbzCdcEngine engine) {
-        this.engine = engine;
+        long sourceId = config.getSourceId();
+        this.executor =
+                new ThreadPoolExecutor(
+                        1,
+                        1,
+                        0,
+                        TimeUnit.MILLISECONDS,
+                        new LinkedBlockingQueue<>(),
+                        r -> new Thread(r, "rw-dbz-engine-runner-" + sourceId)) {
+                    @Override
+                    protected void terminated() {
+                        DbzCdcEngineRunner.this.running.set(false);
+                        DbzCdcEngineRunner.this.termination.complete(null);
+                    }
+                };
     }
 
     DbzCdcEngineRunner(DbzConnectorConfig config, DbzCdcEngine engine) {
@@ -133,11 +135,15 @@ public class DbzCdcEngineRunner {
     }
 
     /** Start to run the cdc engine */
-    public boolean start() throws InterruptedException {
-        return start(() -> true);
+    public boolean startGRPC() throws InterruptedException {
+        return this.startEngine(() -> true);
     }
 
-    public boolean start(BooleanSupplier shouldContinue) throws InterruptedException {
+    public boolean startJNI(BooleanSupplier shouldContinue) throws InterruptedException {
+        return this.startEngine(shouldContinue);
+    }
+
+    private boolean startEngine(BooleanSupplier shouldContinue) throws InterruptedException {
         // The engine must be stoppable as soon as it is submitted, including while waiting
         // for streaming readiness. A completion callback may also stop it during startup.
         if (!running.compareAndSet(false, true)) {
@@ -145,7 +151,20 @@ public class DbzCdcEngineRunner {
             return true;
         }
 
-        executor.execute(engine);
+        try {
+            this.executor.execute(
+                    () -> {
+                        try {
+                            this.engine.run();
+                        } finally {
+                            this.executor.shutdown();
+                        }
+                    });
+        } catch (RuntimeException | Error e) {
+            this.running.set(false);
+            this.abortStartup(e);
+            throw e;
+        }
 
         boolean startOk = true;
         // For backfill source, we need to wait for the streaming source to start before proceeding
@@ -160,6 +179,18 @@ public class DbzCdcEngineRunner {
         return startOk;
     }
 
+    void abortStartup(Throwable failure) {
+        try {
+            if (this.engine != null) {
+                this.engine.stop();
+            }
+        } catch (Exception e) {
+            failure.addSuppressed(e);
+        } finally {
+            this.executor.shutdownNow();
+        }
+    }
+
     public void stop() throws Exception {
         if (running.compareAndSet(true, false)) {
             try {
@@ -170,6 +201,14 @@ public class DbzCdcEngineRunner {
                 executor.shutdownNow();
             }
         }
+    }
+
+    void onTermination(Runnable action) {
+        this.termination.thenRun(action);
+    }
+
+    boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+        return this.executor.awaitTermination(timeout, unit);
     }
 
     public DbzCdcEngine getEngine() {
