@@ -206,9 +206,13 @@ impl IcebergScan {
         );
         let statistics = tasks
             .iter()
-            .map(|tasks| Arc::new(calculate_statistics(tasks.iter(), &arrow_schema)))
+            .map(|tasks| Arc::new(calculate_statistics(tasks.iter(), limit, &arrow_schema)))
             .collect();
-        let total_statistics = Arc::new(calculate_statistics(scan_tasks.iter(), &arrow_schema));
+        let total_statistics = Arc::new(calculate_statistics(
+            scan_tasks.iter(),
+            limit,
+            &arrow_schema,
+        ));
         let plan_properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(arrow_schema.clone()),
             Partitioning::UnknownPartitioning(tasks.len()),
@@ -384,26 +388,33 @@ fn cast_batch(
 
 fn calculate_statistics<'a>(
     tasks: impl Iterator<Item = &'a FileScanTask>,
+    limit: Option<usize>,
     schema: &Schema,
 ) -> Statistics {
-    let mut total_rows: Option<usize> = Some(0);
+    let mut num_rows = Precision::Exact(0);
     let mut total_bytes: usize = 0;
     for task in tasks {
-        match (task.record_count, &mut total_rows) {
-            (Some(count), Some(rows)) => *rows += count as usize,
-            (None, rows) => *rows = None,
-            _ => {}
-        }
+        let task_rows = match task.record_count {
+            // `record_count` is the number of rows in the file, but the reader drops rows for the
+            // predicate and the deletes. DataFusion answers `count` from an exact number of rows
+            // without scanning, so it must not be exact here.
+            Some(count) if task.predicate.is_some() || !task.deletes.is_empty() => {
+                Precision::Inexact(count as usize)
+            }
+            Some(count) => Precision::Exact(count as usize),
+            None => Precision::Absent,
+        };
+        num_rows = num_rows.add(&task_rows);
         total_bytes += task.file_size_in_bytes as usize;
     }
+    if let Some(limit) = limit {
+        num_rows = num_rows.min(&Precision::Exact(limit));
+    }
 
-    let num_rows = match total_rows {
-        Some(rows) => Precision::Exact(rows),
-        None => Precision::Absent,
-    };
     Statistics {
         num_rows,
-        total_byte_size: Precision::Exact(total_bytes),
+        // Files are compressed and contain columns and rows that the scan does not return.
+        total_byte_size: Precision::Inexact(total_bytes),
         column_statistics: Statistics::unknown_column(schema),
     }
 }
@@ -417,4 +428,83 @@ fn pretty_write_vector(f: &mut std::fmt::Formatter<'_>, vec: &[String]) -> std::
         write!(f, "{}", item)?;
     }
     write!(f, "]")
+}
+
+#[cfg(test)]
+mod tests {
+    use iceberg::expr::{Bind, Reference};
+    use iceberg::scan::FileScanTaskDeleteFile;
+    use iceberg::spec::{
+        DataContentType, DataFileFormat, Datum, NestedField, PrimitiveType,
+        Schema as IcebergSchema, Type,
+    };
+
+    use super::*;
+
+    fn data_file_task(record_count: Option<u64>) -> FileScanTask {
+        let schema = IcebergSchema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .unwrap();
+        FileScanTask::builder()
+            .with_file_size_in_bytes(100)
+            .with_start(0)
+            .with_length(100)
+            .with_record_count(record_count)
+            .with_data_file_path("data.parquet".to_owned())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(Arc::new(schema))
+            .with_project_field_ids(vec![1])
+            .with_case_sensitive(true)
+            .build()
+    }
+
+    #[test]
+    fn test_statistics_precision() {
+        let whole = data_file_task(Some(1000));
+        let unknown = data_file_task(None);
+
+        let mut filtered = whole.clone();
+        filtered.predicate = Some(
+            Reference::new("id")
+                .greater_than(Datum::long(900))
+                .bind(filtered.schema.clone(), true)
+                .unwrap(),
+        );
+
+        let mut deleted = whole.clone();
+        deleted.deletes = vec![
+            FileScanTaskDeleteFile::builder()
+                .with_file_path("deletes.puffin".to_owned())
+                .with_file_size_in_bytes(10)
+                .with_file_type(DataContentType::PositionDeletes)
+                .with_partition_spec_id(0)
+                .with_file_format(DataFileFormat::Puffin)
+                .build(),
+        ];
+
+        let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+        for (tasks, limit, num_rows) in [
+            (vec![], None, Precision::Exact(0)),
+            (vec![&whole, &whole], None, Precision::Exact(2000)),
+            (vec![&filtered], None, Precision::Inexact(1000)),
+            (vec![&deleted], None, Precision::Inexact(1000)),
+            // One inexact file makes the sum inexact, in any order.
+            (vec![&whole, &deleted], None, Precision::Inexact(2000)),
+            (vec![&deleted, &whole], None, Precision::Inexact(2000)),
+            (vec![&whole, &unknown], None, Precision::Absent),
+            (vec![&unknown, &whole], None, Precision::Absent),
+            // The scan stops at the limit.
+            (vec![&whole], Some(10), Precision::Exact(10)),
+            (vec![&whole], Some(5000), Precision::Exact(1000)),
+            (vec![&deleted], Some(10), Precision::Inexact(10)),
+        ] {
+            let total_bytes = 100 * tasks.len();
+            let statistics = calculate_statistics(tasks.into_iter(), limit, &schema);
+            assert_eq!(statistics.num_rows, num_rows);
+            assert_eq!(statistics.total_byte_size, Precision::Inexact(total_bytes));
+        }
+    }
 }
