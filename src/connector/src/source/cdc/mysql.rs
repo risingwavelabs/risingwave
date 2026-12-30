@@ -16,23 +16,42 @@ use std::collections::BTreeMap;
 
 use rand::Rng;
 use risingwave_common::bail;
+use risingwave_common::secret::LocalSecretManager;
 use risingwave_pb::secret::PbSecretRef;
 
-use crate::WithPropertiesExt;
 use crate::connector_common::SslMode;
 use crate::error::ConnectorResult;
 use crate::source::cdc::{
     CdcSourceDdlValidator, CdcSourceExternalTableIdentifier, CdcSourceRuntimeFlags,
     CdcSourceTypeTrait, Mysql, check_alter_with_options_inner, check_common_with_options,
 };
+use crate::{WithOptionsSecResolved, WithPropertiesExt};
 
-/// Persisted in source properties and inherited by CDC table descriptors. Only CREATE
-/// stamps this marker, so restarting or replanning an old source keeps its TLS policy.
+const MYSQL_SSL_MODE: &str = "ssl.mode";
+
+/// Only CREATE and an explicit ALTER of ssl.mode opt in to certificate verification.
+/// Restarting, replanning or altering unrelated options preserves the legacy policy.
 const MYSQL_SSL_MODE_VERSION: &str = "rw.mysql.ssl.mode.version";
+
+/// Update only the persisted properties, keeping the internal marker out of the SQL definition.
+pub fn apply_mysql_ssl_mode_change(
+    props: &mut WithOptionsSecResolved,
+    changes: &WithOptionsSecResolved,
+) -> ConnectorResult<()> {
+    if changes.contains_key(MYSQL_SSL_MODE) || changes.as_secret().contains_key(MYSQL_SSL_MODE) {
+        if props.contains_key("debezium.database.sslmode")
+            || props.as_secret().contains_key("debezium.database.sslmode")
+        {
+            bail!("Cannot set ssl.mode together with debezium.database.sslmode");
+        }
+        props.insert(MYSQL_SSL_MODE_VERSION.into(), "1".into());
+    }
+    Ok(())
+}
 
 /// Resolve the TLS mode for Rust connections without changing the options sent to Debezium.
 pub(super) fn mysql_ssl_mode(props: &BTreeMap<String, String>) -> ConnectorResult<SslMode> {
-    let Some(value) = props.get("ssl.mode") else {
+    let Some(value) = props.get(MYSQL_SSL_MODE) else {
         return Ok(SslMode::Disabled);
     };
     let mode = match value.trim().to_ascii_lowercase().as_str() {
@@ -52,7 +71,7 @@ pub(super) fn mysql_ssl_mode(props: &BTreeMap<String, String>) -> ConnectorResul
             tracing::warn!(
                 "Using legacy MySQL CDC TLS policy for Rust monitoring and snapshot reads. \
                  Connections are encrypted without certificate verification. \
-                 Create a new source to enforce certificate verification."
+                 Set ssl.mode with ALTER SOURCE to enforce verification for monitoring and new snapshots."
             );
         });
         return Ok(SslMode::Required);
@@ -111,8 +130,26 @@ impl CdcSourceDdlValidator for Mysql {
                 "hostname",
                 "port",
                 "password",
+                MYSQL_SSL_MODE,
             ],
-        )
+        )?;
+
+        // ALTER must use a spelling understood by both Debezium and the Rust readers.
+        let mode = match secret_refs.get(MYSQL_SSL_MODE) {
+            Some(secret) => Some(LocalSecretManager::global().fill_secret(*secret)?),
+            None => props.get(MYSQL_SSL_MODE).cloned(),
+        };
+        if let Some(mode) = mode
+            && !matches!(
+                mode.to_ascii_lowercase().as_str(),
+                "disabled" | "preferred" | "required" | "verify_ca" | "verify_identity"
+            )
+        {
+            bail!(
+                "invalid MySQL `ssl.mode`: expected disabled, preferred, required, verify_ca or verify_identity"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -160,6 +197,44 @@ mod tests {
             assert!(mysql_ssl_mode(&props).is_err());
             assert!(mysql_ssl_mode(&created).is_err());
         }
+    }
+
+    #[test]
+    fn alter_mysql_ssl_mode() {
+        for mode in [
+            "disabled",
+            "preferred",
+            "REQUIRED",
+            "verify_ca",
+            "Verify_Identity",
+        ] {
+            let props = BTreeMap::from([(MYSQL_SSL_MODE.into(), mode.into())]);
+            Mysql::check_alter_with_options(&props, &BTreeMap::new()).unwrap();
+            assert!(Mariadb::check_alter_with_options(&props, &BTreeMap::new()).is_err());
+        }
+        for mode in ["", "typo", "prefer", "verify-full"] {
+            let props = BTreeMap::from([(MYSQL_SSL_MODE.into(), mode.into())]);
+            assert!(Mysql::check_alter_with_options(&props, &BTreeMap::new()).is_err());
+        }
+    }
+
+    #[test]
+    fn only_explicit_ssl_mode_changes_upgrade_legacy_sources() {
+        let mut props = WithOptionsSecResolved::without_secrets(BTreeMap::from([(
+            MYSQL_SSL_MODE.into(),
+            "verify_ca".into(),
+        )]));
+        let unrelated = WithOptionsSecResolved::without_secrets(BTreeMap::from([(
+            "port".into(),
+            "3307".into(),
+        )]));
+        apply_mysql_ssl_mode_change(&mut props, &unrelated).unwrap();
+        assert_eq!(mysql_ssl_mode(&props).unwrap(), SslMode::Required);
+
+        let changes = props.clone();
+        apply_mysql_ssl_mode_change(&mut props, &changes).unwrap();
+        assert_eq!(mysql_ssl_mode(&props).unwrap(), SslMode::VerifyCa);
+        assert!(!changes.contains_key(MYSQL_SSL_MODE_VERSION));
     }
 
     #[test]

@@ -328,10 +328,26 @@ and configure JVM trust separately for JDBC and Debezium.
 
 Sources created before this property was introduced retain encrypted connections
 without certificate or hostname checks in Rust for both verification modes.
-Tables inherit the source policy, including during backfill recovery and when
-adding tables to an existing source. To enforce verification, create a new
-source with the desired verification mode. The compatibility setting does not
-change Java validation or Debezium streaming.
+Changing unrelated options preserves that policy. An explicit change to
+`ssl.mode` opts an existing source into the current policy, even when setting
+the same value again. For example, to enable opportunistic TLS, run
+
+```sql
+ALTER SOURCE my_mysql_source CONNECTOR WITH (ssl.mode = 'preferred');
+```
+
+ALTER accepts the MySQL modes `disabled`, `preferred`, `required`, `verify_ca`,
+and `verify_identity` (case insensitive). Choose `required` or a verification
+mode when plaintext is unacceptable.
+
+As with changes to `hostname`, `port`, or `password`, the monitor and streaming
+reader reconnect automatically. New snapshots inherit the updated mode.
+An unfinished snapshot keeps the connection settings stored in its plan,
+even if it resumes after recovery.
+
+RisingWave rejects unknown modes before saving them. If MySQL rejects the
+connection for a valid mode, the catalog can still contain the new value.
+Run `ALTER SOURCE` again with a working mode to restore connectivity.
 
 ### PostgreSQL CDC from a physical standby
 

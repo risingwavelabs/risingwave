@@ -48,17 +48,59 @@ select customer_id, id, amount from mysql_tls_orders order by customer_id, id;
 1 2 20.25
 4294967295 1 NULL
 
+# Reject unknown modes before updating the catalog.
+statement error invalid MySQL
+alter source s_mysql_preferred_tls connector with (ssl.mode = 'typo');
+
+query T retry 10 backoff 1s
+select connector_props -> 'ssl.mode' ->> 'value' from rw_sources where name = 's_mysql_preferred_tls';
+----
+PREFERRED
+
+# Permit plaintext for this account only, then require TLS again before switching back.
+system ok
+mysql -e "ALTER USER 'rw_preferred_tls'@'%' REQUIRE NONE;"
+
+statement ok
+alter source s_mysql_preferred_tls connector with (ssl.mode = 'disabled');
+
+query T retry 10 backoff 1s
+select connector_props -> 'ssl.mode' ->> 'value' from rw_sources where name = 's_mysql_preferred_tls';
+----
+disabled
+
+# Wait for the replacement streaming reader before the next ALTER.
+system ok
+mysql -e "UPDATE rw_preferred_tls.orders SET amount = 11.55 WHERE customer_id = 1 AND id = 1;"
+
+query T retry 30 backoff 1s
+select amount from mysql_tls_orders where customer_id = 1 and id = 1;
+----
+11.55
+
+system ok
+mysql -e "ALTER USER 'rw_preferred_tls'@'%' REQUIRE SSL;"
+
+statement ok
+alter source s_mysql_preferred_tls connector with (ssl.mode = 'preferred');
+
+query T retry 10 backoff 1s
+select connector_props -> 'ssl.mode' ->> 'value' from rw_sources where name = 's_mysql_preferred_tls';
+----
+preferred
+
 system ok
 mysql -e "INSERT INTO rw_preferred_tls.orders VALUES (2, 1, 30.75);"
 
 query IIT retry 30 backoff 1s
 select customer_id, id, amount from mysql_tls_orders order by customer_id, id;
 ----
-1 1 10.55
+1 1 11.55
 1 2 20.25
 2 1 30.75
 4294967295 1 NULL
 
+# A newly created snapshot must inherit the updated TLS mode.
 # Explicit BYTEA mapping preserves all BIT bytes. Out-of-range non-key times become NULL.
 statement ok
 create table mysql_tls_snapshot_types (id int primary key, duration time, flags bytea)

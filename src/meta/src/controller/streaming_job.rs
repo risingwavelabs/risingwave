@@ -38,7 +38,10 @@ use risingwave_connector::connector_common::validate_connection;
 use risingwave_connector::error::ConnectorError;
 use risingwave_connector::sink::file_sink::fs::FsSink;
 use risingwave_connector::sink::{CONNECTOR_TYPE_KEY, SinkError};
-use risingwave_connector::source::cdc::{CdcSourceDdlValidator, CdcSourceType};
+use risingwave_connector::source::cdc::mysql::apply_mysql_ssl_mode_change;
+use risingwave_connector::source::cdc::{
+    CdcSourceDdlValidator, CdcSourceType, MYSQL_CDC_CONNECTOR,
+};
 use risingwave_connector::source::ingest_mode::IngestMode;
 use risingwave_connector::source::{
     ConnectorProperties, UPSTREAM_SOURCE_KEY, pb_connection_type_to_connection_type,
@@ -3082,6 +3085,9 @@ impl CatalogController {
             WithOptionsSecResolved::new(alter_props.clone(), alter_secret_refs.clone());
         let (to_add_secret_dep, to_remove_secret_dep) =
             options_with_secret.handle_update(alter_props, alter_secret_refs)?;
+        if connector == MYSQL_CDC_CONNECTOR {
+            apply_mysql_ssl_mode_change(&mut options_with_secret, &altered_options_with_secret)?;
+        }
 
         tracing::info!(
             "applying new properties to source: source_id={}, options_with_secret={:?}",
