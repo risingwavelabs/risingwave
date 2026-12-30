@@ -33,23 +33,32 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import oracle.ucp.jdbc.PoolDataSource;
-import org.junit.AfterClass;
-import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
+@RunWith(Parameterized.class)
 public class OracleExternalTableTest extends OracleSourceTestBase {
     private static OracleTestFixture oracle;
 
-    @BeforeClass
-    public static void startServices() throws Exception {
-        oracle = new OracleTestFixture();
+    @Parameterized.Parameters(name = "{0}")
+    public static Object[] databases() {
+        return OracleTestFixture.Database.values();
+    }
+
+    @Parameterized.Parameter public OracleTestFixture.Database database;
+
+    @Parameterized.BeforeParam
+    public static void startServices(OracleTestFixture.Database database) throws Exception {
+        oracle = new OracleTestFixture(database);
         oracle.start();
     }
 
-    @AfterClass
+    @Parameterized.AfterParam
     public static void stopServices() throws Exception {
         if (oracle != null) {
             oracle.close();
+            oracle = null;
         }
     }
 
@@ -294,14 +303,14 @@ public class OracleExternalTableTest extends OracleSourceTestBase {
 
     private void waitForActiveConnectorQuery() throws Exception {
         var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-        try (var cdb = oracle.connectAsSystem(OracleTestFixture.CDB);
+        try (var cdb = oracle.connectAsSystem(database.databaseName);
                 var statement =
                         cdb.prepareStatement(
                                 "SELECT COUNT(*) FROM V$SESSION s JOIN V$SQL q "
                                         + "ON q.SQL_ID = s.SQL_ID AND q.CHILD_NUMBER = s.SQL_CHILD_NUMBER "
                                         + "WHERE s.USERNAME = ? AND s.STATUS = 'ACTIVE' "
                                         + "AND q.SQL_TEXT LIKE '%\"SLOW_ROWS\"%'")) {
-            statement.setString(1, OracleTestFixture.CONNECTOR_USER);
+            statement.setString(1, database.connectorUser);
             while (System.nanoTime() < deadline) {
                 try (var result = statement.executeQuery()) {
                     if (result.next() && result.getInt(1) > 0) {

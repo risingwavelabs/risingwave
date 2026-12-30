@@ -1,7 +1,8 @@
-include oracle_test_env.slt.part
+include require_cdb.slt.part
+include ../oracle_test_env.slt.part
 
-let TEST_ORACLE_HOT_PDB
-SELECT 'RW_TEST_HOT_PDB';
+let TEST_ORACLE_PDB, TEST_ORACLE_HOT_PDB
+SELECT upper('${ORACLE_PDB}'), 'RW_TEST_HOT_PDB';
 
 statement ok
 DROP TABLE IF EXISTS oracle_quiet_customers;

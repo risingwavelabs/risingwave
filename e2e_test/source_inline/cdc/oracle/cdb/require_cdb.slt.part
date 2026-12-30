@@ -1,0 +1,4 @@
+# The tests in this directory need a container database: the Oracle service of the risedev
+# profile must name a PDB.
+system ok
+test -n "$ORACLE_PDB"

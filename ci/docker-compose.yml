@@ -280,6 +280,14 @@ services:
       - ..:/risingwave
     stop_grace_period: 30s
 
+  source-oracle-non-cdb-cdc-test-env:
+    image: public.ecr.aws/w1p7b4n3/rw-build-env:${BUILD_ENV_VERSION:?}
+    depends_on:
+      - oracle-non-cdb
+    volumes:
+      - ..:/risingwave
+    stop_grace_period: 30s
+
   # Minimal environment for cron_only source tests (Kafka + direct CDC offset tests)
   source-cron-only-test-env:
     image: public.ecr.aws/w1p7b4n3/rw-build-env:${BUILD_ENV_VERSION:?}
@@ -590,6 +598,16 @@ services:
     environment:
       ORACLE_PWD: "OracleTest123"
       ENABLE_ARCHIVELOG: "true"
+    shm_size: 1g
+
+  # Oracle Database Free is always a container database, and the official 19c image needs a
+  # registry login, so the non-CDB comes from a community image with a prebuilt database.
+  oracle-non-cdb:
+    image: goodboy008/oracle-19.3.0-ee:non-cdb@sha256:7fd76bdfe12305748b18ea5616afa72f79ca7bbd2373659f02824a2bd2e4a2fa
+    ports:
+      - "1521"
+    volumes:
+      - ../e2e_test/source_inline/cdc/oracle/non_cdb/startup:/opt/oracle/scripts/startup
     shm_size: 1g
 
   sqlserver-server:

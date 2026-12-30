@@ -417,6 +417,7 @@ pub struct OracleConfig {
     pub pdb: String,
 
     pub image: String,
+    pub startup_scripts: String,
     pub user_managed: bool,
     pub persist_data: bool,
 }

@@ -1,0 +1,42 @@
+include require_non_cdb.slt.part
+include ../oracle_source_validation.slt.part
+
+# A non-CDB has no pluggable databases, so a PDB name is a configuration mistake.
+statement error (?s).*'database.pdb.name' must not be set because the Oracle database is a non-CDB.*
+CREATE SOURCE oracle_validation_with_pdb WITH (
+    ${TEST_ORACLE_WITH_OPTIONS_COMMON},
+    database.pdb.name = 'RW_NO_SUCH_PDB',
+    schema.name = '${TEST_ORACLE_SOURCE_SCHEMA}',
+    heartbeat.table.name = '${TEST_ORACLE_USER}.${TEST_ORACLE_HEARTBEAT_TABLE}'
+) FORMAT PLAIN ENCODE JSON;
+
+# An empty PDB name counts as no PDB name.
+statement ok
+CREATE SOURCE oracle_validation_empty_pdb WITH (
+    ${TEST_ORACLE_WITH_OPTIONS_COMMON},
+    database.pdb.name = '',
+    schema.name = '${TEST_ORACLE_SOURCE_SCHEMA}',
+    heartbeat.table.name = '${TEST_ORACLE_USER}.${TEST_ORACLE_HEARTBEAT_TABLE}'
+) FORMAT PLAIN ENCODE JSON;
+
+statement ok
+CREATE TABLE oracle_log_empty_pdb (*) WITH (snapshot = 'false')
+FROM oracle_validation_empty_pdb TABLE 'APP.RW_LOG_ALL';
+
+statement ok
+DROP SOURCE oracle_validation_empty_pdb CASCADE;
+
+query I
+SELECT count(*) FROM rw_catalog.rw_relations
+WHERE name IN ('oracle_validation_no_logmining', 'oracle_validation_bad_adapter',
+               'oracle_validation_with_pdb', 'oracle_validation_empty_pdb', 'oracle_log_none',
+               'oracle_log_pk', 'oracle_log_partial', 'oracle_log_all', 'oracle_log_database',
+               'oracle_log_empty_pdb');
+----
+0
+
+statement ok
+DROP SOURCE oracle_validation_source CASCADE;
+
+system ok
+python3 e2e_test/source_inline/cdc/oracle/oracle_test_utils.py cleanup

@@ -313,7 +313,8 @@ pub struct ExternalTableConfig {
     pub database: String,
     #[serde(rename = "schema.name", default = "Default::default")]
     pub schema: String,
-    /// The Oracle pluggable database name. This field is only used by the Oracle CDC connector.
+    /// The Oracle pluggable database name, omitted when the Oracle database is a non-CDB.
+    /// This field is only used by the Oracle CDC connector.
     #[serde(rename = "database.pdb.name")]
     pub pdb_name: Option<String>,
     #[serde(rename = "table.name")]

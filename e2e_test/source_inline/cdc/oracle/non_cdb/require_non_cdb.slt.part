@@ -1,0 +1,4 @@
+# The tests in this directory need a non-CDB: the Oracle service of the risedev profile must
+# leave `pdb` empty.
+system ok
+test -z "$ORACLE_PDB"

@@ -42,7 +42,17 @@ impl DockerServiceConfig for OracleConfig {
     fn data_path(&self) -> Option<String> {
         self.persist_data.then(|| "/opt/oracle/oradata".to_owned())
     }
+
+    fn volumes(&self) -> Vec<(String, String)> {
+        if self.startup_scripts.is_empty() {
+            return vec![];
+        }
+        vec![(
+            self.startup_scripts.clone(),
+            "/opt/oracle/scripts/startup".to_owned(),
+        )]
+    }
 }
 
-/// Docker-backed Oracle Database Free service.
+/// Docker-backed Oracle Database service.
 pub type OracleService = DockerService<OracleConfig>;

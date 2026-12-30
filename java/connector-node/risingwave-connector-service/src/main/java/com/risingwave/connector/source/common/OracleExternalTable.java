@@ -363,7 +363,8 @@ final class OracleExternalTable {
     private static String pdbName(Map<String, String> properties) throws SQLException {
         return OracleValidator.normalizeIdentifierInConfigOption(
                 OracleDbzConnectorConfig.PDB_NAME,
-                properties.get(OracleDbzConnectorConfig.PDB_NAME));
+                properties.get(OracleDbzConnectorConfig.PDB_NAME),
+                true);
     }
 
     private static String jdbcUrl(Map<String, String> properties) throws SQLException {
@@ -376,9 +377,8 @@ final class OracleExternalTable {
 
     private static void initializeSession(Connection connection, String pdbName)
             throws SQLException {
+        OracleValidator.switchToPdbIfSet(connection, pdbName);
         try (var statement = connection.createStatement()) {
-            statement.execute(
-                    "ALTER SESSION SET CONTAINER = " + OracleValidator.quoteIdentifier(pdbName));
             // Match RisingWave's native string ordering for keyset pagination.
             statement.execute(
                     "ALTER SESSION SET TIME_ZONE = 'UTC' NLS_SORT = BINARY NLS_COMP = BINARY");

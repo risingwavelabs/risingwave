@@ -31,7 +31,7 @@ dpkg -i mongodb-mongosh_2.5.8_amd64.deb
 
 echo "--- Run inline CDC source tests"
 risedev slt './e2e_test/source_inline/cdc/**/*.slt' --skip 'cron_only' -j1
-risedev slt './e2e_test/source_inline/cdc/**/*.slt.serial' --skip 'cron_only'
+risedev slt './e2e_test/source_inline/cdc/**/*.slt.serial' --skip 'cron_only|oracle/non_cdb'
 
 echo "--- Run SQL Server encrypted abort regression test"
 sqlserver_abort_test_classes=$(mktemp -d)

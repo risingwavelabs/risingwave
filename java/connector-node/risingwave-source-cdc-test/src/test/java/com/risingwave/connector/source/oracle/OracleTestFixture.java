@@ -28,28 +28,74 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 
 final class OracleTestFixture implements AutoCloseable {
-    static final String CDB = "FREE";
-    static final String PDB = "FREEPDB1";
+    /**
+     * The Oracle architectures the connector supports. Oracle Database Free is always a CDB, so the
+     * non-CDB comes from a community 19c image whose prebuilt database keeps its own SYSTEM
+     * password.
+     */
+    enum Database {
+        CDB(
+                "container-registry.oracle.com/database/free:23.9.0.0",
+                "FREE",
+                "FREEPDB1",
+                "C##RW_VALIDATOR",
+                "RwTestPass123"),
+        NON_CDB(
+                "aarch64".equals(System.getProperty("os.arch"))
+                        ? "goodboy008/oracle-19.3.0-ee@sha256:143248805af603208618c9ec4066cac5cd0b549b24a85836119570c302d61861"
+                        : "goodboy008/oracle-19.3.0-ee@sha256:7fd76bdfe12305748b18ea5616afa72f79ca7bbd2373659f02824a2bd2e4a2fa",
+                "ORCLCDB",
+                null,
+                "RW_VALIDATOR",
+                "top_secret");
+
+        final String image;
+        final String databaseName;
+        final String pdbName;
+        final String connectorUser;
+        final String systemPassword;
+
+        Database(
+                String image,
+                String databaseName,
+                String pdbName,
+                String connectorUser,
+                String systemPassword) {
+            this.image = image;
+            this.databaseName = databaseName;
+            this.pdbName = pdbName;
+            this.connectorUser = connectorUser;
+            this.systemPassword = systemPassword;
+        }
+
+        /** The service that holds the source tables: the PDB of a CDB, or the non-CDB itself. */
+        String sourceService() {
+            return pdbName == null ? databaseName : pdbName;
+        }
+    }
+
     static final String SOURCE_SCHEMA = "APP";
     static final String HEARTBEAT_TABLE = "RW_HEARTBEAT";
-    static final String CONNECTOR_USER = "C##RW_VALIDATOR";
     static final String PASSWORD = "RwTestPass123";
 
-    private static final String DEFAULT_IMAGE =
-            "container-registry.oracle.com/database/free:23.9.0.0";
     private static final String ORACLE_DRIVER = "oracle.jdbc.OracleDriver";
 
+    private final Database database;
     private final GenericContainer<?> container;
     private final Map<String, DataSource> dataSources = new HashMap<>();
 
-    OracleTestFixture() {
-        var image =
-                System.getProperty(
-                        "oracle.test.image",
-                        System.getenv().getOrDefault("ORACLE_TEST_IMAGE", DEFAULT_IMAGE));
+    OracleTestFixture(Database database) {
+        this.database = database;
+        var image = database.image;
+        if (database == Database.CDB) {
+            image =
+                    System.getProperty(
+                            "oracle.test.image",
+                            System.getenv().getOrDefault("ORACLE_TEST_IMAGE", image));
+        }
         container =
                 new GenericContainer<>(image)
-                        .withEnv("ORACLE_PWD", PASSWORD)
+                        .withEnv("ORACLE_PWD", database.systemPassword)
                         .withExposedPorts(1521)
                         .waitingFor(Wait.forLogMessage(".*DATABASE IS READY TO USE!.*\\n", 1))
                         .withStartupTimeout(Duration.ofMinutes(10));
@@ -57,7 +103,9 @@ final class OracleTestFixture implements AutoCloseable {
 
     void start() throws Exception {
         container.start();
-        try (var cdb = connectAsSystem(CDB)) {
+        var connectorUser = database.connectorUser;
+        var allContainers = database.pdbName == null ? "" : " CONTAINER=ALL";
+        try (var cdb = connectAsSystem(database.databaseName)) {
             boolean forceLogging;
             boolean supplementalLogging;
             try (var result =
@@ -76,25 +124,25 @@ final class OracleTestFixture implements AutoCloseable {
             }
             SourceTestClient.performQuery(
                     cdb,
-                    "CREATE USER "
-                            + CONNECTOR_USER
-                            + " IDENTIFIED BY "
-                            + PASSWORD
-                            + " CONTAINER=ALL");
+                    "CREATE USER " + connectorUser + " IDENTIFIED BY " + PASSWORD + allContainers);
+            if (database.pdbName != null) {
+                SourceTestClient.performQuery(
+                        cdb, "GRANT SET CONTAINER TO " + connectorUser + allContainers);
+            }
             SourceTestClient.performQuery(
                     cdb,
-                    "GRANT CREATE SESSION, SET CONTAINER, FLASHBACK ANY TABLE, SELECT ANY TABLE, "
+                    "GRANT CREATE SESSION, FLASHBACK ANY TABLE, SELECT ANY TABLE, "
                             + "SELECT ANY TRANSACTION, LOGMINING, LOCK ANY TABLE, CREATE TABLE, "
                             + "CREATE SEQUENCE TO "
-                            + CONNECTOR_USER
-                            + " CONTAINER=ALL");
+                            + connectorUser
+                            + allContainers);
             SourceTestClient.performQuery(
                     cdb,
                     "GRANT SELECT_CATALOG_ROLE, EXECUTE_CATALOG_ROLE TO "
-                            + CONNECTOR_USER
-                            + " CONTAINER=ALL");
+                            + connectorUser
+                            + allContainers);
         }
-        try (var pdb = connectAsSystem(PDB)) {
+        try (var pdb = connectAsSystem(database.sourceService())) {
             SourceTestClient.performQuery(
                     pdb,
                     "CREATE USER "
@@ -103,24 +151,27 @@ final class OracleTestFixture implements AutoCloseable {
                             + PASSWORD
                             + " QUOTA UNLIMITED ON USERS");
             SourceTestClient.performQuery(
-                    pdb, "ALTER USER " + CONNECTOR_USER + " QUOTA UNLIMITED ON USERS");
+                    pdb, "ALTER USER " + connectorUser + " QUOTA UNLIMITED ON USERS");
             SourceTestClient.performQuery(
                     pdb,
                     "CREATE TABLE "
-                            + CONNECTOR_USER
+                            + connectorUser
                             + "."
                             + HEARTBEAT_TABLE
                             + " (ID NUMBER(1) PRIMARY KEY, HEARTBEAT NUMBER(1) NOT NULL)");
             SourceTestClient.performQuery(
-                    pdb,
-                    "INSERT INTO " + CONNECTOR_USER + "." + HEARTBEAT_TABLE + " VALUES (1, 0)");
+                    pdb, "INSERT INTO " + connectorUser + "." + HEARTBEAT_TABLE + " VALUES (1, 0)");
             SourceTestClient.performQuery(pdb, "CREATE ROLE HEARTBEAT_WRITER");
-            SourceTestClient.performQuery(pdb, "GRANT HEARTBEAT_WRITER TO " + CONNECTOR_USER);
+            SourceTestClient.performQuery(pdb, "GRANT HEARTBEAT_WRITER TO " + connectorUser);
         }
     }
 
+    Database database() {
+        return database;
+    }
+
     Connection connectAsSystem(String service) {
-        return SourceTestClient.connect(dataSource(service, "SYSTEM", PASSWORD));
+        return SourceTestClient.connect(dataSource(service, "SYSTEM", database.systemPassword));
     }
 
     DataSource dataSource(String service, String username, String password) {
@@ -140,15 +191,17 @@ final class OracleTestFixture implements AutoCloseable {
         var properties = new HashMap<String, String>();
         properties.put(DbzConnectorConfig.HOST, container.getHost());
         properties.put(DbzConnectorConfig.PORT, port());
-        properties.put(DbzConnectorConfig.USER, CONNECTOR_USER);
+        properties.put(DbzConnectorConfig.USER, database.connectorUser);
         properties.put(DbzConnectorConfig.PASSWORD, PASSWORD);
-        properties.put(DbzConnectorConfig.DB_NAME, CDB);
-        properties.put(OracleDbzConnectorConfig.PDB_NAME, PDB);
+        properties.put(DbzConnectorConfig.DB_NAME, database.databaseName);
+        if (database.pdbName != null) {
+            properties.put(OracleDbzConnectorConfig.PDB_NAME, database.pdbName);
+        }
         properties.put(DbzConnectorConfig.SCHEMA_NAME, SOURCE_SCHEMA);
         properties.put(DbzConnectorConfig.TABLE_NAME, tableName);
         properties.put(
                 OracleDbzConnectorConfig.HEARTBEAT_TABLE_NAME,
-                CONNECTOR_USER + "." + HEARTBEAT_TABLE);
+                database.connectorUser + "." + HEARTBEAT_TABLE);
         return properties;
     }
 

@@ -879,6 +879,41 @@ profile:
       - use: compactor
       - use: oracle
 
+  # The image is built for arm64. On x86-64, use the image pinned in `ci/docker-compose.yml`.
+  local-oracle-non-cdb-cdc-test:
+    config-path: src/config/ci-recovery.toml
+    steps:
+      - use: minio
+      - use: meta-node
+      - use: compute-node
+      - use: frontend
+      - use: compactor
+      - use: oracle
+        image: "goodboy008/oracle-19.3.0-ee:arm-non-cdb@sha256:143248805af603208618c9ec4066cac5cd0b549b24a85836119570c302d61861"
+        user: "RW_VALIDATOR"
+        password: "top_secret"
+        database: "ORCLCDB"
+        pdb: ""
+        startup-scripts: e2e_test/source_inline/cdc/oracle/non_cdb/startup
+
+  ci-source-oracle-non-cdb-cdc-test:
+    config-path: src/config/ci-recovery.toml
+    steps:
+      - use: minio
+      - use: meta-node
+        meta-backend: env
+      - use: compute-node
+        enable-tiered-cache: true
+      - use: frontend
+      - use: compactor
+      - use: oracle
+        address: oracle-non-cdb
+        user: "RW_VALIDATOR"
+        password: "top_secret"
+        database: "ORCLCDB"
+        pdb: ""
+        user-managed: true
+
   ci-source-cdc-test:
     config-path: src/config/ci-recovery.toml
     steps:
@@ -1773,7 +1808,7 @@ template:
     # to serve at the above address and port in any way they see fit.
     user-managed: false
 
-  # Oracle Database Free service backed by Docker.
+  # Oracle Database service backed by Docker. The default is Oracle Database Free.
   oracle:
     id: oracle-${port}
 
@@ -1783,12 +1818,16 @@ template:
     user: "C##RW_VALIDATOR"
     password: "OracleTest123"
     database: "FREE"
+    # The pluggable database that holds the test data. Leave empty for a non-CDB.
     pdb: "FREEPDB1"
 
     user-managed: false
 
     # Keep the official Oracle image as an external test dependency.
     image: "container-registry.oracle.com/database/free:23.9.0.0"
+
+    # A host directory of `.sql` and `.sh` files that the container runs on each start.
+    startup-scripts: ""
 
     persist-data: false
 

@@ -157,9 +157,14 @@ pub fn generate_risedev_env(services: &Vec<ServiceConfig>) -> String {
                 if !c.user_managed {
                     writeln!(env, r#"ORACLE_CONTAINER="risedev-{}""#, c.id).unwrap();
                 }
+                let pdb_option = if pdb.is_empty() {
+                    String::new()
+                } else {
+                    format!(",database.pdb.name='{pdb}'")
+                };
                 writeln!(
                     env,
-                    r#"RISEDEV_ORACLE_WITH_OPTIONS_COMMON="connector='oracle-cdc',hostname='{host}',port='{port}',username='{user}',password='{password}',database.name='{database}',database.pdb.name='{pdb}'""#,
+                    r#"RISEDEV_ORACLE_WITH_OPTIONS_COMMON="connector='oracle-cdc',hostname='{host}',port='{port}',username='{user}',password='{password}',database.name='{database}'{pdb_option}""#,
                 )
                 .unwrap();
             }

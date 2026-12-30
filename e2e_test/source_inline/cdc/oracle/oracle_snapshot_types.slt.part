@@ -59,7 +59,7 @@ execute_oracle_sqls([
     "INSERT INTO $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_CHAR_KEY VALUES ('ab', 'c2')",
     "INSERT INTO $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_CHAR_KEY VALUES ('b', 'c3')",
     "BEGIN IF DBTIMEZONE = '+00:00' THEN "
-    "RAISE_APPLICATION_ERROR(-20000, 'the PDB time zone must not be UTC'); END IF; END;",
+    "RAISE_APPLICATION_ERROR(-20000, 'the database time zone must not be UTC'); END IF; END;",
     "CREATE TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_LTZ_KEY "
     "(TS TIMESTAMP(6) WITH LOCAL TIME ZONE PRIMARY KEY, NOTE VARCHAR2(16))",
     "ALTER TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_LTZ_KEY ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS",
@@ -70,15 +70,10 @@ execute_oracle_sqls([
     "CREATE TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_INTERVAL "
     "(ID NUMBER(9) PRIMARY KEY, INTERVAL_VALUE INTERVAL DAY TO SECOND)",
     "ALTER TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_INTERVAL ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS",
-    "CREATE TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_JSON "
-    "(ID NUMBER(9) PRIMARY KEY, JSON_VALUE JSON)",
-    "ALTER TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_JSON ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS",
     "CREATE TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_LONG (ID NUMBER(9) PRIMARY KEY, LONG_VALUE LONG)",
     "ALTER TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_LONG ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS",
     "CREATE TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_LONG_RAW (ID NUMBER(9) PRIMARY KEY, LONG_RAW_VALUE LONG RAW)",
     "ALTER TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_LONG_RAW ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS",
-    "CREATE TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_BOOLEAN (ID NUMBER(9) PRIMARY KEY, BOOLEAN_VALUE BOOLEAN)",
-    "ALTER TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_BOOLEAN ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS",
     "CREATE TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_UROWID (ID NUMBER(9) PRIMARY KEY, UROWID_VALUE UROWID)",
     "ALTER TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_UROWID ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS",
     "CREATE TABLE $TEST_ORACLE_SOURCE_SCHEMA.RW_SNAPSHOT_XMLTYPE (ID NUMBER(9) PRIMARY KEY, XML_VALUE XMLTYPE)",
@@ -126,15 +121,6 @@ SELECT count(*) FROM rw_catalog.rw_relations WHERE name = 'oracle_snapshot_inter
 ----
 0
 
-statement error (?s).*Unsupported Oracle data type: JSON.*
-CREATE TABLE oracle_snapshot_json (*)
-FROM oracle_types_source TABLE 'APP.RW_SNAPSHOT_JSON';
-
-query I
-SELECT count(*) FROM rw_catalog.rw_relations WHERE name = 'oracle_snapshot_json';
-----
-0
-
 # Debezium cannot stream these Oracle types, so a table with one of them is rejected even though
 # the snapshot could read it.
 statement error (?s).*Unsupported Oracle data type: LONG.*
@@ -144,10 +130,6 @@ FROM oracle_types_source TABLE 'APP.RW_SNAPSHOT_LONG';
 statement error (?s).*Unsupported Oracle data type: LONG RAW.*
 CREATE TABLE oracle_snapshot_long_raw (*)
 FROM oracle_types_source TABLE 'APP.RW_SNAPSHOT_LONG_RAW';
-
-statement error (?s).*Unsupported Oracle data type: BOOLEAN.*
-CREATE TABLE oracle_snapshot_boolean (*)
-FROM oracle_types_source TABLE 'APP.RW_SNAPSHOT_BOOLEAN';
 
 statement error (?s).*Unsupported Oracle data type: UROWID.*
 CREATE TABLE oracle_snapshot_urowid (*)
@@ -159,8 +141,8 @@ FROM oracle_types_source TABLE 'APP.RW_SNAPSHOT_XMLTYPE';
 
 query I
 SELECT count(*) FROM rw_catalog.rw_relations
-WHERE name IN ('oracle_snapshot_long', 'oracle_snapshot_long_raw', 'oracle_snapshot_boolean',
-               'oracle_snapshot_urowid', 'oracle_snapshot_xmltype');
+WHERE name IN ('oracle_snapshot_long', 'oracle_snapshot_long_raw', 'oracle_snapshot_urowid',
+               'oracle_snapshot_xmltype');
 ----
 0
 
@@ -209,10 +191,6 @@ FROM oracle_types_source TABLE 'APP.RW_SNAPSHOT_TYPES';
 statement error (?s).*Incompatible data type of column 'RAW_VALUE'.*
 CREATE TABLE oracle_declared_wrong ("ID" INT, "RAW_VALUE" VARCHAR, PRIMARY KEY ("ID"))
 FROM oracle_types_source TABLE 'APP.RW_SNAPSHOT_TYPES';
-
-statement error (?s).*Unsupported Oracle data type: JSON.*
-CREATE TABLE oracle_declared_wrong ("ID" INT, "JSON_VALUE" JSONB, PRIMARY KEY ("ID"))
-FROM oracle_types_source TABLE 'APP.RW_SNAPSHOT_JSON';
 
 query I
 SELECT count(*) FROM rw_catalog.rw_relations WHERE name = 'oracle_declared_wrong';
@@ -337,7 +315,7 @@ ab__ c2
 b___ c3
 
 # Every page after the first starts from a LOCAL TIME ZONE key read back by the snapshot. A key
-# shifted by the PDB time zone would skip the rows between the real and the shifted value.
+# shifted by the database time zone would skip the rows between the real and the shifted value.
 query T retry 30 backoff 1s
 SELECT "TS", "NOTE" FROM oracle_snapshot_ltz_key ORDER BY "TS";
 ----

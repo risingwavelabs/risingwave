@@ -1,0 +1,2 @@
+include require_non_cdb.slt.part
+include ../oracle_live_page_backfill_long_large_transactions.slt.part

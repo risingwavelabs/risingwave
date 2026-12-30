@@ -258,6 +258,24 @@ steps:
     timeout_in_minutes: 45
     retry: *auto-retry
 
+  - label: "end-to-end oracle non-cdb cdc source test"
+    key: "e2e-test-release-source-oracle-non-cdb-cdc"
+    command: "ci/scripts/e2e-source-oracle-non-cdb-cdc-test.sh -p ci-release"
+    if: |
+      !(build.pull_request.labels includes "ci/main-cron/run-selected") && build.env("CI_STEPS") == null
+      || build.pull_request.labels includes "ci/run-e2e-cdc-source-tests"
+      || build.env("CI_STEPS") =~ /(^|,)e2e-cdc-source-tests?(,|$$)/
+    depends_on:
+      - "build"
+      - "build-other"
+    plugins:
+      - docker-compose#v5.5.0:
+          <<: *docker-compose
+          run: source-oracle-non-cdb-cdc-test-env
+      - ./ci/plugins/upload-failure-logs
+    timeout_in_minutes: 45
+    retry: *auto-retry
+
   - label: "end-to-end pulsar source test"
     key: "e2e-test-release-source-pulsar"
     command: "ci/scripts/e2e-source-pulsar-test.sh -p ci-release"

@@ -14,6 +14,7 @@ from oracle_test_utils import (
     TEST_ORACLE_PASSWORD,
     TEST_ORACLE_PDB,
     TEST_ORACLE_SOURCE_SCHEMA,
+    TEST_ORACLE_SOURCE_SERVICE,
     TEST_ORACLE_USER,
     HookContext,
     _backfill_state_table,
@@ -64,7 +65,7 @@ def create_default_schema(context: HookContext) -> None:
     check_success(context)
     schema = TEST_ORACLE_SOURCE_SCHEMA
     password = TEST_ORACLE_PASSWORD.replace('"', '""')
-    with _connect_as_sys(TEST_ORACLE_PDB) as connection:
+    with _connect_as_sys(TEST_ORACLE_SOURCE_SERVICE) as connection:
         with connection.cursor() as cursor:
             try:
                 cursor.execute(
@@ -81,7 +82,7 @@ def create_default_schema(context: HookContext) -> None:
 def create_default_heartbeat_tables(context: HookContext, *, owners=None) -> None:
     check_success(context)
     owners = [TEST_ORACLE_USER] if owners is None else owners
-    with _connect_as_sys(TEST_ORACLE_PDB) as connection:
+    with _connect_as_sys(TEST_ORACLE_SOURCE_SERVICE) as connection:
         with connection.cursor() as cursor:
             for owner in owners:
                 owner = _normalize_identifier(owner, "owner")
@@ -121,7 +122,7 @@ def check_heartbeat_creation_error(
     pdb = TEST_ORACLE_PDB
     user = TEST_ORACLE_USER
     qualified_name = f'"{owner}"."{TEST_ORACLE_HEARTBEAT_TABLE}"'
-    lines = [f'ALTER SESSION SET CONTAINER = "{pdb}";']
+    lines = [f'ALTER SESSION SET CONTAINER = "{pdb}";'] if pdb else []
     if create_table:
         lines.append(
             f"CREATE TABLE {qualified_name} "
@@ -198,7 +199,7 @@ def check_heartbeat_seed(
     owner = _normalize_identifier(owner, "owner")
     deadline = time.monotonic() + timeout
     while True:
-        with _connect_as_sys(TEST_ORACLE_PDB) as connection:
+        with _connect_as_sys(TEST_ORACLE_SOURCE_SERVICE) as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
                     f'SELECT HEARTBEAT FROM "{owner}"."{table}" WHERE ID = 1'
@@ -412,6 +413,11 @@ def check_heartbeat_progress(
                 scn = int(offset["sourceOffset"]["scn"])
                 if scn <= 0:
                     raise RuntimeError(f"invalid heartbeat SCN: {offset}")
+                if previous_scn is None and scn == int(
+                    offset["sourceOffset"]["snapshot_scn"]
+                ):
+                    time.sleep(interval)
+                    continue
                 if previous_scn is not None:
                     if scn < previous_scn:
                         raise RuntimeError(

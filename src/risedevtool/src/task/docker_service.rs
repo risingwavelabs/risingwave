@@ -63,6 +63,14 @@ pub trait DockerServiceConfig: Send + 'static {
         None
     }
 
+    /// The host directories to mount into the container, e.g. `("ci/conf", "/etc/conf")`.
+    ///
+    /// The first element of the tuple is the host path, resolved against the current
+    /// directory if relative. The second is the path in the container.
+    fn volumes(&self) -> Vec<(String, String)> {
+        vec![]
+    }
+
     /// Network latency in milliseconds to add to the container.
     ///
     /// `Some` if latency should be added, `None` otherwise.
@@ -133,6 +141,12 @@ where
             fs_err::create_dir_all(&path)?;
             cmd.arg("-v")
                 .arg(format!("{}:{}", path.to_string_lossy(), data_path));
+        }
+
+        for (host, container) in self.config.volumes() {
+            let host = env::current_dir()?.join(host);
+            cmd.arg("-v")
+                .arg(format!("{}:{}", host.to_string_lossy(), container));
         }
 
         cmd.arg(self.config.image());
