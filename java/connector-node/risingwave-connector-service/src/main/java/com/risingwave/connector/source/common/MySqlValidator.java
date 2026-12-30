@@ -241,20 +241,24 @@ public class MySqlValidator extends CdcSourceValidator implements AutoCloseable 
     }
 
     private void validateTableSchema() throws SQLException {
-        // check whether table exist
         var dbName = config.getDbName();
         var tableName = config.getTableName();
         try (var stmt = jdbcConnection.prepareStatement(ValidatorUtils.getSql("mysql.table"))) {
             stmt.setString(1, dbName);
             stmt.setString(2, tableName);
-            var res = stmt.executeQuery();
-            while (res.next()) {
-                var ret = res.getInt(1);
-                if (ret == 0) {
+            try (var res = stmt.executeQuery()) {
+                if (!res.next()) {
                     throw ValidatorUtils.invalidArgument(
                             String.format(
                                     "%s table '%s' doesn't exist", databaseTypeName, tableName));
                 }
+                checkTableName(
+                        databaseTypeName,
+                        isBackfillTable,
+                        dbName,
+                        tableName,
+                        res.getString(1),
+                        res.getString(2));
             }
         }
 
@@ -345,6 +349,32 @@ public class MySqlValidator extends CdcSourceValidator implements AutoCloseable 
         if (null != jdbcConnection) {
             jdbcConnection.close();
         }
+    }
+
+    static void checkTableName(
+            String databaseTypeName,
+            boolean isBackfillTable,
+            String dbName,
+            String tableName,
+            String catalogDbName,
+            String catalogTableName) {
+        // Only tables on shared sources route events by exact database.table spelling.
+        // Legacy dedicated sources can still be validated during recovery.
+        if (!isBackfillTable
+                || (dbName.equals(catalogDbName) && tableName.equals(catalogTableName))) {
+            return;
+        }
+        var message =
+                String.format(
+                        "%s table '%s.%s' differs in case from the upstream catalog. Use the exact table name '%s.%s'.",
+                        databaseTypeName, dbName, tableName, catalogDbName, catalogTableName);
+        if (!dbName.equals(catalogDbName)) {
+            message +=
+                    String.format(
+                            " Create a new source with '%s' in 'database.name'. ALTER SOURCE cannot change this property.",
+                            catalogDbName);
+        }
+        throw ValidatorUtils.invalidArgument(message);
     }
 
     static void primaryKeyCheck(List<String> expectedPkFields, List<String> pkFields)

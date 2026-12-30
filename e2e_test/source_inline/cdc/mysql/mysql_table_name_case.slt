@@ -1,0 +1,74 @@
+control substitution on
+
+statement ok
+drop source if exists s_mysql_name_case cascade;
+
+# Mode 1 lowercases Orders. Mode 2 preserves it. Only mode 0 permits a distinct orders.
+let catalog_name, other_name
+select case when name_mode = 1 then 'orders' else 'Orders' end,
+       case when name_mode = 0 then 'orders' else 'other_orders' end
+from mysql_query('$MYSQL_HOST', '$MYSQL_TCP_PORT', '$RISEDEV_MYSQL_USER', '$MYSQL_PWD',
+                 'information_schema', 'select @@lower_case_table_names as name_mode');
+
+system ok
+mysql <<'EOF_MYSQL'
+DROP DATABASE IF EXISTS mysql_name_case;
+CREATE DATABASE mysql_name_case;
+USE mysql_name_case;
+CREATE TABLE Orders (id INT PRIMARY KEY, v INT);
+CREATE TABLE $other_name (id INT PRIMARY KEY, v INT);
+INSERT INTO Orders VALUES (1, 10), (2, 20);
+INSERT INTO $other_name VALUES (4, 40);
+EOF_MYSQL
+
+statement ok
+create source s_mysql_name_case with (
+  ${RISEDEV_MYSQL_WITH_OPTIONS_COMMON},
+  username = '$RISEDEV_MYSQL_USER',
+  password = '$MYSQL_PWD',
+  database.name = 'mysql_name_case'
+);
+
+# Mode 0 cannot resolve ORDERS. Modes 1 and 2 must reject it even though snapshot SQL succeeds.
+statement error MySQL table doesn't define the primary key|Use the exact table name 'mysql_name_case\.[Oo]rders'
+create table rw_wrong_case (*)
+from s_mysql_name_case table 'mysql_name_case.ORDERS';
+
+statement ok
+create table rw_orders (*) from s_mysql_name_case table 'mysql_name_case.${catalog_name}';
+
+statement ok
+create table rw_other_orders (*) from s_mysql_name_case table 'mysql_name_case.${other_name}';
+
+query TII retry 20 backoff 1s
+select 'orders', * from rw_orders
+union all select 'other', * from rw_other_orders
+order by 2;
+----
+orders 1 10
+orders 2 20
+other 4 40
+
+system ok
+mysql mysql_name_case <<'EOF_MYSQL'
+UPDATE Orders SET v = 11 WHERE id = 1;
+DELETE FROM Orders WHERE id = 2;
+INSERT INTO Orders VALUES (3, 30);
+INSERT INTO $other_name VALUES (5, 50);
+EOF_MYSQL
+
+query TII retry 20 backoff 1s
+select 'orders', * from rw_orders
+union all select 'other', * from rw_other_orders
+order by 2;
+----
+orders 1 11
+orders 3 30
+other 4 40
+other 5 50
+
+statement ok
+drop source s_mysql_name_case cascade;
+
+system ok
+mysql -e "DROP DATABASE mysql_name_case;"
