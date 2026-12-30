@@ -315,14 +315,17 @@ pub struct StreamingUploadWriter {
 }
 
 impl StreamingUploadWriter {
-    pub fn new(
+    pub async fn new(
         object_id: HummockSstableObjectId,
         sstable_store: SstableStoreRef,
-        object_uploader: ObjectStreamingUploader,
-        created_at: u64,
         options: SstableWriterOptions,
-    ) -> Self {
-        Self {
+    ) -> HummockResult<Self> {
+        // The `last_modified` of an S3 multipart upload is the time when the upload is initiated,
+        // rather than completed.
+        let created_at = unix_timestamp_secs();
+        let path = sstable_store.get_sst_data_path(object_id);
+        let object_uploader = sstable_store.create_streaming_uploader(&path).await?;
+        Ok(Self {
             object_id,
             sstable_store,
             policy: options.policy,
@@ -331,7 +334,7 @@ impl StreamingUploadWriter {
             data_len: 0,
             tracker: options.tracker,
             created_at,
-        }
+        })
     }
 
     /// Returns the upload future directly instead of wrapping it in an `async` body, so the
@@ -441,19 +444,7 @@ impl SstableWriterFactory for StreamingSstableWriterFactory {
         object_id: impl Into<HummockSstableObjectId> + Send,
         options: SstableWriterOptions,
     ) -> HummockResult<Self::Writer> {
-        let object_id = object_id.into();
-        let path = self.sstable_store.get_sst_data_path(object_id);
-        // The `last_modified` of an S3 multipart upload is the time when the upload is initiated,
-        // rather than completed.
-        let created_at = unix_timestamp_secs();
-        let uploader = self.sstable_store.create_streaming_uploader(&path).await?;
-        Ok(StreamingUploadWriter::new(
-            object_id,
-            self.sstable_store.clone(),
-            uploader,
-            created_at,
-            options,
-        ))
+        StreamingUploadWriter::new(object_id.into(), self.sstable_store.clone(), options).await
     }
 }
 
