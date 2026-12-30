@@ -968,7 +968,11 @@ impl fmt::Display for WindowFrame {
             WindowFrameBounds::Gap(gap) => {
                 write!(f, "WITH GAP {}", gap)
             }
+        }?;
+        if let Some(exclusion) = self.exclusion {
+            write!(f, " {}", exclusion)?;
         }
+        Ok(())
     }
 }
 
