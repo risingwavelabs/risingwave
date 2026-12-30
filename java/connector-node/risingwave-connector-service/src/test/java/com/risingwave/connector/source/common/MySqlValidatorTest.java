@@ -28,6 +28,51 @@ import org.junit.Test;
 
 public class MySqlValidatorTest {
     @Test
+    public void testSharedTableNameMustMatchCatalog() {
+        for (var database : List.of("MySQL", "MariaDB")) {
+            MySqlValidator.checkTableName(database, true, "case_db", "Orders", "case_db", "Orders");
+            assertTableNameMismatch(database, "Orders", "orders");
+            // lower_case_table_names=2 preserves the original spelling.
+            assertTableNameMismatch(database, "orders", "Orders");
+        }
+    }
+
+    private static void assertTableNameMismatch(String database, String requested, String catalog) {
+        var error =
+                assertThrows(
+                        StatusRuntimeException.class,
+                        () ->
+                                MySqlValidator.checkTableName(
+                                        database, true, "case_db", requested, "case_db", catalog));
+        assertEquals(Status.Code.INVALID_ARGUMENT, error.getStatus().getCode());
+        assertTrue(error.getMessage().contains(database + " table 'case_db." + requested + "'"));
+        assertTrue(
+                error.getMessage().contains("Use the exact table name 'case_db." + catalog + "'"));
+        assertFalse(error.getMessage().contains("database.name"));
+    }
+
+    @Test
+    public void testDatabaseMismatchSuggestsCreatingNewSource() {
+        var error =
+                assertThrows(
+                        StatusRuntimeException.class,
+                        () ->
+                                MySqlValidator.checkTableName(
+                                        "MySQL", true, "Case_DB", "orders", "case_db", "orders"));
+        assertEquals(Status.Code.INVALID_ARGUMENT, error.getStatus().getCode());
+        assertTrue(error.getMessage().contains("Use the exact table name 'case_db.orders'"));
+        assertTrue(
+                error.getMessage()
+                        .contains("Create a new source with 'case_db' in 'database.name'"));
+        assertTrue(error.getMessage().contains("ALTER SOURCE cannot change this property"));
+    }
+
+    @Test
+    public void testLegacyDedicatedSourceAllowsCatalogCaseMismatch() {
+        MySqlValidator.checkTableName("MySQL", false, "Case_DB", "Orders", "case_db", "orders");
+    }
+
+    @Test
     public void testPrimaryKeyMismatch() {
         for (var upstream :
                 List.of(
