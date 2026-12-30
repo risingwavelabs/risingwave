@@ -21,6 +21,7 @@ use futures::future::select_all;
 use itertools::Itertools;
 use reqwest::{Method, Url};
 use risingwave_common::util::retry::exponential_backoff;
+use risingwave_connector_codec::common::protobuf::is_bundled_pb;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use thiserror_ext::AsReport as _;
@@ -119,6 +120,18 @@ pub struct Client {
 pub struct ConcurrentRequestError {
     errs: Vec<itertools::Either<RequestError, tokio::task::JoinError>>,
     context: String,
+}
+
+impl ConcurrentRequestError {
+    /// Every registry URL answered that the subject or version does not exist. If one of them
+    /// failed in another way, it may still have the subject.
+    fn is_not_found(&self) -> bool {
+        !self.errs.is_empty()
+            && self
+                .errs
+                .iter()
+                .all(|e| matches!(e, itertools::Either::Left(e) if e.is_not_found()))
+    }
 }
 
 type SrResult<T> = Result<T, ConcurrentRequestError>;
@@ -321,12 +334,29 @@ impl Client {
     ) -> SrResult<(Subject, Vec<Subject>)> {
         let mut subjects = vec![];
         let mut visited = HashSet::new();
-        let mut queue = vec![(subject.to_owned(), "latest".to_owned())];
+        // (reference name, subject, version)
+        let mut queue = vec![(String::new(), subject.to_owned(), "latest".to_owned())];
         // use bfs to get all references
-        while let Some((subject, version)) = queue.pop() {
-            let res: GetBySubjectResp = self
+        while let Some((name, subject, version)) = queue.pop() {
+            let res: GetBySubjectResp = match self
                 .concurrent_req(Method::GET, &["subjects", &subject, "versions", &version])
-                .await?;
+                .await
+            {
+                Ok(res) => res,
+                // Well-known files may be missing from the registry, or not visible to this client.
+                // `compile_pb` can resolve them without the registry.
+                Err(e) if e.is_not_found() && is_bundled_pb(&name) => {
+                    tracing::warn!(
+                        name,
+                        subject,
+                        version,
+                        "referenced subject not found in schema registry, using the bundled file"
+                    );
+                    // Not marked visited, so another version can still come from the registry.
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let ref_subject = Subject {
                 schema: ConfluentSchema {
                     id: res.id,
@@ -341,7 +371,7 @@ impl Client {
                 res.references
                     .into_iter()
                     .filter(|r| !visited.contains(&r.subject))
-                    .map(|r| (r.subject, r.version.to_string())),
+                    .map(|r| (r.name, r.subject, r.version.to_string())),
             );
         }
         let origin_subject = subjects.remove(0);

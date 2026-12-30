@@ -13,4 +13,4 @@
 // limitations under the License.
 
 mod compiler;
-pub use compiler::compile_pb;
+pub use compiler::{compile_pb, is_bundled_pb};
