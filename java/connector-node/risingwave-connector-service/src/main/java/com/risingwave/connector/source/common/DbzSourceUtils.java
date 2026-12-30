@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import javax.management.JMException;
 import javax.management.MBeanServer;
 import javax.management.MalformedObjectNameException;
@@ -76,7 +77,14 @@ public class DbzSourceUtils {
         var jdbcUrl = ValidatorUtils.getJdbcUrl(SourceTypeE.POSTGRES, dbHost, dbPort, dbName);
         var user = properties.get(DbzConnectorConfig.USER);
         var password = properties.get(DbzConnectorConfig.PASSWORD);
-        try (var jdbcConnection = DriverManager.getConnection(jdbcUrl, user, password)) {
+        var props = new java.util.Properties();
+        props.setProperty("user", user);
+        if (password != null) {
+            props.setProperty("password", password);
+        }
+        props.setProperty("loginTimeout", "10");
+        try (var jdbcConnection = DriverManager.getConnection(jdbcUrl, props)) {
+            jdbcConnection.setNetworkTimeout(Runnable::run, 30_000);
             boolean isPubExist = false;
             try (var stmt =
                     jdbcConnection.prepareStatement(
@@ -140,17 +148,21 @@ public class DbzSourceUtils {
     }
 
     public static boolean waitForStreamingRunning(
-            SourceTypeE sourceType, String dbServerName, int waitStreamingStartTimeout) {
+            SourceTypeE sourceType,
+            String dbServerName,
+            int waitStreamingStartTimeout,
+            BooleanSupplier shouldContinue) {
         // Wait for streaming source of source that supported backfill
         LOG.info("Waiting for streaming source of {} to start", dbServerName);
         if (sourceType == SourceTypeE.MYSQL) {
-            return waitForStreamingRunningInner("mysql", dbServerName, waitStreamingStartTimeout);
+            return waitForStreamingRunningInner(
+                    "mysql", dbServerName, waitStreamingStartTimeout, shouldContinue);
         } else if (sourceType == SourceTypeE.POSTGRES) {
             return waitForStreamingRunningInner(
-                    "postgres", dbServerName, waitStreamingStartTimeout);
+                    "postgres", dbServerName, waitStreamingStartTimeout, shouldContinue);
         } else if (sourceType == SourceTypeE.SQL_SERVER) {
             return waitForStreamingRunningInner(
-                    "sql_server", dbServerName, waitStreamingStartTimeout);
+                    "sql_server", dbServerName, waitStreamingStartTimeout, shouldContinue);
         } else {
             LOG.info("Unsupported backfill source, just return true for {}", dbServerName);
             return true;
@@ -158,9 +170,15 @@ public class DbzSourceUtils {
     }
 
     private static boolean waitForStreamingRunningInner(
-            String connector, String dbServerName, int waitStreamingStartTimeout) {
+            String connector,
+            String dbServerName,
+            int waitStreamingStartTimeout,
+            BooleanSupplier shouldContinue) {
         int pollCount = 0;
         while (!isStreamingRunning(connector, dbServerName, "streaming")) {
+            if (!shouldContinue.getAsBoolean()) {
+                return false;
+            }
             if (pollCount > waitStreamingStartTimeout) {
                 LOG.error(
                         "Debezium streaming source of {} failed to start in timeout {}",

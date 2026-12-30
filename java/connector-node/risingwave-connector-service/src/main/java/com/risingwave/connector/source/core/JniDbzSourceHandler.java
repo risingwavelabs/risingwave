@@ -32,7 +32,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -40,18 +42,17 @@ import org.slf4j.LoggerFactory;
 public class JniDbzSourceHandler {
     static final Logger LOG = LoggerFactory.getLogger(JniDbzSourceHandler.class);
 
+    private static final ConcurrentHashMap<Long, DbzCdcEngineRunner> sourceOwners =
+            new ConcurrentHashMap<>();
+
     private final DbzConnectorConfig config;
     private final DbzCdcEngineRunner runner;
     private final CdcSourceChannel channel;
 
     public JniDbzSourceHandler(DbzConnectorConfig config, CdcSourceChannel channel) {
         this.config = config;
-        this.runner = DbzCdcEngineRunner.create(config, channel);
+        this.runner = new DbzCdcEngineRunner(config);
         this.channel = channel;
-
-        if (runner == null) {
-            throw new CdcConnectorException("Failed to create engine runner");
-        }
     }
 
     public long getSourceId() {
@@ -124,15 +125,31 @@ public class JniDbzSourceHandler {
 
     public void start() {
         try {
-            // register handler to the registry
-            JniDbzSourceRegistry.register(this);
+            // A null send only probes receiver liveness; it does not enqueue a message.
+            BooleanSupplier receiverOpen = () -> this.channel.send(null);
+            boolean ownershipAcquired =
+                    awaitSourceOwnership(
+                            this.getSourceId(),
+                            this.config.getWaitStreamingStartTimeout(),
+                            this.runner,
+                            receiverOpen);
+            if (!ownershipAcquired) {
+                return;
+            }
 
-            // Start the engine
-            var startOk = runner.start();
-            if (!sendHandshakeMessage(runner, channel, startOk)) {
+            try {
+                this.runner.initializeJNI(this.channel);
+                JniDbzSourceRegistry.register(this);
+            } catch (RuntimeException | Error e) {
+                this.runner.abortStartup(e);
+                throw e;
+            }
+
+            var startOk = this.runner.startJNI(receiverOpen);
+            if (!this.sendHandshakeMessage(this.channel, startOk)) {
                 LOG.error(
                         "Failed to send handshake message to channel. sourceId={}",
-                        config.getSourceId());
+                        this.config.getSourceId());
                 return;
             }
 
@@ -172,20 +189,50 @@ public class JniDbzSourceHandler {
             // The receiver in rust `CdcSplitReader` is relying on the Err to be sent for
             // correct error propagation.
             channel.sendError(t.getMessage());
-
+        } finally {
             try {
                 runner.stop();
             } catch (Exception e) {
                 LOG.warn("Failed to stop Engine#{}", config.getSourceId(), e);
+            } finally {
+                // remove the handler from registry
+                JniDbzSourceRegistry.unregister(this);
             }
-        } finally {
-            // remove the handler from registry
-            JniDbzSourceRegistry.unregister(this);
         }
     }
 
-    private boolean sendHandshakeMessage(
-            DbzCdcEngineRunner runner, CdcSourceChannel channel, boolean startOk) throws Exception {
+    static boolean awaitSourceOwnership(
+            long sourceId,
+            int timeoutSeconds,
+            DbzCdcEngineRunner runner,
+            BooleanSupplier receiverOpen)
+            throws InterruptedException {
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
+
+        while (receiverOpen.getAsBoolean()) {
+            var previous = sourceOwners.putIfAbsent(sourceId, runner);
+
+            if (previous == null) {
+                runner.onTermination(() -> sourceOwners.remove(sourceId, runner));
+
+                return true;
+            }
+
+            long remainingNanos = deadlineNanos - System.nanoTime();
+
+            if (remainingNanos <= 0) {
+                throw new IllegalStateException(
+                        "Timed out waiting for previous CDC engine for source " + sourceId);
+            }
+
+            previous.awaitTermination(100, TimeUnit.MILLISECONDS);
+        }
+
+        return false;
+    }
+
+    private boolean sendHandshakeMessage(CdcSourceChannel channel, boolean startOk)
+            throws Exception {
         // send a handshake message to notify the Source executor
         // if the handshake is not ok, the split reader will return error to source
         // actor
