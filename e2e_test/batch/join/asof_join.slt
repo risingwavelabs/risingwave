@@ -168,3 +168,32 @@ drop table t1;
 
 statement ok
 drop table t2;
+
+# A WHERE on the right side of an ASOF inner join filters the joined rows. It must not
+# remove candidates before the closest one is chosen.
+statement ok
+create table trades (id int primary key, sym int, ts timestamp);
+
+statement ok
+create table quotes (id int primary key, sym int, price int, ts timestamp);
+
+statement ok
+insert into quotes values (1, 1, 5, '2026-01-01 10:00:00'), (2, 1, -1, '2026-01-01 10:00:05');
+
+statement ok
+insert into trades values (12, 1, '2026-01-01 10:00:08');
+
+query III
+SELECT t.id, q.id, q.price FROM trades t ASOF JOIN quotes q ON t.sym = q.sym AND q.ts <= t.ts WHERE q.price > 0;
+----
+
+query III
+SELECT t.id, q.id, q.price FROM trades t ASOF JOIN quotes q ON t.sym = q.sym AND q.ts <= t.ts WHERE q.price < 0;
+----
+12 2 -1
+
+statement ok
+drop table trades;
+
+statement ok
+drop table quotes;
