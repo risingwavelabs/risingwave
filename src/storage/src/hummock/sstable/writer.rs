@@ -14,6 +14,7 @@
 
 use std::future::{Future, ready};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use bytes::Bytes;
 use fail::fail_point;
@@ -32,6 +33,13 @@ use crate::hummock::{
     CachePolicy, HummockResult, RecentFilterTrait, SstableBlockIndex, SstableBuilderOptions,
     SstableMeta, SstableStore, SstableStoreRef,
 };
+
+fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("Clock may have gone backwards")
+        .as_secs()
+}
 
 /// A consumer of SST data.
 pub trait SstableWriter: Send {
@@ -55,6 +63,10 @@ pub trait SstableWriter: Send {
 
     /// Get the length of data that has already been written.
     fn data_len(&self) -> usize;
+
+    /// Unix timestamp in seconds that precedes the start of the upload, and thus the
+    /// `last_modified` of the object. Call it right before `finish`.
+    fn created_at(&self) -> u64;
 }
 
 /// Append SST data to a buffer. Used for tests and benchmarks.
@@ -104,6 +116,11 @@ impl SstableWriter for InMemWriter {
 
     fn data_len(&self) -> usize {
         self.buf.len()
+    }
+
+    fn created_at(&self) -> u64 {
+        // Nothing is uploaded before `finish`.
+        unix_timestamp_secs()
     }
 }
 
@@ -276,6 +293,11 @@ impl SstableWriter for BatchUploadWriter {
     fn data_len(&self) -> usize {
         self.buf.len()
     }
+
+    fn created_at(&self) -> u64 {
+        // Nothing is uploaded before `finish`.
+        unix_timestamp_secs()
+    }
 }
 
 pub struct StreamingUploadWriter {
@@ -288,16 +310,22 @@ pub struct StreamingUploadWriter {
     blocks: Vec<Block>,
     data_len: usize,
     tracker: Option<MemoryTracker>,
+    /// Taken before `object_uploader` is created. See [`SstableWriter::created_at`].
+    created_at: u64,
 }
 
 impl StreamingUploadWriter {
-    pub fn new(
+    pub async fn new(
         object_id: HummockSstableObjectId,
         sstable_store: SstableStoreRef,
-        object_uploader: ObjectStreamingUploader,
         options: SstableWriterOptions,
-    ) -> Self {
-        Self {
+    ) -> HummockResult<Self> {
+        // The `last_modified` of an S3 multipart upload is the time when the upload is initiated,
+        // rather than completed.
+        let created_at = unix_timestamp_secs();
+        let path = sstable_store.get_sst_data_path(object_id);
+        let object_uploader = sstable_store.create_streaming_uploader(&path).await?;
+        Ok(Self {
             object_id,
             sstable_store,
             policy: options.policy,
@@ -305,7 +333,8 @@ impl StreamingUploadWriter {
             blocks: Vec::new(),
             data_len: 0,
             tracker: options.tracker,
-        }
+            created_at,
+        })
     }
 
     /// Returns the upload future directly instead of wrapping it in an `async` body, so the
@@ -390,6 +419,10 @@ impl SstableWriter for StreamingUploadWriter {
     fn data_len(&self) -> usize {
         self.data_len
     }
+
+    fn created_at(&self) -> u64 {
+        self.created_at
+    }
 }
 
 pub struct StreamingSstableWriterFactory {
@@ -411,15 +444,7 @@ impl SstableWriterFactory for StreamingSstableWriterFactory {
         object_id: impl Into<HummockSstableObjectId> + Send,
         options: SstableWriterOptions,
     ) -> HummockResult<Self::Writer> {
-        let object_id = object_id.into();
-        let path = self.sstable_store.get_sst_data_path(object_id);
-        let uploader = self.sstable_store.create_streaming_uploader(&path).await?;
-        Ok(StreamingUploadWriter::new(
-            object_id,
-            self.sstable_store.clone(),
-            uploader,
-            options,
-        ))
+        StreamingUploadWriter::new(object_id.into(), self.sstable_store.clone(), options).await
     }
 }
 
