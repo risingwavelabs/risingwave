@@ -105,10 +105,7 @@ pub fn s3_client(
 }
 
 // TODO(Tao): Probably we should never allow to use S3 URI.
-pub async fn load_file_descriptor_from_s3(
-    location: &Url,
-    config: &AwsAuthProps,
-) -> ConnectorResult<Vec<u8>> {
+pub async fn load_file_from_s3(location: &Url, config: &AwsAuthProps) -> ConnectorResult<Vec<u8>> {
     let bucket = location
         .domain()
         .with_context(|| format!("illegal file path {}", location))?;

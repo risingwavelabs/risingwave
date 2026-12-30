@@ -23,7 +23,7 @@ use risingwave_common::bail;
 use risingwave_common::types::{Datum, DatumCow, DatumRef, ScalarRefImpl};
 use risingwave_pb::data::DataType as PbDataType;
 
-use crate::aws_utils::load_file_descriptor_from_s3;
+use crate::aws_utils::load_file_from_s3;
 use crate::connector_common::{AwsAuthProps, GcsAuthProps};
 use crate::error::ConnectorResult;
 use crate::source::SourceMeta;
@@ -117,9 +117,7 @@ pub(super) async fn bytes_from_url(
                 .with_context(|| format!("failed to read file from `{}`", path.display()))?)
         }
         "https" | "http" => Ok(download_from_http(url).await?.into()),
-        "s3" if let Some(aws_config) = aws_config => {
-            load_file_descriptor_from_s3(url, aws_config).await
-        }
+        "s3" if let Some(aws_config) = aws_config => load_file_from_s3(url, aws_config).await,
         "gs" if let Some(gcs_config) = gcs_config => load_file_from_gcs(url, gcs_config).await,
         scheme => bail!("path scheme `{scheme}` is not supported"),
     }
