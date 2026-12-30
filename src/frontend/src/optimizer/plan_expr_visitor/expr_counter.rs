@@ -74,3 +74,42 @@ impl ExprVisitor for CseExprCounter {
             .for_each(|expr| self.visit_expr(expr));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::types::DataType;
+
+    use super::*;
+    use crate::expr::{FunctionCallWithLambda, InputRef};
+
+    #[test]
+    fn lambda_calls_are_not_counted_as_incomplete_function_calls() {
+        let input = FunctionCall::new_unchecked(
+            ExprType::Array,
+            vec![InputRef::new(2, DataType::Int32).into()],
+            DataType::Int32.list(),
+        );
+        let mut counter = CseExprCounter::default();
+        for factor in [2, 3] {
+            let body = FunctionCall::new(
+                ExprType::Multiply,
+                vec![
+                    InputRef::new(0, DataType::Int32).into(),
+                    ExprImpl::literal_int(factor),
+                ],
+            )
+            .unwrap()
+            .into();
+            let expr = FunctionCallWithLambda::new_unchecked(
+                ExprType::ArrayTransform,
+                vec![input.clone().into()],
+                body,
+                DataType::Int32.list(),
+            )
+            .into();
+            counter.visit_expr(&expr);
+        }
+        assert_eq!(counter.counter.len(), 1);
+        assert_eq!(counter.counter.get(&input), Some(&2));
+    }
+}

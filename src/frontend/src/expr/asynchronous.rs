@@ -51,7 +51,13 @@ impl ExprVisitor for AsyncAnalyzer {
     }
 
     fn visit_function_call_with_lambda(&mut self, call: &FunctionCallWithLambda) {
-        self.visit_function_call(&call.to_full_function_call());
+        // Lambda functions choose their evaluation mode from their arguments and body.
+        for input in call.inputs().iter().chain([call.lambda_body()]) {
+            self.visit_expr(input);
+            if self.0 {
+                break;
+            }
+        }
     }
 
     fn visit_user_defined_function(&mut self, _: &UserDefinedFunction) {
@@ -72,11 +78,75 @@ impl ExprImpl {
 
 #[cfg(test)]
 mod tests {
-    use risingwave_common::types::{DataType, JsonbVal, StructType};
+    use risingwave_common::types::{DataType, JsonbVal, MapType, StructType};
     use risingwave_expr::expr::{BoxedExpression, build_from_prost};
 
     use super::*;
     use crate::expr::{ExprType, InputRef};
+
+    #[test]
+    fn lambda_classification_matches_built_expressions() {
+        let sleep: ExprImpl = FunctionCall::new_unchecked(
+            ExprType::PgSleep,
+            vec![ExprImpl::literal_f64(0.0)],
+            DataType::Int32,
+        )
+        .into();
+        for async_input in [false, true] {
+            for async_body in [false, true] {
+                let input = if async_input {
+                    FunctionCall::new_unchecked(
+                        ExprType::Array,
+                        vec![sleep.clone()],
+                        DataType::Int32.list(),
+                    )
+                    .into()
+                } else {
+                    InputRef::new(2, DataType::Int32.list()).into()
+                };
+                let body = if async_body {
+                    sleep.clone()
+                } else {
+                    InputRef::new(0, DataType::Int32).into()
+                };
+                let expr: ExprImpl = FunctionCallWithLambda::new_unchecked(
+                    ExprType::ArrayTransform,
+                    vec![input],
+                    body,
+                    DataType::Int32.list(),
+                )
+                .into();
+                let built = build_from_prost(&expr.to_expr_proto()).unwrap();
+                assert_eq!(expr.is_async(), async_input || async_body);
+                assert_eq!(expr.is_async(), matches!(built, BoxedExpression::Async(_)));
+            }
+        }
+
+        let map_type = DataType::Map(MapType::from_kv(DataType::Int32, DataType::Int32));
+        for async_body in [false, true] {
+            let value = if async_body {
+                sleep.clone()
+            } else {
+                InputRef::new(1, DataType::Int32).into()
+            };
+            let body = FunctionCall::new(
+                ExprType::GreaterThan,
+                vec![value, InputRef::new(0, DataType::Int32).into()],
+            )
+            .unwrap()
+            .into();
+            let expr: ExprImpl = FunctionCallWithLambda::new_unchecked(
+                ExprType::MapFilter,
+                vec![InputRef::new(2, map_type.clone()).into()],
+                body,
+                map_type.clone(),
+            )
+            .into();
+            let built = build_from_prost(&expr.to_expr_proto()).unwrap();
+            assert_eq!(expr.is_async(), async_body);
+            assert_eq!(expr.is_async(), matches!(built, BoxedExpression::Async(_)));
+        }
+    }
 
     #[test]
     fn ai_decide_and_its_lazy_parent_are_async() {

@@ -63,6 +63,15 @@ impl FunctionCallWithLambda {
         self.base.inputs()
     }
 
+    pub fn inputs_mut(&mut self) -> &mut [ExprImpl] {
+        self.base.inputs_mut()
+    }
+
+    /// The lambda body uses its own input references, independent of the outer arguments.
+    pub fn lambda_body(&self) -> &ExprImpl {
+        &self.lambda_arg
+    }
+
     pub fn func_type(&self) -> ExprType {
         self.base.func_type()
     }
@@ -71,21 +80,10 @@ impl FunctionCallWithLambda {
         self.base.return_type()
     }
 
-    pub fn base(&self) -> &FunctionCall {
-        &self.base
-    }
-
-    pub fn base_mut(&mut self) -> &mut FunctionCall {
-        &mut self.base
-    }
-
+    /// All children in serialization order. The final child is the lambda body and uses a
+    /// separate input scope from the preceding outer arguments.
     pub fn inputs_with_lambda_arg(&self) -> impl Iterator<Item = &'_ ExprImpl> {
         self.inputs().iter().chain([&self.lambda_arg])
-    }
-
-    pub fn to_full_function_call(&self) -> FunctionCall {
-        let full_inputs = self.inputs_with_lambda_arg().cloned();
-        FunctionCall::new_unchecked(self.func_type(), full_inputs.collect(), self.return_type())
     }
 
     pub fn into_parts(self) -> (ExprType, Vec<ExprImpl>, ExprImpl, DataType) {
