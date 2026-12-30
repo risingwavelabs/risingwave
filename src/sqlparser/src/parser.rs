@@ -12,6 +12,7 @@
 
 //! SQL Parser
 
+use std::collections::HashMap;
 use std::fmt;
 
 use ddl::{AlterRateLimit, AlterRateLimitType, WebhookSourceInfo};
@@ -1010,7 +1011,7 @@ impl Parser<'_> {
 
     /// Check whether parentheses cover a whole grouping item. Scan tokens on a
     /// copy of the cursor so a suffix never forces us to reparse a subquery.
-    fn starts_grouping_list(&self) -> ModalResult<bool> {
+    fn starts_grouping_list(&self, ends: &mut HashMap<usize, Self>) -> ModalResult<bool> {
         let mut lookahead = *self;
         if !lookahead.consume_token(&Token::LParen)
             || lookahead.peek_nth_any_of_keywords(0, &[Keyword::SELECT, Keyword::WITH])
@@ -1018,35 +1019,55 @@ impl Parser<'_> {
             return Ok(false);
         }
 
-        let mut depth = 1;
-        while let Some(token) = lookahead.next_token_no_skip() {
-            match token.token {
-                Token::LParen => depth += 1,
-                Token::RParen if depth == 1 => {
-                    // Field selection and COLLATE are handled by parse_prefix.
-                    return Ok(lookahead.get_next_precedence()? == Precedence::Zero
-                        && lookahead.peek_token() != Token::Period
-                        && !lookahead.peek_nth_any_of_keywords(0, &[Keyword::COLLATE]));
+        // A cursor's remaining length identifies its position within this item.
+        // Save the cursor after each nested ')' so recursive calls skip the scan.
+        if let Some(&end) = ends.get(&lookahead.0.len()) {
+            lookahead = end;
+        } else {
+            let mut opens = Vec::new();
+            loop {
+                let Some(token) = lookahead.next_token_no_skip() else {
+                    // Let the expression parser report an unmatched parenthesis.
+                    return Ok(false);
+                };
+                match token.token {
+                    Token::LParen => opens.push(lookahead.0.len()),
+                    Token::RParen => {
+                        let Some(open) = opens.pop() else {
+                            break;
+                        };
+                        ends.insert(open, lookahead);
+                    }
+                    _ => {}
                 }
-                Token::RParen => depth -= 1,
-                _ => {}
             }
         }
-        // Let the expression parser report an unmatched parenthesis.
-        Ok(false)
+
+        // Field selection and COLLATE are handled by parse_prefix.
+        Ok(lookahead.get_next_precedence()? == Precedence::Zero
+            && lookahead.peek_token() != Token::Period
+            && !lookahead.peek_nth_any_of_keywords(0, &[Keyword::COLLATE]))
     }
 
     /// In a grouping list, (a, b) denotes two keys, while ROW(a, b) is a single
     /// expression.
     fn parse_grouping_item(&mut self, allow_empty: bool) -> ModalResult<Vec<Expr>> {
-        if !self.starts_grouping_list()? {
+        self.parse_grouping_item_inner(allow_empty, &mut HashMap::new())
+    }
+
+    fn parse_grouping_item_inner(
+        &mut self,
+        allow_empty: bool,
+        ends: &mut HashMap<usize, Self>,
+    ) -> ModalResult<Vec<Expr>> {
+        if !self.starts_grouping_list(ends)? {
             return Ok(vec![self.parse_expr()?]);
         }
         self.expect_token(&Token::LParen)?;
         if allow_empty && self.consume_token(&Token::RParen) {
             return Ok(vec![]);
         }
-        let items = self.parse_comma_separated(|p| p.parse_grouping_item(false))?;
+        let items = self.parse_comma_separated(|p| p.parse_grouping_item_inner(false, ends))?;
         self.expect_token(&Token::RParen)?;
         Ok(items.into_iter().flatten().collect())
     }
@@ -6956,7 +6977,8 @@ mod tests {
             "(ROW(a, b))",
         ] {
             run_parser_method(sql, |parser| {
-                assert!(parser.starts_grouping_list().unwrap(), "{sql}");
+                let mut ends = HashMap::new();
+                assert!(parser.starts_grouping_list(&mut ends).unwrap(), "{sql}");
                 assert_eq!(parser.peek_token(), Token::LParen);
             });
         }
@@ -6971,10 +6993,22 @@ mod tests {
             "(a, b",
         ] {
             run_parser_method(sql, |parser| {
-                assert!(!parser.starts_grouping_list().unwrap(), "{sql}");
+                let mut ends = HashMap::new();
+                assert!(!parser.starts_grouping_list(&mut ends).unwrap(), "{sql}");
                 assert_eq!(parser.peek_token(), Token::LParen);
             });
         }
+    }
+
+    #[test]
+    fn test_grouping_list_nested_suffixes() {
+        let sql = "(((a, b)), (c, d)::pair, ((SELECT 1)) + 2, ((e), f))";
+        let expected = "a, b, (c, d)::pair, ((SELECT 1)) + 2, e, f";
+        let keys = run_parser_method(sql, |p| p.parse_grouping_item(false).unwrap());
+        let exprs = run_parser_method(expected, |p| {
+            p.parse_comma_separated(Parser::parse_expr).unwrap()
+        });
+        assert_eq!(keys, exprs);
     }
 
     #[test]
