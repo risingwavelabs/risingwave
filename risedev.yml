@@ -950,6 +950,17 @@ profile:
         user: postgres
         password: post\tgres
         user-managed: true
+
+  ci-source-oracle-cdc-test:
+    config-path: src/config/ci-recovery.toml
+    steps:
+      - use: minio
+      - use: meta-node
+        meta-backend: env
+      - use: compute-node
+        enable-tiered-cache: true
+      - use: frontend
+      - use: compactor
       - use: oracle
         address: oracle
         user-managed: true

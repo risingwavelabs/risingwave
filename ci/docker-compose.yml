@@ -293,8 +293,6 @@ services:
     depends_on:
       pg-cdc-standby:
         condition: service_healthy
-      oracle:
-        condition: service_started
       mysql:
         condition: service_started
       mariadb:
@@ -316,6 +314,14 @@ services:
     volumes:
       - ..:/risingwave
       - mongodb-tls-certs:/mongodb-tls:ro
+    stop_grace_period: 30s
+
+  source-oracle-cdc-test-env:
+    image: public.ecr.aws/w1p7b4n3/rw-build-env:${BUILD_ENV_VERSION:?}
+    depends_on:
+      - oracle
+    volumes:
+      - ..:/risingwave
     stop_grace_period: 30s
 
   source-pulsar-test-env:
