@@ -46,7 +46,7 @@ use crate::source::cdc::external::{
     ExternalTableConfig, ExternalTableReader, SchemaTableName,
 };
 
-/// SQLx negotiates preferred TLS on the same socket that received the greeting.
+/// `SQLx` negotiates preferred TLS on the same socket that received the greeting.
 /// A separate plaintext retry could reach a different server behind a load balancer.
 pub(in crate::source::cdc) fn mysql_connect_options(
     host: &str,
@@ -1057,7 +1057,7 @@ mod tests {
     use sea_schema::mysql::def::{ColumnType, IndexInfo, IndexOrder, IndexPart, IndexType};
 
     use super::{
-        MySqlPkInfo, MySqlTextOrdering, mariadb_ssl_opts, mysql_connect_options,
+        MySqlPkInfo, MySqlTextOrdering, external_table_options, mariadb_ssl_opts,
         mysql_type_is_unsigned_bigint, mysql_type_to_rw_type, pk_column_comparisons_from_infos,
         primary_key_names, type_name_to_mysql_type,
     };
@@ -1099,11 +1099,14 @@ mod tests {
                 sqlx::mysql::MySqlSslMode::VerifyIdentity,
             ),
         ] {
+            let config = ExternalTableConfig {
+                connector: "mysql-cdc".into(),
+                port: "3306".into(),
+                ssl_mode: mode,
+                ..Default::default()
+            };
             assert_eq!(
-                std::mem::discriminant(
-                    &mysql_connect_options("localhost", 3306, "user", "", &mode, None)
-                        .get_ssl_mode()
-                ),
+                std::mem::discriminant(&external_table_options(&config).unwrap().get_ssl_mode()),
                 std::mem::discriminant(&expected)
             );
         }
@@ -1191,13 +1194,19 @@ mod tests {
             };
             let pool = MySqlPoolOptions::new()
                 .max_connections(1)
-                .connect_lazy_with(super::external_table_options(&config).unwrap());
+                .connect_lazy_with(external_table_options(&config).unwrap());
             for _ in 0..3 {
                 drop(pool.acquire().await.unwrap());
             }
             pool.close().await;
-            let monitor =
-                mysql_connect_options("127.0.0.1", port, "reader", "", &SslMode::Preferred, None);
+            let monitor = super::mysql_connect_options(
+                &config.host,
+                port,
+                &config.username,
+                &config.password,
+                &config.ssl_mode,
+                None,
+            );
             assert!(monitor.get_database().is_none());
             assert!(monitor.connect().await.is_err());
         };
@@ -1450,7 +1459,7 @@ mod tests {
             host: "localhost".to_owned(),
             port: "8306".to_owned(),
             username: "root".to_owned(),
-            password: "123456".to_owned(),
+            password: std::env::var("MYSQL_PWD").expect("set MYSQL_PWD for the MySQL schema test"),
             database: "mydb".to_owned(),
             schema: "".to_owned(),
             pdb_name: None,

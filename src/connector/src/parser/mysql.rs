@@ -302,7 +302,7 @@ fn mysql_snapshot_time(time: MySqlTime) -> anyhow::Result<Time> {
     Ok(Time(time.try_into().map_err(anyhow::Error::from_boxed)?))
 }
 
-/// Decode SQLx snapshot rows using the same strict primary-key policy as other CDC readers.
+/// Decode `SQLx` snapshot rows using the same strict primary-key policy as other CDC readers.
 pub(crate) fn mysql_snapshot_row_to_owned_row(
     row: &sqlx::mysql::MySqlRow,
     schema: &Schema,
