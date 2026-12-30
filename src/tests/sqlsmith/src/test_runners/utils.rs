@@ -16,6 +16,7 @@ use anyhow::{anyhow, bail};
 use itertools::Itertools;
 #[cfg(madsim)]
 use rand::rngs::ChaCha20Rng;
+#[cfg(not(madsim))]
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use risingwave_sqlparser::ast::Statement;
@@ -440,17 +441,9 @@ pub(super) async fn run_query_inner(
     Ok((0, rows))
 }
 
-pub(super) fn generate_rng(seed: Option<u64>) -> impl Rng {
+pub(super) fn generate_rng(seed: u64) -> impl Rng {
     #[cfg(madsim)]
-    if let Some(seed) = seed {
-        ChaCha20Rng::seed_from_u64(seed)
-    } else {
-        rand::make_rng()
-    }
+    return ChaCha20Rng::seed_from_u64(seed);
     #[cfg(not(madsim))]
-    if let Some(seed) = seed {
-        SmallRng::seed_from_u64(seed)
-    } else {
-        rand::make_rng()
-    }
+    return SmallRng::seed_from_u64(seed);
 }

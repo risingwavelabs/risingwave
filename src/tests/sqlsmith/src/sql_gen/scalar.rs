@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rand::distr::Alphanumeric;
@@ -23,6 +23,10 @@ use risingwave_sqlparser::ast::{Array, DataType as AstDataType, Expr, Value};
 
 use crate::sql_gen::SqlGenerator;
 use crate::sql_gen::expr::typed_null;
+
+/// Temporal values are generated relative to this fixed time (2025-01-01 00:00:00 UTC) instead of
+/// the current time, so that the same seed always generates the same values.
+const BASE_TIMESTAMP_SECS: i64 = 1_735_689_600;
 
 impl<R: Rng> SqlGenerator<'_, R> {
     /// Generates integer scalar expression.
@@ -193,7 +197,8 @@ impl<R: Rng> SqlGenerator<'_, R> {
             _ => unreachable!(),
         };
 
-        let tm = DateTime::<Utc>::from(SystemTime::now() - Duration::from_secs(secs));
+        let tm = DateTime::<Utc>::from_timestamp(BASE_TIMESTAMP_SECS, 0).unwrap()
+            - Duration::from_secs(secs);
         match typ {
             T::Date => tm.format("%F").to_string(),
             T::Timestamp | T::Timestamptz => tm.format("%Y-%m-%d %H:%M:%S").to_string(),

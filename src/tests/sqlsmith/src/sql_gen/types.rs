@@ -99,6 +99,14 @@ static FUNC_BAN_LIST: LazyLock<HashSet<ExprType>> = LazyLock::new(|| {
     .collect()
 });
 
+/// Function signatures in a fixed order. The registry is a hash map, so its iteration order differs
+/// between processes, and the same seed would generate different queries.
+fn sorted_func_signs(
+    funcs: impl Iterator<Item = &'static FuncSign>,
+) -> impl Iterator<Item = &'static FuncSign> {
+    funcs.sorted_by_cached_key(|func| format!("{:?}", func))
+}
+
 /// Table which maps functions' return types to possible function signatures.
 // ENABLE: https://github.com/risingwavelabs/risingwave/issues/5826
 // TODO: Create a `SPECIAL_FUNC` table.
@@ -107,8 +115,7 @@ static FUNC_BAN_LIST: LazyLock<HashSet<ExprType>> = LazyLock::new(|| {
 pub(crate) static FUNC_TABLE: LazyLock<HashMap<DataType, Vec<&'static FuncSign>>> =
     LazyLock::new(|| {
         let mut funcs = HashMap::<DataType, Vec<&'static FuncSign>>::new();
-        FUNCTION_REGISTRY
-            .iter_scalars()
+        sorted_func_signs(FUNCTION_REGISTRY.iter_scalars())
             .filter(|func| {
                 func.inputs_type.iter().all(|t| {
                     t.is_exact()
@@ -145,8 +152,7 @@ pub(crate) static INVARIANT_FUNC_SET: LazyLock<HashSet<ExprType>> = LazyLock::ne
 pub(crate) static AGG_FUNC_TABLE: LazyLock<HashMap<DataType, Vec<&'static FuncSign>>> =
     LazyLock::new(|| {
         let mut funcs = HashMap::<DataType, Vec<&'static FuncSign>>::new();
-        FUNCTION_REGISTRY
-            .iter_aggregates()
+        sorted_func_signs(FUNCTION_REGISTRY.iter_aggregates())
             .filter(|func| {
                 func.inputs_type
                     .iter()
@@ -240,8 +246,7 @@ pub(crate) static BINARY_INEQUALITY_OP_TABLE: LazyLock<
     HashMap<(DataType, DataType), Vec<BinaryOperator>>,
 > = LazyLock::new(|| {
     let mut funcs = HashMap::<(DataType, DataType), Vec<BinaryOperator>>::new();
-    FUNCTION_REGISTRY
-        .iter_scalars()
+    sorted_func_signs(FUNCTION_REGISTRY.iter_scalars())
         .filter(|func| {
             !FUNC_BAN_LIST.contains(&func.name.as_scalar())
                 && func.ret_type == DataType::Boolean.into()

@@ -15,7 +15,6 @@
 use anyhow::{Result, bail};
 use itertools::Itertools;
 use rand::{Rng, RngExt as _};
-use risingwave_common::types::DataType;
 use risingwave_sqlparser::ast::Expr::BinaryOp;
 use risingwave_sqlparser::ast::{
     Assignment, AssignmentValue, BinaryOperator, Expr, ObjectName, Query, SetExpr, Statement,
@@ -24,6 +23,7 @@ use risingwave_sqlparser::ast::{
 
 use crate::Table;
 use crate::sql_gen::SqlGenerator;
+use crate::sql_gen::expr::typed_null;
 
 impl<'a, R: Rng + 'a> SqlGenerator<'a, R> {
     pub(crate) fn generate_insert_statement(
@@ -32,13 +32,7 @@ impl<'a, R: Rng + 'a> SqlGenerator<'a, R> {
         row_count: usize,
     ) -> Statement {
         let table_name = ObjectName(vec![table.name.as_str().into()]);
-        let data_types = table
-            .columns
-            .iter()
-            .cloned()
-            .map(|c| c.data_type)
-            .collect_vec();
-        let values = self.gen_values(&data_types, row_count);
+        let values = self.gen_values(table, row_count);
         let source = Query {
             with: None,
             body: SetExpr::Values(Values(values)),
@@ -90,12 +84,6 @@ impl<'a, R: Rng + 'a> SqlGenerator<'a, R> {
         values: &[Vec<Expr>],
         pk_indices: &[usize],
     ) -> Vec<Statement> {
-        let data_types = table
-            .columns
-            .iter()
-            .cloned()
-            .map(|c| c.data_type)
-            .collect_vec();
         if pk_indices.is_empty() {
             // do delete for a random subset of rows.
             let delete_statements = self.generate_delete_statements(table, values);
@@ -115,25 +103,39 @@ impl<'a, R: Rng + 'a> SqlGenerator<'a, R> {
             let value_indices = (0..table.columns.len())
                 .filter(|i| !pk_indices.contains(i))
                 .collect_vec();
-            let update_values = values
+            values
                 .iter()
                 .filter_map(|row| {
-                    if self.rng.random_bool(0.1) {
-                        let mut updated_row = row.clone();
-                        for value_index in &value_indices {
-                            let data_type = &data_types[*value_index];
-                            updated_row[*value_index] = self.gen_simple_scalar(data_type)
-                        }
-                        Some(updated_row)
-                    } else {
-                        None
+                    if !self.rng.random_bool(0.1) {
+                        return None;
                     }
+                    if self.flip_coin() {
+                        return Some(Self::row_to_delete_statement(table, pk_indices, row));
+                    }
+                    let mut updated_row = row.clone();
+                    for value_index in &value_indices {
+                        updated_row[*value_index] = self.gen_column_value(table, *value_index);
+                    }
+                    Some(Self::row_to_update_statement(
+                        table,
+                        pk_indices,
+                        &value_indices,
+                        &updated_row,
+                    ))
                 })
-                .collect_vec();
-            update_values
-                .iter()
-                .map(|row| Self::row_to_update_statement(table, pk_indices, &value_indices, row))
                 .collect_vec()
+        }
+    }
+
+    fn row_to_delete_statement(
+        table: &Table,
+        selected_indices: &[usize],
+        row: &[Expr],
+    ) -> Statement {
+        Statement::Delete {
+            table_name: ObjectName::from_test_str(&table.name),
+            selection: Some(Self::create_selection_expr(table, selected_indices, row)),
+            returning: vec![],
         }
     }
 
@@ -170,11 +172,8 @@ impl<'a, R: Rng + 'a> SqlGenerator<'a, R> {
                 let match_val = row[i].clone();
                 let match_col = table.columns[i].name_expr();
 
-                Expr::BinaryOp {
-                    left: Box::new(match_col),
-                    op: BinaryOperator::Eq,
-                    right: Box::new(match_val),
-                }
+                // `=` never matches NULL.
+                Expr::IsNotDistinctFrom(Box::new(match_col), Box::new(match_val))
             })
             .collect_vec();
         match_exprs
@@ -184,7 +183,7 @@ impl<'a, R: Rng + 'a> SqlGenerator<'a, R> {
                 op: BinaryOperator::And,
                 right: Box::new(r),
             })
-            .expect("pk should be non empty")
+            .expect("selected columns should be non empty")
     }
 
     fn generate_delete_statements(
@@ -195,18 +194,8 @@ impl<'a, R: Rng + 'a> SqlGenerator<'a, R> {
         let selected = (0..table.columns.len()).collect_vec();
         values
             .iter()
-            .filter_map(|row| {
-                if self.rng.random_bool(0.1) {
-                    let selection = Some(Self::create_selection_expr(table, &selected, row));
-                    Some(Statement::Delete {
-                        table_name: ObjectName::from_test_str(&table.name),
-                        selection,
-                        returning: vec![],
-                    })
-                } else {
-                    None
-                }
-            })
+            .filter(|_| self.rng.random_bool(0.1))
+            .map(|row| Self::row_to_delete_statement(table, &selected, row))
             .collect()
     }
 
@@ -218,14 +207,24 @@ impl<'a, R: Rng + 'a> SqlGenerator<'a, R> {
         }
     }
 
-    fn gen_values(&mut self, data_types: &[DataType], row_count: usize) -> Vec<Vec<Expr>> {
-        (0..row_count).map(|_| self.gen_row(data_types)).collect()
+    fn gen_values(&mut self, table: &Table, row_count: usize) -> Vec<Vec<Expr>> {
+        (0..row_count).map(|_| self.gen_row(table)).collect()
     }
 
-    fn gen_row(&mut self, data_types: &[DataType]) -> Vec<Expr> {
-        data_types
-            .iter()
-            .map(|typ| self.gen_simple_scalar(typ))
+    fn gen_row(&mut self, table: &Table) -> Vec<Expr> {
+        (0..table.columns.len())
+            .map(|index| self.gen_column_value(table, index))
             .collect()
+    }
+
+    /// Generates a value for a table column, which may be NULL unless the column is part of the
+    /// primary key.
+    fn gen_column_value(&mut self, table: &Table, index: usize) -> Expr {
+        let data_type = &table.columns[index].data_type;
+        if !table.pk_indices.contains(&index) && self.rng.random_bool(0.1) {
+            typed_null(data_type)
+        } else {
+            self.gen_simple_scalar(data_type)
+        }
     }
 }
