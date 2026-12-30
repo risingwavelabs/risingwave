@@ -70,6 +70,7 @@ use crate::model::{
     FragmentId, FragmentReplaceUpstream, StreamActor, StreamActorWithDispatchers,
     StreamJobActorsToCreate, StreamJobFragments, StreamJobFragmentsToCreate, SubscriptionId,
 };
+use crate::stream::cdc::parallel_cdc_table_backfill_fragment;
 use crate::stream::{
     AutoRefreshSchemaSinkContext, ConnectorPropsChange, ExtendedFragmentBackfillOrder,
     ReplaceJobSplitPlan, SourceSplitAssignment, SplitAssignment, SplitState, UpstreamSinkInfo,
@@ -1124,6 +1125,7 @@ impl Command {
             old_fragments,
             replace_upstream,
             upstream_fragment_downstreams,
+            new_fragments,
             auto_refresh_schema_sinks,
             ..
         }: &ReplaceStreamJobPlan,
@@ -1143,9 +1145,16 @@ impl Command {
                         upstream_fragment_downstreams.contains_key(fragment_id)
                     })
                     .collect();
+                let new_cdc_scan_fragment_id =
+                    parallel_cdc_table_backfill_fragment(new_fragments.fragments())
+                        .map(|(fragment, _)| fragment.fragment_id);
                 let actor_cdc_table_snapshot_splits = database_info
-                    .assign_cdc_backfill_splits(old_fragments.stream_job_id)?
+                    .assign_cdc_backfill_splits(
+                        old_fragments.stream_job_id,
+                        new_cdc_scan_fragment_id,
+                    )?
                     .map(|splits| PbCdcTableSnapshotSplitsWithGeneration { splits });
+
                 let old_fragments = old_fragments.fragments.keys().copied();
                 let auto_refresh_sink_fragment_ids = auto_refresh_schema_sinks
                     .as_ref()

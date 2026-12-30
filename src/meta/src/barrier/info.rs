@@ -585,19 +585,28 @@ impl InflightDatabaseInfo {
     pub(super) fn assign_cdc_backfill_splits(
         &mut self,
         job_id: JobId,
+        new_fragment_id: Option<FragmentId>,
     ) -> MetaResult<Option<HashMap<ActorId, PbCdcTableSnapshotSplits>>> {
         let job = self.jobs.get_mut(&job_id).expect("should exist");
-        if let Some(tracker) = &mut job.cdc_table_backfill_tracker {
-            let cdc_scan_fragment_id = tracker.cdc_scan_fragment_id();
-            let actors = job.fragment_infos[&cdc_scan_fragment_id]
-                .actors
-                .keys()
-                .copied()
-                .collect();
-            tracker.reassign_splits(actors).map(Some)
-        } else {
-            Ok(None)
+
+        let Some(tracker) = &mut job.cdc_table_backfill_tracker else {
+            return Ok(None);
+        };
+
+        let fragment_id = new_fragment_id.unwrap_or_else(|| tracker.cdc_scan_fragment_id());
+        let actors = job.fragment_infos[&fragment_id]
+            .actors
+            .keys()
+            .copied()
+            .collect();
+
+        let assignment = tracker.reassign_splits(actors)?;
+
+        if let Some(new_fragment_id) = new_fragment_id {
+            tracker.set_cdc_scan_fragment_id(new_fragment_id);
         }
+
+        Ok(Some(assignment))
     }
 
     pub(super) fn apply_collected_command(
@@ -1474,5 +1483,58 @@ impl InflightDatabaseInfo {
 
     pub fn existing_table_ids(&self) -> impl Iterator<Item = TableId> + '_ {
         InflightFragmentInfo::existing_table_ids(self.fragment_infos())
+    }
+}
+
+#[cfg(test)]
+mod cdc_tests {
+    use super::*;
+    use crate::manager::MetaSrvEnv;
+    use crate::stream::cdc::CdcTableSnapshotSplits;
+
+    #[tokio::test]
+    async fn test_cdc_replacement_keeps_merged_split_on_new_fragment() {
+        let env = MetaSrvEnv::for_test().await;
+        let mut db = InflightDatabaseInfo::empty(1.into(), env.shared_actor_infos().clone());
+        let job_id = JobId::from(2);
+        let old_fragment = FragmentId::from(3);
+        let new_fragment = FragmentId::from(4);
+        let new_actor = ActorId::from(5);
+        let actor = InflightActorInfo {
+            worker_id: 6.into(),
+            vnode_bitmap: None,
+            splits: vec![],
+        };
+        let fragment = InflightFragmentInfo {
+            fragment_id: new_fragment,
+            distribution_type: DistributionType::Single,
+            fragment_type_mask: FragmentTypeMask::empty(),
+            vnode_count: 1,
+            nodes: Default::default(),
+            actors: [(new_actor, actor)].into_iter().collect(),
+            state_table_ids: Default::default(),
+        };
+        let tracker =
+            CdcTableBackfillTracker::restore(old_fragment, CdcTableSnapshotSplits::Finished);
+        db.jobs.insert(
+            job_id,
+            InflightStreamingJobInfo {
+                job_id,
+                fragment_infos: [(new_fragment, fragment)].into_iter().collect(),
+                subscribers: Default::default(),
+                status: CreateStreamingJobStatus::Created,
+                cdc_table_backfill_tracker: Some(tracker),
+            },
+        );
+
+        // A later reschedule has no replacement plan and must use the updated tracker.
+        for replacement in [Some(new_fragment), None] {
+            let assignment = db
+                .assign_cdc_backfill_splits(job_id, replacement)
+                .unwrap()
+                .unwrap();
+            assert_eq!(assignment.len(), 1);
+            assert_eq!(assignment[&new_actor].splits.len(), 1);
+        }
     }
 }
