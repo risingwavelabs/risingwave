@@ -23,6 +23,8 @@ export TESTS_DIR="src/tests/sqlsmith/tests"
 export TESTDATA="$TESTS_DIR/testdata"
 export CRASH_MESSAGE="note: run with \`MADSIM_TEST_SEED=[0-9]*\` environment variable to reproduce this error"
 export TIME_BOUND="6m"
+# Time limit for generating all query sets. 100 sets take about 15 to 20 minutes in CI.
+export GENERATE_TIME_BOUND="30m"
 export TEST_NUM_PER_SET=30
 export E2E_TEST_NUM=64
 export TIMEOUT_MESSAGE="Query Set timed out"
@@ -170,7 +172,7 @@ gen_seed() {
 # runs with all-in-one binary.
 generate_deterministic() {
   set +e
-  gen_seed | timeout 15m parallel --colsep ' ' "
+  gen_seed | timeout "$GENERATE_TIME_BOUND" parallel --colsep ' ' "
     mkdir -p $OUTDIR/{1}
     echo '[INFO] Generating For Seed {2}, Query Set {1}'
     if MADSIM_TEST_SEED={2} timeout 5m $MADSIM_BIN \

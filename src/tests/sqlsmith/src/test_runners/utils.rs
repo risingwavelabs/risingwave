@@ -42,7 +42,21 @@ pub(super) async fn update_base_tables<R: Rng>(
     inserts: &[Statement],
     config: &Configuration,
 ) {
-    let update_statements = generate_update_statements(rng, base_tables, inserts, config).unwrap();
+    // Append-only tables reject updates and deletes, so skip the rows inserted into them.
+    let updatable_inserts = inserts
+        .iter()
+        .filter(|stmt| {
+            let Statement::Insert { table_name, .. } = stmt else {
+                return false;
+            };
+            base_tables
+                .iter()
+                .any(|table| !table.is_append_only && table.name == table_name.base_name())
+        })
+        .cloned()
+        .collect_vec();
+    let update_statements =
+        generate_update_statements(rng, base_tables, &updatable_inserts, config).unwrap();
     for update_statement in update_statements {
         let sql = update_statement.to_string();
         tracing::info!("[EXECUTING UPDATES]: {}", &sql);
