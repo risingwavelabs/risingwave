@@ -2,6 +2,7 @@
 
 set -euo pipefail
 
+# Test only, do not merge: this line makes the "ci build images" step run on a PR against main.
 export DOCKER_BUILDKIT=1
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 cd "$DIR"
