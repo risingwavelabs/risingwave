@@ -223,7 +223,7 @@ create table test (
     v5 int,
     v6 int,
     v7 bigint,
-    v8 float,
+    v8 real,
     v9 double,
     v10 decimal,
     v11 decimal,
