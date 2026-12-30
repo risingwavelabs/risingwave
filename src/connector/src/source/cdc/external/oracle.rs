@@ -445,22 +445,19 @@ fn cancel_statement_on_drop(cancel: JavaRef, table: String, query: &'static str)
 
 impl ExternalTableConfig {
     pub fn oracle_connection_properties(&self) -> ConnectorResult<OracleConnectionProperties> {
-        let pdb_name = self
-            .pdb_name
-            .clone()
-            .context("Oracle CDC requires 'database.pdb.name'")?;
-        Ok(OracleConnectionProperties {
-            properties: HashMap::from([
-                ("hostname".to_owned(), self.host.clone()),
-                ("port".to_owned(), self.port.clone()),
-                ("username".to_owned(), self.username.clone()),
-                ("password".to_owned(), self.password.clone()),
-                ("database.name".to_owned(), self.database.clone()),
-                ("database.pdb.name".to_owned(), pdb_name),
-                ("schema.name".to_owned(), self.schema.clone()),
-                ("table.name".to_owned(), self.table.clone()),
-            ]),
-        })
+        let mut properties = HashMap::from([
+            ("hostname".to_owned(), self.host.clone()),
+            ("port".to_owned(), self.port.clone()),
+            ("username".to_owned(), self.username.clone()),
+            ("password".to_owned(), self.password.clone()),
+            ("database.name".to_owned(), self.database.clone()),
+            ("schema.name".to_owned(), self.schema.clone()),
+            ("table.name".to_owned(), self.table.clone()),
+        ]);
+        if let Some(pdb_name) = &self.pdb_name {
+            properties.insert("database.pdb.name".to_owned(), pdb_name.clone());
+        }
+        Ok(OracleConnectionProperties { properties })
     }
 }
 

@@ -1,0 +1,2 @@
+include require_cdb.slt.part
+include ../oracle_live_page_backfill_restart_and_outage.slt.part

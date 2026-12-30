@@ -150,7 +150,7 @@ CREATE TABLE oracle_missing_upstream (*)
 FROM oracle_shared_source TABLE 'APP.RW_DOES_NOT_EXIST';
 
 # With declared columns there is no discovery, so source validation reports the missing table.
-statement error (?s).*Oracle table 'APP.RW_DOES_NOT_EXIST' does not exist in PDB.*
+statement error (?s).*Oracle table 'APP.RW_DOES_NOT_EXIST' does not exist in (PDB|database) '.*
 CREATE TABLE oracle_missing_upstream_declared (
     "ID" INT,
     PRIMARY KEY ("ID")

@@ -1,0 +1,2 @@
+include require_non_cdb.slt.part
+include ../oracle_sanitized_table_name.slt.part

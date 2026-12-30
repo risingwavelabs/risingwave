@@ -1,0 +1,5 @@
+include require_cdb.slt.part
+include ../oracle_snapshot_types.slt.part
+
+# The CDB test database is Oracle 23ai. The non-CDB one is 19c, which lacks these types.
+include ../oracle_snapshot_types_23ai.slt.part

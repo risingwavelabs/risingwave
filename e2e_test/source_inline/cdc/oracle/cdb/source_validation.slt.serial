@@ -1,0 +1,72 @@
+include require_cdb.slt.part
+include ../oracle_source_validation.slt.part
+
+# A CDB needs the PDB that holds the captured tables. Only a non-CDB can omit it.
+statement error (?s).*'database.pdb.name' is required because the Oracle database is a container database \(CDB\).*
+CREATE SOURCE oracle_validation_no_pdb WITH (
+    connector = 'oracle-cdc',
+    hostname = '${TEST_ORACLE_HOST}',
+    port = '${TEST_ORACLE_PORT}',
+    username = '${TEST_ORACLE_USER}',
+    password = '${TEST_ORACLE_PASSWORD}',
+    database.name = '${TEST_ORACLE_DATABASE}',
+    schema.name = '${TEST_ORACLE_SOURCE_SCHEMA}',
+    heartbeat.table.name = '${TEST_ORACLE_USER}.${TEST_ORACLE_HEARTBEAT_TABLE}'
+) FORMAT PLAIN ENCODE JSON;
+
+# An empty PDB name counts as no PDB name.
+statement error (?s).*'database.pdb.name' is required because the Oracle database is a container database \(CDB\).*
+CREATE SOURCE oracle_validation_empty_pdb WITH (
+    connector = 'oracle-cdc',
+    hostname = '${TEST_ORACLE_HOST}',
+    port = '${TEST_ORACLE_PORT}',
+    username = '${TEST_ORACLE_USER}',
+    password = '${TEST_ORACLE_PASSWORD}',
+    database.name = '${TEST_ORACLE_DATABASE}',
+    database.pdb.name = '',
+    schema.name = '${TEST_ORACLE_SOURCE_SCHEMA}',
+    heartbeat.table.name = '${TEST_ORACLE_USER}.${TEST_ORACLE_HEARTBEAT_TABLE}'
+) FORMAT PLAIN ENCODE JSON;
+
+# CDB-level ALL logging covers every PDB in the container database.
+system ok
+PYTHONPATH=e2e_test/source_inline/cdc/oracle python3 - <<'PY'
+from oracle_test_utils import TEST_ORACLE_DATABASE, execute_oracle_sqls
+execute_oracle_sqls(
+    ["ALTER DATABASE ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS"], service=TEST_ORACLE_DATABASE
+)
+PY
+
+statement ok
+CREATE TABLE oracle_log_cdb (*) WITH (snapshot = 'false')
+FROM oracle_validation_source TABLE 'APP.RW_LOG_NONE';
+
+statement ok
+DROP TABLE oracle_log_cdb;
+
+system ok
+PYTHONPATH=e2e_test/source_inline/cdc/oracle python3 - <<'PY'
+from oracle_test_utils import TEST_ORACLE_DATABASE, execute_oracle_sqls
+execute_oracle_sqls(
+    ["ALTER DATABASE DROP SUPPLEMENTAL LOG DATA (ALL) COLUMNS"], service=TEST_ORACLE_DATABASE
+)
+PY
+
+statement error (?s).*all-column supplemental logging must be enabled on table 'APP.RW_LOG_NONE'.*
+CREATE TABLE oracle_log_none (*) WITH (snapshot = 'false')
+FROM oracle_validation_source TABLE 'APP.RW_LOG_NONE';
+
+query I
+SELECT count(*) FROM rw_catalog.rw_relations
+WHERE name IN ('oracle_validation_no_logmining', 'oracle_validation_bad_adapter',
+               'oracle_validation_no_pdb', 'oracle_validation_empty_pdb', 'oracle_log_none',
+               'oracle_log_pk', 'oracle_log_partial', 'oracle_log_all', 'oracle_log_database',
+               'oracle_log_cdb');
+----
+0
+
+statement ok
+DROP SOURCE oracle_validation_source CASCADE;
+
+system ok
+python3 e2e_test/source_inline/cdc/oracle/oracle_test_utils.py cleanup

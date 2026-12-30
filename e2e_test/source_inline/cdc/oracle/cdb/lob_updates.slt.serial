@@ -1,0 +1,2 @@
+include require_cdb.slt.part
+include ../oracle_lob_updates.slt.part

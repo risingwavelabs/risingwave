@@ -54,7 +54,6 @@ public class OracleDbzConnectorConfig extends DbzConnectorConfig {
     @Override
     public void validateSource(TableSchema tableSchema, boolean isBackfillTable) throws Exception {
         ensureRequiredProps();
-        ensurePropNotBlank(PDB_NAME);
         ensurePropNotBlank(SCHEMA_NAME);
         ensurePropNotBlank(HEARTBEAT_TABLE_NAME);
         if (userProps.containsKey(HEARTBEAT_ACTION_QUERY_KEY)) {
@@ -80,6 +79,10 @@ public class OracleDbzConnectorConfig extends DbzConnectorConfig {
     @Override
     protected void customizeDebeziumProperties(Properties dbzProps) {
         var oracleProps = loadPropertiesTemplate("oracle.properties");
+        if (OracleValidator.normalizeIdentifierInConfigOption(PDB_NAME, getPdbName(), true)
+                == null) {
+            oracleProps.remove(PDB_NAME);
+        }
         // RisingWave backfills each table on demand, so the shared Debezium connector only
         // captures schemas and streams changes. On recovery, rebuild the in-memory schema
         // history and resume from the opaque offset persisted in the CDC split.

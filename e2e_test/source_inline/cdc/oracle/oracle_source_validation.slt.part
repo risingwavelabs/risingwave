@@ -1,3 +1,6 @@
+# Validation cases common to a CDB and a non-CDB. This part leaves oracle_validation_source and
+# the RW_LOG_* tables in place for the mode-only cases of the including file, which also drops
+# the source and cleans up.
 include oracle_test_env.slt.part
 
 statement ok
@@ -10,7 +13,8 @@ DROP SOURCE IF EXISTS oracle_validation_source CASCADE;
 system ok
 python3 e2e_test/source_inline/cdc/oracle/oracle_test_utils.py prepare
 
-# Remove PDB- and CDB-level ALL logging left by a failed run; prepare() keeps minimal logging.
+# Remove ALL logging left by a failed run, at the PDB and CDB levels of a CDB or at the database
+# level of a non-CDB; prepare() keeps minimal logging.
 system ok
 PYTHONPATH=e2e_test/source_inline/cdc/oracle python3 - <<'PY'
 from oracle_test_utils import (
@@ -19,10 +23,10 @@ from oracle_test_utils import (
     _connect_as_sys,
     execute_oracle_sqls,
 )
-for service, query in [
-    (TEST_ORACLE_PDB, "SELECT ALL_COLUMN FROM DBA_SUPPLEMENTAL_LOGGING"),
-    (TEST_ORACLE_DATABASE, "SELECT SUPPLEMENTAL_LOG_DATA_ALL FROM V$DATABASE"),
-]:
+services = [(TEST_ORACLE_DATABASE, "SELECT SUPPLEMENTAL_LOG_DATA_ALL FROM V$DATABASE")]
+if TEST_ORACLE_PDB:
+    services.append((TEST_ORACLE_PDB, "SELECT ALL_COLUMN FROM DBA_SUPPLEMENTAL_LOGGING"))
+for service, query in services:
     with _connect_as_sys(service) as connection:
         with connection.cursor() as cursor:
             cursor.execute(query)
@@ -50,9 +54,9 @@ PY
 # A source fails validation when the connector user lacks a required privilege.
 system ok
 PYTHONPATH=e2e_test/source_inline/cdc/oracle python3 - <<'PY'
-from oracle_test_utils import TEST_ORACLE_DATABASE, execute_oracle_sqls
+from oracle_test_utils import ALL_CONTAINERS, TEST_ORACLE_DATABASE, execute_oracle_sqls
 execute_oracle_sqls(
-    ["REVOKE LOGMINING FROM $TEST_ORACLE_USER CONTAINER=ALL"], service=TEST_ORACLE_DATABASE
+    ["REVOKE LOGMINING FROM $TEST_ORACLE_USER" + ALL_CONTAINERS], service=TEST_ORACLE_DATABASE
 )
 PY
 
@@ -65,9 +69,9 @@ CREATE SOURCE oracle_validation_no_logmining WITH (
 
 system ok
 PYTHONPATH=e2e_test/source_inline/cdc/oracle python3 - <<'PY'
-from oracle_test_utils import TEST_ORACLE_DATABASE, execute_oracle_sqls
+from oracle_test_utils import ALL_CONTAINERS, TEST_ORACLE_DATABASE, execute_oracle_sqls
 execute_oracle_sqls(
-    ["GRANT LOGMINING TO $TEST_ORACLE_USER CONTAINER=ALL"], service=TEST_ORACLE_DATABASE
+    ["GRANT LOGMINING TO $TEST_ORACLE_USER" + ALL_CONTAINERS], service=TEST_ORACLE_DATABASE
 )
 PY
 
@@ -107,7 +111,8 @@ FROM oracle_validation_source TABLE 'APP.RW_LOG_ALL';
 statement ok
 DROP TABLE oracle_log_all;
 
-# PDB-level ALL logging covers every table in the PDB.
+# ALL logging on the database that holds the tables, the PDB of a CDB or the non-CDB itself,
+# covers every table in it.
 system ok
 PYTHONPATH=e2e_test/source_inline/cdc/oracle python3 - <<'PY'
 from oracle_test_utils import execute_oracle_sqls
@@ -115,11 +120,11 @@ execute_oracle_sqls(["ALTER DATABASE ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS"])
 PY
 
 statement ok
-CREATE TABLE oracle_log_pdb (*) WITH (snapshot = 'false')
+CREATE TABLE oracle_log_database (*) WITH (snapshot = 'false')
 FROM oracle_validation_source TABLE 'APP.RW_LOG_NONE';
 
 statement ok
-DROP TABLE oracle_log_pdb;
+DROP TABLE oracle_log_database;
 
 system ok
 PYTHONPATH=e2e_test/source_inline/cdc/oracle python3 - <<'PY'
@@ -130,45 +135,3 @@ PY
 statement error (?s).*all-column supplemental logging must be enabled on table 'APP.RW_LOG_NONE'.*
 CREATE TABLE oracle_log_none (*) WITH (snapshot = 'false')
 FROM oracle_validation_source TABLE 'APP.RW_LOG_NONE';
-
-# CDB-level ALL logging covers every PDB in the container database.
-system ok
-PYTHONPATH=e2e_test/source_inline/cdc/oracle python3 - <<'PY'
-from oracle_test_utils import TEST_ORACLE_DATABASE, execute_oracle_sqls
-execute_oracle_sqls(
-    ["ALTER DATABASE ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS"], service=TEST_ORACLE_DATABASE
-)
-PY
-
-statement ok
-CREATE TABLE oracle_log_cdb (*) WITH (snapshot = 'false')
-FROM oracle_validation_source TABLE 'APP.RW_LOG_NONE';
-
-statement ok
-DROP TABLE oracle_log_cdb;
-
-system ok
-PYTHONPATH=e2e_test/source_inline/cdc/oracle python3 - <<'PY'
-from oracle_test_utils import TEST_ORACLE_DATABASE, execute_oracle_sqls
-execute_oracle_sqls(
-    ["ALTER DATABASE DROP SUPPLEMENTAL LOG DATA (ALL) COLUMNS"], service=TEST_ORACLE_DATABASE
-)
-PY
-
-statement error (?s).*all-column supplemental logging must be enabled on table 'APP.RW_LOG_NONE'.*
-CREATE TABLE oracle_log_none (*) WITH (snapshot = 'false')
-FROM oracle_validation_source TABLE 'APP.RW_LOG_NONE';
-
-query I
-SELECT count(*) FROM rw_catalog.rw_relations
-WHERE name IN ('oracle_validation_no_logmining', 'oracle_validation_bad_adapter',
-               'oracle_log_none', 'oracle_log_pk',
-               'oracle_log_partial', 'oracle_log_all', 'oracle_log_pdb', 'oracle_log_cdb');
-----
-0
-
-statement ok
-DROP SOURCE oracle_validation_source CASCADE;
-
-system ok
-python3 e2e_test/source_inline/cdc/oracle/oracle_test_utils.py cleanup

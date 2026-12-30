@@ -32,6 +32,8 @@ TEST_ORACLE_USER = os.environ["ORACLE_USER"].upper()
 TEST_ORACLE_PASSWORD = os.environ["ORACLE_PASSWORD"]
 TEST_ORACLE_DATABASE = os.environ["ORACLE_DATABASE"].upper()
 TEST_ORACLE_PDB = os.environ["ORACLE_PDB"].upper()
+TEST_ORACLE_SOURCE_SERVICE = TEST_ORACLE_PDB or TEST_ORACLE_DATABASE
+ALL_CONTAINERS = " CONTAINER=ALL" if TEST_ORACLE_PDB else ""
 TEST_ORACLE_SOURCE_SCHEMA = "APP"
 ORACLE_IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]*$")
 TABLE_IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -105,32 +107,53 @@ def prepare(
                 )
                 try:
                     cursor.execute(
-                        f'CREATE USER {user} IDENTIFIED BY "{password}" CONTAINER=ALL'
+                        f'CREATE USER {user} IDENTIFIED BY "{password}"{ALL_CONTAINERS}'
                     )
                 except oracledb.DatabaseError as error:
                     if _error_code(error) != 1920:
                         raise
                     cursor.execute(
-                        f'ALTER USER {user} IDENTIFIED BY "{password}" CONTAINER=ALL'
+                        f'ALTER USER {user} IDENTIFIED BY "{password}"{ALL_CONTAINERS}'
                     )
+                if TEST_ORACLE_PDB:
+                    cursor.execute(f"GRANT SET CONTAINER TO {user}{ALL_CONTAINERS}")
                 cursor.execute(
-                    "GRANT CREATE SESSION, SET CONTAINER, FLASHBACK ANY TABLE, "
+                    "GRANT CREATE SESSION, FLASHBACK ANY TABLE, "
                     "SELECT ANY TABLE, SELECT ANY TRANSACTION, LOGMINING, LOCK ANY TABLE, "
-                    f"CREATE TABLE, CREATE SEQUENCE TO {user} CONTAINER=ALL"
+                    f"CREATE TABLE, CREATE SEQUENCE TO {user}{ALL_CONTAINERS}"
                 )
                 cursor.execute(
                     "GRANT SELECT_CATALOG_ROLE, EXECUTE_CATALOG_ROLE "
-                    f"TO {user} CONTAINER=ALL"
+                    f"TO {user}{ALL_CONTAINERS}"
                 )
-        with __wait_for_database(TEST_ORACLE_PDB) as connection:
+        with __wait_for_database(TEST_ORACLE_SOURCE_SERVICE) as connection:
             with connection.cursor() as cursor:
                 cursor.execute(f"ALTER USER {user} QUOTA UNLIMITED ON USERS")
+
+    def __wait_for_non_cdb_time_zone() -> None:
+        """A non-CDB changes its time zone only on restart, done by non_cdb/startup."""
+        deadline = time.monotonic() + 600
+        while True:
+            try:
+                time_zone = _query_one("SELECT DBTIMEZONE FROM DUAL")
+            except oracledb.DatabaseError as error:
+                time_zone = error
+            if time_zone == ORACLE_DATABASE_TIME_ZONE:
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Oracle non-CDB time zone is {time_zone}, expected "
+                    f"{ORACLE_DATABASE_TIME_ZONE}: mount non_cdb/startup into "
+                    "/opt/oracle/scripts/startup of the container"
+                )
+            print(f"Waiting for the Oracle time zone: {time_zone}", file=sys.stderr)
+            time.sleep(5)
 
     def __set_database_time_zone() -> None:
         """Move the PDB off UTC, so LOCAL TIME ZONE values are stored shifted from UTC."""
         if _query_one("SELECT DBTIMEZONE FROM DUAL") == ORACLE_DATABASE_TIME_ZONE:
             return
-        with _connect_as_sys(TEST_ORACLE_PDB) as connection:
+        with _connect_as_sys(TEST_ORACLE_SOURCE_SERVICE) as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
                     f"ALTER DATABASE SET TIME_ZONE = '{ORACLE_DATABASE_TIME_ZONE}'"
@@ -144,6 +167,8 @@ def prepare(
 
     outcome = SqlOutcome()
     try:
+        if not TEST_ORACLE_PDB:
+            __wait_for_non_cdb_time_zone()
         __prepare_base()
         __drop_tables()
         __set_database_time_zone()
@@ -182,7 +207,7 @@ def cleanup() -> None:
 def execute_oracle_sqls(
     sqls: list[str],
     *,
-    service=TEST_ORACLE_PDB,
+    service=TEST_ORACLE_SOURCE_SERVICE,
     after_oracle_sqls_hook=None,
     after_oracle_sqls_hook_kwargs=None,
 ) -> None:
@@ -355,7 +380,7 @@ def _error_code(error: oracledb.DatabaseError) -> int:
 
 
 def _query_one(sql: str):
-    with _connect_as_sys(TEST_ORACLE_PDB) as connection:
+    with _connect_as_sys(TEST_ORACLE_SOURCE_SERVICE) as connection:
         with connection.cursor() as cursor:
             cursor.execute(sql)
             row = cursor.fetchone()
@@ -411,7 +436,7 @@ def _transaction_state(name: str) -> dict:
 
 # Module-private helpers.
 def __drop_tables() -> None:
-    with _connect_as_sys(TEST_ORACLE_PDB) as connection:
+    with _connect_as_sys(TEST_ORACLE_SOURCE_SERVICE) as connection:
         with connection.cursor() as cursor:
             cursor.execute(
                 "SELECT OWNER, TABLE_NAME FROM ALL_TABLES "
@@ -548,7 +573,7 @@ def __main() -> None:
         directory = __state_path("transaction", name)
         try:
             dmls = json.load(sys.stdin)
-            with _connect_as_sys(TEST_ORACLE_PDB) as connection:
+            with _connect_as_sys(TEST_ORACLE_SOURCE_SERVICE) as connection:
                 with connection.cursor() as cursor:
                     cursor.execute("SELECT CURRENT_SCN FROM V$DATABASE")
                     before_scn = int(cursor.fetchone()[0])

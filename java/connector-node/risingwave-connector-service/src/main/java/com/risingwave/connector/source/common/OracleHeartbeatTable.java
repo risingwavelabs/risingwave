@@ -84,12 +84,17 @@ final class OracleHeartbeatTable {
                 qualifiedName(), ID_COLUMN, HEARTBEAT_COLUMN);
     }
 
-    /** Builds setup SQL for a DBA; {@code sessionUser} is the connector login and grantee. */
+    /**
+     * Builds setup SQL for a DBA; {@code sessionUser} is the connector login and grantee, and
+     * {@code pdbName} is null for a non-CDB.
+     */
     String manualSetupSql(String pdbName, String sessionUser, ManualSetup setup) {
         var sql = new StringBuilder();
-        sql.append("ALTER SESSION SET CONTAINER = ")
-                .append(OracleValidator.quoteIdentifier(pdbName))
-                .append(";\n");
+        if (pdbName != null) {
+            sql.append("ALTER SESSION SET CONTAINER = ")
+                    .append(OracleValidator.quoteIdentifier(pdbName))
+                    .append(";\n");
+        }
         if (setup == ManualSetup.TABLE_AND_SEED_ROW) {
             sql.append(createTableSql()).append(";\n");
         }

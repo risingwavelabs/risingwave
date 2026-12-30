@@ -52,6 +52,7 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
     private final Connection jdbcConnection;
     private final TableSchema tableSchema;
     private final String pdbName;
+    private final String databaseDescription;
     private final String schemaName;
     private final String tableName;
     private final OracleHeartbeatTable heartbeatTable;
@@ -65,7 +66,7 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
         this.tableSchema = tableSchema;
         this.pdbName =
                 normalizeIdentifierInConfigOption(
-                        OracleDbzConnectorConfig.PDB_NAME, config.getPdbName());
+                        OracleDbzConnectorConfig.PDB_NAME, config.getPdbName(), true);
         this.heartbeatTable = OracleHeartbeatTable.parse(config.getHeartbeatTableName());
         this.autoInitializeHeartbeatTable = config.isAutoInitializeHeartbeatTable();
         var jdbcUrl =
@@ -76,6 +77,10 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
                                 DbzConnectorConfig.DB_NAME, config.getDbName()));
         this.jdbcConnection =
                 DriverManager.getConnection(jdbcUrl, config.getUser(), config.getPassword());
+        this.databaseDescription =
+                pdbName != null
+                        ? String.format("PDB '%s'", pdbName)
+                        : String.format("database '%s'", config.getDbName());
         this.schemaName = config.getSchemaName();
         this.tableName = config.getTableName();
         this.isCdcSourceJob = config.isCdcSourceJob();
@@ -101,9 +106,47 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
             if (isCdcSourceJob) {
                 validateRacConfiguration();
             }
-            validatePdb();
+            validateDatabaseArchitecture();
         } catch (SQLException e) {
             throw ValidatorUtils.internalError(e.getMessage());
+        }
+    }
+
+    private void validateDatabaseArchitecture() throws SQLException {
+        boolean isCdb;
+        try (var stmt = jdbcConnection.createStatement();
+                var result = stmt.executeQuery("SELECT CDB FROM V$DATABASE")) {
+            result.next();
+            isCdb = "YES".equalsIgnoreCase(result.getString("CDB"));
+        }
+        if (isCdb && pdbName == null) {
+            throw ValidatorUtils.invalidArgument(
+                    String.format(
+                            "'%s' is required because the Oracle database is a container "
+                                    + "database (CDB)",
+                            OracleDbzConnectorConfig.PDB_NAME));
+        }
+        if (!isCdb && pdbName != null) {
+            throw ValidatorUtils.invalidArgument(
+                    String.format(
+                            "'%s' must not be set because the Oracle database is a non-CDB, "
+                                    + "which has no pluggable databases",
+                            OracleDbzConnectorConfig.PDB_NAME));
+        }
+        if (pdbName != null) {
+            validatePdb();
+            return;
+        }
+        try (var stmt = jdbcConnection.createStatement();
+                var result = stmt.executeQuery("SELECT OPEN_MODE FROM V$DATABASE")) {
+            result.next();
+            var openMode = result.getString("OPEN_MODE");
+            if (!"READ WRITE".equalsIgnoreCase(openMode)) {
+                throw ValidatorUtils.failedPrecondition(
+                        String.format(
+                                "Oracle %s must be open READ WRITE, but is '%s'",
+                                databaseDescription, openMode));
+            }
         }
     }
 
@@ -160,7 +203,7 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
 
     private void validatePdb() throws SQLException {
         try {
-            switchToPdb();
+            switchToPdbIfSet(jdbcConnection, pdbName);
         } catch (SQLException e) {
             if (e.getErrorCode() == ORA_CONTAINER_DOES_NOT_EXIST) {
                 throw ValidatorUtils.invalidArgument(
@@ -191,8 +234,12 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
     @Override
     void validateUserPrivilege() {
         try {
+            var requiredPrivileges = new HashSet<>(REQUIRED_PRIVILEGES);
+            if (pdbName == null) {
+                requiredPrivileges.remove("SET CONTAINER");
+            }
             var privileges = querySingleColumn("SELECT PRIVILEGE FROM SESSION_PRIVS");
-            validateRequiredGrants("privileges", REQUIRED_PRIVILEGES, privileges);
+            validateRequiredGrants("privileges", requiredPrivileges, privileges);
 
             var roles = querySingleColumn("SELECT ROLE FROM SESSION_ROLES");
             validateRequiredGrants("roles", REQUIRED_ROLES, roles);
@@ -229,7 +276,7 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
     @Override
     void validateTable() {
         try {
-            switchToPdb();
+            switchToPdbIfSet(jdbcConnection, pdbName);
             validateTableExists();
             validateTableSupplementalLogging();
             validateTableSchema();
@@ -351,8 +398,11 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
         }
     }
 
-    private void switchToPdb() throws SQLException {
-        try (var stmt = jdbcConnection.createStatement()) {
+    static void switchToPdbIfSet(Connection connection, String pdbName) throws SQLException {
+        if (pdbName == null) {
+            return;
+        }
+        try (var stmt = connection.createStatement()) {
             stmt.execute("ALTER SESSION SET CONTAINER = " + quoteIdentifier(pdbName));
         }
     }
@@ -373,8 +423,8 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
                 if (result.getInt(1) == 0) {
                     throw ValidatorUtils.invalidArgument(
                             String.format(
-                                    "%s '%s.%s' does not exist in PDB '%s'",
-                                    description, owner, table, pdbName));
+                                    "%s '%s.%s' does not exist in %s",
+                                    description, owner, table, databaseDescription));
                 }
             }
         }
@@ -382,7 +432,7 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
 
     void validateHeartbeatTable(OracleHeartbeatTable heartbeatTable) {
         try {
-            switchToPdb();
+            switchToPdbIfSet(jdbcConnection, pdbName);
             var sessionUser = querySessionUser();
             validateHeartbeatSchemaExists(heartbeatTable, sessionUser);
             if (autoInitializeHeartbeatTable) {
@@ -417,11 +467,11 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
                 if (result.getInt(1) == 0) {
                     throw ValidatorUtils.invalidArgument(
                             String.format(
-                                    "Oracle schema '%s' does not exist in PDB '%s'. Have a DBA "
+                                    "Oracle schema '%s' does not exist in %s. Have a DBA "
                                             + "create the user/schema or choose an existing schema. "
                                             + "After the schema exists, have a DBA run:\n%s",
                                     heartbeatTable.owner(),
-                                    pdbName,
+                                    databaseDescription,
                                     heartbeatTable.manualSetupSql(
                                             pdbName,
                                             sessionUser,
@@ -463,9 +513,9 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
         }
         throw ValidatorUtils.invalidArgument(
                 String.format(
-                        "Oracle heartbeat table '%s' does not exist in PDB '%s'. Have a DBA run:\n%s",
+                        "Oracle heartbeat table '%s' does not exist in %s. Have a DBA run:\n%s",
                         heartbeatTable.qualifiedName(),
-                        pdbName,
+                        databaseDescription,
                         heartbeatTable.manualSetupSql(
                                 pdbName,
                                 sessionUser,
@@ -572,19 +622,23 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
                                 "Oracle error %d: %s", error.getErrorCode(), error.getMessage());
         return ValidatorUtils.failedPrecondition(
                 String.format(
-                        "Failed to %s Oracle heartbeat table '%s' in PDB '%s' "
+                        "Failed to %s Oracle heartbeat table '%s' in %s "
                                 + "(%s). A DBA can prepare it with:\n%s",
-                        operation, heartbeatTable.qualifiedName(), pdbName, cause, setupSql));
+                        operation,
+                        heartbeatTable.qualifiedName(),
+                        databaseDescription,
+                        cause,
+                        setupSql));
     }
 
     private RuntimeException incompatibleHeartbeatObject(
             OracleHeartbeatTable heartbeatTable, Set<String> objectTypes, String sessionUser) {
         return ValidatorUtils.invalidArgument(
                 String.format(
-                        "Oracle object '%s' already exists in PDB '%s' with type(s) %s, but a "
+                        "Oracle object '%s' already exists in %s with type(s) %s, but a "
                                 + "heartbeat table is required%s",
                         heartbeatTable.qualifiedName(),
-                        pdbName,
+                        databaseDescription,
                         objectTypes,
                         incompatibleHeartbeatTableHint(heartbeatTable, sessionUser)));
     }
@@ -803,7 +857,15 @@ public class OracleValidator extends CdcSourceValidator implements AutoCloseable
     }
 
     static String normalizeIdentifierInConfigOption(String optionName, String value) {
+        return normalizeIdentifierInConfigOption(optionName, value, false);
+    }
+
+    static String normalizeIdentifierInConfigOption(
+            String optionName, String value, boolean isNullable) {
         if (value == null || value.isEmpty()) {
+            if (isNullable) {
+                return null;
+            }
             throw ValidatorUtils.invalidArgument("'" + optionName + "' is required");
         }
         if (value.startsWith("\"") && value.endsWith("\"")) {

@@ -1,0 +1,2 @@
+include require_cdb.slt.part
+include ../oracle_heartbeat_auto_initialize_errors.slt.part

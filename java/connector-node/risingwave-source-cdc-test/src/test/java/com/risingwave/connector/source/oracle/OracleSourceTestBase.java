@@ -32,7 +32,7 @@ abstract class OracleSourceTestBase {
 
     @Before
     public void connectToPdb() {
-        pdb = oracle().connectAsSystem(OracleTestFixture.PDB);
+        pdb = oracle().connectAsSystem(oracle().database().sourceService());
     }
 
     @After

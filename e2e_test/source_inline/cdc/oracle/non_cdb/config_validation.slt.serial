@@ -1,0 +1,54 @@
+# The non-CDB version of e2e_test/source_legacy/cdc/cdc.validate.oracle.slt: connector
+# configuration errors that fire at `CREATE SOURCE`, for a source without `database.pdb.name`.
+include require_non_cdb.slt.part
+include ../oracle_test_env.slt.part
+
+system ok
+python3 e2e_test/source_inline/cdc/oracle/oracle_test_utils.py prepare
+
+# invalid user-provided heartbeat action query
+statement error 'debezium.heartbeat.action.query' is generated internally; configure 'heartbeat.table.name' instead
+CREATE SOURCE oracle_user_provided_heartbeat_action WITH (
+    ${TEST_ORACLE_WITH_OPTIONS_COMMON},
+    schema.name = '${TEST_ORACLE_SOURCE_SCHEMA}',
+    heartbeat.table.name = '${TEST_ORACLE_USER}.${TEST_ORACLE_HEARTBEAT_TABLE}',
+    debezium.heartbeat.action.query = 'UPDATE ${TEST_ORACLE_USER}.${TEST_ORACLE_HEARTBEAT_TABLE} SET HEARTBEAT = 1 WHERE ID = 1'
+);
+
+# unsafe PDB name: a non-CDB rejects every PDB name, so the value never reaches a statement
+statement error (?s).*'database.pdb.name' must not be set because the Oracle database is a non-CDB.*
+CREATE SOURCE oracle_unsafe_pdb_name WITH (
+    ${TEST_ORACLE_WITH_OPTIONS_COMMON},
+    database.pdb.name = '${TEST_ORACLE_DATABASE}; DROP TABLE APP.CUSTOMERS',
+    schema.name = '${TEST_ORACLE_SOURCE_SCHEMA}',
+    heartbeat.table.name = '${TEST_ORACLE_USER}.${TEST_ORACLE_HEARTBEAT_TABLE}'
+);
+
+# invalid auto schema change option
+statement error auto schema change for connector oracle-cdc
+CREATE SOURCE oracle_invalid_schema_change WITH (
+    ${TEST_ORACLE_WITH_OPTIONS_COMMON},
+    schema.name = '${TEST_ORACLE_SOURCE_SCHEMA}',
+    auto.schema.change = 'true'
+) FORMAT PLAIN ENCODE JSON;
+
+# a CDC table that is not created from a shared source
+statement error connector oracle-cdc does not support `CREATE TABLE`, please use `CREATE SOURCE` instead
+CREATE TABLE oracle_direct_cdc_table (
+    id INT PRIMARY KEY
+) WITH (
+    ${TEST_ORACLE_WITH_OPTIONS_COMMON},
+    schema.name = '${TEST_ORACLE_SOURCE_SCHEMA}',
+    table.name = 'CUSTOMERS',
+    heartbeat.table.name = '${TEST_ORACLE_USER}.${TEST_ORACLE_HEARTBEAT_TABLE}'
+) FORMAT DEBEZIUM ENCODE JSON;
+
+query I
+SELECT count(*) FROM rw_catalog.rw_relations
+WHERE name IN ('oracle_user_provided_heartbeat_action', 'oracle_unsafe_pdb_name',
+               'oracle_invalid_schema_change', 'oracle_direct_cdc_table');
+----
+0
+
+system ok
+python3 e2e_test/source_inline/cdc/oracle/oracle_test_utils.py cleanup
