@@ -550,7 +550,7 @@ pub async fn scan_task_to_chunk_with_deletes(
     // The reader rejects a file with shredded variant columns before yielding any batch.
     // Retry without the variant columns; NULL columns are spliced back in below.
     let mut null_padded_variant_positions: Option<Vec<usize>> = None;
-    let mut record_batch_stream: iceberg::scan::ArrowRecordBatchStream =
+    let record_batch_stream: iceberg::scan::ArrowRecordBatchStream =
         match record_batch_stream.next().await {
             Some(Err(e)) if is_shredded_variant_rejection(&e) => {
                 let (variant_field_ids, variant_positions, variant_names) =
@@ -584,7 +584,8 @@ pub async fn scan_task_to_chunk_with_deletes(
     let mut total_rows_read: u64 = 0;
 
     // Process each record batch. Delete application is handled by the SDK.
-    while let Some(record_batch) = record_batch_stream.next().await {
+    #[for_await]
+    for record_batch in record_batch_stream {
         let mut record_batch = record_batch?;
         let row_positions = need_file_path_and_pos.then(|| {
             // The reader returns the positions as the last column. Take them out here, because the
