@@ -164,6 +164,8 @@ impl<LS: LocalStateStore> LogWriter for KvLogStoreWriter<LS> {
 
         let should_wait_log_store_flush =
             options.schema_change.is_some() || options.wait_log_store_flush;
+        // Before publishing the barrier, prevent local retries from blocking this flush forever.
+        let rewind_guard = should_wait_log_store_flush.then(|| self.tx.disable_rewind(epoch));
         // Barrier's new_vnode_bitmap field does not need to be passed to log-reader, because when sink is decoupled, we
         // always rebuild sink when update vnode bitmap.
         self.tx.barrier(
@@ -178,6 +180,7 @@ impl<LS: LocalStateStore> LogWriter for KvLogStoreWriter<LS> {
             assert_eq!(truncate_offset, (epoch, None));
             self.last_truncate_offset = Some(truncate_offset);
         }
+        drop(rewind_guard);
         if let Some(truncate_offset) = self.tx.pop_truncation(epoch) {
             self.last_truncate_offset = Some(truncate_offset);
         }

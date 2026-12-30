@@ -137,6 +137,8 @@ struct LogStoreBufferInner {
     chunk_size: usize,
 
     truncation_list: VecDeque<ReaderTruncationOffsetType>,
+    /// The writer cannot advance past this epoch until the reader truncates its barrier.
+    waiting_truncate_epoch: Option<u64>,
 
     next_chunk_id: ChunkId,
 
@@ -366,6 +368,26 @@ pub(crate) struct LogStoreBufferSender {
 }
 
 impl LogStoreBufferSender {
+    /// Disable local retries until the barrier is truncated or the flush is cancelled.
+    pub(crate) fn disable_rewind(&self, epoch: u64) -> impl Drop + '_ {
+        struct Guard<'a>(&'a SharedMutex<LogStoreBufferInner>);
+
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.inner().waiting_truncate_epoch = None;
+            }
+        }
+
+        assert!(
+            self.buffer
+                .inner()
+                .waiting_truncate_epoch
+                .replace(epoch)
+                .is_none()
+        );
+        Guard(&self.buffer)
+    }
+
     pub(crate) fn add_flushed(
         &self,
         epoch: u64,
@@ -501,6 +523,15 @@ pub(crate) struct LogStoreBufferReceiver {
 }
 
 impl LogStoreBufferReceiver {
+    pub(crate) fn check_rewind_allowed(&self) -> LogStoreResult<()> {
+        if let Some(epoch) = self.buffer.inner().waiting_truncate_epoch {
+            return Err(anyhow::anyhow!(
+                "cannot rewind while the log writer waits for truncation of epoch {epoch}"
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn next_item(&self) -> (u64, LogStoreBufferItem) {
         let notified = self.update_notify.notified();
         if let Some(item) = { self.buffer.inner().pop_item() } {
@@ -603,6 +634,7 @@ pub(crate) fn new_log_store_buffer(
         max_row_count,
         chunk_size,
         truncation_list: VecDeque::new(),
+        waiting_truncate_epoch: None,
         next_chunk_id: 0,
         metrics,
     });
@@ -677,6 +709,20 @@ mod tests {
         );
         assert_eq!(metrics.buffer_memory_bytes.get(), memory_bytes as i64);
         (epoch_count, row_count, memory_bytes)
+    }
+
+    #[tokio::test]
+    async fn test_cancel_barrier_wait_allows_rewind() {
+        let (tx, rx) = new_log_store_buffer(1024, 4, KvLogStoreMetrics::for_test());
+        let epoch = test_epoch(1);
+        let mut wait = Box::pin(async {
+            let _guard = tx.disable_rewind(epoch);
+            tx.wait_for_barrier_truncation(epoch).await
+        });
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        rx.check_rewind_allowed().unwrap_err();
+        drop(wait);
+        rx.check_rewind_allowed().unwrap();
     }
 
     #[tokio::test]

@@ -2292,6 +2292,14 @@ mod tests {
         reader.init().await.unwrap();
         reader.start_from(None).await.unwrap();
 
+        // Rewind must fail without resetting the reader or acknowledging the barrier.
+        let err = reader.rewind().await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("truncation of epoch {epoch1}"))
+        );
+        assert!(futures::poll!(flush_future.as_mut()).is_pending());
+
         match reader.next_item().await.unwrap() {
             (
                 epoch,
@@ -2326,6 +2334,7 @@ mod tests {
 
         let post_flush = flush_future.await.unwrap();
         post_flush.post_yield_barrier().await.unwrap();
+        reader.rewind().await.unwrap();
 
         // Writer should be able to continue with the next epoch after reader truncation.
         writer.write_chunk(gen_stream_chunk(10)).await.unwrap();
@@ -2393,6 +2402,14 @@ mod tests {
         reader.init().await.unwrap();
         reader.start_from(None).await.unwrap();
 
+        // Rewind must fail without resetting the reader or acknowledging the barrier.
+        let err = reader.rewind().await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("truncation of epoch {epoch1}"))
+        );
+        assert!(futures::poll!(flush_future.as_mut()).is_pending());
+
         match reader.next_item().await.unwrap() {
             (
                 epoch,
@@ -2416,6 +2433,7 @@ mod tests {
 
         let post_flush = flush_future.await.unwrap();
         post_flush.post_yield_barrier().await.unwrap();
+        reader.rewind().await.unwrap();
     }
 
     #[tokio::test]
