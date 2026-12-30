@@ -15,13 +15,14 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use aws_config::timeout::TimeoutConfig;
 use aws_sdk_s3::{client as s3_client, config as s3_config};
 use url::Url;
 
 use crate::connector_common::AwsAuthProps;
 use crate::error::ConnectorResult;
+use crate::parser::utils::object_key;
 
 const AWS_CUSTOM_CONFIG_KEY: [&str; 3] = ["retry_times", "conn_timeout", "read_timeout"];
 
@@ -111,16 +112,13 @@ pub async fn load_file_descriptor_from_s3(
     let bucket = location
         .domain()
         .with_context(|| format!("illegal file path {}", location))?;
-    let key = location
-        .path()
-        .strip_prefix('/')
-        .ok_or_else(|| anyhow!("s3 url {location} should have a '/' at the start of path."))?;
+    let key = object_key(location)?;
     let sdk_config = config.build_config().await?;
     let s3_client = s3_client(&sdk_config, Some(default_conn_config()));
     let response = s3_client
         .get_object()
         .bucket(bucket.to_owned())
-        .key(key)
+        .key(key.into_owned())
         .send()
         .await
         .with_context(|| format!("failed to get file from s3 at `{}`", location))?;

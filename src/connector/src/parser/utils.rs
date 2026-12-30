@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use anyhow::Context;
 use bytes::Bytes;
+use percent_encoding::percent_decode_str;
 use reqwest::Url;
 use risingwave_common::bail;
 use risingwave_common::types::{Datum, DatumCow, DatumRef, ScalarRefImpl};
@@ -123,14 +125,27 @@ pub(super) async fn bytes_from_url(
     }
 }
 
+/// The object key of an `s3://` or `gs://` URL. `Url` keeps the path percent-encoded,
+/// and the storage clients encode the key again.
+pub(crate) fn object_key(url: &Url) -> ConnectorResult<Cow<'_, str>> {
+    let encoded = url
+        .path()
+        .strip_prefix('/')
+        .with_context(|| format!("url {url} should have a '/' at the start of path"))?;
+    let key = percent_decode_str(encoded)
+        .decode_utf8()
+        .with_context(|| format!("object key in `{url}` is not valid UTF-8"))?;
+    Ok(key)
+}
+
 async fn load_file_from_gcs(url: &Url, config: &GcsAuthProps) -> ConnectorResult<Vec<u8>> {
     let bucket = url
         .host_str()
         .with_context(|| format!("illegal file path {url}"))?;
-    let path = url.path();
+    let key = object_key(url)?;
     let operator = config.build_operator(bucket)?;
     let buffer = operator
-        .read(path)
+        .read(&key)
         .await
         .with_context(|| format!("failed to read file from gcs at `{url}`"))?;
     Ok(buffer.to_vec())
@@ -221,6 +236,24 @@ mod tests {
             .unwrap()
             .to_owned_datum();
         assert_eq!(result, Some(ScalarImpl::Utf8("abc".into())));
+    }
+
+    #[test]
+    fn test_object_key_is_percent_decoded() {
+        for (location, key) in [
+            ("gs://bucket/dir/schema.pb", "dir/schema.pb"),
+            ("gs://bucket/dir/my schema.pb", "dir/my schema.pb"),
+            ("s3://bucket/dir/my%20schema.pb", "dir/my schema.pb"),
+            ("s3://bucket/a%23b%3Fc.pb", "a#b?c.pb"),
+            ("gs://bucket/🌊.pb", "🌊.pb"),
+            ("s3://bucket/a+b%25.pb", "a+b%.pb"),
+        ] {
+            let url = Url::parse(location).unwrap();
+            assert_eq!(object_key(&url).unwrap(), key, "{location}");
+        }
+
+        let url = Url::parse("gs://bucket/%FF.pb").unwrap();
+        assert!(object_key(&url).is_err());
     }
 
     #[tokio::test]
