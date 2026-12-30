@@ -413,7 +413,9 @@ def check_heartbeat_progress(
                 scn = int(offset["sourceOffset"]["scn"])
                 if scn <= 0:
                     raise RuntimeError(f"invalid heartbeat SCN: {offset}")
-                if scn == int(offset["sourceOffset"]["snapshot_scn"]):
+                if previous_scn is None and scn == int(
+                    offset["sourceOffset"]["snapshot_scn"]
+                ):
                     time.sleep(interval)
                     continue
                 if previous_scn is not None:
