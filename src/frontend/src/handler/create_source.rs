@@ -197,6 +197,12 @@ fn consume_aws_config_from_options(format_encode_options: &mut BTreeMap<String, 
     format_encode_options.retain(|key, _| !key.starts_with("aws."))
 }
 
+fn consume_gcs_config_from_options(format_encode_options: &mut BTreeMap<String, String>) {
+    for key in ["gcs.credential", "gcs.service_account"] {
+        try_consume_string_from_options(format_encode_options, key);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateSourceType {
     SharedCdc,

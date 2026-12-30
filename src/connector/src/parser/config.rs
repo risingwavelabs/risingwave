@@ -23,7 +23,7 @@ use super::unified::json::BigintUnsignedHandlingMode;
 use super::utils::{get_kafka_topic, get_pulsar_topic};
 use super::{DebeziumProps, TimeHandling, TimestampHandling, TimestamptzHandling};
 use crate::WithOptionsSecResolved;
-use crate::connector_common::AwsAuthProps;
+use crate::connector_common::{AwsAuthProps, GcsAuthProps};
 use crate::error::ConnectorResult;
 use crate::parser::PROTOBUF_MESSAGES_AS_JSONB;
 use crate::schema::AWS_GLUE_SCHEMA_ARN_KEY;
@@ -217,6 +217,12 @@ impl SpecificParserConfig {
                         url: info.row_schema_location,
                         aws_auth_props: Some(
                             serde_json::from_value::<AwsAuthProps>(
+                                serde_json::to_value(&format_encode_options_with_secret).unwrap(),
+                            )
+                            .map_err(|e| anyhow::anyhow!(e))?,
+                        ),
+                        gcs_auth_props: Some(
+                            serde_json::from_value::<GcsAuthProps>(
                                 serde_json::to_value(format_encode_options_with_secret).unwrap(),
                             )
                             .map_err(|e| anyhow::anyhow!(e))?,
@@ -266,6 +272,12 @@ impl SpecificParserConfig {
                         url: info.row_schema_location,
                         aws_auth_props: Some(
                             serde_json::from_value::<AwsAuthProps>(
+                                serde_json::to_value(&format_encode_options_with_secret).unwrap(),
+                            )
+                            .map_err(|e| anyhow::anyhow!(e))?,
+                        ),
+                        gcs_auth_props: Some(
+                            serde_json::from_value::<GcsAuthProps>(
                                 serde_json::to_value(format_encode_options_with_secret).unwrap(),
                             )
                             .map_err(|e| anyhow::anyhow!(e))?,
@@ -343,10 +355,11 @@ pub struct AvroProperties {
 /// WIP: may cover protobuf and json schema later.
 #[derive(Debug, Clone)]
 pub enum SchemaLocation {
-    /// Avsc from `https://`, `s3://` or `file://`.
+    /// Avsc from `https://`, `s3://`, `gs://` or `file://`.
     File {
         url: String,
         aws_auth_props: Option<AwsAuthProps>, // for s3
+        gcs_auth_props: Option<GcsAuthProps>, // for gs
     },
     /// <https://docs.confluent.io/platform/current/schema-registry/index.html>
     Confluent {
@@ -377,6 +390,7 @@ impl Default for SchemaLocation {
         Self::File {
             url: Default::default(),
             aws_auth_props: None,
+            gcs_auth_props: None,
         }
     }
 }
