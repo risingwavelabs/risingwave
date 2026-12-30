@@ -363,7 +363,6 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
             state_table,
             stream_key_indices,
             arrange_key_indices,
-            actor_context,
             materialize_cache: MaterializeCache::new(
                 watermark_epoch,
                 metrics_info,
@@ -371,8 +370,13 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
                 version_column_indices.clone(),
                 conflict_behavior,
                 placeholder_column_indices.clone(),
+                actor_context
+                    .config
+                    .developer
+                    .materialize_cache_lookup_concurrency,
                 cache_metrics,
             ),
+            actor_context,
             placeholder_column_indices,
             conflict_behavior,
             cleaned_by_ttl_watermark,
@@ -1263,6 +1267,7 @@ impl<S: StateStore> MaterializeExecutor<S, BasicSerde> {
         let unused = StreamingMetrics::unused();
         let metrics = unused.new_materialize_metrics(table_id, 1.into(), 2.into());
         let cache_metrics = unused.new_materialize_cache_metrics(table_id, 1.into(), 2.into());
+        let actor_context = ActorContext::for_test(0);
 
         Self {
             input,
@@ -1270,7 +1275,6 @@ impl<S: StateStore> MaterializeExecutor<S, BasicSerde> {
             state_table,
             stream_key_indices,
             arrange_key_indices: arrange_columns.clone(),
-            actor_context: ActorContext::for_test(0),
             materialize_cache: MaterializeCache::new(
                 watermark_epoch,
                 MetricsInfo::for_test(),
@@ -1278,8 +1282,13 @@ impl<S: StateStore> MaterializeExecutor<S, BasicSerde> {
                 vec![],
                 conflict_behavior,
                 placeholder_column_indices.clone(),
+                actor_context
+                    .config
+                    .developer
+                    .materialize_cache_lookup_concurrency,
                 cache_metrics,
             ),
+            actor_context,
             placeholder_column_indices,
             conflict_behavior,
             cleaned_by_ttl_watermark: ttl_column.is_some(),
