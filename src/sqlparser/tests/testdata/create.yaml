@@ -76,6 +76,8 @@
   formatted_sql: CREATE TABLE t (id INT PRIMARY KEY, ts TIMESTAMP, WATERMARK FOR ts AS ts - INTERVAL '1' MINUTE WITH TTL)
 - input: CREATE TABLE t (*, WATERMARK FOR ts AS ts - INTERVAL '1' MINUTE) APPEND ONLY WITH (connector = 'kafka') FORMAT PLAIN ENCODE AVRO (schema.registry = 'http://')
   formatted_sql: CREATE TABLE t (*, WATERMARK FOR ts AS ts - INTERVAL '1' MINUTE) APPEND ONLY WITH (connector = 'kafka') FORMAT PLAIN ENCODE AVRO (schema.registry = 'http://')
+- input: CREATE TABLE t (WATERMARK FOR ts AS ts - INTERVAL '1' MINUTE) APPEND ONLY WITH (connector = 'kafka') FORMAT PLAIN ENCODE AVRO (schema.registry = 'http://')
+  formatted_sql: CREATE TABLE t (WATERMARK FOR ts AS ts - INTERVAL '1' MINUTE) APPEND ONLY WITH (connector = 'kafka') FORMAT PLAIN ENCODE AVRO (schema.registry = 'http://')
 - input: CREATE TABLE t (*) WITH (connector = 'kafka') FORMAT PLAIN ENCODE AVRO (schema.registry = 'http://')
   formatted_sql: CREATE TABLE t (*) WITH (connector = 'kafka') FORMAT PLAIN ENCODE AVRO (schema.registry = 'http://')
 - input: |-
