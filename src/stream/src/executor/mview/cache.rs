@@ -450,7 +450,10 @@ fn versions_are_newer_or_equal(
 /// TOAST column handling for CDC tables with TOAST columns.
 mod toast {
     use risingwave_common::row::Row as _;
-    use risingwave_common::types::{DEBEZIUM_UNAVAILABLE_VALUE, DEBEZIUM_UNAVAILABLE_VECTOR_ELEM};
+    use risingwave_common::types::{
+        DEBEZIUM_UNAVAILABLE_ARRAYS, DEBEZIUM_UNAVAILABLE_UUID, DEBEZIUM_UNAVAILABLE_VALUE,
+        DEBEZIUM_UNAVAILABLE_VECTOR_ELEM, DataType, ListRef, ScalarRefImpl,
+    };
 
     use super::*;
 
@@ -499,23 +502,28 @@ mod toast {
                         .iter()
                         .all(|f| f.0 == DEBEZIUM_UNAVAILABLE_VECTOR_ELEM)
             }
-            Some(risingwave_common::types::ScalarRefImpl::List(list_ref)) => {
-                // For list type, check if it contains exactly one element with the unavailable value
-                // This is because when any element in an array triggers TOAST, Debezium treats the entire
-                // array as unchanged and sends a placeholder array with only one element
-                if list_ref.len() == 1 {
-                    if let Some(Some(element)) = list_ref.get(0) {
-                        // Recursively check the array element
-                        is_debezium_unavailable_value(&Some(element))
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            }
+            Some(ScalarRefImpl::List(list)) => is_debezium_array_placeholder(*list),
             _ => false,
         }
+    }
+
+    fn is_debezium_array_placeholder(list: ListRef<'_>) -> bool {
+        if let Ok(element) = list.iter().exactly_one() {
+            return element == DEBEZIUM_UNAVAILABLE_UUID || is_debezium_unavailable_value(&element);
+        }
+
+        if list.len() != DEBEZIUM_UNAVAILABLE_VALUE.len() {
+            return false;
+        }
+
+        let expected = match list.elem_type() {
+            DataType::Int32 => &DEBEZIUM_UNAVAILABLE_ARRAYS.int32,
+            DataType::Int64 => &DEBEZIUM_UNAVAILABLE_ARRAYS.int64,
+            DataType::Date => &DEBEZIUM_UNAVAILABLE_ARRAYS.date,
+            _ => return false,
+        };
+
+        list.iter().eq(expected.iter())
     }
 
     /// Fix TOAST columns by replacing unavailable values with old row values.
@@ -538,5 +546,31 @@ mod toast {
         }
 
         OwnedRow::new(fixed_row_data)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use risingwave_common::types::{ListValue, Scalar};
+
+        use super::*;
+
+        #[test]
+        fn test_cdc_array_placeholders() {
+            let uuid = ListValue::from_iter(["b68a35a7-17ad-35b3-af2a-ae46edb4545a"]);
+            let ints = ListValue::from_iter(DEBEZIUM_UNAVAILABLE_VALUE.bytes().map(i32::from));
+            let bigints = ListValue::from_iter(DEBEZIUM_UNAVAILABLE_VALUE.bytes().map(i64::from));
+            let dates =
+                ListValue::from_datum_iter(&DataType::Date, DEBEZIUM_UNAVAILABLE_ARRAYS.date);
+            for value in [uuid, ints, bigints, dates] {
+                assert!(is_debezium_array_placeholder(value.as_scalar_ref()));
+            }
+
+            let ordinary = ListValue::from_iter(["00000000-0000-0000-0000-000000000000"]);
+            let null = ListValue::from_iter([None::<i32>]);
+            let zeros = ListValue::from_iter([0i32; DEBEZIUM_UNAVAILABLE_VALUE.len()]);
+            for value in [ordinary, null, zeros] {
+                assert!(!is_debezium_array_placeholder(value.as_scalar_ref()));
+            }
+        }
     }
 }
