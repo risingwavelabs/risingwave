@@ -2687,9 +2687,13 @@ fn takes_sink_column(table_columns: &[PbColumnCatalog], sink_column: &PbColumnDe
 /// tells, are checked: a column that was dropped or altered earlier with `allow_drop_or_alter`
 /// stays in the row of the sink and must not fail later changes.
 ///
-/// `allow_drop_or_alter` lets a column be dropped or its type be changed, except the type of a
-/// primary key column. The sink sends its rows by the key it emits, and the table would then fill
-/// the key with NULL, which belongs to another vnode.
+/// `allow_drop_or_alter` lets a column be dropped or its type be changed, with two exceptions for
+/// a type change. Both keep the key that the table stores equal to the key that the sink emits and
+/// sends its rows by, since a NULL key belongs to another vnode:
+/// - The type of a primary key column cannot change: the table would fill the key with NULL.
+/// - No type can change if a primary key column is generated: the table computes that key from its
+///   own columns, where the altered one is NULL. The columns that the key reads are not looked up,
+///   so this also rejects the others.
 fn reject_sink_column_changes(
     original_columns: &[ColumnCatalog],
     table: &PbTable,
@@ -2710,11 +2714,23 @@ fn reject_sink_column_changes(
             }) {
                 continue;
             }
+            let altered = table
+                .columns
+                .iter()
+                .any(|c| c.column_desc.as_ref().unwrap().column_id == column.column_id);
             if allow_drop_or_alter
-                && !table.pk.iter().any(|order| {
-                    let pk_column = &table.columns[order.column_index as usize];
-                    pk_column.column_desc.as_ref().unwrap().column_id == column.column_id
-                })
+                && !(altered
+                    && table.pk.iter().any(|order| {
+                        let pk_column = table.columns[order.column_index as usize]
+                            .column_desc
+                            .as_ref()
+                            .unwrap();
+                        pk_column.column_id == column.column_id
+                            || matches!(
+                                pk_column.generated_or_default_column,
+                                Some(GeneratedOrDefaultColumn::GeneratedColumn(_))
+                            )
+                    }))
             {
                 continue;
             }

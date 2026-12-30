@@ -47,4 +47,10 @@ statement ok
 create table sink_t8 (v1 int primary key, v2 timestamptz default now(), v3 timestamptz as proctime());
 
 statement ok
+create table sink_t9 (v1 int primary key, v2 struct<x int>, v3 int as (v2).x);
+
+statement ok
+create sink sink_s8 into sink_t9 (v1, v2) as select v1, row(v1 * 10)::struct<x int> from sink_t6;
+
+statement ok
 insert into sink_t6 values (1), (2);

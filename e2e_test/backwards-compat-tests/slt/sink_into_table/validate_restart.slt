@@ -25,7 +25,7 @@ drop table sink_t1 cascade;
 query I
 select count(*) from rw_sinks;
 ----
-3
+4
 
 statement ok
 create table sink_t5 (v1 int primary key, v2 varchar);
@@ -147,6 +147,27 @@ select * from sink_t7 where v1 in (5, 105);
 105 7 8 1
 5 7 8 1
 
+# `sink_s8` was created before the upgrade, so it computes the generated column `v3` itself and
+# emits it. The table computes `v3` again from its own columns: once the type of `v2` has changed
+# with the option, both are NULL in the rows of the sink.
+statement ok
+set unsafe_allow_drop_or_alter_column_used_by_sink = true;
+
+statement ok
+alter table sink_t9 alter column v2 type struct<x int, y int>;
+
+statement ok
+set unsafe_allow_drop_or_alter_column_used_by_sink = false;
+
+statement ok
+insert into sink_t6 values (6);
+
+query ITI rowsort
+select * from sink_t9 where v1 >= 5;
+----
+5 (50,) 50
+6 NULL NULL
+
 statement ok
 drop table sink_t6 cascade;
 
@@ -155,3 +176,6 @@ drop table sink_t7;
 
 statement ok
 drop table sink_t8;
+
+statement ok
+drop table sink_t9;

@@ -1289,6 +1289,62 @@ drop sink s_emit_7;
 statement ok
 drop table m_emit_7;
 
+# Nor does it allow a type change in a table whose primary key has a generated column. The sink
+# computes that key itself to distribute its rows, from `v` with its old type. The table would
+# compute it again from its own `v`, which is NULL in the rows of the sink.
+statement ok
+create table m_emit_8 (v struct<x int>, g int as (v).x, primary key (g));
+
+statement ok
+create sink s_emit_8 into m_emit_8 (v) as select row(v1)::struct<x int> from t_emit_1 with (type = 'append-only', force_append_only = 'true');
+
+statement ok
+set unsafe_allow_drop_or_alter_column_used_by_sink = true;
+
+statement error failed to change the type of column "v" because it's used by sink\(s\) "s_emit_8"
+alter table m_emit_8 alter column v type struct<x int, y int>;
+
+statement ok
+set unsafe_allow_drop_or_alter_column_used_by_sink = false;
+
+statement ok
+drop sink s_emit_8;
+
+statement ok
+drop table m_emit_8;
+
+# A generated column outside the primary key follows the column it reads. The table computes it
+# from its own columns, so it is NULL as well in the rows that the sink sends after the change.
+statement ok
+create table m_emit_9 (k int primary key, v struct<x int>, g int as (v).x);
+
+statement ok
+create sink s_emit_9 into m_emit_9 (k, v) as select v1, row(v1 * 10)::struct<x int> from t_emit_1;
+
+statement ok
+set unsafe_allow_drop_or_alter_column_used_by_sink = true;
+
+statement ok
+alter table m_emit_9 alter column v type struct<x int, y int>;
+
+statement ok
+set unsafe_allow_drop_or_alter_column_used_by_sink = false;
+
+statement ok
+insert into t_emit_1 values (10);
+
+query ITI rowsort
+select * from m_emit_9 where k >= 9;
+----
+10 NULL NULL
+9 (90,) 90
+
+statement ok
+drop sink s_emit_9;
+
+statement ok
+drop table m_emit_9;
+
 statement ok
 drop table t_emit_1;
 

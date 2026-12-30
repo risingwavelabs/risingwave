@@ -558,7 +558,8 @@ pub struct SessionConfig {
     /// Unsafe: allow dropping a table column that is used by a sink into the table, or changing
     /// its type. The sink keeps running, and the values it writes to the column are discarded:
     /// a column whose type changed takes its default value, or NULL, in the rows of the sink.
-    /// The type of a primary key column cannot be changed this way.
+    /// The type of a primary key column cannot be changed this way, nor any type in a table whose
+    /// primary key has a generated column.
     #[parameter(default = false)]
     unsafe_allow_drop_or_alter_column_used_by_sink: bool,
 
