@@ -49,6 +49,13 @@ where
 }
 
 pub(super) fn new(call: &WindowFuncCall) -> Result<BoxedWindowState> {
+    new_with_builtin(call, std::convert::identity)
+}
+
+fn new_with_builtin(
+    call: &WindowFuncCall,
+    wrap: impl FnOnce(BoxedAggregateFunction) -> BoxedAggregateFunction,
+) -> Result<BoxedWindowState> {
     if call.frame.bounds.validate().is_err() {
         bail!("the window frame must be valid");
     }
@@ -73,7 +80,7 @@ pub(super) fn new(call: &WindowFuncCall) -> Result<BoxedWindowState> {
             let agg_func_sig = FUNCTION_REGISTRY
                 .get(*kind, &arg_data_types, &call.return_type)
                 .expect("the agg func must exist");
-            let agg_func = agg_func_sig.build_aggregate(&agg_call)?;
+            let agg_func = wrap(agg_func_sig.build_aggregate(&agg_call)?);
             let (agg_impl, enable_delta) = if matches!(call.frame.bounds, FrameBounds::Session(_))
                 && call.frame.exclusion.is_no_others()
             {
@@ -407,7 +414,11 @@ mod tests {
     }
 
     fn typed_session(kind: PbAggKind, exclusion: FrameExclusion, ty: DataType) -> BoxedWindowState {
-        let call = WindowFuncCall {
+        new(&session_call(kind, exclusion, ty)).unwrap()
+    }
+
+    fn session_call(kind: PbAggKind, exclusion: FrameExclusion, ty: DataType) -> WindowFuncCall {
+        WindowFuncCall {
             kind: WindowFuncKind::Aggregate(kind.into()),
             return_type: ty.clone(),
             args: AggArgs::from_iter([(ty, 0)]),
@@ -416,8 +427,7 @@ mod tests {
                 bounds: FrameBounds::Session(session_bounds()),
                 exclusion,
             },
-        };
-        new(&call).unwrap()
+        }
     }
 
     fn append_row(state: &mut BoxedWindowState, order: i64, pk: i64, value: Option<i64>) {
@@ -493,21 +503,14 @@ mod tests {
     #[test]
     fn test_session_aggregate_skips_recomputation() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let sum = CountingAggregate {
-            inner: build_append_only(&AggCall::from_pretty("(sum:int8 $0:int8)")).unwrap(),
-            calls: calls.clone(),
-        };
-        let mut state: BoxedWindowState = Box::new(AggregateState {
-            agg_impl: AggImpl::Session(Box::new(sum), None),
-            arg_data_types: vec![DataType::Int64],
-            ignore_nulls: false,
-            buffer: WindowBuffer::new(
-                SessionWindow::<StateValue>::new(session_bounds()),
-                FrameExclusion::NoOthers,
-                false,
-            ),
-            buffer_heap_size: KvSize::new(),
-        });
+        let call = session_call(PbAggKind::Sum, FrameExclusion::NoOthers, DataType::Int64);
+        let mut state = new_with_builtin(&call, |inner| {
+            Box::new(CountingAggregate {
+                inner,
+                calls: calls.clone(),
+            })
+        })
+        .unwrap();
 
         // Each full aggregation creates one state, even if the sum stays the same.
         append(&mut state, 1, 10);
