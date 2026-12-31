@@ -103,6 +103,19 @@ statement ok
 FLUSH;
 
 statement ok
+SET enable_datafusion_engine = false;
+
+# This also waits until the new columns are in Iceberg. The source below gets its columns only once, when
+# it is created.
+query ITT retry 30 backoff 1s
+SELECT * FROM t_added_int256;
+----
+1 2 {3}
+
+statement ok
+SET enable_datafusion_engine = true;
+
+statement ok
 CREATE SOURCE s_added_int256 WITH (
   connector = 'iceberg',
   connection = my_conn,
