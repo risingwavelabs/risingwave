@@ -778,6 +778,12 @@ impl TableCatalog {
         self.engine == Engine::Iceberg
     }
 
+    /// Append-only tables with the Iceberg engine keep their rows only in Iceberg and the log store of
+    /// the sink. `Materialize` writes nothing to their Hummock table.
+    pub fn has_no_rows_in_hummock(&self) -> bool {
+        self.is_iceberg_engine_table() && self.append_only
+    }
+
     pub fn order_column_indices(&self) -> impl Iterator<Item = usize> + '_ {
         self.pk.iter().map(|col| col.column_index)
     }

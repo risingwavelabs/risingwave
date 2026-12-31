@@ -45,7 +45,7 @@ use crate::handler::HandlerArgs;
 use crate::handler::create_mv::resolve_streaming_job_resource_type;
 use crate::handler::util::{
     LongRunningNotificationAction, execute_with_long_running_notification,
-    reject_internal_table_dependency,
+    reject_internal_table_dependency, reject_table_without_rows_in_hummock,
 };
 use crate::optimizer::plan_expr_rewriter::ConstEvalRewriter;
 use crate::optimizer::plan_node::utils::plan_can_use_background_ddl;
@@ -78,6 +78,7 @@ pub(crate) fn resolve_index_schema(
     let (table, schema_name) =
         read_guard.get_created_table_by_name(db_name, schema_path, &table_name)?;
     reject_internal_table_dependency(table.as_ref(), "CREATE INDEX")?;
+    reject_table_without_rows_in_hummock(table.as_ref(), "CREATE INDEX")?;
     Ok((schema_name.to_owned(), table.clone(), index_table_name))
 }
 

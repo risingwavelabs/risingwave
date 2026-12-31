@@ -368,6 +368,25 @@ pub fn reject_internal_table_dependency(
     Ok(())
 }
 
+/// Rejects statements that read the rows or the change log of a table from Hummock, where some tables
+/// have none.
+pub fn reject_table_without_rows_in_hummock(
+    table: &TableCatalog,
+    statement_name: &str,
+) -> RwResult<()> {
+    if table.has_no_rows_in_hummock() {
+        return Err(RwError::from(ErrorCode::NotSupported(
+            format!(
+                "{statement_name} on append-only table \"{}\" with the Iceberg engine",
+                table.name()
+            ),
+            "Create a materialized view on the table and use the materialized view instead"
+                .to_owned(),
+        )));
+    }
+    Ok(())
+}
+
 pub fn reject_internal_table_dependencies<'a, I>(
     session: &SessionImpl,
     dependent_relations: I,
