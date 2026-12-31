@@ -278,6 +278,7 @@ impl ExecutorBuilder for SinkExecutorBuilder {
             extra_partition_col_idx: sink_desc.extra_partition_col_idx.map(|v| v as usize),
 
             actor_id: params.actor_context.id,
+            fragment_id: params.actor_context.fragment_id,
             sink_id,
             sink_name,
             connector: connector.to_owned(),
