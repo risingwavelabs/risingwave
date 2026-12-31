@@ -55,6 +55,26 @@ select * from v1 order by tm;
 2023-05-06 18:10:00	9	200	2023-05-06 18:01:00	2023-05-06 18:10:00
 
 statement ok
+insert into t values
+    ('2023-05-06 19:00:00', NULL, 300),
+    ('2023-05-06 19:03:00', NULL, 300),
+    ('2023-05-06 19:13:00', 7, 300),
+    ('2023-05-06 19:15:00', 4, 300);
+
+query IIII
+select
+    min(foo) over (partition by bar order by tm session with gap '10 minutes'),
+    sum(foo) over (partition by bar order by tm session with gap '10 minutes'),
+    count(foo) over (partition by bar order by tm session with gap '10 minutes'),
+    min(foo) over (partition by bar order by tm session with gap '10 minutes' exclude current row)
+from t where bar = 300 order by tm;
+----
+NULL NULL 0 NULL
+NULL NULL 0 NULL
+4 11 2 4
+4 11 2 7
+
+statement ok
 drop view v1;
 
 statement ok

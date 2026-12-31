@@ -49,6 +49,13 @@ where
 }
 
 pub(super) fn new(call: &WindowFuncCall) -> Result<BoxedWindowState> {
+    new_with_builtin(call, std::convert::identity)
+}
+
+fn new_with_builtin(
+    call: &WindowFuncCall,
+    wrap: impl FnOnce(BoxedAggregateFunction) -> BoxedAggregateFunction,
+) -> Result<BoxedWindowState> {
     if call.frame.bounds.validate().is_err() {
         bail!("the window frame must be valid");
     }
@@ -73,14 +80,19 @@ pub(super) fn new(call: &WindowFuncCall) -> Result<BoxedWindowState> {
             let agg_func_sig = FUNCTION_REGISTRY
                 .get(*kind, &arg_data_types, &call.return_type)
                 .expect("the agg func must exist");
-            let agg_func = agg_func_sig.build_aggregate(&agg_call)?;
-            let (agg_impl, enable_delta) =
-                if agg_func_sig.is_retractable() && call.frame.exclusion.is_no_others() {
-                    let init_state = agg_func.create_state()?;
-                    (AggImpl::Incremental(agg_func, init_state), true)
-                } else {
-                    (AggImpl::Full(agg_func), false)
-                };
+            let agg_func = wrap(agg_func_sig.build_aggregate(&agg_call)?);
+            let (agg_impl, enable_delta) = if matches!(call.frame.bounds, FrameBounds::Session(_))
+                && call.frame.exclusion.is_no_others()
+            {
+                // A session changes as a whole. Avoid materializing inserts and
+                // retractions for all of its rows at each session boundary.
+                (AggImpl::Session(agg_func, None), false)
+            } else if agg_func_sig.is_retractable() && call.frame.exclusion.is_no_others() {
+                let init_state = agg_func.create_state()?;
+                (AggImpl::Incremental(agg_func, init_state), true)
+            } else {
+                (AggImpl::Full(agg_func), false)
+            };
             (agg_impl, enable_delta)
         }
         AggType::UserDefined(_) => {
@@ -156,6 +168,11 @@ where
                     .clone(),
             )
         } else {
+            // A SESSION frame evicts its rows together when the last row
+            // slides out. This also covers slides that skip their output.
+            if let AggImpl::Session(_, cached) = &mut self.agg_impl {
+                *cached = None;
+            }
             StateEvictHint::CanEvict(removed_keys)
         }
     }
@@ -198,6 +215,24 @@ where
                 };
                 wrapper.aggregate(self.buffer.curr_window_values())
             }
+            AggImpl::Session(ref agg_func, ref mut cached) => {
+                // Appending to a still-open session can extend its frame. Within
+                // one session the frame is append-only, so the length suffices.
+                let len = self.buffer.frame_len();
+                if let Some((cached_len, output)) = cached.as_ref()
+                    && *cached_len == len
+                {
+                    Ok(output.clone())
+                } else {
+                    let wrapper = AggregatorWrapper {
+                        agg_func: agg_func.as_ref(),
+                        arg_data_types: &self.arg_data_types,
+                    };
+                    let output = wrapper.aggregate(self.buffer.curr_window_values())?;
+                    *cached = Some((len, output.clone()));
+                    Ok(output)
+                }
+            }
             AggImpl::Incremental(ref agg_func, ref mut state) => {
                 let wrapper = AggregatorWrapper {
                     agg_func: agg_func.as_ref(),
@@ -239,7 +274,7 @@ where
 
     fn slide_no_output(&mut self) -> Result<StateEvictHint> {
         match self.agg_impl {
-            AggImpl::Full(..) => {}
+            AggImpl::Full(..) | AggImpl::Session(..) => {}
             AggImpl::Incremental(ref agg_func, ref mut state) => {
                 // for incremental agg, we need to update the state even if the caller doesn't need
                 // the output
@@ -261,7 +296,11 @@ where
 {
     fn estimated_heap_size(&self) -> usize {
         // Does not count the overhead of the `VecDeque` in the buffer itself.
-        self.arg_data_types.estimated_heap_size() + self.buffer_heap_size.size()
+        let cached_size = match &self.agg_impl {
+            AggImpl::Session(_, Some((_, datum))) => datum.estimated_heap_size(),
+            _ => 0,
+        };
+        self.arg_data_types.estimated_heap_size() + self.buffer_heap_size.size() + cached_size
     }
 }
 
@@ -270,6 +309,11 @@ where
 enum AggImpl {
     Incremental(#[educe(Debug(ignore))] BoxedAggregateFunction, AggImplState),
     Full(#[educe(Debug(ignore))] BoxedAggregateFunction),
+    /// The outer option distinguishes a cached SQL NULL from an empty cache.
+    Session(
+        #[educe(Debug(ignore))] BoxedAggregateFunction,
+        Option<(usize, Datum)>,
+    ),
     Shortcut(Shortcut),
 }
 
@@ -337,5 +381,253 @@ impl AggregatorWrapper<'_> {
 
 #[cfg(test)]
 mod tests {
-    // TODO(rc): need to add some unit tests
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use risingwave_common::row::OwnedRow;
+    use risingwave_common::types::ScalarImpl;
+    use risingwave_common::util::memcmp_encoding;
+    use risingwave_common::util::sort_util::OrderType;
+    use risingwave_expr::aggregate::AggArgs;
+    use risingwave_expr::window_function::{
+        Frame, FrameExclusion, SessionFrameBounds, SessionFrameGap,
+    };
+    use smallvec::smallvec;
+
+    use super::*;
+
+    fn session(kind: PbAggKind, exclusion: FrameExclusion) -> BoxedWindowState {
+        typed_session(kind, exclusion, DataType::Int64)
+    }
+
+    fn session_bounds() -> SessionFrameBounds {
+        SessionFrameBounds {
+            order_data_type: DataType::Int64,
+            order_type: OrderType::ascending(),
+            gap_data_type: DataType::Int64,
+            gap: SessionFrameGap::new_for_test(
+                ScalarImpl::Int64(5),
+                &DataType::Int64,
+                &DataType::Int64,
+            ),
+        }
+    }
+
+    fn typed_session(kind: PbAggKind, exclusion: FrameExclusion, ty: DataType) -> BoxedWindowState {
+        new(&session_call(kind, exclusion, ty)).unwrap()
+    }
+
+    fn session_call(kind: PbAggKind, exclusion: FrameExclusion, ty: DataType) -> WindowFuncCall {
+        WindowFuncCall {
+            kind: WindowFuncKind::Aggregate(kind.into()),
+            return_type: ty.clone(),
+            args: AggArgs::from_iter([(ty, 0)]),
+            ignore_nulls: false,
+            frame: Frame {
+                bounds: FrameBounds::Session(session_bounds()),
+                exclusion,
+            },
+        }
+    }
+
+    fn append_row(state: &mut BoxedWindowState, order: i64, pk: i64, value: Option<i64>) {
+        let key = StateKey {
+            order_key: memcmp_encoding::encode_value(
+                Some(ScalarImpl::from(order)),
+                OrderType::ascending(),
+            )
+            .unwrap(),
+            pk: OwnedRow::new(vec![Some(ScalarImpl::from(pk))]).into(),
+        };
+        state.append(key, smallvec![value.map(ScalarImpl::from)]);
+    }
+
+    fn append(state: &mut BoxedWindowState, order: i64, value: i64) {
+        append_row(state, order, order, Some(value));
+    }
+
+    fn slide(state: &mut BoxedWindowState) -> i64 {
+        state.slide().unwrap().0.unwrap().into_int64()
+    }
+
+    #[test]
+    fn test_session_aggregate_memoized_within_session() {
+        let mut state = session(PbAggKind::Sum, FrameExclusion::NoOthers);
+        append(&mut state, 1, 10);
+        append(&mut state, 3, 20);
+        assert_eq!(slide(&mut state), 30);
+        // The session grows, so the memoized output must not be reused.
+        append(&mut state, 4, 5);
+        assert_eq!(slide(&mut state), 35);
+        append(&mut state, 20, 7);
+        append(&mut state, 21, 8);
+        assert_eq!(slide(&mut state), 35);
+        assert_eq!(slide(&mut state), 15);
+        assert_eq!(slide(&mut state), 15);
+    }
+
+    struct CountingAggregate {
+        inner: BoxedAggregateFunction,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl AggregateFunction for CountingAggregate {
+        fn return_type(&self) -> DataType {
+            self.inner.return_type()
+        }
+
+        fn create_state(&self) -> Result<AggImplState> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.create_state()
+        }
+
+        async fn update(&self, state: &mut AggImplState, input: &StreamChunk) -> Result<()> {
+            self.inner.update(state, input).await
+        }
+
+        async fn update_range(
+            &self,
+            state: &mut AggImplState,
+            input: &StreamChunk,
+            range: std::ops::Range<usize>,
+        ) -> Result<()> {
+            self.inner.update_range(state, input, range).await
+        }
+
+        async fn get_result(&self, state: &AggImplState) -> Result<Datum> {
+            self.inner.get_result(state).await
+        }
+    }
+
+    #[test]
+    fn test_session_aggregate_skips_recomputation() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let call = session_call(PbAggKind::Sum, FrameExclusion::NoOthers, DataType::Int64);
+        let mut state = new_with_builtin(&call, |inner| {
+            Box::new(CountingAggregate {
+                inner,
+                calls: calls.clone(),
+            })
+        })
+        .unwrap();
+
+        // Each full aggregation creates one state, even if the sum stays the same.
+        append(&mut state, 1, 10);
+        append(&mut state, 2, 20);
+        assert_eq!(slide(&mut state), 30);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        append(&mut state, 3, 0);
+        assert_eq!(slide(&mut state), 30);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        for order in 20..23 {
+            append(&mut state, order, 10);
+        }
+        assert_eq!(slide(&mut state), 30);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        // The next session has the same length and sum, but needs its own result.
+        for _ in 0..3 {
+            assert_eq!(slide(&mut state), 30);
+            assert_eq!(calls.load(Ordering::Relaxed), 3);
+        }
+    }
+
+    #[test]
+    fn test_session_aggregate_all_null_and_single_row_sessions() {
+        let mut state = session(PbAggKind::Sum, FrameExclusion::NoOthers);
+        append_row(&mut state, 1, 1, None);
+        append_row(&mut state, 3, 3, None);
+        append(&mut state, 20, 7);
+        append(&mut state, 40, 8);
+        assert!(state.slide().unwrap().0.is_none());
+        assert!(state.slide().unwrap().0.is_none());
+        assert_eq!(slide(&mut state), 7);
+        assert_eq!(slide(&mut state), 8);
+    }
+
+    #[test]
+    fn test_session_aggregate_exclude_current_row_not_memoized() {
+        let mut state = session(PbAggKind::Sum, FrameExclusion::CurrentRow);
+        append(&mut state, 1, 10);
+        append(&mut state, 3, 20);
+        append(&mut state, 20, 7);
+        assert_eq!(slide(&mut state), 20);
+        assert_eq!(slide(&mut state), 10);
+        assert!(state.slide().unwrap().0.is_none());
+    }
+
+    #[test]
+    fn test_session_cached_output_counted_in_heap_size() {
+        let mut cached = typed_session(PbAggKind::Min, FrameExclusion::NoOthers, DataType::Varchar);
+        let mut uncached = typed_session(
+            PbAggKind::Min,
+            FrameExclusion::CurrentRow,
+            DataType::Varchar,
+        );
+        let value = ScalarImpl::from("cached text");
+        for state in [&mut cached, &mut uncached] {
+            for order in [1_i64, 2, 10] {
+                let key = StateKey {
+                    order_key: memcmp_encoding::encode_value(
+                        Some(ScalarImpl::from(order)),
+                        OrderType::ascending(),
+                    )
+                    .unwrap(),
+                    pk: OwnedRow::new(vec![Some(ScalarImpl::from(order))]).into(),
+                };
+                state.append(key, smallvec![Some(value.clone())]);
+            }
+            assert_eq!(state.slide().unwrap().0, Some(value.clone()));
+        }
+        assert_eq!(
+            cached.estimated_heap_size(),
+            uncached.estimated_heap_size() + value.estimated_heap_size()
+        );
+        cached.slide_no_output().unwrap();
+        uncached.slide_no_output().unwrap();
+        assert_eq!(cached.estimated_heap_size(), uncached.estimated_heap_size());
+    }
+
+    #[test]
+    fn test_session_equal_lengths_and_skipped_outputs() {
+        let mut state = session(PbAggKind::Min, FrameExclusion::NoOthers);
+        append_row(&mut state, 1, 1, Some(7));
+        append_row(&mut state, 1, 2, Some(5));
+        append_row(&mut state, 6, 3, Some(9));
+        append_row(&mut state, 7, 4, Some(10));
+        assert_eq!(slide(&mut state), 5);
+        state.slide_no_output().unwrap();
+        assert_eq!(slide(&mut state), 9);
+        assert_eq!(slide(&mut state), 9);
+        assert!(state.is_empty());
+    }
+
+    #[test]
+    fn test_session_count_with_duplicate_order_values() {
+        let mut state = session(PbAggKind::Count, FrameExclusion::NoOthers);
+        append_row(&mut state, 1, 1, None);
+        append_row(&mut state, 1, 2, Some(8));
+        append_row(&mut state, 1, 3, Some(2));
+        append_row(&mut state, 7, 4, None);
+        state.slide_no_output().unwrap();
+        assert_eq!(slide(&mut state), 2);
+        assert_eq!(slide(&mut state), 2);
+        assert_eq!(slide(&mut state), 0);
+    }
+
+    extern crate test;
+
+    #[bench]
+    fn bench_session_min(b: &mut test::Bencher) {
+        const ROWS: i64 = 512;
+        b.iter(|| {
+            let mut state = session(PbAggKind::Min, FrameExclusion::NoOthers);
+            for i in 0..ROWS {
+                append(&mut state, i, ROWS - i);
+            }
+            for _ in 0..ROWS {
+                assert_eq!(slide(&mut state), 1);
+            }
+        });
+    }
 }
