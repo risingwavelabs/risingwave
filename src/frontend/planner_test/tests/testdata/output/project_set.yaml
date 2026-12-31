@@ -238,3 +238,26 @@
   planner_error: |-
     Feature is not yet implemented: table function inside GROUP BY
     No tracking issue yet. Feel free to submit a feature request at https://github.com/risingwavelabs/risingwave/issues/new?labels=type%2Ffeature&template=feature_request.yml
+- name: unnest over window function
+  sql: |
+    create table clicks (id int, usr int, ts timestamp);
+    create view c as select id, usr, ts, lead(id) over (partition by usr order by ts) as next_id from clicks;
+    select *, unnest(array[1,2]) as x from c;
+  stream_plan: |-
+    StreamMaterialize { columns: [_rw_projected_row_id(hidden), id, usr, ts, next_id, x, clicks._row_id(hidden)], stream_key: [clicks._row_id, usr, _rw_projected_row_id], pk_columns: [clicks._row_id, usr, _rw_projected_row_id], pk_conflict: NoCheck }
+    └─StreamProjectSet { select_list: [$0, $1, $2, $4, Unnest(ARRAY[1, 2]:List(Int32)), $3] }
+      └─StreamOverWindow { window_functions: [first_value(clicks.id) OVER(PARTITION BY clicks.usr ORDER BY clicks.ts ASC ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING)] }
+        └─StreamExchange { dist: HashShard(clicks.usr) }
+          └─StreamTableScan { table: clicks, columns: [clicks.id, clicks.usr, clicks.ts, clicks._row_id], stream_scan_type: SnapshotBackfill, stream_key: [clicks._row_id], pk: [_row_id], dist: UpstreamHashShard(clicks._row_id) }
+- name: unnest over window function with emit on window close
+  sql: |
+    create table clicks (id int, usr int, ts timestamp, watermark for ts as ts - interval '1' second) append only;
+    create view c as select id, usr, ts, lead(id) over (partition by usr order by ts) as next_id from clicks;
+    select *, unnest(array[1,2]) as x from c;
+  eowc_stream_plan: |-
+    StreamMaterialize { columns: [_rw_projected_row_id(hidden), id, usr, ts, next_id, x, clicks._row_id(hidden)], stream_key: [clicks._row_id, usr, _rw_projected_row_id], pk_columns: [clicks._row_id, usr, _rw_projected_row_id], pk_conflict: NoCheck }
+    └─StreamProjectSet { select_list: [$0, $1, $2, $4, Unnest(ARRAY[1, 2]:List(Int32)), $3] }
+      └─StreamEowcOverWindow { window_functions: [first_value(clicks.id) OVER(PARTITION BY clicks.usr ORDER BY clicks.ts ASC ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING)] }
+        └─StreamEowcSort { sort_column: clicks.ts }
+          └─StreamExchange { dist: HashShard(clicks.usr) }
+            └─StreamTableScan { table: clicks, columns: [clicks.id, clicks.usr, clicks.ts, clicks._row_id], stream_scan_type: SnapshotBackfill, stream_key: [clicks._row_id], pk: [_row_id], dist: UpstreamHashShard(clicks._row_id) }

@@ -339,6 +339,7 @@ impl ToStream for LogicalHopWindow {
     ) -> Result<(PlanRef, ColIndexMapping)> {
         let (input, input_col_change) = self.input().logical_rewrite_for_stream(ctx)?;
         let (hop, out_col_change) = self.rewrite_with_input(input, input_col_change);
+        let i2o = hop.core.i2o_col_mapping();
         let (input, time_col, window_slide, window_size, window_offset, mut output_indices) =
             hop.into_parts();
         if !output_indices.contains(&input.schema().len())
@@ -348,7 +349,6 @@ impl ToStream for LogicalHopWindow {
         {
             output_indices.push(input.schema().len());
         }
-        let i2o = self.core.i2o_col_mapping();
         output_indices.extend(
             input
                 .expect_stream_key()

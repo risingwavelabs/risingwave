@@ -1,0 +1,79 @@
+# https://github.com/risingwavelabs/risingwave/issues/28589
+# The stream key of HOP or UNNEST over a window function must include the input's `_row_id`,
+# otherwise rows overwrite each other in the materialized view.
+
+statement ok
+create table clicks (id int, usr int, ts timestamp);
+
+statement ok
+create view c as
+select id, usr, ts, lead(id) over (partition by usr order by ts) as next_id from clicks;
+
+statement ok
+create materialized view m_hop as
+select * from hop(c, ts, interval '1' minute, interval '2' minute);
+
+statement ok
+create materialized view m_unnest as
+select *, unnest(array[1, 2]) as x from c;
+
+statement ok
+insert into clicks values (1, 7, '2026-01-01 10:00:00');
+
+statement ok
+flush;
+
+statement ok
+insert into clicks values (2, 7, '2026-01-01 10:00:20');
+
+statement ok
+flush;
+
+statement ok
+insert into clicks values (3, 7, '2026-01-01 10:00:40');
+
+statement ok
+flush;
+
+query I
+select count(*) from m_hop;
+----
+6
+
+query IITITT
+select * from m_hop order by id, window_start;
+----
+1 7 2026-01-01 10:00:00 2 2026-01-01 09:59:00 2026-01-01 10:01:00
+1 7 2026-01-01 10:00:00 2 2026-01-01 10:00:00 2026-01-01 10:02:00
+2 7 2026-01-01 10:00:20 3 2026-01-01 09:59:00 2026-01-01 10:01:00
+2 7 2026-01-01 10:00:20 3 2026-01-01 10:00:00 2026-01-01 10:02:00
+3 7 2026-01-01 10:00:40 NULL 2026-01-01 09:59:00 2026-01-01 10:01:00
+3 7 2026-01-01 10:00:40 NULL 2026-01-01 10:00:00 2026-01-01 10:02:00
+
+query I
+select count(*) from m_unnest;
+----
+6
+
+query IITII
+select * from m_unnest order by id, x;
+----
+1 7 2026-01-01 10:00:00 2 1
+1 7 2026-01-01 10:00:00 2 2
+2 7 2026-01-01 10:00:20 3 1
+2 7 2026-01-01 10:00:20 3 2
+3 7 2026-01-01 10:00:40 NULL 1
+3 7 2026-01-01 10:00:40 NULL 2
+
+# cleanup
+statement ok
+drop materialized view m_unnest;
+
+statement ok
+drop materialized view m_hop;
+
+statement ok
+drop view c;
+
+statement ok
+drop table clicks;

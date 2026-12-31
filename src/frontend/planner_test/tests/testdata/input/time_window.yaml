@@ -159,3 +159,19 @@
   expected_outputs:
   - logical_plan
   - optimized_logical_plan_for_batch
+# The stream key of HOP over a window function must include the input's `_row_id`.
+# https://github.com/risingwavelabs/risingwave/issues/28589
+- name: hop over window function
+  sql: |
+    create table clicks (id int, usr int, ts timestamp);
+    create view c as select id, usr, ts, lead(id) over (partition by usr order by ts) as next_id from clicks;
+    select * from hop(c, ts, interval '1' minute, interval '2' minute);
+  expected_outputs:
+  - stream_plan
+- name: hop over window function with pruned output columns
+  sql: |
+    create table clicks (id int, usr int, ts timestamp);
+    create view c as select id, usr, ts, lead(id) over (partition by usr order by ts) as next_id from clicks;
+    select id, usr, next_id from hop(c, ts, interval '1' minute, interval '2' minute);
+  expected_outputs:
+  - stream_plan

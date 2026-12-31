@@ -372,7 +372,7 @@ impl ToStream for LogicalProjectSet {
 
         // Add missing columns of input_pk into the select list.
         let input_pk = input.expect_stream_key();
-        let i2o = self.core.i2o_col_mapping();
+        let i2o = project_set.core.i2o_col_mapping();
         let col_need_to_add = input_pk
             .iter()
             .cloned()

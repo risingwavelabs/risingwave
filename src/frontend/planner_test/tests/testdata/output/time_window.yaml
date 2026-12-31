@@ -322,3 +322,27 @@
             │ ├─LogicalScan { table: nation, columns: [nation.n_nationkey, nation.n_name] }
             │ └─LogicalScan { table: auction, columns: [auction.item_name, auction.description, auction.expires, auction.seller, auction.category] }
             └─LogicalScan { table: alltypes2, columns: [alltypes2.c1, alltypes2.c2, alltypes2.c6, alltypes2.c7, alltypes2.c9, alltypes2.c11, alltypes2.c15], predicate: IsNotNull(alltypes2.c11) }
+- name: hop over window function
+  sql: |
+    create table clicks (id int, usr int, ts timestamp);
+    create view c as select id, usr, ts, lead(id) over (partition by usr order by ts) as next_id from clicks;
+    select * from hop(c, ts, interval '1' minute, interval '2' minute);
+  stream_plan: |-
+    StreamMaterialize { columns: [id, usr, ts, next_id, window_start, window_end, clicks._row_id(hidden)], stream_key: [clicks._row_id, usr, window_start, window_end], pk_columns: [clicks._row_id, usr, window_start, window_end], pk_conflict: NoCheck }
+    └─StreamHopWindow { time_col: clicks.ts, slide: 00:01:00, size: 00:02:00, output: [clicks.id, clicks.usr, clicks.ts, first_value, window_start, window_end, clicks._row_id] }
+      └─StreamFilter { predicate: IsNotNull(clicks.ts) }
+        └─StreamOverWindow { window_functions: [first_value(clicks.id) OVER(PARTITION BY clicks.usr ORDER BY clicks.ts ASC ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING)] }
+          └─StreamExchange { dist: HashShard(clicks.usr) }
+            └─StreamTableScan { table: clicks, columns: [clicks.id, clicks.usr, clicks.ts, clicks._row_id], stream_scan_type: SnapshotBackfill, stream_key: [clicks._row_id], pk: [_row_id], dist: UpstreamHashShard(clicks._row_id) }
+- name: hop over window function with pruned output columns
+  sql: |
+    create table clicks (id int, usr int, ts timestamp);
+    create view c as select id, usr, ts, lead(id) over (partition by usr order by ts) as next_id from clicks;
+    select id, usr, next_id from hop(c, ts, interval '1' minute, interval '2' minute);
+  stream_plan: |-
+    StreamMaterialize { columns: [id, usr, next_id, window_start(hidden), clicks._row_id(hidden)], stream_key: [clicks._row_id, usr, window_start], pk_columns: [clicks._row_id, usr, window_start], pk_conflict: NoCheck }
+    └─StreamHopWindow { time_col: clicks.ts, slide: 00:01:00, size: 00:02:00, output: [clicks.id, clicks.usr, first_value, window_start, clicks._row_id] }
+      └─StreamFilter { predicate: IsNotNull(clicks.ts) }
+        └─StreamOverWindow { window_functions: [first_value(clicks.id) OVER(PARTITION BY clicks.usr ORDER BY clicks.ts ASC ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING)] }
+          └─StreamExchange { dist: HashShard(clicks.usr) }
+            └─StreamTableScan { table: clicks, columns: [clicks.id, clicks.usr, clicks.ts, clicks._row_id], stream_scan_type: SnapshotBackfill, stream_key: [clicks._row_id], pk: [_row_id], dist: UpstreamHashShard(clicks._row_id) }
