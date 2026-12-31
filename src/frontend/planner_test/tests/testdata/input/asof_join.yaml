@@ -22,7 +22,8 @@
   - stream_plan
   - batch_plan
 
-- sql:
+- name: asof inner join should not push right-only where predicate to the right input
+  sql:
     CREATE TABLE t1(v1 varchar, v2 int, v3 int);
     CREATE TABLE t2(v1 varchar, v2 int, v3 int);
     SELECT t1.v1 t1_v1, t1.v2 t1_v2, t2.v1 t2_v1, t2.v2 t2_v2 FROM t1 ASOF JOIN t2 ON t1.v1 = t2.v1 and t1.v2 *2 < t2.v2 where t1.v2 < 10 and t2.v2 < 10;

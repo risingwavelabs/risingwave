@@ -761,13 +761,11 @@ pub fn can_push_left_from_filter(ty: JoinType) -> bool {
 }
 
 pub fn can_push_right_from_filter(ty: JoinType) -> bool {
+    // ASOF joins are excluded: filtering the right input would change which row is the closest
+    // match, instead of filtering the joined rows.
     matches!(
         ty,
-        JoinType::Inner
-            | JoinType::RightOuter
-            | JoinType::RightSemi
-            | JoinType::RightAnti
-            | JoinType::AsofInner
+        JoinType::Inner | JoinType::RightOuter | JoinType::RightSemi | JoinType::RightAnti
     )
 }
 
