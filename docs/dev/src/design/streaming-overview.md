@@ -50,7 +50,7 @@ The underlying algorithmic framework of the RisingWave streaming system is the t
 
 ## Checkpoint, Consistency, and Fault tolerance
 
-We use the term consistency to denote the model of the *completeness and correctness* of querying materialized views. We follow the consistency model introduced in [Materialize](https://materialize.com/blog/consistency/). More specifically, the system assures that the query result is always a consistent snapshot of a certain timestamp t before the query issued a timestamp. Also, later queries always get consistent snapshots from a later timestamp. A consistent snapshot at t requires that all messages no later than t are reflected in the snapshot exactly once while all messages after t are not reflected.
+We use the term consistency to denote the model of the *completeness and correctness* of querying materialized views. We follow the consistency model introduced in [Materialize](https://materialize.com/blog/consistency/). More specifically, the system assures that the query result is always a consistent snapshot of a certain timestamp t before the query issued a timestamp. Also, later queries always get consistent snapshots from a later timestamp. A consistent snapshot at t requires that all messages no later than t are reflected in the snapshot exactly once while all messages after t are not reflected. Queries over [relations that are not committed together](./checkpoint.md#relations-that-are-not-committed-together) are an exception.
 
 ### Barrier based checkpoint
 

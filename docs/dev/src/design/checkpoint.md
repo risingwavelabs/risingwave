@@ -11,6 +11,17 @@ Note that RisingWave does **not** guarantee a write must be visible to subsequen
 
 Internally, the upcoming changes may take a while to propagate from sources to materialized views, and at least one barrier event is required to flush the changes. Such two kinds of latency determine the latency between write and read.
 
+### Relations that are not committed together
+
+The tables, indexes and materialized views of a database are committed together, so the latest checkpoint is a consistent snapshot of all of them. There are two exceptions: a materialized view with `refresh.interval.sec` is only committed when it is refreshed, and every database has its own checkpoints.
+
+If a query reads relations that are not committed together, it reads each of them at its own last commit:
+
+- **Consistency** only holds for each relation on its own, because different relations may be read at different timestamps. For example, a row that was inserted into the table `t` after the last refresh of the view `v` is visible in `t` but not in `v`. `DELETE FROM t WHERE id NOT IN (SELECT id FROM v)` therefore deletes this row.
+- **Monotonicity** still holds for each relation. Changes of a table that have been flushed are visible, no matter what else the query reads.
+
+Use `FOR SYSTEM_TIME AS OF` to read all relations as of the same time.
+
 ## Streaming Checkpoint
 
 The consistent checkpoints play 2 roles in our system.
