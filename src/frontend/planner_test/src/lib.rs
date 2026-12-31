@@ -954,6 +954,7 @@ impl TestCase {
                     None,
                     None,
                     false,
+                    false,
                     None,
                 ) {
                     Ok(sink_plan) => {

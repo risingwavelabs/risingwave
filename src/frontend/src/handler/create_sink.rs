@@ -35,6 +35,7 @@ use risingwave_common::system_param::reader::SystemParamsRead;
 use risingwave_common::types::{DataType, Timestamptz};
 use risingwave_common::util::epoch::Epoch;
 use risingwave_connector::sink::catalog::{SinkCatalog, SinkFormatDesc};
+use risingwave_connector::sink::file_sink::fs::FsSink;
 use risingwave_connector::sink::file_sink::s3::SnowflakeSink;
 use risingwave_connector::sink::iceberg::{ENABLE_PK_INDEX, ICEBERG_SINK, IcebergConfig};
 use risingwave_connector::sink::kafka::KAFKA_SINK;
@@ -46,7 +47,7 @@ use risingwave_connector::sink::{
 };
 use risingwave_connector::{
     AUTO_SCHEMA_CHANGE_KEY, SINK_CREATE_TABLE_IF_NOT_EXISTS_KEY, SINK_INTERMEDIATE_TABLE_NAME,
-    SINK_TARGET_TABLE_NAME, WithPropertiesExt,
+    SINK_TARGET_TABLE_NAME, WithPropertiesExt, match_sink_name_str,
 };
 use risingwave_pb::catalog::connection_params::PbConnectionType;
 use risingwave_pb::telemetry::TelemetryDatabaseObject;
@@ -216,6 +217,7 @@ pub async fn gen_sink_plan(
     }
 
     let partition_info = get_partition_compute_info(&resolved_with_options).await?;
+    let upsert_requires_retract = upsert_requires_retract(&resolved_with_options).await?;
 
     let context = if let Some(explain_options) = explain_options {
         OptimizerContext::new(handler_args.clone(), explain_options)?
@@ -499,6 +501,7 @@ pub async fn gen_sink_plan(
         is_iceberg_engine_internal,
         target_table_catalog.clone(),
         partition_info,
+        upsert_requires_retract,
         user_specified_columns,
         auto_refresh_schema_from_table,
     )?;
@@ -598,6 +601,25 @@ pub async fn get_partition_compute_info(
         }
         _ => Ok(None),
     }
+}
+
+/// Asks the connector whether an upsert sink must be planned as a retract one. This may query the
+/// downstream table.
+async fn upsert_requires_retract(with_options: &WithOptionsSecResolved) -> Result<bool> {
+    if with_options.get(SINK_TYPE_OPTION).map(String::as_str) != Some(SINK_TYPE_UPSERT) {
+        return Ok(false);
+    }
+    let Some(connector) = with_options.get_connector() else {
+        return Ok(false);
+    };
+    let (options, secret_refs) = with_options.clone().into_parts();
+    let properties = LocalSecretManager::global().fill_secrets(options, secret_refs)?;
+    match_sink_name_str!(
+        connector.as_str(),
+        SinkType,
+        Ok(SinkType::upsert_requires_retract(properties).await?),
+        |_: &str| Ok(false)
+    )
 }
 
 async fn get_partition_compute_info_for_iceberg(

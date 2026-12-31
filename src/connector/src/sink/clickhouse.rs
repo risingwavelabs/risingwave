@@ -35,6 +35,7 @@ use tonic::async_trait;
 use tracing::warn;
 use with_options::WithOptions;
 
+use super::catalog::SinkType;
 use super::decouple_checkpoint_log_sink::{
     DecoupleCheckpointLogSinkerOf, default_commit_checkpoint_interval,
 };
@@ -366,7 +367,7 @@ pub struct ClickHouseSink {
     pub config: ClickHouseConfig,
     schema: Schema,
     pk_indices: Vec<usize>,
-    is_append_only: bool,
+    sink_type: SinkType,
 }
 
 impl EnforceSecret for ClickHouseSink {
@@ -408,7 +409,7 @@ impl TryFrom<SinkParam> for ClickHouseSink {
             config,
             schema,
             pk_indices,
-            is_append_only: param.sink_type.is_append_only(),
+            sink_type: param.sink_type,
         })
     }
 }
@@ -566,9 +567,18 @@ impl Sink for ClickHouseSink {
 
     crate::impl_validate_sink_unknown_fields!();
 
+    /// A collapsing engine cancels the old row of an update with a copy of it with `sign = -1`.
+    async fn upsert_requires_retract(properties: BTreeMap<String, String>) -> Result<bool> {
+        let config = ClickHouseConfig::from_btreemap(properties)?;
+        let client = config.common.build_client()?;
+        let (_, engine) = query_column_engine_from_ck(client, &config).await?;
+        Ok(engine.is_collapsing_engine())
+    }
+
     async fn validate(&self) -> Result<()> {
+        let is_append_only = self.sink_type.is_append_only();
         // For upsert clickhouse sink, the primary key must be defined.
-        if !self.is_append_only && self.pk_indices.is_empty() {
+        if !is_append_only && self.pk_indices.is_empty() {
             return Err(SinkError::Config(anyhow!(
                 "Primary key not defined for upsert clickhouse sink (please define in `primary_key` field)"
             )));
@@ -585,7 +595,7 @@ impl Sink for ClickHouseSink {
                 .map_err(|e| anyhow::anyhow!(e))?;
         }
 
-        if !self.is_append_only
+        if !is_append_only
             && !clickhouse_engine.is_collapsing_engine()
             && !clickhouse_engine.is_delete_replacing_engine()
         {
@@ -597,8 +607,17 @@ impl Sink for ClickHouseSink {
             };
         }
 
+        // The engine changed after the sink was planned, or an older frontend planned it.
+        if self.sink_type == SinkType::Upsert && clickhouse_engine.is_collapsing_engine() {
+            return Err(SinkError::ClickHouse(format!(
+                "Table `{}` has a collapsing engine, but the sink was planned without the old rows of \
+                 updates that such an engine needs. Please create the sink again",
+                self.config.common.table
+            )));
+        }
+
         self.check_column_name_and_type(&clickhouse_column)?;
-        if !self.is_append_only {
+        if !is_append_only {
             self.check_pk_match(&clickhouse_column)?;
         }
 
@@ -620,9 +639,18 @@ impl Sink for ClickHouseSink {
             self.config.clone(),
             self.schema.clone(),
             self.pk_indices.clone(),
-            self.is_append_only,
+            self.sink_type.is_append_only(),
         )
         .await?;
+        // Sinks created before `upsert_requires_retract` was introduced are planned as upsert.
+        if self.sink_type == SinkType::Upsert && writer.clickhouse_engine.is_collapsing_engine() {
+            warn!(
+                sink_id = %writer_param.sink_id,
+                table = self.config.common.table,
+                "the sink does not cancel the old row of an update in a table with a collapsing engine, \
+                 please create a new table and a new sink"
+            );
+        }
         let commit_checkpoint_interval =
     NonZeroU64::new(self.config.common.commit_checkpoint_interval).expect(
         "commit_checkpoint_interval should be greater than 0, and it should be checked in config validation",
