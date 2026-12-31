@@ -15,6 +15,7 @@
 use pgwire::pg_response::StatementType;
 use risingwave_sqlparser::ast::{ObjectName, OperateFunctionArg};
 
+use super::alter_rename::check_not_iceberg_engine_internal;
 use super::alter_utils::validate_table_type_for_alter;
 use super::{HandlerArgs, RwPgResponse};
 use crate::catalog::root_catalog::SchemaPath;
@@ -91,6 +92,7 @@ pub async fn handle_alter_set_schema(
                     .into());
                 }
                 session.check_privilege_for_drop_alter(old_schema_name, &**source)?;
+                check_not_iceberg_engine_internal(&real_obj_name)?;
                 catalog_reader.check_relation_name_duplicated(
                     db_name,
                     &new_schema_name,
@@ -108,6 +110,7 @@ pub async fn handle_alter_set_schema(
                     return Ok(RwPgResponse::empty_result(stmt_type));
                 }
                 session.check_privilege_for_drop_alter(old_schema_name, &**sink)?;
+                check_not_iceberg_engine_internal(&real_obj_name)?;
                 catalog_reader.check_relation_name_duplicated(
                     db_name,
                     &new_schema_name,

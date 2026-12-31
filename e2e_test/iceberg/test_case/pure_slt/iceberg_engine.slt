@@ -193,6 +193,50 @@ select min(id), count(id) from datagen_t;
 statement ok
 DROP TABLE datagen_t
 
+# test that an iceberg engine table can be on neither side of a swap
+statement ok
+CREATE TABLE swap_iceberg (id INT PRIMARY KEY) ENGINE = iceberg;
+
+statement ok
+CREATE TABLE swap_hummock (id INT PRIMARY KEY);
+
+statement error ALTER TABLE SWAP WITH is not supported for iceberg table: public.swap_iceberg
+ALTER TABLE swap_iceberg SWAP WITH swap_hummock;
+
+statement error ALTER TABLE SWAP WITH is not supported for iceberg table: public.swap_iceberg
+ALTER TABLE swap_hummock SWAP WITH swap_iceberg;
+
+# test that the internal source and sink of an iceberg engine table keep their names
+statement ok
+CREATE SOURCE swap_source (id INT) WITH (connector = 'datagen');
+
+statement ok
+CREATE SINK swap_sink FROM swap_hummock WITH (connector = 'blackhole');
+
+statement error Changing the name or schema of "__iceberg_source_swap_iceberg" is not supported
+ALTER SOURCE __iceberg_source_swap_iceberg RENAME TO renamed_source;
+
+statement error Changing the name or schema of "__iceberg_sink_swap_iceberg" is not supported
+ALTER SINK __iceberg_sink_swap_iceberg RENAME TO renamed_sink;
+
+statement error Changing the name or schema of "__iceberg_source_swap_iceberg" is not supported
+ALTER SOURCE __iceberg_source_swap_iceberg SWAP WITH swap_source;
+
+statement error Changing the name or schema of "__iceberg_sink_swap_iceberg" is not supported
+ALTER SINK swap_sink SWAP WITH __iceberg_sink_swap_iceberg;
+
+statement ok
+DROP SINK swap_sink;
+
+statement ok
+DROP SOURCE swap_source;
+
+statement ok
+DROP TABLE swap_iceberg;
+
+statement ok
+DROP TABLE swap_hummock;
+
 # test hidden _row_id column for iceberg engine table
 statement ok
 create table t_without_pk(name varchar) with(commit_checkpoint_interval = 1) engine = iceberg;

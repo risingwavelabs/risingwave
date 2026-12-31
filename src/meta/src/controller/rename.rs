@@ -14,6 +14,7 @@
 
 use anyhow::anyhow;
 use itertools::Itertools;
+use risingwave_common::bail;
 use risingwave_pb::expr::expr_node::{self, RexNode};
 use risingwave_pb::expr::{ExprNode, FunctionCall, UserDefinedFunction};
 use risingwave_pb::plan_common::PbColumnDesc;
@@ -70,7 +71,7 @@ pub fn alter_relation_rename(definition: &str, new_name: &str) -> MetaResult<Str
                 sink_name: name, ..
             },
         } => replace_table_name(name, new_name),
-        _ => unreachable!(),
+        _ => bail!("unexpected statement in the stored definition"),
     };
 
     Ok(stmt.to_string())
@@ -145,7 +146,7 @@ pub fn alter_relation_rename_refs(definition: &str, from: &str, to: &str) -> Met
                 }
             }
         }
-        _ => unreachable!(),
+        _ => bail!("the stored definition has no reference that can be renamed"),
     };
     Ok(stmt.to_string())
 }
@@ -550,6 +551,12 @@ mod tests {
             let error = result.unwrap_err().to_report_string();
             assert!(!error.contains("secret"), "{error}");
         }
+    }
+
+    #[test]
+    fn test_rename_refs_without_reference() {
+        let definition = "CREATE SOURCE s (v1 INT) WITH (connector = 'iceberg')";
+        assert!(alter_relation_rename_refs(definition, "t", "t2").is_err());
     }
 
     #[test]
