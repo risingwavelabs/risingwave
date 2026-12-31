@@ -6,6 +6,7 @@ import sys
 
 # Add new test keys here.
 # Add their corresponding owners (by slack username) here.
+# Leave the list empty to report the failure in the channel without mentioning anyone.
 # NOTE(kwannoel): we may have to migrate to use `slack_user_id`.
 # I use `slack_username` since it is more readable, but not officially supported in the docs.
 MAIN_CRON_TEST_MAP = {
@@ -19,7 +20,7 @@ MAIN_CRON_TEST_MAP = {
     "e2e-test-release-parallel-memory": ["zhi", "Eric"],
     "e2e-test-release-source": ["bohan", "siyuan"],
     "e2e-test-release-sink": ["bohan", "siyuan"],
-    "fuzz-test": ["noelkwan"],
+    "fuzz-test": [],
     "unit-test": ["zhi", "Eric"],
     "unit-test-deterministic": ["zhi", "Eric"],
     "integration-test-deterministic-scale": ["ziqi", "Eric"],
@@ -48,7 +49,7 @@ MAIN_CRON_TEST_MAP = {
     "run-micro-benchmarks": ["noelkwan"],
     "upload-micro-benchmarks": ["noelkwan"],
     "backwards-compat-tests": ["yuchao"],
-    "sqlsmith-differential-tests": ["noelkwan"],
+    "sqlsmith-differential-tests": [],
     "backfill-tests": ["noelkwan", "yiming"],
     "e2e-standalone-binary-tests": ["noelkwan"],
     "e2e-single-node-binary-tests": ["pin", "peng", "noelkwan"],

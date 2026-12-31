@@ -934,9 +934,8 @@ steps:
     depends_on:
       - "build"
     plugins:
-      - docker-compose#v5.5.0:
-          <<: *docker-compose
-          run: ci-flamegraph-env
+      - docker-compose#v5.5.0: *docker-compose
+      - ./ci/plugins/upload-failure-logs
     timeout_in_minutes: 40
     retry: *auto-retry
 
