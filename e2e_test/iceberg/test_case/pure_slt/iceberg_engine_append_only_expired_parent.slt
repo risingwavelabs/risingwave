@@ -1,0 +1,84 @@
+# Batch reads of append-only tables must find the position of the last sink commit, also if its
+# snapshot has expired and only the snapshot of a compaction is left.
+
+statement ok
+create connection expired_parent_conn
+with (
+    type = 'iceberg',
+    warehouse.path = 's3://hummock001/iceberg_connection',
+    s3.access.key = 'hummockadmin',
+    s3.secret.key = 'hummockadmin',
+    s3.endpoint = 'http://127.0.0.1:9301',
+    s3.region = 'us-west-2',
+    catalog.type = 'storage',
+);
+
+statement ok
+set iceberg_engine_connection = 'public.expired_parent_conn';
+
+statement ok
+create table t_expired_parent(id int primary key) APPEND ONLY
+with(
+    commit_checkpoint_interval = 1,
+    enable_snapshot_expiration = true,
+    snapshot_expiration_max_age_millis = 1000
+) engine = iceberg;
+
+statement ok
+insert into t_expired_parent select * from generate_series(1, 50);
+
+statement ok
+FLUSH;
+
+query I retry 20 backoff 1s
+select count(*) from __iceberg_source_t_expired_parent;
+----
+50
+
+statement ok
+insert into t_expired_parent select * from generate_series(51, 100);
+
+statement ok
+FLUSH;
+
+query I retry 20 backoff 1s
+select count(*) from __iceberg_source_t_expired_parent;
+----
+100
+
+sleep 2s
+
+statement ok
+VACUUM FULL t_expired_parent;
+
+# Only the snapshot of the compaction is left.
+query I retry 20 backoff 1s
+select count(*) from rw_iceberg_snapshots where source_name = '__iceberg_source_t_expired_parent';
+----
+1
+
+# Keep the next rows in the log store.
+statement ok
+ALTER TABLE t_expired_parent CONNECTOR WITH (commit_checkpoint_interval = '1000');
+
+statement ok
+insert into t_expired_parent select * from generate_series(101, 110);
+
+statement ok
+FLUSH;
+
+query I
+select count(*) from __iceberg_source_t_expired_parent;
+----
+100
+
+query I
+select count(*) from t_expired_parent;
+----
+110
+
+statement ok
+DROP TABLE t_expired_parent;
+
+statement ok
+DROP CONNECTION expired_parent_conn;

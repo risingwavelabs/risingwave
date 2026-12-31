@@ -29,7 +29,9 @@ use risingwave_common::array::arrow::arrow_schema_iceberg::{
 };
 use risingwave_common::array::arrow::{IcebergArrowConvert, IcebergCreateTableArrowConvert};
 use risingwave_common::bail;
-use risingwave_common::catalog::{Field, RISINGWAVE_ICEBERG_COMMIT_EPOCH, Schema as RwSchema};
+use risingwave_common::catalog::{
+    Field, ICEBERG_SINK_PREFIX, RISINGWAVE_ICEBERG_COMMIT_EPOCH, Schema as RwSchema,
+};
 use risingwave_common::error::IcebergError;
 use risingwave_pb::connector_service::SinkMetadata;
 use risingwave_pb::connector_service::sink_metadata::Metadata::Serialized;
@@ -43,7 +45,10 @@ use tracing::warn;
 
 use super::commit_retry::{self, CommitError, CommitRetryLogContext};
 use super::create_table::{try_matches_arrow_schema, validate_order_key_columns};
-use super::{GLOBAL_SINK_METRICS, IcebergConfig, SinkError, commit_branch, resolve_partition_type};
+use super::{
+    GLOBAL_SINK_METRICS, IcebergConfig, SINK_TYPE_APPEND_ONLY, SinkError, commit_branch,
+    resolve_partition_type,
+};
 use crate::connector_common::{IcebergCommittedSnapshot, IcebergSinkCompactionUpdate};
 use crate::sink::catalog::SinkId;
 use crate::sink::{Result, SinglePhaseCommitCoordinator, SinkParam, TwoPhaseCommitCoordinator};
@@ -687,6 +692,10 @@ impl IcebergSinkCommitter {
         let expect_partition_spec_id = write_results[0].partition_spec_id;
         let data_file_count: usize = write_results.iter().map(|r| r.data_files.len()).sum();
         let target_branch = commit_branch(self.config.r#type.as_str(), self.config.write_mode);
+        // Only batch queries on append-only engine tables read the table property. Do not touch the
+        // properties of other tables, which belong to the user.
+        let set_epoch_property = self.config.r#type == SINK_TYPE_APPEND_ONLY
+            && self.param.sink_name.starts_with(ICEBERG_SINK_PREFIX);
         tracing::info!(
             iceberg_component = "sink_committer",
             iceberg_operation = "commit",
@@ -764,7 +773,21 @@ impl IcebergSinkCommitter {
                 let data_files = data_files.clone();
                 let catalog = catalog.clone();
                 async move {
-                    let txn = Transaction::new(&table);
+                    let mut txn = Transaction::new(&table);
+                    if set_epoch_property {
+                        txn = txn
+                            .update_table_properties()
+                            .set(
+                                RISINGWAVE_ICEBERG_COMMIT_EPOCH.to_owned(),
+                                epoch.to_string(),
+                            )
+                            .apply(txn)
+                            .map_err(|err| {
+                                CommitError::Commit(
+                                    anyhow!(err).context("apply iceberg table properties"),
+                                )
+                            })?;
+                    }
                     let append_action = txn
                         .fast_append()
                         .set_snapshot_id(snapshot_id)
