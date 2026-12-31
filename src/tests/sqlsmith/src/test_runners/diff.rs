@@ -17,6 +17,7 @@
 use anyhow::bail;
 use itertools::Itertools;
 use rand::Rng;
+use risingwave_sqlparser::ast::Statement;
 use similar::{ChangeTag, TextDiff};
 use tokio_postgres::{Client, SimpleQueryMessage};
 
@@ -27,13 +28,29 @@ use crate::test_runners::utils::{
 };
 use crate::{Table, differential_sql_gen};
 
-/// Differential testing for batch and stream
+/// Number of mviews which share one round of changes to the base tables.
+const MVIEWS_PER_ROUND: usize = 10;
+/// Number of rows inserted into each base table per round.
+const ROWS_PER_ROUND: usize = 10;
+
+/// A pair of equivalent batch and stream queries. The mview of the stream query has been created.
+struct DiffCase {
+    id: usize,
+    batch: String,
+    stream: String,
+    mview: Table,
+}
+
+/// Differential testing for batch and stream.
+///
+/// The base tables are changed after the mviews are created, so that the results of the mviews
+/// depend on both backfilling and incremental computation.
 pub async fn run_differential_testing(
     client: &Client,
     testdata: &str,
     count: usize,
     config: &Configuration,
-    seed: Option<u64>,
+    seed: u64,
 ) -> Result<()> {
     let mut rng = generate_rng(seed);
 
@@ -44,7 +61,7 @@ pub async fn run_differential_testing(
     let base_tables = create_base_tables(testdata, client).await.unwrap();
 
     let rows_per_table = 50;
-    let inserts = populate_tables(
+    let mut inserts = populate_tables(
         client,
         &mut rng,
         base_tables.clone(),
@@ -63,8 +80,19 @@ pub async fn run_differential_testing(
     update_base_tables(client, &mut rng, &base_tables, &inserts, config).await;
     tracing::info!("Ran updates");
 
-    for i in 0..count {
-        diff_stream_and_batch(&mut rng, tables.clone(), client, i, config).await?
+    for start in (0..count).step_by(MVIEWS_PER_ROUND) {
+        let mut cases = vec![];
+        for id in start..count.min(start + MVIEWS_PER_ROUND) {
+            cases.extend(create_diff_case(&mut rng, tables.clone(), client, id, config).await?);
+        }
+
+        let new_inserts =
+            change_base_tables(client, &mut rng, &base_tables, &inserts, config).await;
+        inserts.extend(new_inserts);
+
+        for case in &cases {
+            diff_stream_and_batch(client, case).await?;
+        }
     }
 
     drop_tables(testdata, client).await;
@@ -72,69 +100,88 @@ pub async fn run_differential_testing(
     Ok(())
 }
 
-/// Create the tables defined in testdata, along with some mviews.
-/// Just test number of rows for now.
-/// TODO(kwannoel): Test row contents as well. That requires us to run a batch query
-/// with `select * ORDER BY <all columns>`.
-async fn diff_stream_and_batch(
+/// Insert, update and delete some rows of the base tables. Returns the insert statements.
+async fn change_base_tables(
+    client: &Client,
+    rng: &mut impl Rng,
+    base_tables: &[Table],
+    inserts: &[Statement],
+    config: &Configuration,
+) -> Vec<Statement> {
+    // Flush once at the end instead of after every statement to save time.
+    set_variable(client, "RW_IMPLICIT_FLUSH", "FALSE").await;
+    let new_inserts =
+        populate_tables(client, rng, base_tables.to_vec(), ROWS_PER_ROUND, config).await;
+    update_base_tables(client, rng, base_tables, inserts, config).await;
+    client.simple_query("FLUSH").await.unwrap();
+    set_variable(client, "RW_IMPLICIT_FLUSH", "TRUE").await;
+    new_inserts
+}
+
+/// Generate a pair of batch and stream queries, and create the mview of the stream query.
+/// Returns `None` if the mview is skipped.
+async fn create_diff_case(
     rng: &mut impl Rng,
     mvs_and_base_tables: Vec<Table>,
     client: &Client,
-    i: usize,
+    id: usize,
     config: &Configuration,
-) -> Result<()> {
-    // Generate some mviews
-    let mview_name = format!("stream_{}", i);
-    let (batch, stream, table) =
+) -> Result<Option<DiffCase>> {
+    let mview_name = format!("stream_{}", id);
+    let (batch, stream, mview) =
         differential_sql_gen(rng, mvs_and_base_tables, &mview_name, config)?;
-    diff_stream_and_batch_with_sqls(client, i, &batch, &stream, &mview_name, &table).await
+    tracing::info!("[RUN CREATE MVIEW id={}]: {}", id, stream);
+    let skip_count = run_query(12, client, &stream).await?;
+    if skip_count > 0 {
+        drop_diff_mview(client, id, &mview).await;
+        return Ok(None);
+    }
+    Ok(Some(DiffCase {
+        id,
+        batch,
+        stream,
+        mview,
+    }))
 }
 
-async fn diff_stream_and_batch_with_sqls(
-    client: &Client,
-    i: usize,
-    batch: &str,
-    stream: &str,
-    mview_name: &str,
-    table: &Table,
-) -> Result<()> {
-    tracing::info!("[RUN CREATE MVIEW id={}]: {}", i, stream);
-    let skip_count = run_query(12, client, stream).await?;
-    if skip_count > 0 {
-        tracing::info!("[RUN DROP MVIEW id={}]: {}", i, &format_drop_mview(table));
-        drop_mview_table(table, client).await;
-        return Ok(());
-    }
+async fn drop_diff_mview(client: &Client, id: usize, mview: &Table) {
+    tracing::info!("[RUN DROP MVIEW id={}]: {}", id, format_drop_mview(mview));
+    drop_mview_table(mview, client).await;
+}
 
-    let select = format!("SELECT * FROM {}", mview_name);
-    tracing::info!("[RUN SELECT * FROM MVIEW id={}]: {}", i, select);
+/// Compare the content of the mview with the result of the batch query, then drop the mview.
+async fn diff_stream_and_batch(client: &Client, case: &DiffCase) -> Result<()> {
+    let DiffCase {
+        id,
+        batch,
+        stream,
+        mview,
+    } = case;
+
+    let select = format!("SELECT * FROM {}", mview.name);
+    tracing::info!("[RUN SELECT * FROM MVIEW id={}]: {}", id, select);
     let (skip_count, stream_result) = run_query_inner(12, client, &select, true).await?;
     if skip_count > 0 {
         bail!("SQL should not fail: {:?}", select)
     }
 
-    tracing::info!("[RUN - BATCH QUERY id={}]: {}", i, &batch);
+    tracing::info!("[RUN - BATCH QUERY id={}]: {}", id, batch);
     let (skip_count, batch_result) = run_query_inner(12, client, batch, true).await?;
     if skip_count > 0 {
-        tracing::info!(
-            "[DIFF - DROP MVIEW id={}]: {}",
-            i,
-            &format_drop_mview(table)
-        );
-        drop_mview_table(table, client).await;
+        drop_diff_mview(client, *id, mview).await;
         return Ok(());
     }
-    let n_stream_rows = stream_result.len();
-    let n_batch_rows = batch_result.len();
-    let formatted_stream_rows = format_rows(&batch_result);
-    let formatted_batch_rows = format_rows(&stream_result);
+    let n_stream_rows = count_rows(&stream_result);
+    let n_batch_rows = count_rows(&batch_result);
+    let formatted_stream_rows = format_rows(&stream_result);
+    let formatted_batch_rows = format_rows(&batch_result);
     tracing::debug!(
         "[COMPARE - STREAM_FORMATTED_ROW id={}]: {formatted_stream_rows}",
-        i,
+        id,
     );
     tracing::debug!(
         "[COMPARE - BATCH_FORMATTED_ROW id={}]: {formatted_batch_rows}",
-        i,
+        id,
     );
 
     let diff = TextDiff::from_lines(&formatted_batch_rows, &formatted_stream_rows);
@@ -149,10 +196,8 @@ async fn diff_stream_and_batch_with_sqls(
         .collect();
 
     if diff.is_empty() {
-        tracing::info!("[RUN DROP MVIEW id={}]: {}", i, format_drop_mview(table));
-        tracing::info!("[PASSED DIFF id={}, rows_compared={n_stream_rows}]", i);
-
-        drop_mview_table(table, client).await;
+        tracing::info!("[PASSED DIFF id={}, rows_compared={n_stream_rows}]", id);
+        drop_diff_mview(client, *id, mview).await;
         Ok(())
     } else {
         bail!(
@@ -185,6 +230,14 @@ ROW DIFF (+/-):
 ",
         )
     }
+}
+
+/// The messages also contain the row description and the command completion.
+fn count_rows(messages: &[SimpleQueryMessage]) -> usize {
+    messages
+        .iter()
+        .filter(|message| matches!(message, SimpleQueryMessage::Row(_)))
+        .count()
 }
 
 /// Format + sort rows so they can be diffed.

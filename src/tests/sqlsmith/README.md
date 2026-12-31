@@ -53,9 +53,13 @@ cargo build
 ./target/debug/sqlsmith test --testdata ./src/tests/sqlsmith/tests/testdata
 ```
 
+The random seed is printed at startup. Pass it with `--seed` and keep the other options unchanged to generate the same queries.
+The queries may still differ if other statements time out in the rerun, since later queries only read from the mviews that were created successfully.
+
 ## E2E - differential testing
 
 This mode will generate batch and stream queries and **diff them after sorting**.
+It creates a group of materialized views, then inserts, updates and deletes rows in the base tables before comparing the results, so both backfilling and incremental computation are tested.
 
 You can run this tool like so:
 

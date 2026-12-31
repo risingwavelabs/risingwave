@@ -99,6 +99,14 @@ static FUNC_BAN_LIST: LazyLock<HashSet<ExprType>> = LazyLock::new(|| {
     .collect()
 });
 
+/// Function signatures in a fixed order. The registry is a hash map, so its iteration order differs
+/// between processes, and the same seed would generate different queries.
+fn sorted_func_signs(
+    funcs: impl Iterator<Item = &'static FuncSign>,
+) -> impl Iterator<Item = &'static FuncSign> {
+    funcs.sorted_by_cached_key(|func| format!("{:?}", func))
+}
+
 /// Table which maps functions' return types to possible function signatures.
 // ENABLE: https://github.com/risingwavelabs/risingwave/issues/5826
 // TODO: Create a `SPECIAL_FUNC` table.
@@ -107,8 +115,7 @@ static FUNC_BAN_LIST: LazyLock<HashSet<ExprType>> = LazyLock::new(|| {
 pub(crate) static FUNC_TABLE: LazyLock<HashMap<DataType, Vec<&'static FuncSign>>> =
     LazyLock::new(|| {
         let mut funcs = HashMap::<DataType, Vec<&'static FuncSign>>::new();
-        FUNCTION_REGISTRY
-            .iter_scalars()
+        sorted_func_signs(FUNCTION_REGISTRY.iter_scalars())
             .filter(|func| {
                 func.inputs_type.iter().all(|t| {
                     t.is_exact()
@@ -145,8 +152,7 @@ pub(crate) static INVARIANT_FUNC_SET: LazyLock<HashSet<ExprType>> = LazyLock::ne
 pub(crate) static AGG_FUNC_TABLE: LazyLock<HashMap<DataType, Vec<&'static FuncSign>>> =
     LazyLock::new(|| {
         let mut funcs = HashMap::<DataType, Vec<&'static FuncSign>>::new();
-        FUNCTION_REGISTRY
-            .iter_aggregates()
+        sorted_func_signs(FUNCTION_REGISTRY.iter_aggregates())
             .filter(|func| {
                 func.inputs_type
                     .iter()
@@ -170,6 +176,17 @@ pub(crate) static AGG_FUNC_TABLE: LazyLock<HashMap<DataType, Vec<&'static FuncSi
                         PbAggKind::VarSamp, // ENABLE: https://github.com/risingwavelabs/risingwave/issues/16293
                     ]
                     .contains(&func.name.as_aggregate())
+                    // Exclude aggregates which are computed from float or decimal sums.
+                    // Streaming subtracts deleted values from the running sum, while batch sums up the
+                    // remaining rows. The results can differ since the additions may be rounded, and a
+                    // decimal sum keeps the scale of the deleted values, e.g. `1.0` instead of `1`.
+                    && !(matches!(
+                        func.name.as_aggregate(),
+                        PbAggKind::Sum | PbAggKind::Avg | PbAggKind::StddevPop | PbAggKind::VarPop
+                    ) && matches!(
+                        func.inputs_type[0].as_exact(),
+                        DataType::Float32 | DataType::Float64 | DataType::Decimal
+                    ))
                     // Exclude 2 phase agg global sum.
                     // Sum(Int64) -> Int64.
                     // Otherwise it conflicts with normal aggregation:
@@ -240,8 +257,7 @@ pub(crate) static BINARY_INEQUALITY_OP_TABLE: LazyLock<
     HashMap<(DataType, DataType), Vec<BinaryOperator>>,
 > = LazyLock::new(|| {
     let mut funcs = HashMap::<(DataType, DataType), Vec<BinaryOperator>>::new();
-    FUNCTION_REGISTRY
-        .iter_scalars()
+    sorted_func_signs(FUNCTION_REGISTRY.iter_scalars())
         .filter(|func| {
             !FUNC_BAN_LIST.contains(&func.name.as_scalar())
                 && func.ret_type == DataType::Boolean.into()

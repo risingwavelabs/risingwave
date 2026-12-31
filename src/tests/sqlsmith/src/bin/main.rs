@@ -63,6 +63,10 @@ struct TestOptions {
     #[clap(long, default_value = "100")]
     count: usize,
 
+    /// Seed of the random generator. A random one is used if not specified.
+    #[clap(long)]
+    seed: Option<u64>,
+
     /// Output directory - only applicable if we are generating
     /// query while testing.
     #[clap(long)]
@@ -121,14 +125,16 @@ async fn main() {
     });
     let mut config = Configuration::new(&opt.weight_config_path);
     config.enable_features_from_args(&opt.enabled_features);
+    let seed = opt.seed.unwrap_or_else(rand::random);
+    eprintln!("Sqlsmith seed: {seed}. Use `--seed {seed}` to generate the same queries.");
     if opt.differential_testing {
-        return run_differential_testing(&client, &opt.testdata, opt.count, &config, None)
+        return run_differential_testing(&client, &opt.testdata, opt.count, &config, seed)
             .await
             .unwrap();
     }
     if let Some(outdir) = opt.generate {
-        generate(&client, &opt.testdata, opt.count, &outdir, &config, None).await;
+        generate(&client, &opt.testdata, opt.count, &outdir, &config, seed).await;
     } else {
-        run(&client, &opt.testdata, opt.count, &config, None).await;
+        run(&client, &opt.testdata, opt.count, &config, seed).await;
     }
 }

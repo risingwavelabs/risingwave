@@ -217,7 +217,7 @@ async fn main() {
                         count,
                         &outdir,
                         &sqlsmith_config,
-                        Some(seed),
+                        seed,
                     )
                     .await;
                     return;
@@ -228,7 +228,7 @@ async fn main() {
                         &args.files,
                         count,
                         &sqlsmith_config,
-                        Some(seed),
+                        seed,
                     )
                     .await
                     .unwrap();
@@ -240,7 +240,7 @@ async fn main() {
                     &args.files,
                     count,
                     &sqlsmith_config,
-                    Some(seed),
+                    seed,
                 )
                 .await;
             })

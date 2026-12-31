@@ -50,7 +50,7 @@ pub async fn generate(
     count: usize,
     _outdir: &str,
     config: &Configuration,
-    seed: Option<u64>,
+    seed: u64,
 ) {
     let timeout_duration = 5;
 
@@ -141,13 +141,7 @@ pub async fn generate(
 }
 
 /// e2e test runner for sqlsmith
-pub async fn run(
-    client: &Client,
-    testdata: &str,
-    count: usize,
-    config: &Configuration,
-    seed: Option<u64>,
-) {
+pub async fn run(client: &Client, testdata: &str, count: usize, config: &Configuration, seed: u64) {
     let mut rng = generate_rng(seed);
 
     set_variable(client, "RW_IMPLICIT_FLUSH", "TRUE").await;
