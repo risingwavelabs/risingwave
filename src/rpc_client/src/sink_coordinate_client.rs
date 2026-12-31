@@ -93,12 +93,13 @@ impl CoordinatorStreamHandle {
         }
     }
 
+    /// Returns the latest epoch committed to the external system, see `CommitResponse`.
     pub async fn commit(
         &mut self,
         epoch: u64,
         metadata: SinkMetadata,
         schema_change: Option<PbSinkSchemaChange>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<u64>> {
         self.send_request(CoordinateRequest {
             msg: Some(coordinate_request::Msg::CommitRequest(CommitRequest {
                 epoch,
@@ -109,8 +110,8 @@ impl CoordinatorStreamHandle {
         .await?;
         match self.next_response().await? {
             CoordinateResponse {
-                msg: Some(coordinate_response::Msg::CommitResponse(_)),
-            } => Ok(()),
+                msg: Some(coordinate_response::Msg::CommitResponse(response)),
+            } => Ok(response.committed_epoch),
             msg => Err(anyhow!("should get commit response but get {:?}", msg)),
         }
     }

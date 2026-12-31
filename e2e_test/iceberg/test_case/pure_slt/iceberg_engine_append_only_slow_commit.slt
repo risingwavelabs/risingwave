@@ -1,0 +1,81 @@
+# Batch reads of append-only tables must return the rows of an epoch that the sink has handed over to
+# its coordinator, but that the coordinator has not committed to Iceberg yet.
+
+statement ok
+create connection slow_commit_conn
+with (
+    type = 'iceberg',
+    warehouse.path = 's3://hummock001/iceberg_connection',
+    s3.access.key = 'hummockadmin',
+    s3.secret.key = 'hummockadmin',
+    s3.endpoint = 'http://127.0.0.1:9301',
+    s3.region = 'us-west-2',
+    catalog.type = 'storage',
+);
+
+statement ok
+set iceberg_engine_connection = 'public.slow_commit_conn';
+
+# The second commit waits for a compaction, which does not run on its own.
+statement ok
+create table t_slow_commit(id int primary key) APPEND ONLY
+with(
+    commit_checkpoint_interval = 1,
+    enable_compaction = false,
+    compaction.max_snapshots_num = 1
+) engine = iceberg;
+
+statement ok
+insert into t_slow_commit values (1);
+
+statement ok
+FLUSH;
+
+query I retry 20 backoff 1s
+select count(*) from rw_iceberg_snapshots where source_name = '__iceberg_source_t_slow_commit';
+----
+1
+
+statement ok
+insert into t_slow_commit values (2);
+
+statement ok
+FLUSH;
+
+sleep 5s
+
+# Later checkpoints must not drop the row from the log store.
+statement ok
+FLUSH;
+
+query I
+select count(*) from rw_iceberg_snapshots where source_name = '__iceberg_source_t_slow_commit';
+----
+1
+
+query I rowsort
+select id from t_slow_commit;
+----
+1
+2
+
+# The commit checks the number of snapshots every 30 seconds.
+statement ok
+VACUUM FULL t_slow_commit;
+
+query I retry 45 backoff 1s
+select count(*) from __iceberg_source_t_slow_commit;
+----
+2
+
+query I rowsort
+select id from t_slow_commit;
+----
+1
+2
+
+statement ok
+DROP TABLE t_slow_commit;
+
+statement ok
+DROP CONNECTION slow_commit_conn;

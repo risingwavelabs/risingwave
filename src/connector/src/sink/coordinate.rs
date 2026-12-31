@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use risingwave_common::bail;
 use risingwave_common::bitmap::Bitmap;
 use risingwave_pb::connector_service::SinkMetadata;
+use risingwave_rpc_client::CoordinatorStreamHandle;
 use tracing::{info, warn};
 
 use super::{
@@ -37,6 +38,7 @@ pub struct CoordinatedLogSinker<W: SinkWriter<CommitMetadata = Option<SinkMetada
     param: SinkParam,
     vnode_bitmap: Bitmap,
     commit_checkpoint_interval: NonZeroU64,
+    sink_decouple: bool,
     sink_writer_metrics: SinkWriterMetrics,
 }
 
@@ -59,6 +61,7 @@ impl<W: SinkWriter<CommitMetadata = Option<SinkMetadata>>> CoordinatedLogSinker<
             param,
             vnode_bitmap: writer_param.vnode_bitmap.clone(),
             commit_checkpoint_interval,
+            sink_decouple: writer_param.sink_decouple,
             sink_writer_metrics: SinkWriterMetrics::new(writer_param),
         })
     }
@@ -66,11 +69,28 @@ impl<W: SinkWriter<CommitMetadata = Option<SinkMetadata>>> CoordinatedLogSinker<
 
 #[async_trait]
 impl<W: SinkWriter<CommitMetadata = Option<SinkMetadata>>> LogSinker for CoordinatedLogSinker<W> {
-    async fn consume_log_and_sink(self, mut log_reader: impl SinkLogReader) -> Result<!> {
-        let (mut coordinator_stream_handle, log_store_rewind_start_epoch) = self
+    async fn consume_log_and_sink(self, log_reader: impl SinkLogReader) -> Result<!> {
+        let (coordinator_stream_handle, log_store_rewind_start_epoch) = self
             .sink_coordinate_client
-            .new_stream_handle(&self.param, self.vnode_bitmap)
+            .clone()
+            .new_stream_handle(&self.param, self.vnode_bitmap.clone())
             .await?;
+        self.consume_with_coordinator(
+            coordinator_stream_handle,
+            log_store_rewind_start_epoch,
+            log_reader,
+        )
+        .await
+    }
+}
+
+impl<W: SinkWriter<CommitMetadata = Option<SinkMetadata>>> CoordinatedLogSinker<W> {
+    async fn consume_with_coordinator(
+        self,
+        mut coordinator_stream_handle: CoordinatorStreamHandle,
+        log_store_rewind_start_epoch: Option<u64>,
+        mut log_reader: impl SinkLogReader,
+    ) -> Result<!> {
         let mut sink_writer = self.writer;
         log_reader.start_from(log_store_rewind_start_epoch).await?;
         let mut first_item = log_reader.next_item().await?;
@@ -142,6 +162,9 @@ impl<W: SinkWriter<CommitMetadata = Option<SinkMetadata>>> LogSinker for Coordin
         let mut current_checkpoint: u64 = 0;
         let commit_checkpoint_interval = self.commit_checkpoint_interval;
         let sink_writer_metrics = self.sink_writer_metrics;
+        // Epochs up to the rewind start epoch are not read again, and are truncated together with
+        // the first epoch after it.
+        let mut truncated_epoch = log_store_rewind_start_epoch.unwrap_or(0);
 
         loop {
             let (epoch, item) = if let Some(item) = first_item.take() {
@@ -222,7 +245,7 @@ impl<W: SinkWriter<CommitMetadata = Option<SinkMetadata>>> LogSinker for Coordin
                                     self.param.sink_id
                                 );
                             }
-                            coordinator_stream_handle
+                            let committed_epoch = coordinator_stream_handle
                                 .commit(epoch, metadata, schema_change)
                                 .await?;
                             sink_writer_metrics
@@ -251,7 +274,20 @@ impl<W: SinkWriter<CommitMetadata = Option<SinkMetadata>>> LogSinker for Coordin
                                 log_reader.truncate(TruncateOffset::Barrier { epoch })?;
                                 return pending().await;
                             }
-                            log_reader.truncate(TruncateOffset::Barrier { epoch })?;
+                            // Batch queries on append-only Iceberg engine tables read the rows that
+                            // are not in Iceberg yet from the log store, so keep them until they are
+                            // committed. Without decoupling, the barrier waits for the truncation
+                            // and the external commit waits for the barrier, so do not wait here.
+                            let truncate_epoch = match committed_epoch {
+                                Some(committed_epoch) if self.sink_decouple => committed_epoch,
+                                _ => epoch,
+                            };
+                            if truncate_epoch > truncated_epoch {
+                                log_reader.truncate(TruncateOffset::Barrier {
+                                    epoch: truncate_epoch,
+                                })?;
+                                truncated_epoch = truncate_epoch;
+                            }
                         } else {
                             let metadata = sink_writer.barrier(false).await?;
                             if let Some(metadata) = metadata {
@@ -268,5 +304,217 @@ impl<W: SinkWriter<CommitMetadata = Option<SinkMetadata>>> LogSinker for Coordin
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use risingwave_common::array::StreamChunk;
+    use risingwave_pb::connector_service::coordinate_response::{
+        CommitResponse, StartCoordinationResponse,
+    };
+    use risingwave_pb::connector_service::{
+        CoordinateRequest, CoordinateResponse, coordinate_request, coordinate_response,
+    };
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    use super::*;
+    use crate::sink::log_store::LogStoreResult;
+    use crate::sink::mock_coordination_client::MockMetaClient;
+    use crate::sink::{SinglePhaseCommitCoordinator, SinkCommitCoordinator, SinkMetaClient};
+
+    struct EmptyWriter;
+
+    #[async_trait]
+    impl SinkWriter for EmptyWriter {
+        type CommitMetadata = Option<SinkMetadata>;
+
+        async fn begin_epoch(&mut self, _epoch: u64) -> Result<()> {
+            Ok(())
+        }
+
+        async fn write_batch(&mut self, _chunk: StreamChunk) -> Result<()> {
+            Ok(())
+        }
+
+        async fn barrier(&mut self, is_checkpoint: bool) -> Result<Option<SinkMetadata>> {
+            Ok(is_checkpoint.then(SinkMetadata::default))
+        }
+    }
+
+    /// Only needed to build a `CoordinatedLogSinker`. The tests script the coordinator responses.
+    struct UnusedCoordinator;
+
+    #[async_trait]
+    impl SinglePhaseCommitCoordinator for UnusedCoordinator {
+        async fn init(&mut self) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn commit_data(&mut self, _epoch: u64, _metadata: Vec<SinkMetadata>) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    /// Returns checkpoint barriers of the given epochs, and fails after the last one.
+    struct BarrierReader<'a> {
+        epochs: VecDeque<u64>,
+        stop_at: Option<u64>,
+        truncated: &'a mut Vec<u64>,
+    }
+
+    impl SinkLogReader for BarrierReader<'_> {
+        async fn start_from(&mut self, _start_offset: Option<u64>) -> LogStoreResult<()> {
+            Ok(())
+        }
+
+        async fn next_item(&mut self) -> LogStoreResult<(u64, LogStoreReadItem)> {
+            let epoch = self.epochs.pop_front().ok_or_else(|| anyhow!("no item"))?;
+            let item = LogStoreReadItem::Barrier {
+                is_checkpoint: true,
+                new_vnode_bitmap: None,
+                is_stop: self.stop_at == Some(epoch),
+                schema_change: None,
+            };
+            Ok((epoch, item))
+        }
+
+        fn truncate(&mut self, offset: TruncateOffset) -> LogStoreResult<()> {
+            let TruncateOffset::Barrier { epoch } = offset else {
+                unreachable!()
+            };
+            // Same check as in `KvLogStoreReader`.
+            assert!(self.truncated.last().is_none_or(|last| *last < epoch));
+            self.truncated.push(epoch);
+            Ok(())
+        }
+    }
+
+    /// Runs the sinker on `(epoch, committed_epoch in the acknowledgement)` and returns the epochs at
+    /// which it truncated the log store.
+    async fn run(
+        sink_decouple: bool,
+        rewind_start_epoch: Option<u64>,
+        stop_at: Option<u64>,
+        acks: &[(u64, Option<u64>)],
+    ) -> Vec<u64> {
+        let meta_client = SinkMetaClient::MockMetaClient(MockMetaClient::new(
+            SinkCommitCoordinator::SinglePhase(Box::new(UnusedCoordinator)),
+        ));
+        let writer_param = SinkWriterParam {
+            meta_client: Some(meta_client),
+            sink_decouple,
+            ..SinkWriterParam::for_test()
+        };
+        let param = SinkParam {
+            sink_id: writer_param.sink_id,
+            sink_name: "test".to_owned(),
+            properties: Default::default(),
+            columns: vec![],
+            downstream_pk: None,
+            sink_type: crate::sink::catalog::SinkType::AppendOnly,
+            ignore_delete: false,
+            format_desc: None,
+            db_name: "test".to_owned(),
+            sink_from_name: "test".to_owned(),
+        };
+        let sinker = CoordinatedLogSinker::new(
+            &writer_param,
+            param.clone(),
+            EmptyWriter,
+            NonZeroU64::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let mut committed_epochs: VecDeque<_> = acks.iter().map(|(_, epoch)| *epoch).collect();
+        let (handle, rewind_start_epoch) = CoordinatorStreamHandle::new_with_init_stream(
+            param.to_proto(),
+            writer_param.vnode_bitmap.clone(),
+            |mut request_rx: mpsc::Receiver<CoordinateRequest>| async move {
+                let (response_tx, response_rx) = mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    while let Some(request) = request_rx.recv().await {
+                        let response = match request.msg.unwrap() {
+                            coordinate_request::Msg::StartRequest(_) => {
+                                coordinate_response::Msg::StartResponse(StartCoordinationResponse {
+                                    log_store_rewind_start_epoch: rewind_start_epoch,
+                                })
+                            }
+                            coordinate_request::Msg::AlignInitialEpochRequest(epoch) => {
+                                coordinate_response::Msg::AlignInitialEpochResponse(epoch)
+                            }
+                            coordinate_request::Msg::CommitRequest(request) => {
+                                coordinate_response::Msg::CommitResponse(CommitResponse {
+                                    epoch: request.epoch,
+                                    committed_epoch: committed_epochs.pop_front().unwrap(),
+                                })
+                            }
+                            coordinate_request::Msg::Stop(_) => {
+                                coordinate_response::Msg::Stopped(true)
+                            }
+                            coordinate_request::Msg::UpdateVnodeRequest(_) => unreachable!(),
+                        };
+                        let _ = response_tx.send(Ok(CoordinateResponse {
+                            msg: Some(response),
+                        }));
+                    }
+                });
+                Ok(tonic::Response::new(UnboundedReceiverStream::new(
+                    response_rx,
+                )))
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut truncated = vec![];
+        let reader = BarrierReader {
+            epochs: acks.iter().map(|(epoch, _)| *epoch).collect(),
+            stop_at,
+            truncated: &mut truncated,
+        };
+        let consume = sinker.consume_with_coordinator(handle, rewind_start_epoch, reader);
+        // A stopped sinker never returns.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), consume).await;
+        truncated
+    }
+
+    #[tokio::test]
+    async fn test_truncate_only_committed_epochs() {
+        // The commit of epoch 2 is slow: nothing after epoch 1 is truncated until it finishes.
+        let acks = [
+            (1, Some(0)),
+            (2, Some(1)),
+            (3, Some(1)),
+            (4, Some(1)),
+            (5, Some(4)),
+        ];
+        assert_eq!(run(true, None, None, &acks).await, [1, 4]);
+    }
+
+    #[tokio::test]
+    async fn test_truncate_after_recovery() {
+        // Epoch 2 was acknowledged before the recovery, but only epoch 1 was committed. Epoch 2 is
+        // truncated together with epoch 3, once both are committed.
+        let acks = [(3, Some(1)), (4, Some(2)), (5, Some(3))];
+        assert_eq!(run(true, Some(2), None, &acks).await, [3]);
+        // The commit of epoch 2 finished before the writer started again.
+        let acks = [(3, Some(2)), (4, Some(3))];
+        assert_eq!(run(true, Some(2), None, &acks).await, [3]);
+    }
+
+    #[tokio::test]
+    async fn test_truncate_acknowledged_epochs() {
+        let acks = [(1, Some(0)), (2, Some(0))];
+        // Without decoupling, the barrier waits for the truncation.
+        assert_eq!(run(false, None, None, &acks).await, [1, 2]);
+        // A stop barrier can wait for the truncation as well.
+        assert_eq!(run(true, None, Some(2), &acks).await, [2]);
+        // A meta node of an older version does not send the committed epoch.
+        assert_eq!(run(true, None, None, &[(1, None), (2, None)]).await, [1, 2]);
     }
 }

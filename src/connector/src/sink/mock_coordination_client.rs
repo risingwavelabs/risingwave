@@ -202,7 +202,10 @@ impl MockSinkCoordinationRpcClient {
                             .clone()
                             .send(Ok(CoordinateResponse {
                                 msg: Some(coordinate_response::Msg::CommitResponse(
-                                    CommitResponse { epoch },
+                                    CommitResponse {
+                                        epoch,
+                                        committed_epoch: Some(epoch),
+                                    },
                                 )),
                             }))
                             .await
