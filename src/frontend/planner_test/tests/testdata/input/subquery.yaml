@@ -471,3 +471,57 @@
   expected_outputs:
     - batch_error
     - stream_error
+- name: correlated columns from both sides of a join that does not output all columns (#28590)
+  sql: |
+    CREATE TABLE orders (id INT PRIMARY KEY, customer INT, amount INT);
+    CREATE TABLE customers (id INT PRIMARY KEY, credit INT);
+    CREATE VIEW g AS SELECT o.id, o.amount, c.id AS customer FROM orders o JOIN customers c ON o.customer = c.id;
+    SELECT g.id, (SELECT COUNT(*) FROM customers z WHERE z.id = g.customer AND z.credit < g.amount) AS n FROM g;
+  expected_outputs:
+  - batch_plan
+  - stream_plan
+- name: correlated timestamp and int from both sides of a join (#28590)
+  sql: |
+    CREATE TABLE orders (id INT PRIMARY KEY, customer INT, ts TIMESTAMP);
+    CREATE TABLE customers (id INT PRIMARY KEY, since TIMESTAMP);
+    CREATE VIEW g AS SELECT o.id, o.ts, c.id AS customer FROM orders o JOIN customers c ON o.customer = c.id;
+    SELECT g.id, (SELECT COUNT(*) FROM customers z WHERE z.id = g.customer AND z.since < g.ts) AS n FROM g;
+  expected_outputs:
+  - batch_plan
+  - stream_plan
+- name: correlated columns from the left side of a join that reorders them (#28590)
+  sql: |
+    CREATE TABLE orders (id INT PRIMARY KEY, customer INT, amount INT);
+    CREATE TABLE customers (id INT PRIMARY KEY, credit INT);
+    CREATE VIEW g AS SELECT o.amount, o.customer FROM orders o JOIN customers c ON o.customer = c.id;
+    SELECT g.amount, (SELECT COUNT(*) FROM customers z WHERE z.id = g.customer AND z.credit < g.amount) AS n FROM g;
+  expected_outputs:
+  - batch_plan
+  - stream_plan
+- name: correlated columns from the right side of a join that does not output all columns (#28590)
+  sql: |
+    CREATE TABLE orders (id INT PRIMARY KEY, customer INT, amount INT);
+    CREATE TABLE customers (id INT PRIMARY KEY, credit INT);
+    CREATE VIEW g AS SELECT c.id AS customer, c.credit, o.id FROM orders o JOIN customers c ON o.customer = c.id;
+    SELECT g.id, (SELECT COUNT(*) FROM customers z WHERE z.id = g.customer AND z.credit < g.credit) AS n FROM g;
+  expected_outputs:
+  - batch_plan
+  - stream_plan
+- name: correlated columns from a semi join that does not output all columns (#28590)
+  sql: |
+    CREATE TABLE orders (id INT PRIMARY KEY, customer INT, amount INT);
+    CREATE TABLE customers (id INT PRIMARY KEY, credit INT);
+    CREATE VIEW g AS SELECT o.amount, o.customer FROM orders o WHERE o.customer IN (SELECT id FROM customers);
+    SELECT g.amount, (SELECT COUNT(*) FROM customers z WHERE z.id = g.customer AND z.credit < g.amount) AS n FROM g;
+  expected_outputs:
+  - batch_plan
+  - stream_plan
+- name: correlated columns from the null-supplying side of an outer join (#28590)
+  sql: |
+    CREATE TABLE orders (id INT PRIMARY KEY, customer INT, amount INT);
+    CREATE TABLE customers (id INT PRIMARY KEY, credit INT);
+    CREATE VIEW g AS SELECT c.id AS customer, c.credit, o.id FROM orders o LEFT JOIN customers c ON o.customer = c.id;
+    SELECT g.id, (SELECT COUNT(*) FROM customers z WHERE z.id = g.customer AND z.credit < g.credit) AS n FROM g;
+  expected_outputs:
+  - batch_plan
+  - stream_plan
