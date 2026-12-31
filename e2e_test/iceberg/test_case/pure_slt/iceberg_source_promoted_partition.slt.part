@@ -1,0 +1,46 @@
+# Queries of iceberg_source_promoted_partition.slt, which runs them with both batch engines.
+# The small values are quoted, so that they are BIGINT literals. Filters with a cast are not pushed down.
+
+query IIT
+SELECT id, n, v FROM s_partition ORDER BY id;
+----
+2 1 old
+3 2 updated
+4 2 old
+5 3 new
+
+query I
+SELECT count(*) FROM s_partition;
+----
+4
+
+query I
+SELECT id FROM s_partition WHERE n = '1';
+----
+2
+
+query I
+SELECT id FROM s_partition WHERE n = '2' ORDER BY id;
+----
+3
+4
+
+query I
+SELECT id FROM s_partition WHERE n < 3000000000 ORDER BY id;
+----
+2
+3
+4
+5
+
+query I
+SELECT id FROM s_partition WHERE n IN ('1', '3000000000');
+----
+2
+
+# Only old data files match the filter, so the scan must find the delete files through them.
+query I
+SELECT id FROM s_partition WHERE n <> 3000000000 AND v = 'old' ORDER BY id;
+----
+2
+4

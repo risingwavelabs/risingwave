@@ -1,0 +1,77 @@
+# Data files written before ADD COLUMN do not have the new columns. Filters on them, which the Iceberg
+# reader evaluates, must treat them as NULL (https://github.com/risingwavelabs/risingwave/issues/26353).
+
+statement ok
+CREATE SECRET my_secret WITH (
+  backend = 'meta'
+) AS 'hummockadmin';
+
+statement ok
+CREATE CONNECTION my_conn WITH (
+  type = 'iceberg',
+  warehouse.path = 's3://hummock001/iceberg_connection',
+  s3.access.key = SECRET my_secret,
+  s3.secret.key = SECRET my_secret,
+  s3.endpoint = 'http://127.0.0.1:9301',
+  s3.region = 'us-west-2',
+  catalog.type = 'storage'
+);
+
+statement ok
+SET iceberg_engine_connection = 'public.my_conn';
+
+statement ok
+CREATE TABLE t_filter_added (id INT PRIMARY KEY)
+WITH (commit_checkpoint_interval = 1) ENGINE = ICEBERG;
+
+statement ok
+INSERT INTO t_filter_added VALUES (1), (2);
+
+statement ok
+FLUSH;
+
+# A schema change is rejected while the coordinator of the sink starts, so retry it.
+statement ok retry 10 backoff 1s
+ALTER TABLE t_filter_added ADD COLUMN c INT;
+
+statement ok retry 10 backoff 1s
+ALTER TABLE t_filter_added ADD COLUMN s VARCHAR;
+
+statement ok
+INSERT INTO t_filter_added VALUES (3, 1, 'a'), (4, 4, 'm'), (5, 5, 'x'), (6, NULL, NULL);
+
+statement ok
+FLUSH;
+
+statement ok
+SET iceberg_query_storage_mode = 'iceberg';
+
+statement ok
+SET enable_datafusion_engine = false;
+
+# Wait until the rows are committed to Iceberg.
+query IIT rowsort retry 10 backoff 1s
+SELECT id, c, s FROM t_filter_added;
+----
+1 NULL NULL
+2 NULL NULL
+3 1 a
+4 4 m
+5 5 x
+6 NULL NULL
+
+include ./iceberg_engine_filter_added_column.slt.part
+
+statement ok
+SET enable_datafusion_engine = true;
+
+include ./iceberg_engine_filter_added_column.slt.part
+
+statement ok
+DROP TABLE t_filter_added;
+
+statement ok
+DROP CONNECTION my_conn;
+
+statement ok
+DROP SECRET my_secret;
