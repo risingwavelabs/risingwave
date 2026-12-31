@@ -1120,6 +1120,67 @@ fn parse_select_group_by() {
 }
 
 #[test]
+fn parse_select_group_by_parenthesized_list_and_row() {
+    one_statement_parses_to(
+        "SELECT id, cat FROM t GROUP BY 3 + 2, (id, cat)",
+        "SELECT id, cat FROM t GROUP BY 3 + 2, id, cat",
+    );
+    one_statement_parses_to(
+        "SELECT a AS x, b, c FROM t GROUP BY (((x), (b, c)))",
+        "SELECT a AS x, b, c FROM t GROUP BY x, b, c",
+    );
+    verified_stmt("SELECT id, cat FROM t GROUP BY ROW(id, cat)");
+    verified_stmt("SELECT a FROM t GROUP BY ROLLUP (a, (b, c))");
+    verified_stmt("SELECT a FROM t GROUP BY CUBE (a, (b, c))");
+    verified_stmt("SELECT a FROM t GROUP BY GROUPING SETS ((a, b), ())");
+    verified_stmt("SELECT a FROM t GROUP BY (a + b) * c");
+    one_statement_parses_to(
+        "SELECT (a, b) FROM t GROUP BY (a, b)::foo",
+        "SELECT ROW(a, b) FROM t GROUP BY CAST(ROW(a, b) AS foo)",
+    );
+}
+
+#[test]
+fn parse_select_group_by_subquery_suffixes() {
+    for expr in [
+        "((SELECT 1))::int",
+        "((SELECT 2)) /* ) */ + 1",
+        "((a, b), c)::my_type",
+    ] {
+        let sql = format!("SELECT 1 FROM t GROUP BY {expr}");
+        let SetExpr::Select(select) = query(&sql, "").body else {
+            panic!("expected SELECT");
+        };
+        let expected = run_parser_method(expr, |parser| parser.parse_expr().unwrap());
+        assert_eq!(select.group_by, vec![expected], "{expr}");
+    }
+}
+
+#[test]
+fn parse_select_group_by_row_equality_is_context_specific() {
+    let parse = |sql: &str| parse_sql_statements(sql).unwrap();
+    assert_ne!(
+        parse("SELECT a FROM t GROUP BY (a, b)"),
+        parse("SELECT a FROM t GROUP BY ROW(a, b)"),
+    );
+    // DISTINCT ON uses syntax to match ORDER BY keys containing subqueries.
+    assert_eq!(
+        parse(
+            "SELECT DISTINCT ON ((a, EXISTS (SELECT 1))) a FROM t \
+               ORDER BY ROW(a, EXISTS (SELECT 1))"
+        ),
+        parse(
+            "SELECT DISTINCT ON (ROW(a, EXISTS (SELECT 1))) a FROM t \
+               ORDER BY (a, EXISTS (SELECT 1))"
+        ),
+    );
+    assert_eq!(
+        parse("SELECT (a, b) FROM t GROUP BY (a, b) = (1, 2)"),
+        parse("SELECT ROW(a, b) FROM t GROUP BY ROW(a, b) = ROW(1, 2)"),
+    );
+}
+
+#[test]
 fn parse_select_group_by_grouping_sets() {
     let sql = "SELECT brand, size, sum(sales) FROM items_sold GROUP BY size, GROUPING SETS ((brand), (size), ())";
     let select = verified_only_select(sql);

@@ -12,6 +12,7 @@
 
 //! SQL Parser
 
+use std::collections::HashMap;
 use std::fmt;
 
 use ddl::{AlterRateLimit, AlterRateLimitType, WebhookSourceInfo};
@@ -985,57 +986,90 @@ impl Parser<'_> {
         }
     }
 
-    /// parse a group by expr. a group by expr can be one of group sets, roll up, cube, or simple
-    /// expr.
-    fn parse_group_by_expr(&mut self) -> ModalResult<Expr> {
+    /// A grouping item can expand to several keys. Keep each sublist of
+    /// GROUPING SETS, ROLLUP and CUBE together as one item.
+    fn parse_group_by_expr(&mut self) -> ModalResult<Vec<Expr>> {
         if self.parse_keywords(&[Keyword::GROUPING, Keyword::SETS]) {
             self.expect_token(&Token::LParen)?;
-            let result = self.parse_comma_separated(|p| p.parse_tuple(true, true))?;
+            let result = self.parse_comma_separated(|p| p.parse_grouping_item(true))?;
             self.expect_token(&Token::RParen)?;
-            Ok(Expr::GroupingSets(result))
+            Ok(vec![Expr::GroupingSets(result)])
         } else if self.parse_keyword(Keyword::CUBE) {
             self.expect_token(&Token::LParen)?;
-            let result = self.parse_comma_separated(|p| p.parse_tuple(true, false))?;
+            let result = self.parse_comma_separated(|p| p.parse_grouping_item(false))?;
             self.expect_token(&Token::RParen)?;
-            Ok(Expr::Cube(result))
+            Ok(vec![Expr::Cube(result)])
         } else if self.parse_keyword(Keyword::ROLLUP) {
             self.expect_token(&Token::LParen)?;
-            let result = self.parse_comma_separated(|p| p.parse_tuple(true, false))?;
+            let result = self.parse_comma_separated(|p| p.parse_grouping_item(false))?;
             self.expect_token(&Token::RParen)?;
-            Ok(Expr::Rollup(result))
+            Ok(vec![Expr::Rollup(result)])
         } else {
-            self.parse_expr()
+            self.parse_grouping_item(false)
         }
     }
 
-    /// parse a tuple with `(` and `)`.
-    /// If `lift_singleton` is true, then a singleton tuple is lifted to a tuple of length 1,
-    /// otherwise it will fail. If `allow_empty` is true, then an empty tuple is allowed.
-    fn parse_tuple(&mut self, lift_singleton: bool, allow_empty: bool) -> ModalResult<Vec<Expr>> {
-        if lift_singleton {
-            if self.consume_token(&Token::LParen) {
-                let result = if allow_empty && self.consume_token(&Token::RParen) {
-                    vec![]
-                } else {
-                    let result = self.parse_comma_separated(Parser::parse_expr)?;
-                    self.expect_token(&Token::RParen)?;
-                    result
-                };
-                Ok(result)
-            } else {
-                Ok(vec![self.parse_expr()?])
-            }
-        } else {
-            self.expect_token(&Token::LParen)?;
-            let result = if allow_empty && self.consume_token(&Token::RParen) {
-                vec![]
-            } else {
-                let result = self.parse_comma_separated(Parser::parse_expr)?;
-                self.expect_token(&Token::RParen)?;
-                result
-            };
-            Ok(result)
+    /// Check whether parentheses cover a whole grouping item. Scan tokens on a
+    /// copy of the cursor so a suffix never forces us to reparse a subquery.
+    fn starts_grouping_list(&self, ends: &mut HashMap<usize, Self>) -> ModalResult<bool> {
+        let mut lookahead = *self;
+        if !lookahead.consume_token(&Token::LParen)
+            || lookahead.peek_nth_any_of_keywords(0, &[Keyword::SELECT, Keyword::WITH])
+        {
+            return Ok(false);
         }
+
+        // A cursor's remaining length identifies its position within this item.
+        // Save the cursor after each nested ')' so recursive calls skip the scan.
+        if let Some(&end) = ends.get(&lookahead.0.len()) {
+            lookahead = end;
+        } else {
+            let mut opens = Vec::new();
+            loop {
+                let Some(token) = lookahead.next_token_no_skip() else {
+                    // Let the expression parser report an unmatched parenthesis.
+                    return Ok(false);
+                };
+                match token.token {
+                    Token::LParen => opens.push(lookahead.0.len()),
+                    Token::RParen => {
+                        let Some(open) = opens.pop() else {
+                            break;
+                        };
+                        ends.insert(open, lookahead);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Field selection and COLLATE are handled by parse_prefix.
+        Ok(lookahead.get_next_precedence()? == Precedence::Zero
+            && lookahead.peek_token() != Token::Period
+            && !lookahead.peek_nth_any_of_keywords(0, &[Keyword::COLLATE]))
+    }
+
+    /// In a grouping list, (a, b) denotes two keys, while ROW(a, b) is a single
+    /// expression.
+    fn parse_grouping_item(&mut self, allow_empty: bool) -> ModalResult<Vec<Expr>> {
+        self.parse_grouping_item_inner(allow_empty, &mut HashMap::new())
+    }
+
+    fn parse_grouping_item_inner(
+        &mut self,
+        allow_empty: bool,
+        ends: &mut HashMap<usize, Self>,
+    ) -> ModalResult<Vec<Expr>> {
+        if !self.starts_grouping_list(ends)? {
+            return Ok(vec![self.parse_expr()?]);
+        }
+        self.expect_token(&Token::LParen)?;
+        if allow_empty && self.consume_token(&Token::RParen) {
+            return Ok(vec![]);
+        }
+        let items = self.parse_comma_separated(|p| p.parse_grouping_item_inner(false, ends))?;
+        self.expect_token(&Token::RParen)?;
+        Ok(items.into_iter().flatten().collect())
     }
 
     pub fn parse_case_expr(&mut self) -> ModalResult<Expr> {
@@ -5172,6 +5206,9 @@ impl Parser<'_> {
 
         let group_by = if self.parse_keywords(&[Keyword::GROUP, Keyword::BY]) {
             self.parse_comma_separated(Parser::parse_group_by_expr)?
+                .into_iter()
+                .flatten()
+                .collect()
         } else {
             vec![]
         };
@@ -6930,6 +6967,49 @@ impl Word {
 mod tests {
     use super::*;
     use crate::test_utils::run_parser_method;
+
+    #[test]
+    fn test_grouping_list_lookahead() {
+        for sql in [
+            "(a, (b, c)), d",
+            "(a, ')') HAVING true",
+            "()",
+            "(ROW(a, b))",
+        ] {
+            run_parser_method(sql, |parser| {
+                let mut ends = HashMap::new();
+                assert!(parser.starts_grouping_list(&mut ends).unwrap(), "{sql}");
+                assert_eq!(parser.peek_token(), Token::LParen);
+            });
+        }
+        for sql in [
+            "((SELECT 1))::int",
+            "((SELECT 2)) /* ) */ + 1",
+            "((a, b), c)::my_type",
+            "(a).field",
+            "(a) COLLATE \"de_DE\"",
+            "(SELECT 1)",
+            "(WITH t AS (SELECT 1) SELECT * FROM t)",
+            "(a, b",
+        ] {
+            run_parser_method(sql, |parser| {
+                let mut ends = HashMap::new();
+                assert!(!parser.starts_grouping_list(&mut ends).unwrap(), "{sql}");
+                assert_eq!(parser.peek_token(), Token::LParen);
+            });
+        }
+    }
+
+    #[test]
+    fn test_grouping_list_nested_suffixes() {
+        let sql = "(((a, b)), (c, d)::pair, ((SELECT 1)) + 2, ((e), f))";
+        let expected = "a, b, (c, d)::pair, ((SELECT 1)) + 2, e, f";
+        let keys = run_parser_method(sql, |p| p.parse_grouping_item(false).unwrap());
+        let exprs = run_parser_method(expected, |p| {
+            p.parse_comma_separated(Parser::parse_expr).unwrap()
+        });
+        assert_eq!(keys, exprs);
+    }
 
     #[test]
     fn test_parse_integer_min() {
