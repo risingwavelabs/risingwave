@@ -60,6 +60,7 @@ use crate::barrier::edge_builder::FragmentEdgeBuildResult;
 use crate::barrier::partial_graph::PartialGraphBarrierInfo;
 use crate::barrier::rpc::{ControlStreamManager, to_partial_graph_id};
 use crate::barrier::utils::{collect_new_vector_index_info, collect_resp_info};
+use crate::controller::catalog::DropTableConnectorContext;
 use crate::controller::fragment::{InflightActorInfo, InflightFragmentInfo};
 use crate::controller::scale::LoadedFragmentContext;
 use crate::controller::utils::StreamingJobExtraInfo;
@@ -327,8 +328,11 @@ pub struct ReplaceStreamJobPlan {
     pub streaming_job_model: streaming_job::Model,
     /// The temporary dummy job fragments id of new table fragment
     pub tmp_id: JobId,
-    /// The state table ids to be dropped.
-    pub to_drop_state_table_ids: Vec<TableId>,
+    /// Existing sinks into the table to be replaced that have not recorded the target columns they
+    /// were created with. Only for sinks created in earlier versions.
+    pub updated_sink_catalogs: Vec<SinkId>,
+    /// The associated source to be dropped, with its state tables, by `ALTER TABLE DROP CONNECTOR`.
+    pub drop_table_connector_ctx: Option<DropTableConnectorContext>,
     pub auto_refresh_schema_sinks: Option<Vec<AutoRefreshSchemaSinkContext>>,
 }
 

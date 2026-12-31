@@ -966,41 +966,16 @@ impl PostCollectCommand {
                 let ReplaceStreamJobPlan {
                     old_fragments,
                     new_fragments,
-                    upstream_fragment_downstreams,
-                    to_drop_state_table_ids,
-                    auto_refresh_schema_sinks,
+                    drop_table_connector_ctx,
                     ..
                 } = &replace_plan;
-                // Update actors and actor_dispatchers for new table fragments.
+                // Must be the first step. Recovery triggered by a failure of the following steps
+                // starts from the new job, which does not need the resources they drop.
                 barrier_manager_context
                     .metadata_manager
                     .catalog_controller
-                    .post_collect_job_fragments(
-                        new_fragments.stream_job_id,
-                        upstream_fragment_downstreams,
-                        None,
-                        Some(&resolved_split_assignment),
-                        None,
-                        false,
-                    )
+                    .finish_replace_streaming_job(&replace_plan, &resolved_split_assignment)
                     .await?;
-
-                if let Some(sinks) = auto_refresh_schema_sinks {
-                    for sink in sinks {
-                        barrier_manager_context
-                            .metadata_manager
-                            .catalog_controller
-                            .post_collect_job_fragments(
-                                sink.tmp_sink_id.as_job_id(),
-                                &Default::default(), // upstream_fragment_downstreams is already inserted in the job of upstream table
-                                None, // no replace plan
-                                None, // no init split assignment
-                                None,
-                                false,
-                            )
-                            .await?;
-                    }
-                }
 
                 // Apply the split changes in source manager.
                 barrier_manager_context
@@ -1011,17 +986,25 @@ impl PostCollectCommand {
                         &replace_plan,
                     )
                     .await;
-                cleanup_dropped_streaming_jobs(
-                    &barrier_manager_context.refresh_manager,
-                    &barrier_manager_context.hummock_manager,
-                    &barrier_manager_context.metadata_manager,
-                    &barrier_manager_context.sink_manager,
-                    &barrier_manager_context.iceberg_pk_index_sink_manager,
-                    [],
-                    to_drop_state_table_ids.clone(),
-                    "replace_streaming_job",
-                )
-                .await?;
+                if let Some(drop_table_connector_ctx) = drop_table_connector_ctx {
+                    barrier_manager_context
+                        .source_manager
+                        .apply_source_change(SourceChange::DropSource {
+                            dropped_source_ids: vec![drop_table_connector_ctx.to_remove_source_id],
+                        })
+                        .await;
+                    cleanup_dropped_streaming_jobs(
+                        &barrier_manager_context.refresh_manager,
+                        &barrier_manager_context.hummock_manager,
+                        &barrier_manager_context.metadata_manager,
+                        &barrier_manager_context.sink_manager,
+                        &barrier_manager_context.iceberg_pk_index_sink_manager,
+                        [],
+                        drop_table_connector_ctx.to_remove_state_table_ids.clone(),
+                        "replace_streaming_job",
+                    )
+                    .await?;
+                }
             }
 
             PostCollectCommand::CreateSubscription { subscription_id } => {
