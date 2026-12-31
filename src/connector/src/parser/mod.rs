@@ -224,7 +224,7 @@ pub mod scalar_adapter;
 mod sql_server;
 mod unified;
 mod upsert_parser;
-mod utils;
+pub(crate) mod utils;
 
 use access_builder::{AccessBuilder, AccessBuilderImpl};
 pub use config::*;

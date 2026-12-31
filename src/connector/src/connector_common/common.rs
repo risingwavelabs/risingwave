@@ -45,7 +45,7 @@ use time::OffsetDateTime;
 use url::Url;
 use with_options::WithOptions;
 
-use crate::aws_utils::load_file_descriptor_from_s3;
+use crate::aws_utils::load_file_from_s3;
 use crate::deserialize_duration_from_string;
 use crate::enforce_secret::EnforceSecret;
 use crate::error::ConnectorResult;
@@ -841,7 +841,7 @@ impl PulsarCommon {
     ) -> ConnectorResult<(String, Option<NamedTempFile>)> {
         match url.scheme() {
             "s3" => {
-                let credentials = load_file_descriptor_from_s3(url, aws_auth_props).await?;
+                let credentials = load_file_from_s3(url, aws_auth_props).await?;
                 let temp_file = create_credential_temp_file(&credentials)
                     .context("failed to create temp file for pulsar credentials")?;
 

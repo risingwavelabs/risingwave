@@ -13623,6 +13623,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "parquet",
  "paste",
+ "percent-encoding",
  "pg_bigdecimal",
  "phf 0.14.0",
  "postgres-openssl",
