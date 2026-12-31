@@ -38,6 +38,11 @@ pub trait DockerServiceConfig: Send + 'static {
     /// The docker image to use, e.g. `mysql:5.7`.
     fn image(&self) -> String;
 
+    /// Override the image entrypoint when the service needs its own process supervisor.
+    fn entrypoint(&self) -> Option<String> {
+        None
+    }
+
     /// Additional arguments to pass to the docker container.
     fn args(&self) -> Vec<String> {
         vec![]
@@ -135,6 +140,9 @@ where
                 .arg(format!("{}:{}", path.to_string_lossy(), data_path));
         }
 
+        if let Some(entrypoint) = self.config.entrypoint() {
+            cmd.arg("--entrypoint").arg(entrypoint);
+        }
         cmd.arg(self.config.image());
 
         cmd.args(self.config.args());

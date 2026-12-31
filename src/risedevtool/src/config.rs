@@ -205,6 +205,7 @@ impl ConfigExpander {
                     "grafana" => ServiceConfig::Grafana(serde_yaml::from_str(&out_str)?),
                     "tempo" => ServiceConfig::Tempo(serde_yaml::from_str(&out_str)?),
                     "opendal" => ServiceConfig::Opendal(serde_yaml::from_str(&out_str)?),
+                    "webhdfs" => ServiceConfig::Webhdfs(serde_yaml::from_str(&out_str)?),
                     "aws-s3" => ServiceConfig::AwsS3(serde_yaml::from_str(&out_str)?),
                     "moto" => ServiceConfig::Moto(serde_yaml::from_str(&out_str)?),
                     "kafka" => ServiceConfig::Kafka(serde_yaml::from_str(&out_str)?),
