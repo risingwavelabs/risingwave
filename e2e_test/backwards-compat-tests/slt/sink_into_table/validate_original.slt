@@ -25,3 +25,15 @@ select * from sink_t4;
 3
 4
 5
+
+query IIII rowsort
+select * from sink_t7;
+----
+1 7 8 9
+2 7 8 9
+
+query ITI rowsort
+select * from sink_t9;
+----
+1 (10) 10
+2 (20) 20

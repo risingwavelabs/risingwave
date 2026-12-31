@@ -2077,7 +2077,6 @@ impl CatalogController {
         tmp_id: JobId,
         streaming_job: StreamingJob,
         replace_upstream: FragmentReplaceUpstream,
-        sink_into_table_context: SinkIntoTableContext,
         drop_table_connector_ctx: Option<&DropTableConnectorContext>,
         auto_refresh_schema_sinks: Option<Vec<FinishAutoRefreshSchemaSinkContext>>,
     ) -> MetaResult<NotificationVersion> {
@@ -2088,7 +2087,6 @@ impl CatalogController {
             Self::finish_replace_streaming_job_inner(
                 tmp_id,
                 replace_upstream,
-                sink_into_table_context,
                 &txn,
                 streaming_job,
                 drop_table_connector_ctx,
@@ -2190,9 +2188,6 @@ impl CatalogController {
     pub async fn finish_replace_streaming_job_inner(
         tmp_id: JobId,
         replace_upstream: FragmentReplaceUpstream,
-        SinkIntoTableContext {
-            updated_sink_catalogs,
-        }: SinkIntoTableContext,
         txn: &DatabaseTransaction,
         streaming_job: StreamingJob,
         drop_table_connector_ctx: Option<&DropTableConnectorContext>,
@@ -2305,16 +2300,6 @@ impl CatalogController {
                     }
                 });
 
-                // For sinks created in earlier versions, we need to set the original_target_columns.
-                for sink_id in updated_sink_catalogs {
-                    Sink::update(sink::ActiveModel {
-                        sink_id: Set(sink_id as _),
-                        original_target_columns: Set(Some(original_column_catalogs.clone())),
-                        ..Default::default()
-                    })
-                    .exec(txn)
-                    .await?;
-                }
                 // Update the table catalog with the new one. (column catalog is also updated here)
                 let mut table = table::ActiveModel::from(table);
                 if let Some(drop_table_connector_ctx) = drop_table_connector_ctx
@@ -4233,12 +4218,6 @@ async fn update_sink_fragment_props(
         .await?;
     }
     Ok(())
-}
-
-pub struct SinkIntoTableContext {
-    /// For alter table (e.g., add column), this is the list of existing sink ids
-    /// otherwise empty.
-    pub updated_sink_catalogs: Vec<SinkId>,
 }
 
 pub struct FinishAutoRefreshSchemaSinkContext {

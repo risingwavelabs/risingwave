@@ -2044,6 +2044,7 @@ impl CatalogController {
                     ))?;
             let upstream_info = build_upstream_sink_info(
                 sink.sink_id,
+                sink.name.clone(),
                 sink.original_target_columns
                     .as_ref()
                     .map(|cols| cols.to_protobuf())
@@ -2090,6 +2091,39 @@ impl CatalogController {
         let inner = self.inner.read().await;
         let txn = inner.db.begin().await?;
         has_table_been_migrated(&txn, table_id).await
+    }
+
+    /// Whether the `UpstreamSinkUnion` operator of the table computes the generated columns of the
+    /// table, read from the persisted stream nodes.
+    pub async fn has_generated_column_project(&self, table_id: TableId) -> MetaResult<bool> {
+        let inner = self.inner.read().await;
+        let stream_nodes: Vec<(StreamNode,)> = FragmentModel::find()
+            .select_only()
+            .column(fragment::Column::StreamNode)
+            .filter(fragment::Column::JobId.eq(table_id))
+            .filter(FragmentTypeMask::intersects(
+                FragmentTypeFlag::UpstreamSinkUnion,
+            ))
+            .into_tuple()
+            .all(&inner.db)
+            .await?;
+        assert!(
+            stream_nodes.len() <= 1,
+            "table {} has more than one `UpstreamSinkUnion` operator",
+            table_id
+        );
+        let Some((stream_node,)) = stream_nodes.into_iter().next() else {
+            return Ok(false);
+        };
+        let stream_node = stream_node.to_protobuf();
+        let mut nodes = vec![&stream_node];
+        while let Some(node) = nodes.pop() {
+            if let Some(NodeBody::UpstreamSinkUnion(node)) = &node.node_body {
+                return Ok(node.generated_column_project.is_some());
+            }
+            nodes.extend(&node.input);
+        }
+        Ok(false)
     }
 
     pub async fn update_fragment_splits<C>(

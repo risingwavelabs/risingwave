@@ -361,7 +361,11 @@ pub struct SinkCatalog {
     /// The secret reference for the sink, mapping from property name to secret id.
     pub secret_refs: BTreeMap<String, PbSecretRef>,
 
-    /// Only for the sink whose target is a table. Columns of the target table when the sink is created. At this point all the default columns of the target table are all handled by the project operator in the sink plan.
+    /// Only for the sink whose target is a table. The columns of the target table that the sink
+    /// emits, in order. The target table maps them to its own columns by id and fills the columns
+    /// that are not here. A change of the target table that drops one of them or changes its type
+    /// is rejected, unless `unsafe_allow_drop_or_alter_column_used_by_sink` is set: the sink then
+    /// keeps emitting the column, and the target table discards it.
     pub original_target_columns: Vec<ColumnCatalog>,
 }
 

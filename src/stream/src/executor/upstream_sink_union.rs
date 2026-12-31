@@ -75,7 +75,8 @@ impl SinkHandlerInput {
         Self::apply_project_exprs_stream_impl(merge, project_exprs)
     }
 
-    /// Applies a projection to the output of a merge executor.
+    /// Applies a projection to the output of a merge executor. A watermark follows its column
+    /// through the projection, and is dropped if the projection does not take the column.
     #[try_stream(ok = Message, error = StreamExecutorError)]
     async fn apply_project_exprs_stream_impl(
         merge: Box<MergeExecutor>,
@@ -89,6 +90,13 @@ impl SinkHandlerInput {
                 // Apply the projection expressions to the chunk.
                 let new_chunk = apply_project_exprs(&project_exprs, chunk).await?;
                 yield Message::Chunk(new_chunk);
+            } else if let Message::Watermark(watermark) = msg {
+                if let Some(idx) = project_exprs
+                    .iter()
+                    .position(|e| e.inner().input_ref_index() == Some(watermark.col_idx))
+                {
+                    yield Message::Watermark(watermark.with_idx(idx));
+                }
             } else {
                 yield msg;
             }

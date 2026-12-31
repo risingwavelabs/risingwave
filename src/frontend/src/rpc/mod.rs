@@ -225,6 +225,9 @@ async fn get_new_table_plan(
                 table: Some(table.to_prost()),
                 source: source.map(|s| s.to_prost()),
                 job_type: job_type as _,
+                allow_drop_or_alter_column_used_by_sink: session
+                    .config()
+                    .unsafe_allow_drop_or_alter_column_used_by_sink(),
             },
         )),
         fragment_graph: Some(graph),
