@@ -438,7 +438,7 @@ impl CatalogController {
     pub async fn get_table_by_cdc_table_id(
         &self,
         cdc_table_id: &String,
-    ) -> MetaResult<Vec<PbTable>> {
+    ) -> MetaResult<(Vec<PbTable>, NotificationVersion)> {
         let inner = self.inner.read().await;
         let table_objs = Table::find()
             .find_also_related(Object)
@@ -450,14 +450,18 @@ impl CatalogController {
             table_objs.iter().map(|(table, _)| table.job_id()),
         )
         .await?;
-        Ok(table_objs
+        // Sample under the same catalog read guard so a concurrent DROP cannot
+        // move the notification boundary past the snapshot we just read.
+        let version = self.current_notification_version().await;
+        let tables = table_objs
             .into_iter()
             .map(|(table, obj)| {
                 let job_id = table.job_id();
                 let streaming_job = streaming_jobs.get(&job_id).cloned();
                 ObjectModel(table, obj.unwrap(), streaming_job).into()
             })
-            .collect())
+            .collect();
+        Ok((tables, version))
     }
 
     pub async fn get_created_table_ids(&self) -> MetaResult<Vec<TableId>> {

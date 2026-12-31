@@ -477,7 +477,7 @@ impl MetadataManager {
     pub async fn get_table_catalog_by_cdc_table_id(
         &self,
         cdc_table_id: &String,
-    ) -> MetaResult<Vec<PbTable>> {
+    ) -> MetaResult<(Vec<PbTable>, NotificationVersion)> {
         self.catalog_controller
             .get_table_by_cdc_table_id(cdc_table_id)
             .await
