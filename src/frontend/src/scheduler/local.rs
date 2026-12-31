@@ -25,7 +25,7 @@ use itertools::Itertools;
 use pgwire::pg_server::BoxedError;
 use risingwave_batch::error::BatchError;
 use risingwave_batch::executor::ExecutorBuilder;
-use risingwave_batch::task::{ShutdownToken, TaskId};
+use risingwave_batch::task::{ShutdownMsg, ShutdownSender, ShutdownToken, TaskId};
 use risingwave_batch::worker_manager::worker_node_manager::WorkerNodeSelector;
 use risingwave_common::array::DataChunk;
 use risingwave_common::bail;
@@ -43,6 +43,7 @@ use risingwave_pb::batch_plan::{
 use risingwave_pb::common::WorkerNode;
 use rw_futures_util::try_stream;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::debug;
 
@@ -65,6 +66,37 @@ pub struct LocalQueryExecution {
     timeout: Option<Duration>,
 }
 
+/// Stops the execution of a query after the timeout, or when no one receives its results any more.
+///
+/// This must not run in the same task as the execution, because an executor may compute for a long time
+/// without yielding. It only stops then if it checks the shutdown token.
+async fn watch_execution(
+    mut exec: JoinHandle<()>,
+    timeout: Duration,
+    shutdown_tx: ShutdownSender,
+    sender: mpsc::Sender<Result<DataChunk, BoxedError>>,
+) {
+    tokio::select! {
+        _ = &mut exec => {}
+        _ = sender.closed() => {
+            tracing::info!("Receiver closed.");
+            shutdown_tx.cancel();
+            exec.abort();
+        }
+        _ = tokio::time::sleep(timeout) => {
+            tracing::error!(
+                "Local query execution timeout after {} seconds",
+                timeout.as_secs()
+            );
+            let reason = format!("timeout after {} seconds", timeout.as_secs());
+            shutdown_tx.abort(reason.clone());
+            exec.abort();
+            let error = Box::new(SchedulerError::QueryCancelled(reason));
+            let _ = sender.send(Err(error)).await;
+        }
+    }
+}
+
 impl LocalQueryExecution {
     pub fn new(
         query: Query,
@@ -83,12 +115,8 @@ impl LocalQueryExecution {
         }
     }
 
-    fn shutdown_rx(&self) -> ShutdownToken {
-        self.session.reset_cancel_query_flag()
-    }
-
     #[try_stream(ok = DataChunk, error = RwError)]
-    pub async fn run_inner(self) {
+    async fn run_inner(self, shutdown_rx: ShutdownToken) {
         debug!(
             query_id = %self.query.query_id,
             "Starting to run query"
@@ -103,7 +131,7 @@ impl LocalQueryExecution {
         let plan_fragment = self.create_plan_fragment()?;
         let plan_node = plan_fragment.root.unwrap();
 
-        let executor = ExecutorBuilder::new(&plan_node, &task_id, context, self.shutdown_rx());
+        let executor = ExecutorBuilder::new(&plan_node, &task_id, context, shutdown_rx);
         let executor = executor.build().await?;
         // The following loop can be slow.
         // Release potential large object in Query and PlanNode early.
@@ -113,15 +141,16 @@ impl LocalQueryExecution {
         yield_from!(executor.execute());
     }
 
-    fn run(self) -> BoxStream<'static, Result<DataChunk, RwError>> {
+    fn run(self, shutdown_rx: ShutdownToken) -> BoxStream<'static, Result<DataChunk, RwError>> {
         let span = tracing::info_span!("local_execute", query_id = self.query.query_id.id,);
-        Box::pin(self.run_inner().instrument(span))
+        Box::pin(self.run_inner(shutdown_rx).instrument(span))
     }
 
     pub fn stream_rows(self) -> LocalQueryStream {
         let compute_runtime = self.front_env.compute_runtime();
         let (sender, receiver) = mpsc::channel(10);
-        let shutdown_rx = self.shutdown_rx();
+        let (shutdown_tx, shutdown_rx) = ShutdownToken::new();
+        self.session.set_cancel_query_flag(shutdown_tx.clone());
 
         let catalog_reader = self.front_env.catalog_reader().clone();
         let user_info_reader = self.front_env.user_info_reader().clone();
@@ -135,13 +164,17 @@ impl LocalQueryExecution {
 
         let sender1 = sender.clone();
         let exec = async move {
-            let mut data_stream = self.run().map(|r| r.map_err(|e| Box::new(e) as BoxedError));
+            let mut data_stream = self
+                .run(shutdown_rx.clone())
+                .map(|r| r.map_err(|e| Box::new(e) as BoxedError));
             while let Some(mut r) = data_stream.next().await {
                 // append a query cancelled error if the query is cancelled.
                 if r.is_err() && shutdown_rx.is_cancelled() {
-                    r = Err(Box::new(SchedulerError::QueryCancelled(
-                        "Cancelled by user".to_owned(),
-                    )) as BoxedError);
+                    let reason = match shutdown_rx.message() {
+                        ShutdownMsg::Abort(reason) => reason,
+                        _ => "Cancelled by user".to_owned(),
+                    };
+                    r = Err(Box::new(SchedulerError::QueryCancelled(reason)) as BoxedError);
                 }
                 if sender1.send(r).await.is_err() {
                     tracing::info!("Receiver closed.");
@@ -166,28 +199,10 @@ impl LocalQueryExecution {
         let exec = async move { STRICT_MODE::scope(strict_mode, exec).await }.boxed();
         let exec = async move { META_CLIENT::scope(meta_client, exec).await }.boxed();
 
+        let exec = compute_runtime.spawn(exec);
+        // DML has no timeout, and always runs to its end.
         if let Some(timeout) = timeout {
-            let exec = async move {
-                if let Err(_e) = tokio::time::timeout(timeout, exec).await {
-                    tracing::error!(
-                        "Local query execution timeout after {} seconds",
-                        timeout.as_secs()
-                    );
-                    if sender
-                        .send(Err(Box::new(SchedulerError::QueryCancelled(format!(
-                            "timeout after {} seconds",
-                            timeout.as_secs(),
-                        ))) as BoxedError))
-                        .await
-                        .is_err()
-                    {
-                        tracing::info!("Receiver closed.");
-                    }
-                }
-            };
-            compute_runtime.spawn(exec);
-        } else {
-            compute_runtime.spawn(exec);
+            tokio::spawn(watch_execution(exec, timeout, shutdown_tx, sender));
         }
 
         ReceiverStream::new(receiver)
@@ -686,5 +701,44 @@ impl LocalQueryExecution {
             }
             Ok(workers)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Watches an execution that never yields and only checks the shutdown token.
+    fn watch_busy_execution(
+        timeout: Duration,
+    ) -> (LocalQueryStream, ShutdownToken, JoinHandle<()>) {
+        let (sender, receiver) = mpsc::channel(10);
+        let (shutdown_tx, shutdown_rx) = ShutdownToken::new();
+        let token = shutdown_rx.clone();
+        let exec = tokio::spawn(async move {
+            while !token.is_cancelled() {
+                std::thread::yield_now();
+            }
+        });
+        let watch = tokio::spawn(watch_execution(exec, timeout, shutdown_tx, sender));
+        (ReceiverStream::new(receiver), shutdown_rx, watch)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_timeout_of_busy_execution() {
+        let (mut stream, shutdown_rx, watch) = watch_busy_execution(Duration::from_secs(1));
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("timeout after 1 seconds"));
+        assert!(stream.next().await.is_none());
+        assert!(shutdown_rx.is_cancelled());
+        watch.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_closed_receiver_of_busy_execution() {
+        let (stream, shutdown_rx, watch) = watch_busy_execution(Duration::from_secs(3600));
+        drop(stream);
+        watch.await.unwrap();
+        assert!(shutdown_rx.is_cancelled());
     }
 }
