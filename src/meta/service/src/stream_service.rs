@@ -209,7 +209,7 @@ impl StreamManagerService for StreamServiceImpl {
 
         // Decode enums from raw i32 fields to handle decoupled target/type.
         let throttle_target = request.throttle_target();
-        let throttle_type = request.throttle_type();
+        let mut throttle_type = request.throttle_type();
 
         let raw_object_id: u32;
         let fragments: HashMap<FragmentId, _>;
@@ -248,7 +248,7 @@ impl StreamManagerService for StreamServiceImpl {
             // FIXME(kwannoel): specialize for throttle type x target
             (_, ThrottleTarget::Fragment) => {
                 let fragment_id = request.id.into();
-                let stream_node = self
+                let (resolved_type, stream_node) = self
                     .metadata_manager
                     .update_fragment_rate_limit_by_fragment_id(
                         fragment_id,
@@ -256,6 +256,7 @@ impl StreamManagerService for StreamServiceImpl {
                         request.rate,
                     )
                     .await?;
+                throttle_type = resolved_type;
                 fragments = [(fragment_id, stream_node)].into_iter().collect();
                 let job_id = self
                     .metadata_manager

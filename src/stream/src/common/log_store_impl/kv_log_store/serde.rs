@@ -631,6 +631,23 @@ impl<S: StateStoreReadIter> LogStoreRowOpStream<S> {
             let epoch = row.epoch;
             let row_op = row.op;
             let row_read_size = row.size;
+            // Flush before recording the update's sequence ID. A checkpoint can
+            // truncate through the emitted chunk while the next one waits for quota.
+            if matches!(row_op, AlignedLogStoreOp::Update { .. })
+                && !data_chunk_builder.can_append_update()
+            {
+                let ops = replace(&mut ops, Vec::with_capacity(chunk_size));
+                let chunk = data_chunk_builder.consume_all().expect("must not be empty");
+                read_info.report(&this.metrics);
+                yield (
+                    epoch,
+                    KvLogStoreItem::StreamChunk {
+                        chunk: StreamChunk::from_parts(ops, chunk),
+                        progress: take(&mut progress),
+                    },
+                );
+            }
+
             match row_op {
                 AlignedLogStoreOp::Row { vnode, seq_id, .. }
                 | AlignedLogStoreOp::Update { vnode, seq_id, .. } => {
@@ -663,17 +680,6 @@ impl<S: StateStoreReadIter> LogStoreRowOpStream<S> {
                     ..
                 } => {
                     read_info.read_update(row_read_size);
-                    if !data_chunk_builder.can_append_update() {
-                        let ops = replace(&mut ops, Vec::with_capacity(chunk_size));
-                        let chunk = data_chunk_builder.consume_all().expect("must not be empty");
-                        yield (
-                            epoch,
-                            KvLogStoreItem::StreamChunk {
-                                chunk: StreamChunk::from_parts(ops, chunk),
-                                progress: take(&mut progress),
-                            },
-                        );
-                    }
                     ops.extend([Op::UpdateDelete, Op::UpdateInsert]);
                     assert!(data_chunk_builder.append_one_row(old_value).is_none());
                     if let Some(chunk) = data_chunk_builder.append_one_row(new_value) {

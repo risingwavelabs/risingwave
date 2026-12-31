@@ -48,6 +48,8 @@ pub enum AlterSchemaOperation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AlterRateLimitType {
+    FragmentDefault,
+    SyncLogStoreRead,
     Source,
     Backfill,
     Dml,
@@ -57,6 +59,8 @@ pub enum AlterRateLimitType {
 impl AlterRateLimitType {
     pub fn as_str(self) -> &'static str {
         match self {
+            AlterRateLimitType::FragmentDefault => "RATE_LIMIT",
+            AlterRateLimitType::SyncLogStoreRead => "SYNC_LOG_STORE_READ_RATE_LIMIT",
             AlterRateLimitType::Source => "SOURCE_RATE_LIMIT",
             AlterRateLimitType::Backfill => "BACKFILL_RATE_LIMIT",
             AlterRateLimitType::Dml => "DML_RATE_LIMIT",
@@ -79,7 +83,12 @@ pub struct AlterRateLimit {
 
 impl fmt::Display for AlterRateLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SET {} TO {}", self.rate_limit_type, self.rate_limit)
+        write!(f, "SET {} TO ", self.rate_limit_type)?;
+        if self.rate_limit < 0 {
+            f.write_str("DEFAULT")
+        } else {
+            write!(f, "{}", self.rate_limit)
+        }
     }
 }
 

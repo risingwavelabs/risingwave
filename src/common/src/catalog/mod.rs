@@ -346,7 +346,8 @@ macro_rules! for_all_fragment_type_flags {
                 VectorIndexWrite,
                 UpstreamSinkUnion,
                 LocalityProvider,
-                IcebergWithPkIndexWriter
+                IcebergWithPkIndexWriter,
+                SyncLogStore
             },
             {},
             0
@@ -453,6 +454,7 @@ impl FragmentTypeFlag {
             .chain(Self::source_rate_limit_fragments())
             .chain(Self::sink_rate_limit_fragments())
             .chain(Self::dml_rate_limit_fragments())
+            .chain([FragmentTypeFlag::SyncLogStore])
     }
 
     pub fn dml_rate_limit_fragments() -> impl Iterator<Item = FragmentTypeFlag> {
@@ -617,6 +619,11 @@ mod tests {
                     IcebergWithPkIndexWriter,
                     262144,
                     "ICEBERG_WITH_PK_INDEX_WRITER",
+                ),
+                (
+                    SyncLogStore,
+                    524288,
+                    "SYNC_LOG_STORE",
                 ),
             ]
         "#]]

@@ -236,6 +236,36 @@ impl From<streaming_job::Model> for ReplaceOriginalJobInfo {
     }
 }
 
+fn default_fragment_throttle_type(stream_node: &PbStreamNode) -> ThrottleType {
+    // STREAM_SCAN also covers snapshot-free sinks. Their upstream-only scans
+    // forward changes without a backfill executor to consume the limit.
+    let mut has_sync_log_store = false;
+    let mut has_backfill = false;
+    visit_stream_node_body(stream_node, |node| match node {
+        PbNodeBody::SyncLogStore(_) => has_sync_log_store = true,
+        PbNodeBody::StreamCdcScan(_)
+        | PbNodeBody::SourceBackfill(_)
+        | PbNodeBody::LocalityProvider(_) => has_backfill = true,
+        PbNodeBody::StreamScan(scan) => {
+            #[expect(deprecated)]
+            let backfills = matches!(
+                scan.stream_scan_type(),
+                StreamScanType::Backfill
+                    | StreamScanType::ArrangementBackfill
+                    | StreamScanType::SnapshotBackfill
+                    | StreamScanType::CrossDbSnapshotBackfill
+            );
+            has_backfill |= backfills;
+        }
+        _ => {}
+    });
+    if has_sync_log_store && !has_backfill {
+        ThrottleType::SyncLogStoreRead
+    } else {
+        ThrottleType::Backfill
+    }
+}
+
 fn update_source_node_rate_limit(
     node: &mut PbNodeBody,
     rate_limit: Option<u32>,
@@ -2856,7 +2886,7 @@ impl CatalogController {
     async fn mutate_fragment_by_fragment_id(
         &self,
         fragment_id: FragmentId,
-        mut fragment_mutation_fn: impl FnMut(FragmentTypeMask, &mut PbStreamNode) -> MetaResult<bool>,
+        fragment_mutation_fn: impl FnOnce(&mut FragmentTypeMask, &mut PbStreamNode) -> MetaResult<bool>,
         err_msg: &'static str,
     ) -> MetaResult<PbStreamNode> {
         let inner = self.inner.read().await;
@@ -2874,9 +2904,9 @@ impl CatalogController {
                 .await?
                 .ok_or_else(|| MetaError::catalog_id_not_found("fragment", fragment_id))?;
         let mut pb_stream_node = stream_node.to_protobuf();
-        let fragment_type_mask = FragmentTypeMask::from(fragment_type_mask);
+        let mut fragment_type_mask = FragmentTypeMask::from(fragment_type_mask);
 
-        if !fragment_mutation_fn(fragment_type_mask, &mut pb_stream_node)? {
+        if !fragment_mutation_fn(&mut fragment_type_mask, &mut pb_stream_node)? {
             return Err(MetaError::invalid_parameter(format!(
                 "fragment id {fragment_id}: {}",
                 err_msg
@@ -2885,6 +2915,7 @@ impl CatalogController {
 
         Fragment::update(fragment::ActiveModel {
             fragment_id: Set(fragment_id),
+            fragment_type_mask: Set(fragment_type_mask.into()),
             stream_node: Set(StreamNode::from(&pb_stream_node)),
             ..Default::default()
         })
@@ -3895,13 +3926,44 @@ impl CatalogController {
     pub async fn update_fragment_rate_limit_by_fragment_id(
         &self,
         fragment_id: FragmentId,
-        throttle_type: ThrottleType,
+        mut throttle_type: ThrottleType,
         rate_limit: Option<u32>,
-    ) -> MetaResult<PbStreamNode> {
-        let update_rate_limit = |fragment_type_mask: FragmentTypeMask,
+    ) -> MetaResult<(ThrottleType, PbStreamNode)> {
+        let update_rate_limit = |fragment_type_mask: &mut FragmentTypeMask,
                                  stream_node: &mut PbStreamNode| {
+            if throttle_type == ThrottleType::FragmentDefault {
+                throttle_type = default_fragment_throttle_type(stream_node);
+            }
             let mut found = Ok(false);
             match throttle_type {
+                ThrottleType::SyncLogStoreRead => {
+                    let mut count = 0;
+                    visit_stream_node_mut(stream_node, |node| {
+                        if let PbNodeBody::SyncLogStore(node) = node {
+                            count += 1;
+                            node.read_rate_limit = rate_limit;
+                        }
+                    });
+                    // Older plans can have several log stores in one actor. Each would
+                    // get its own quota. Allow DEFAULT to clear all of them.
+                    if count > 1 && rate_limit.is_some() {
+                        return Err(MetaError::invalid_parameter(format!(
+                            "cannot set a read rate limit on fragment {fragment_id} with multiple sync log stores"
+                        )));
+                    }
+                    if count == 0 {
+                        return Ok(false);
+                    }
+                    if rate_limit == Some(0) {
+                        return Err(MetaError::invalid_parameter(
+                            "sync log store read rate limit must be greater than 0",
+                        ));
+                    }
+                    // Make older plans visible in rw_rate_limit.
+                    fragment_type_mask.add(FragmentTypeFlag::SyncLogStore);
+                    return Ok(true);
+                }
+                ThrottleType::FragmentDefault => unreachable!(),
                 ThrottleType::Source => {
                     visit_stream_node_mut(stream_node, |node| {
                         if found.is_err() {
@@ -3970,12 +4032,14 @@ impl CatalogController {
             }
             found
         };
-        self.mutate_fragment_by_fragment_id(
-            fragment_id,
-            update_rate_limit,
-            "rate limit node not found",
-        )
-        .await
+        let node = self
+            .mutate_fragment_by_fragment_id(
+                fragment_id,
+                update_rate_limit,
+                "rate limit node not found",
+            )
+            .await?;
+        Ok((throttle_type, node))
     }
 
     /// Note: `FsFetch` created in old versions are not included.
@@ -4007,6 +4071,10 @@ impl CatalogController {
                 let mut node_name = None;
 
                 match node {
+                    PbNodeBody::SyncLogStore(node) => {
+                        rate_limit = node.read_rate_limit;
+                        node_name = Some("SYNC_LOG_STORE_READ");
+                    }
                     // source rate limit
                     PbNodeBody::Source(node) => {
                         if let Some(node_inner) = &node.source_inner {

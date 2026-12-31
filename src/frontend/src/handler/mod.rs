@@ -132,6 +132,12 @@ fn rate_limit_type_to_throttle_type(
     rate_limit_type: AlterRateLimitType,
 ) -> risingwave_pb::common::PbThrottleType {
     match rate_limit_type {
+        AlterRateLimitType::FragmentDefault => {
+            risingwave_pb::common::PbThrottleType::FragmentDefault
+        }
+        AlterRateLimitType::SyncLogStoreRead => {
+            risingwave_pb::common::PbThrottleType::SyncLogStoreRead
+        }
         AlterRateLimitType::Source => risingwave_pb::common::PbThrottleType::Source,
         AlterRateLimitType::Backfill => risingwave_pb::common::PbThrottleType::Backfill,
         AlterRateLimitType::Dml => risingwave_pb::common::PbThrottleType::Dml,
