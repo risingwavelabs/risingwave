@@ -102,3 +102,6 @@ DROP SINK v2_row_groups_sink;
 
 statement ok
 DROP TABLE v2_row_groups_input;
+
+system ok
+./risedev mc rm --recursive --force hummock-minio/hummock001/iceberg_v2_row_groups/
