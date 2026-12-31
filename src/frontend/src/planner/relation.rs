@@ -962,7 +962,8 @@ source: {:?}",
             .collect_vec();
         // The payload has the columns of the sink in the same order. Find them by the names in the
         // sink, because the names in the log store have the name of the upstream table as a prefix.
-        // The order in the Iceberg source is different after `ALTER TABLE ... ADD COLUMN`.
+        // The order in the Iceberg source can differ: after a column is added or dropped, it follows
+        // the table, where the row ID is last, not first.
         let sink_columns = sink.full_columns();
         if payload_col_idx.len() != sink_columns.len() {
             return Err(ErrorCode::InternalError(format!(
