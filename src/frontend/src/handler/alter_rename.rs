@@ -14,7 +14,7 @@
 
 use pgwire::pg_response::{PgResponse, StatementType};
 use risingwave_common::acl::AclMode;
-use risingwave_common::catalog::is_system_schema;
+use risingwave_common::catalog::{ICEBERG_SINK_PREFIX, ICEBERG_SOURCE_PREFIX, is_system_schema};
 use risingwave_sqlparser::ast::ObjectName;
 
 use super::{HandlerArgs, RwPgResponse};
@@ -23,6 +23,19 @@ use crate::catalog::OwnedByUserCatalog;
 use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::table_catalog::TableType;
 use crate::error::{ErrorCode, Result};
+
+/// An Iceberg engine table finds its internal source and sink by name in its own schema, so neither
+/// their names nor their schemas can be changed.
+pub fn check_not_iceberg_engine_internal(name: &str) -> Result<()> {
+    if name.starts_with(ICEBERG_SOURCE_PREFIX) || name.starts_with(ICEBERG_SINK_PREFIX) {
+        return Err(ErrorCode::NotSupported(
+            format!("Changing the name or schema of \"{name}\" is not supported"),
+            "It is an internal object of an Iceberg engine table.".to_owned(),
+        )
+        .into());
+    }
+    Ok(())
+}
 
 pub async fn handle_rename_table(
     handler_args: HandlerArgs,
@@ -148,6 +161,7 @@ pub async fn handle_rename_sink(
         let (sink, schema_name) =
             reader.get_created_sink_by_name(db_name, schema_path, &real_sink_name)?;
         session.check_privilege_for_drop_alter(schema_name, &**sink)?;
+        check_not_iceberg_engine_internal(&real_sink_name)?;
         sink.id
     };
 
@@ -219,6 +233,7 @@ pub async fn handle_rename_source(
         }
 
         session.check_privilege_for_drop_alter(schema_name, &**source)?;
+        check_not_iceberg_engine_internal(&real_source_name)?;
         source.id
     };
 

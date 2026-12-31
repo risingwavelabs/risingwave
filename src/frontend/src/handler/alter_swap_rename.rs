@@ -15,13 +15,14 @@
 use std::sync::Arc;
 
 use pgwire::pg_response::StatementType;
-use risingwave_common::bail_not_implemented;
+use risingwave_common::{bail, bail_not_implemented};
 use risingwave_sqlparser::ast::ObjectName;
 
 use crate::Binder;
 use crate::catalog::CatalogError;
 use crate::catalog::root_catalog::SchemaPath;
 use crate::error::{ErrorCode, Result};
+use crate::handler::alter_rename::check_not_iceberg_engine_internal;
 use crate::handler::{HandlerArgs, RwPgResponse};
 use crate::session::SessionImpl;
 use crate::user::UserId;
@@ -69,12 +70,12 @@ pub async fn handle_swap_rename(
         }
         StatementType::ALTER_TABLE | StatementType::ALTER_MATERIALIZED_VIEW => {
             let catalog_reader = session.env().catalog_reader().read_guard();
-            let (src_table, _) = catalog_reader.get_created_table_by_name(
+            let (src_table, src_schema_name) = catalog_reader.get_created_table_by_name(
                 db_name,
                 src_schema_path,
                 &src_obj_name,
             )?;
-            let (target_table, _) = catalog_reader.get_created_table_by_name(
+            let (target_table, target_schema_name) = catalog_reader.get_created_table_by_name(
                 db_name,
                 target_schema_path,
                 &target_obj_name,
@@ -94,6 +95,19 @@ pub async fn handle_swap_rename(
             }
 
             check_swap_rename_privilege(&session, src_table.owner, target_table.owner)?;
+
+            for (table, schema_name) in [
+                (src_table, src_schema_name),
+                (target_table, target_schema_name),
+            ] {
+                if table.is_iceberg_engine_table() {
+                    bail!(
+                        "ALTER TABLE SWAP WITH is not supported for iceberg table: {}.{}",
+                        schema_name,
+                        table.name()
+                    );
+                }
+            }
 
             (src_table.id, target_table.id).into()
         }
@@ -122,6 +136,8 @@ pub async fn handle_swap_rename(
                 .into());
             }
             check_swap_rename_privilege(&session, src_source.owner, target_source.owner)?;
+            check_not_iceberg_engine_internal(&src_obj_name)?;
+            check_not_iceberg_engine_internal(&target_obj_name)?;
 
             (src_source.id, target_source.id).into()
         }
@@ -135,6 +151,8 @@ pub async fn handle_swap_rename(
                 &target_obj_name,
             )?;
             check_swap_rename_privilege(&session, src_sink.owner, target_sink.owner)?;
+            check_not_iceberg_engine_internal(&src_obj_name)?;
+            check_not_iceberg_engine_internal(&target_obj_name)?;
 
             (src_sink.id, target_sink.id).into()
         }
