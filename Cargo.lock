@@ -14490,7 +14490,7 @@ dependencies = [
  "clap",
  "madsim-tokio",
  "path-absolutize",
- "similar 3.2.0",
+ "similar 3.3.0",
  "tracing",
  "tracing-subscriber",
  "workspace-hack",
@@ -14660,7 +14660,7 @@ dependencies = [
  "risingwave_sqlparser",
  "serde",
  "serde_yaml",
- "similar 3.2.0",
+ "similar 3.3.0",
  "strum 0.28.0",
  "thiserror-ext",
  "tokio-postgres",
@@ -16253,9 +16253,9 @@ checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "similar"
-version = "3.2.0"
+version = "3.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f66ca1f7aca2474dc10c942eb22feffc897735f54cd1db90138c2fddb490987"
+checksum = "2bfe70f49889649adf3570fc2c89c7c8a858f05539d5b5befe3707c66483f24e"
 dependencies = [
  "bstr",
 ]
