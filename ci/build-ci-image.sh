@@ -1,45 +1,47 @@
 #!/usr/bin/env bash
-
 set -euo pipefail
 
-export DOCKER_BUILDKIT=1
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
-cd "$DIR"
+cd "$(dirname "${BASH_SOURCE[0]}")"
+if [[ ! $(<.env) =~ ^BUILD_ENV_VERSION=(v[0-9]{8})$ ]]; then
+	echo "Expected BUILD_ENV_VERSION=vYYYYMMDD in ci/.env" >&2
+	exit 1
+fi
+image="public.ecr.aws/w1p7b4n3/rw-build-env:${BASH_REMATCH[1]}"
 
-cat ../rust-toolchain
-# shellcheck disable=SC2155
+# Check the registry directly, without cached logins or local image changes.
+DOCKER_CONFIG=$(mktemp -d)
+export DOCKER_CONFIG
+trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+echo '{"auths":{"public.ecr.aws":{}}}' >"$DOCKER_CONFIG/config.json"
 
-# Import `BUILD_ENV_VERSION` from `.env`
-source .env
-
-export BUILD_TAG="public.ecr.aws/w1p7b4n3/rw-build-env:${BUILD_ENV_VERSION}"
-
-echo "+++ Arch"
-arch
-
-echo "--- Docker login"
-aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/w1p7b4n3
-
-echo "--- Check image existence"
-set +e
-# remove all local images to ensure we fetch remote images
-docker image rm "$BUILD_TAG"
-# check manifest
-if docker manifest inspect "$BUILD_TAG"; then
-	echo "+++ Image already exists"
-	echo "${BUILD_TAG} already exists -- skipping build image"
+echo "--- Checking $image"
+if error=$(docker manifest inspect "$image" 2>&1 >/dev/null); then
+	echo "$image already exists, skipping build"
 	exit 0
 fi
-set -ex
-
-echo "--- Docker build"
-if [[ -z ${BUILDKITE} ]]; then
-	export DOCKER_BUILD_PROGRESS="--progress=auto"
-else
-	export DOCKER_BUILD_PROGRESS="--progress=plain"
+if [[ $error != "no such manifest: $image" ]]; then
+	echo "Failed to inspect $image: $error" >&2
+	exit 1
 fi
 
-docker build -t "$BUILD_TAG" "$DOCKER_BUILD_PROGRESS" --no-cache .
+if [[ ${BUILDKITE_ORGANIZATION_SLUG:-} != risingwavelabs ||
+	${BUILDKITE_PIPELINE_SLUG:-} != pull-request ||
+	! ${BUILDKITE_PULL_REQUEST:-} =~ ^[1-9][0-9]*$ ||
+	! ${BUILDKITE_COMMIT:-} =~ ^[a-f0-9]{40}$ ]]; then
+	echo "$image is missing. Run this check in the RisingWave pull-request pipeline." >&2
+	exit 1
+fi
 
-echo "--- Docker push"
-docker push "$BUILD_TAG"
+# Insert a synchronous trigger ahead of the existing wait step. The publisher
+# verifies the request independently and derives the tag from the approved SHA.
+echo "--- Requesting publication of $image"
+buildkite-agent pipeline upload <<YAML
+steps:
+  - trigger: rw-ci-image-publisher
+    async: false
+    build:
+      branch: ci-image-request
+      commit: "$BUILDKITE_COMMIT"
+      meta_data:
+        ci-pr: "$BUILDKITE_PULL_REQUEST"
+YAML
