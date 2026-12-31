@@ -34,6 +34,14 @@ fn invalid_pattern_err() -> ExprError {
     }
 }
 
+#[inline(always)]
+fn unsupported_pattern_err() -> ExprError {
+    ExprError::InvalidParam {
+        name: "pattern",
+        reason: "invalid or unsupported format specification".into(),
+    }
+}
+
 self_cell::self_cell! {
     pub struct ChronoPattern {
         owner: String,
@@ -172,9 +180,12 @@ impl ChronoPattern {
         patterns: &[(&str, &str)],
         ac: &LazyLock<AhoCorasick>,
     ) -> ChronoPattern {
+        // Escape `%` so that literal text in the template is not interpreted as chrono
+        // specifiers. None of the pg patterns contains `%`, so this does not affect matching.
+        let escaped_tmpl = tmpl.replace('%', "%%");
         // replace all pg patterns with chrono patterns
         let mut chrono_tmpl = String::new();
-        ac.replace_all_with(tmpl, &mut chrono_tmpl, |mat, _, dst| {
+        ac.replace_all_with(&escaped_tmpl, &mut chrono_tmpl, |mat, _, dst| {
             dst.push_str(patterns[mat.pattern()].1);
             true
         });
@@ -189,9 +200,13 @@ impl ChronoPattern {
     "to_char(timestamp, varchar) -> varchar",
     prebuild = "ChronoPattern::compile($1)"
 )]
-fn timestamp_to_char(data: Timestamp, pattern: &ChronoPattern, writer: &mut impl std::fmt::Write) {
+fn timestamp_to_char(
+    data: Timestamp,
+    pattern: &ChronoPattern,
+    writer: &mut impl std::fmt::Write,
+) -> Result<()> {
     let format = data.0.format_with_items(pattern.borrow_dependent().iter());
-    write!(writer, "{}", format).unwrap();
+    write!(writer, "{}", format).map_err(|_| unsupported_pattern_err())
 }
 
 #[function("to_char(timestamptz, varchar) -> varchar", rewritten)]
@@ -210,8 +225,7 @@ fn timestamptz_to_char3(
     let format = data
         .to_datetime_in_zone(Timestamptz::lookup_time_zone(zone).map_err(time_zone_err)?)
         .format_with_items(tmpl.borrow_dependent().iter());
-    write!(writer, "{}", format).unwrap();
-    Ok(())
+    write!(writer, "{}", format).map_err(|_| unsupported_pattern_err())
 }
 
 #[function(
@@ -402,5 +416,74 @@ fn format_inner(w: &mut impl std::fmt::Write, interval: Interval, item: &Item<'_
             }
         }
         Item::Error => Err(invalid_pattern_err()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::row::OwnedRow;
+    use risingwave_common::types::{Datum, ScalarImpl};
+    use risingwave_expr::expr::build_from_pretty;
+
+    use super::*;
+
+    async fn eval_to_char(expr: &str, input: impl Into<ScalarImpl>) -> Result<Datum> {
+        build_from_pretty(expr)
+            .eval_row(&OwnedRow::new(vec![Some(input.into())]))
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_to_char_literal_percent() {
+        let ts: Timestamp = "2024-03-05 13:04:05".parse().unwrap();
+        let tsz: Timestamptz = "2024-03-05 13:04:05+00:00".parse().unwrap();
+        let interval: Interval = "1 hour".parse().unwrap();
+        for (expr, input, expected) in [
+            // a `%` that is not followed by a chrono specifier
+            (
+                "(to_char:varchar $0:timestamp YYYY-100%:varchar)",
+                ScalarImpl::from(ts),
+                "2024-100%",
+            ),
+            (
+                "(to_char:varchar $0:timestamptz YYYY-100%:varchar UTC:varchar)",
+                ScalarImpl::from(tsz),
+                "2024-100%",
+            ),
+            (
+                "(to_char:varchar $0:interval HH24-100%:varchar)",
+                ScalarImpl::from(interval),
+                "01-100%",
+            ),
+            // literal text that looks like chrono specifiers
+            (
+                "(to_char:varchar $0:timestamp %YYYY-%A-%%:varchar)",
+                ScalarImpl::from(ts),
+                "%2024-%A-%%",
+            ),
+            (
+                "(to_char:varchar $0:timestamptz %YYYY-%A-%%:varchar UTC:varchar)",
+                ScalarImpl::from(tsz),
+                "%2024-%A-%%",
+            ),
+            (
+                "(to_char:varchar $0:interval %HH24-%A-%%:varchar)",
+                ScalarImpl::from(interval),
+                "%01-%A-%%",
+            ),
+        ] {
+            let actual = eval_to_char(expr, input).await.unwrap();
+            assert_eq!(actual, Some(expected.into()), "{expr}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_to_char_timestamp_tzh() {
+        // A timestamp without time zone has no offset, so chrono can not format `TZH`.
+        // This should be an error rather than a panic.
+        let ts: Timestamp = "2024-03-05 13:04:05".parse().unwrap();
+        eval_to_char("(to_char:varchar $0:timestamp YYYY-TZH:varchar)", ts)
+            .await
+            .unwrap_err();
     }
 }

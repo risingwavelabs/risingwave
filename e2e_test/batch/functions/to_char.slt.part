@@ -70,6 +70,16 @@ select to_char(tsz, 'YYYY-MM-DD HH24:MI:SS TZH:TZM') from t order by tsz;
 statement ok
 drop table t;
 
+query T
+select to_char(timestamp '2024-03-05 13:04:05', 'YYYY-MM-DD 100% %A %%');
+----
+2024-03-05 100% %A %%
+
+query T
+select to_char('2024-03-05 13:04:05+00:00'::timestamptz, 'YYYY-MM-DD 100% %A %%');
+----
+2024-03-05 100% %A %%
+
 
 query T
 select to_char('-20459year -256 days  -120hours 866seconds'::interval, 'YYYY IYYY YY IY MM DD PM pm HH HH12 HH24 MI SS');
@@ -105,6 +115,11 @@ query T
 select to_char('-23:22:57.124562'::interval, 'HH12 MI SS MS US');
 ----
 -11 -22 -57 -124 -124562
+
+query T
+select to_char('1 hour'::interval, 'HH24 100% %A %%');
+----
+01 100% %A %%
 
 query error invalid format specification for an interval value
 select to_char('1year 1month 1day 1hours 1minute 1second'::interval, 'IY MM DD AM HH12 MM SS tzhtzm');
