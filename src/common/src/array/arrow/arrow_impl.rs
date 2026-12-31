@@ -1778,10 +1778,15 @@ impl<'a> From<Int256Ref<'a>> for arrow_buffer::i256 {
 
 impl From<&Int256Array> for arrow_array::Decimal256Array {
     fn from(array: &Int256Array) -> Self {
+        // The default scale of Arrow is 10, but the values are integers.
         array
             .iter()
             .map(|o| o.map(arrow_buffer::i256::from))
-            .collect()
+            .collect::<Self>()
+            .with_data_type(arrow_schema::DataType::Decimal256(
+                arrow_schema::DECIMAL256_MAX_PRECISION,
+                0,
+            ))
     }
 }
 
@@ -1934,9 +1939,10 @@ mod tests {
     use crate::array::arrow::IcebergArrowConvert;
     use crate::types::{DataType as RwType, MapType, StructType};
 
-    /// A default-only `FromArrow` for exercising the shared decode logic.
+    /// A default-only implementation for exercising the shared conversion logic.
     struct Dummy;
     impl FromArrow for Dummy {}
+    impl ToArrow for Dummy {}
 
     fn variant_field(name: &str) -> ArrowField {
         use std::collections::HashMap;
@@ -3432,7 +3438,9 @@ mod tests {
 
         let array =
             Int256Array::from_iter(values.iter().map(|r| r.as_ref().map(|x| x.as_scalar_ref())));
-        let arrow = arrow_array::Decimal256Array::from(&array);
-        assert_eq!(Int256Array::from(&arrow), array);
+        let array = ArrayImpl::Int256(array);
+        let field = Dummy.to_arrow_field("v", &RwType::Int256).unwrap();
+        let arrow = Dummy.to_array(field.data_type(), &array).unwrap();
+        assert_eq!(Dummy.from_array(&field, &arrow).unwrap(), array);
     }
 }
