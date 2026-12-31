@@ -104,7 +104,7 @@ pub trait ToArrow {
             ArrayImpl::Int16(array) => self.int16_to_arrow(array),
             ArrayImpl::Int32(array) => self.int32_to_arrow(array),
             ArrayImpl::Int64(array) => self.int64_to_arrow(array),
-            ArrayImpl::Int256(array) => self.int256_to_arrow(array),
+            ArrayImpl::Int256(array) => self.int256_to_arrow(data_type, array),
             ArrayImpl::Float32(array) => self.float32_to_arrow(array),
             ArrayImpl::Float64(array) => self.float64_to_arrow(array),
             ArrayImpl::Date(array) => self.date_to_arrow(array),
@@ -165,9 +165,19 @@ pub trait ToArrow {
         Ok(Arc::new(arrow_array::StringArray::from(array)))
     }
 
+    // `Decimal256` holds up to 76 digits, but an `Int256` can have 77. Casting from `Decimal256` to
+    // a string drops the last digit of such values, so convert to a string directly.
     #[inline]
-    fn int256_to_arrow(&self, array: &Int256Array) -> Result<arrow_array::ArrayRef, ArrayError> {
-        Ok(Arc::new(arrow_array::Decimal256Array::from(array)))
+    fn int256_to_arrow(
+        &self,
+        data_type: &arrow_schema::DataType,
+        array: &Int256Array,
+    ) -> Result<arrow_array::ArrayRef, ArrayError> {
+        if data_type == &arrow_schema::DataType::Utf8 {
+            Ok(Arc::new(arrow_array::StringArray::from(array)))
+        } else {
+            Ok(Arc::new(arrow_array::Decimal256Array::from(array)))
+        }
     }
 
     #[inline]
@@ -1787,6 +1797,12 @@ impl From<&Int256Array> for arrow_array::Decimal256Array {
                 arrow_schema::DECIMAL256_MAX_PRECISION,
                 0,
             ))
+    }
+}
+
+impl From<&Int256Array> for arrow_array::StringArray {
+    fn from(array: &Int256Array) -> Self {
+        array.iter().map(|o| o.map(|v| v.to_string())).collect()
     }
 }
 
@@ -3442,5 +3458,13 @@ mod tests {
         let field = Dummy.to_arrow_field("v", &RwType::Int256).unwrap();
         let arrow = Dummy.to_array(field.data_type(), &array).unwrap();
         assert_eq!(Dummy.from_array(&field, &arrow).unwrap(), array);
+
+        // Strings must keep all digits. The longest values have 77.
+        let arrow = Dummy.to_array(&ArrowType::Utf8, &array).unwrap();
+        let expected: arrow_array::StringArray = values
+            .iter()
+            .map(|v| v.as_ref().map(|v| v.as_scalar_ref().to_string()))
+            .collect();
+        assert_eq!(arrow.as_string::<i32>(), &expected);
     }
 }

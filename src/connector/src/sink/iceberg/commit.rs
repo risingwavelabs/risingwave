@@ -24,10 +24,10 @@ use iceberg::spec::{DataFile, NestedField, Operation, SerializedDataFile, TableM
 use iceberg::table::Table;
 use iceberg::transaction::{AddColumn, ApplyTransactionAction, FastAppendAction, Transaction};
 use itertools::Itertools;
+use risingwave_common::array::arrow::IcebergCreateTableArrowConvert;
 use risingwave_common::array::arrow::arrow_schema_iceberg::{
     DataType as ArrowDataType, Field as ArrowField, Fields as ArrowFields,
 };
-use risingwave_common::array::arrow::{IcebergArrowConvert, IcebergCreateTableArrowConvert};
 use risingwave_common::bail;
 use risingwave_common::catalog::{Field, RISINGWAVE_ICEBERG_COMMIT_EPOCH, Schema as RwSchema};
 use risingwave_common::error::IcebergError;
@@ -868,7 +868,7 @@ impl IcebergSinkCommitter {
             .context("Failed to convert schema")
             .map_err(SinkError::Iceberg)?;
 
-        let iceberg_arrow_convert = IcebergArrowConvert;
+        let iceberg_arrow_convert = IcebergCreateTableArrowConvert::default();
 
         let schema_matches = |expected: &[ArrowField]| {
             schema_contains_same_fields(current_arrow_schema.fields(), expected)

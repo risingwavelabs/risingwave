@@ -14,11 +14,13 @@
 
 use std::collections::BTreeMap;
 
+use iceberg::arrow::{arrow_schema_to_schema, schema_to_arrow_schema};
 use iceberg::spec::{
     FormatVersion, NestedField, NullOrder, PrimitiveType, Schema as IcebergSchema, SortDirection,
     Type,
 };
 use iceberg::transaction::{MANIFEST_MIN_MERGE_COUNT_DEFAULT, MANIFEST_TARGET_SIZE_BYTES_DEFAULT};
+use risingwave_common::array::arrow::IcebergCreateTableArrowConvert;
 use risingwave_common::array::arrow::arrow_schema_iceberg::{
     DataType as ArrowDataType, Field as ArrowField, FieldRef as ArrowFieldRef,
     Fields as ArrowFields, Schema as ArrowSchema,
@@ -226,6 +228,39 @@ fn test_compatible_arrow_schema() {
             false,
         ),
     ]);
+    try_matches_arrow_schema(&risingwave_schema, &arrow_schema).unwrap();
+}
+
+#[test]
+fn test_created_int256_columns_are_compatible() {
+    use super::*;
+    let risingwave_schema = Schema::new(vec![
+        Field::with_name(DataType::Int256, "a"),
+        Field::with_name(DataType::list(DataType::Int256), "b"),
+        Field::with_name(
+            DataType::Map(MapType::from_kv(DataType::Varchar, DataType::Int256)),
+            "c",
+        ),
+        Field::with_name(
+            DataType::Struct(StructType::new([("d1", DataType::Int256)])),
+            "d",
+        ),
+    ]);
+
+    // Convert the types in the same way as when the sink creates the table.
+    let convert = IcebergCreateTableArrowConvert::default();
+    let arrow_fields: Vec<_> = risingwave_schema
+        .fields
+        .iter()
+        .map(|field| {
+            convert
+                .to_arrow_field(&field.name, &field.data_type)
+                .unwrap()
+        })
+        .collect();
+    let iceberg_schema = arrow_schema_to_schema(&ArrowSchema::new(arrow_fields)).unwrap();
+    let arrow_schema = schema_to_arrow_schema(&iceberg_schema).unwrap();
+
     try_matches_arrow_schema(&risingwave_schema, &arrow_schema).unwrap();
 }
 

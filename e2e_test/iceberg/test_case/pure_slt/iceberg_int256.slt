@@ -1,0 +1,163 @@
+# Iceberg has no type for 256-bit integers, so RW_INT256 is stored as a string.
+
+statement ok
+CREATE SECRET my_secret WITH (
+  backend = 'meta'
+) AS 'hummockadmin';
+
+statement ok
+CREATE CONNECTION my_conn WITH (
+  type = 'iceberg',
+  warehouse.path = 's3://hummock001/iceberg_connection',
+  s3.access.key = SECRET my_secret,
+  s3.secret.key = SECRET my_secret,
+  s3.endpoint = 'http://127.0.0.1:9301',
+  s3.region = 'us-west-2',
+  catalog.type = 'storage'
+);
+
+statement ok
+SET iceberg_engine_connection = 'public.my_conn';
+
+statement ok
+CREATE TABLE t_int256 (
+  id RW_INT256 PRIMARY KEY,
+  c_list RW_INT256[],
+  c_struct STRUCT<a RW_INT256>,
+  c_map MAP(VARCHAR, RW_INT256)
+) WITH (commit_checkpoint_interval = 1) ENGINE = ICEBERG;
+
+# The first two values are the limits of the type. They have 77 digits.
+statement ok
+INSERT INTO t_int256 VALUES
+  ('57896044618658097711785492504343953926634992332820282019728792003956564819967'::RW_INT256, NULL, NULL, NULL),
+  ('-57896044618658097711785492504343953926634992332820282019728792003956564819968'::RW_INT256, NULL, NULL, NULL),
+  (9, ARRAY[1, NULL]::RW_INT256[], ROW(2::RW_INT256), MAP {'k': 3::RW_INT256}),
+  (10, NULL, NULL, NULL),
+  (11, NULL, NULL, NULL);
+
+statement ok
+FLUSH;
+
+# The key is also used to delete rows in Iceberg.
+statement ok
+DELETE FROM t_int256 WHERE id = 11;
+
+statement ok
+UPDATE t_int256 SET c_list = ARRAY[4]::RW_INT256[] WHERE id = 10;
+
+statement ok
+FLUSH;
+
+statement ok
+SET iceberg_query_storage_mode = 'iceberg';
+
+statement ok
+SET enable_datafusion_engine = false;
+
+query TTTT retry 30 backoff 1s
+SELECT * FROM t_int256 ORDER BY id;
+----
+-57896044618658097711785492504343953926634992332820282019728792003956564819968 NULL NULL NULL
+9 {1,NULL} (2) {k:3}
+10 {4} NULL NULL
+57896044618658097711785492504343953926634992332820282019728792003956564819967 NULL NULL NULL
+
+query T
+SELECT id FROM t_int256 WHERE id > 9::RW_INT256 AND id < 100::RW_INT256;
+----
+10
+
+statement ok
+SET enable_datafusion_engine = true;
+
+query TTTT
+SELECT * FROM t_int256 ORDER BY id;
+----
+-57896044618658097711785492504343953926634992332820282019728792003956564819968 NULL NULL NULL
+9 {1,NULL} (2) {k:3}
+10 {4} NULL NULL
+57896044618658097711785492504343953926634992332820282019728792003956564819967 NULL NULL NULL
+
+query T
+SELECT id FROM t_int256 WHERE id > 9::RW_INT256 AND id < 100::RW_INT256;
+----
+10
+
+# Add columns to an existing table. A schema change is rejected while the coordinator of the sink
+# starts, so retry it.
+statement ok
+CREATE TABLE t_added_int256 (id INT PRIMARY KEY)
+WITH (commit_checkpoint_interval = 1) ENGINE = ICEBERG;
+
+statement ok retry 10 backoff 1s
+ALTER TABLE t_added_int256 ADD COLUMN c RW_INT256;
+
+statement ok retry 10 backoff 1s
+ALTER TABLE t_added_int256 ADD COLUMN c_list RW_INT256[];
+
+statement ok
+INSERT INTO t_added_int256 VALUES (1, 2, ARRAY[3]::RW_INT256[]);
+
+statement ok
+FLUSH;
+
+statement ok
+CREATE SOURCE s_added_int256 WITH (
+  connector = 'iceberg',
+  connection = my_conn,
+  database.name = 'public',
+  table.name = 't_added_int256'
+);
+
+query ITT retry 30 backoff 1s
+SELECT id, c, c_list FROM s_added_int256;
+----
+1 2 {3}
+
+# A sink that creates its table.
+statement ok
+CREATE SINK sink_int256 AS SELECT id, c, c_list FROM t_added_int256 WITH (
+  connector = 'iceberg',
+  type = 'upsert',
+  primary_key = 'id',
+  connection = my_conn,
+  database.name = 'public',
+  table.name = 'sink_int256',
+  create_table_if_not_exists = 'true',
+  commit_checkpoint_interval = 1
+);
+
+statement ok
+CREATE SOURCE s_sink_int256 WITH (
+  connector = 'iceberg',
+  connection = my_conn,
+  database.name = 'public',
+  table.name = 'sink_int256'
+);
+
+query ITT retry 30 backoff 1s
+SELECT id, c, c_list FROM s_sink_int256;
+----
+1 2 {3}
+
+statement ok
+DROP SOURCE s_sink_int256;
+
+statement ok
+DROP SINK sink_int256;
+
+statement ok
+DROP SOURCE s_added_int256;
+
+statement ok
+DROP TABLE t_added_int256;
+
+statement ok
+DROP TABLE t_int256;
+
+statement ok
+DROP CONNECTION my_conn;
+
+statement ok
+DROP SECRET my_secret;

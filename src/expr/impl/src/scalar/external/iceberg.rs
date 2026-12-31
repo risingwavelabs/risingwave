@@ -21,7 +21,9 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use iceberg::spec::{PrimitiveType, Transform, Type as IcebergType};
 use iceberg::transform::{BoxedTransformFunction, create_transform_function};
-use risingwave_common::array::arrow::{IcebergArrowConvert, arrow_schema_iceberg};
+use risingwave_common::array::arrow::{
+    IcebergArrowConvert, IcebergCreateTableArrowConvert, arrow_schema_iceberg,
+};
 use risingwave_common::array::{ArrayRef, DataChunk};
 use risingwave_common::ensure;
 use risingwave_common::row::OwnedRow;
@@ -97,7 +99,8 @@ fn build(return_type: DataType, mut children: Vec<BoxedExpression>) -> Result<Bo
     // Check type:
     // 1. input type can be transform successfully
     // 2. return type is the same as the result type
-    let input_arrow_type = IcebergArrowConvert
+    // Iceberg applies the transform to the stored type, for example string for `rw_int256`.
+    let input_arrow_type = IcebergCreateTableArrowConvert::default()
         .to_arrow_field("", &children[1].return_type())?
         .data_type()
         .clone();
@@ -178,7 +181,12 @@ fn build(return_type: DataType, mut children: Vec<BoxedExpression>) -> Result<Bo
 #[cfg(test)]
 mod test {
     use risingwave_common::array::{DataChunk, DataChunkTestExt};
-    use risingwave_expr::expr::build_from_pretty;
+    use risingwave_common::row::OwnedRow;
+    use risingwave_common::types::{DataType, Int256};
+    use risingwave_expr::expr::{
+        InputRefExpression, LiteralExpression, SyncExpressionBoxExt, build_from_pretty, build_func,
+    };
+    use risingwave_pb::expr::expr_node::PbType;
 
     #[tokio::test]
     async fn test_bucket() {
@@ -204,6 +212,25 @@ mod test {
         let expr = build_from_pretty("(iceberg_transform:varchar truncate[3]:varchar $0:varchar)");
         let res = expr.eval(&input).await.unwrap();
         assert_eq!(res, *expected.column_at(0));
+    }
+
+    #[tokio::test]
+    async fn test_truncate_int256() {
+        let input = DataChunk::from_rows(
+            &[OwnedRow::new(vec![Some(Int256::from(12345).into())])],
+            &[DataType::Int256],
+        );
+        let expr = build_func(
+            PbType::IcebergTransform,
+            DataType::Varchar,
+            vec![
+                LiteralExpression::new(DataType::Varchar, Some("truncate[3]".into())).boxed(),
+                InputRefExpression::new(DataType::Int256, 0).boxed(),
+            ],
+        )
+        .unwrap();
+        let res = expr.eval(&input).await.unwrap();
+        assert_eq!(res.datum_at(0), Some("123".into()));
     }
 
     #[tokio::test]
