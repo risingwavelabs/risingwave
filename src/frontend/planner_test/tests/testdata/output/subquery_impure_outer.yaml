@@ -307,32 +307,33 @@
     from (select id from outer_rows order by random() limit 50) s;
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
-    └─BatchHashJoin { type: LeftOuter, predicate: outer_rows.id IS NOT DISTINCT FROM outer_rows.id, output: [outer_rows.id, sum(facts.amount), count(1:Int32)] }
+    └─BatchHashJoin { type: LeftOuter, predicate: outer_rows.id IS NOT DISTINCT FROM $expr2, output: [outer_rows.id, sum(facts.amount), count(1:Int32)] }
       ├─BatchExchange { order: [], dist: HashShard(outer_rows.id) }
       │ └─BatchTopN { order: [$expr1 ASC], limit: 50, offset: 0 }
       │   └─BatchExchange { order: [], dist: Single }
       │     └─BatchTopN { order: [$expr1 ASC], limit: 50, offset: 0 }
       │       └─BatchProject { exprs: [outer_rows.id, Random as $expr1] }
       │         └─BatchScan { table: outer_rows, columns: [outer_rows.id], distribution: SomeShard }
-      └─BatchExchange { order: [], dist: HashShard(outer_rows.id) }
-        └─BatchHashJoin { type: FullOuter, predicate: outer_rows.id IS NOT DISTINCT FROM outer_rows.id, output: [outer_rows.id, sum(facts.amount), count(1:Int32)] }
-          ├─BatchHashAgg { group_key: [outer_rows.id], aggs: [sum(facts.amount)] }
-          │ └─BatchHashJoin { type: LeftOuter, predicate: outer_rows.id IS NOT DISTINCT FROM facts.id, output: [outer_rows.id, facts.amount] }
-          │   ├─BatchHashAgg { group_key: [outer_rows.id], aggs: [] }
-          │   │ └─BatchExchange { order: [], dist: HashShard(outer_rows.id) }
-          │   │   └─BatchScan { table: outer_rows, columns: [outer_rows.id], distribution: SomeShard }
-          │   └─BatchExchange { order: [], dist: HashShard(facts.id) }
-          │     └─BatchFilter { predicate: IsNotNull(facts.id) }
-          │       └─BatchScan { table: facts, columns: [facts.id, facts.amount], distribution: SomeShard }
-          └─BatchHashAgg { group_key: [outer_rows.id], aggs: [count(1:Int32)] }
-            └─BatchHashJoin { type: LeftOuter, predicate: outer_rows.id IS NOT DISTINCT FROM facts.id, output: [outer_rows.id, 1:Int32] }
-              ├─BatchHashAgg { group_key: [outer_rows.id], aggs: [] }
-              │ └─BatchExchange { order: [], dist: HashShard(outer_rows.id) }
-              │   └─BatchScan { table: outer_rows, columns: [outer_rows.id], distribution: SomeShard }
-              └─BatchExchange { order: [], dist: HashShard(facts.id) }
-                └─BatchProject { exprs: [facts.id, 1:Int32] }
-                  └─BatchFilter { predicate: IsNotNull(facts.id) }
-                    └─BatchScan { table: facts, columns: [facts.id], distribution: SomeShard }
+      └─BatchExchange { order: [], dist: HashShard($expr2) }
+        └─BatchProject { exprs: [Coalesce(outer_rows.id, outer_rows.id) as $expr2, sum(facts.amount), count(1:Int32)] }
+          └─BatchHashJoin { type: FullOuter, predicate: outer_rows.id IS NOT DISTINCT FROM outer_rows.id, output: all }
+            ├─BatchHashAgg { group_key: [outer_rows.id], aggs: [sum(facts.amount)] }
+            │ └─BatchHashJoin { type: LeftOuter, predicate: outer_rows.id IS NOT DISTINCT FROM facts.id, output: [outer_rows.id, facts.amount] }
+            │   ├─BatchHashAgg { group_key: [outer_rows.id], aggs: [] }
+            │   │ └─BatchExchange { order: [], dist: HashShard(outer_rows.id) }
+            │   │   └─BatchScan { table: outer_rows, columns: [outer_rows.id], distribution: SomeShard }
+            │   └─BatchExchange { order: [], dist: HashShard(facts.id) }
+            │     └─BatchFilter { predicate: IsNotNull(facts.id) }
+            │       └─BatchScan { table: facts, columns: [facts.id, facts.amount], distribution: SomeShard }
+            └─BatchHashAgg { group_key: [outer_rows.id], aggs: [count(1:Int32)] }
+              └─BatchHashJoin { type: LeftOuter, predicate: outer_rows.id IS NOT DISTINCT FROM facts.id, output: [outer_rows.id, 1:Int32] }
+                ├─BatchHashAgg { group_key: [outer_rows.id], aggs: [] }
+                │ └─BatchExchange { order: [], dist: HashShard(outer_rows.id) }
+                │   └─BatchScan { table: outer_rows, columns: [outer_rows.id], distribution: SomeShard }
+                └─BatchExchange { order: [], dist: HashShard(facts.id) }
+                  └─BatchProject { exprs: [facts.id, 1:Int32] }
+                    └─BatchFilter { predicate: IsNotNull(facts.id) }
+                      └─BatchScan { table: facts, columns: [facts.id], distribution: SomeShard }
 - name: remap duplicate correlated columns on both sides of a join
   sql: |
     create table t(id int);

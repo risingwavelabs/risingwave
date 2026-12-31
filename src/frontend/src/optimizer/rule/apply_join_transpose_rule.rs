@@ -23,9 +23,11 @@ use crate::expr::{
     CorrelatedId, CorrelatedInputRef, Expr, ExprImpl, ExprRewriter, ExprType, FunctionCall,
     InputRef,
 };
-use crate::optimizer::plan_node::generic::GenericPlanRef;
+use crate::optimizer::plan_node::generic::{
+    GenericPlanRef, can_push_left_from_filter, can_push_right_from_filter,
+};
 use crate::optimizer::plan_node::{
-    LogicalApply, LogicalFilter, LogicalJoin, PlanTreeNode, PlanTreeNodeBinary,
+    LogicalApply, LogicalFilter, LogicalJoin, LogicalProject, PlanTreeNode, PlanTreeNodeBinary,
 };
 use crate::optimizer::plan_visitor::{ExprCorrelatedIdFinder, PlanCorrelatedIdFinder};
 use crate::optimizer::rule::apply_offset_rewriter::ApplyCorrelatedIndicesConverter;
@@ -306,9 +308,11 @@ impl ApplyJoinTransposeRule {
             join_left_len,
             join_left_offset: 0,
             join_right_offset: apply_left_len as isize,
+            // The domain columns come after the columns of the left side in the new join.
             index_mapping: ApplyCorrelatedIndicesConverter::convert_to_index_mapping(
                 &correlated_indices,
-            ),
+            )
+            .clone_with_offset(join_left_len),
             correlated_id,
         };
 
@@ -374,7 +378,7 @@ impl ApplyJoinTransposeRule {
             correlated_indices,
             false,
         );
-        let (output_indices, target_size) = {
+        let output_indices: Vec<_> = {
             let (apply_left_len, join_right_len) = match apply_join_type {
                 JoinType::LeftSemi | JoinType::LeftAnti => (apply_left_len, 0),
                 JoinType::RightSemi | JoinType::RightAnti => (0, join.right().schema().len()),
@@ -386,19 +390,12 @@ impl ApplyJoinTransposeRule {
                 join_left_len + apply_left_len..join_left_len + apply_left_len + join_right_len,
             );
 
-            let output_indices: Vec<_> = match join.join_type() {
+            match join.join_type() {
                 JoinType::LeftSemi | JoinType::LeftAnti => left_iter.collect(),
                 JoinType::RightSemi | JoinType::RightAnti => right_iter.collect(),
                 _ => left_iter.chain(right_iter).collect(),
-            };
-
-            let target_size = join_left_len + apply_left_len + join_right_len;
-            (output_indices, target_size)
+            }
         };
-        let mut output_indices_mapping = ColIndexMapping::new(
-            output_indices.iter().map(|x| Some(*x)).collect(),
-            target_size,
-        );
         let new_join = LogicalJoin::new(
             join.left(),
             new_join_right,
@@ -407,13 +404,13 @@ impl ApplyJoinTransposeRule {
         )
         .clone_with_output_indices(output_indices);
 
-        // Leave other condition for predicate push down to deal with
+        // Leave other condition for predicate push down to deal with. The output of the new join
+        // has the same columns as the apply, so the condition doesn't need to be rewritten.
         LogicalFilter::create(
             new_join.into(),
             Condition {
                 conjunctions: other_condition,
-            }
-            .rewrite_expr(&mut output_indices_mapping),
+            },
         )
     }
 
@@ -487,11 +484,16 @@ impl ApplyJoinTransposeRule {
                 d_t2_bit_set.set_range(0..apply_left_len, true);
                 d_t2_bit_set.set_range(apply_left_len + join_left_len..apply_len, true);
 
+                // A condition can't be pushed to a side that the join pads with nulls, because it
+                // would no longer filter out the padded rows.
+                let can_push_left = can_push_left_from_filter(join.join_type());
+                let can_push_right = can_push_right_from_filter(join.join_type());
+
                 for (key, group) in &apply_on.into_iter().chunk_by(|expr| {
                     let collect_bit_set = expr.collect_input_refs(apply_len);
-                    if collect_bit_set.is_subset(&d_t1_bit_set) {
+                    if can_push_left && collect_bit_set.is_subset(&d_t1_bit_set) {
                         0
-                    } else if collect_bit_set.is_subset(&d_t2_bit_set) {
+                    } else if can_push_right && collect_bit_set.is_subset(&d_t2_bit_set) {
                         1
                     } else {
                         2
@@ -546,59 +548,72 @@ impl ApplyJoinTransposeRule {
             false,
         );
 
-        let (output_indices, target_size) = {
+        let new_join = LogicalJoin::new(
+            new_join_left,
+            new_join_right,
+            join.join_type(),
+            new_join_condition,
+        );
+        let new_plan = if join.join_type() == JoinType::FullOuter {
+            Self::merge_full_outer_domain(new_join, apply_left_len, join_left_len)
+        } else {
             let (apply_left_len, join_right_len) = match apply_join_type {
                 JoinType::LeftSemi | JoinType::LeftAnti => (apply_left_len, 0),
                 JoinType::RightSemi | JoinType::RightAnti => (0, join.right().schema().len()),
                 _ => (apply_left_len, join.right().schema().len()),
             };
 
-            let left_iter = 0..join_left_len + apply_left_len;
-            let right_iter = join_left_len + apply_left_len * 2
-                ..join_left_len + apply_left_len * 2 + join_right_len;
+            let right_domain_start = apply_left_len + join_left_len;
+            let left_iter = 0..right_domain_start;
+            let right_iter = right_domain_start + apply_left_len
+                ..right_domain_start + apply_left_len + join_right_len;
 
             let output_indices: Vec<_> = match join.join_type() {
                 JoinType::LeftSemi | JoinType::LeftAnti => left_iter.collect(),
                 JoinType::RightSemi | JoinType::RightAnti => right_iter.collect(),
+                // The left side is null on unmatched rows, so use the domain of the right side.
+                JoinType::RightOuter => (right_domain_start..right_domain_start + apply_left_len)
+                    .chain(apply_left_len..right_domain_start)
+                    .chain(right_iter)
+                    .collect(),
                 _ => left_iter.chain(right_iter).collect(),
             };
-
-            let target_size = join_left_len + apply_left_len * 2 + join_right_len;
-            (output_indices, target_size)
+            new_join.clone_with_output_indices(output_indices).into()
         };
-        let new_join = LogicalJoin::new(
-            new_join_left,
-            new_join_right,
-            join.join_type(),
-            new_join_condition,
-        )
-        .clone_with_output_indices(output_indices.clone());
 
-        match join.join_type() {
-            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::RightSemi | JoinType::RightAnti => {
-                new_join.into()
-            }
-            JoinType::Inner
-            | JoinType::LeftOuter
-            | JoinType::RightOuter
-            | JoinType::FullOuter
-            | JoinType::AsofInner
-            | JoinType::AsofLeftOuter => {
-                let mut output_indices_mapping = ColIndexMapping::new(
-                    output_indices.iter().map(|x| Some(*x)).collect(),
-                    target_size,
-                );
-                // Leave other condition for predicate push down to deal with
-                LogicalFilter::create(
-                    new_join.into(),
-                    Condition {
-                        conjunctions: other_condition,
-                    }
-                    .rewrite_expr(&mut output_indices_mapping),
+        // Leave other condition for predicate push down to deal with. The new plan has the same
+        // output columns as the apply, so the condition doesn't need to be rewritten.
+        LogicalFilter::create(
+            new_plan,
+            Condition {
+                conjunctions: other_condition,
+            },
+        )
+    }
+
+    /// Merge the two copies of the domain in `(D, T1) full outer join (D, T2)` and output
+    /// `(D, T1, T2)`. Either copy is null on unmatched rows, so neither can be used alone.
+    fn merge_full_outer_domain(
+        join: LogicalJoin,
+        domain_len: usize,
+        join_left_len: usize,
+    ) -> PlanRef {
+        let right_domain_start = domain_len + join_left_len;
+        let input_ref =
+            |i: usize| -> ExprImpl { InputRef::new(i, join.schema()[i].data_type()).into() };
+        let exprs = (0..domain_len)
+            .map(|i| {
+                FunctionCall::new_unchecked(
+                    ExprType::Coalesce,
+                    vec![input_ref(i), input_ref(right_domain_start + i)],
+                    join.schema()[i].data_type(),
                 )
-            }
-            JoinType::Unspecified => unreachable!(),
-        }
+                .into()
+            })
+            .chain((domain_len..right_domain_start).map(input_ref))
+            .chain((right_domain_start + domain_len..join.schema().len()).map(input_ref))
+            .collect();
+        LogicalProject::create(join.into(), exprs)
     }
 
     fn create_null_safe_equal_expr(
