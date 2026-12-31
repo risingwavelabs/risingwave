@@ -16,21 +16,14 @@ paste = "1"
 pbjson = "0.9"
 prost = { workspace = true }
 prost-helpers = { path = "helpers" }
-risingwave_error = { workspace = true }
-sea-orm  = { workspace = true }
+risingwave_pb_shared = { path = "shared" }
 serde = { workspace = true }
 strum = { version = "0.28", features = ["derive"] }
-thiserror = { workspace = true }
-thiserror-ext = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = "0.14"
-tracing = "0.1"
 
 [target.'cfg(not(madsim))'.dependencies]
 workspace-hack = { path = "../workspace-hack" }
-
-[dev-dependencies]
-static_assertions = "1"
 
 [build-dependencies]
 fs-err = "3.3"

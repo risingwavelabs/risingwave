@@ -12,7 +12,7 @@ jsonbb = { workspace = true }
 prost = { workspace = true }
 reqwest = { version = "0.13.4", features = ["json"] }
 risingwave_common_log = { path = "../log" }
-risingwave_pb = { workspace = true }
+risingwave_pb = { package = "risingwave_pb_shared", path = "../../prost/shared" }
 thiserror-ext = { workspace = true }
 tokio = { workspace = true }
 tracing = "0.1"
