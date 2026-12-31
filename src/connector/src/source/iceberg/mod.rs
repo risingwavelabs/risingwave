@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem::DropGuard;
 use std::sync::Arc;
 
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures_async_stream::{for_await, try_stream};
@@ -31,7 +31,7 @@ use iceberg::Catalog;
 use iceberg::expr::{BoundPredicate, Predicate as IcebergPredicate};
 use iceberg::metadata_columns::RESERVED_FIELD_ID_POS;
 use iceberg::scan::FileScanTask;
-use iceberg::spec::{FormatVersion, Schema, TableMetadata};
+use iceberg::spec::{FormatVersion, Schema, SchemaRef, TableMetadata};
 use iceberg::table::Table;
 pub use parquet_file_handler::*;
 use phf::{Set, phf_set};
@@ -315,6 +315,19 @@ pub enum IcebergTimeTravelInfo {
     TimestampMs(i64),
 }
 
+/// What a batch scan reads: a snapshot, and the schema to read it with.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum IcebergScanVersion {
+    /// The latest data, read with the current schema of the table. The current snapshot can have
+    /// an older schema, because a schema change does not create a snapshot.
+    ///
+    /// Both ids are from one load of the table, so a query that loads the table again reads the
+    /// same version.
+    Latest { snapshot_id: i64, schema_id: i32 },
+    /// An older snapshot, read with its own schema.
+    TimeTravel(IcebergTimeTravelInfo),
+}
+
 #[derive(Debug, Clone)]
 pub struct IcebergListResult {
     pub data_files: Vec<FileScanTask>,
@@ -322,7 +335,8 @@ pub struct IcebergListResult {
     pub position_delete_files: Vec<FileScanTask>,
     pub equality_delete_columns: Vec<String>,
     pub format_version: FormatVersion,
-    pub schema: std::sync::Arc<iceberg::spec::Schema>,
+    /// The schema of the scan.
+    pub schema: SchemaRef,
 }
 
 impl IcebergSplitEnumerator {
@@ -371,30 +385,53 @@ impl IcebergSplitEnumerator {
 
     pub async fn list_scan_tasks(
         &self,
-        time_travel_info: Option<IcebergTimeTravelInfo>,
+        version: IcebergScanVersion,
         predicate: IcebergPredicate,
     ) -> ConnectorResult<Option<IcebergListResult>> {
         let table = self.config.load_table().await?;
-        let snapshot_id = Self::get_snapshot_id(&table, time_travel_info)?;
-
-        let Some(snapshot_id) = snapshot_id else {
+        let Some((snapshot_id, schema)) = Self::resolve_version(table.metadata(), version)? else {
             return Ok(None);
         };
         let res = self
-            .list_scan_tasks_inner(&table, snapshot_id, predicate)
+            .list_scan_tasks_inner(&table, snapshot_id, schema, predicate)
             .await?;
         Ok(Some(res))
+    }
+
+    /// Returns the snapshot to read and the schema to read it with.
+    fn resolve_version(
+        metadata: &TableMetadata,
+        version: IcebergScanVersion,
+    ) -> ConnectorResult<Option<(i64, SchemaRef)>> {
+        match version {
+            IcebergScanVersion::Latest {
+                snapshot_id,
+                schema_id,
+            } => {
+                let schema = metadata.schema_by_id(schema_id).with_context(|| {
+                    format!("schema {schema_id} not found in the Iceberg table")
+                })?;
+                Ok(Some((snapshot_id, schema.clone())))
+            }
+            IcebergScanVersion::TimeTravel(info) => {
+                let snapshot_id = Self::get_snapshot_id_from_metadata(metadata, Some(info))?;
+                let Some(snapshot) = snapshot_id.and_then(|id| metadata.snapshot_by_id(id)) else {
+                    return Ok(None);
+                };
+                Ok(Some((snapshot.snapshot_id(), snapshot.schema(metadata)?)))
+            }
+        }
     }
 
     async fn list_scan_tasks_inner(
         &self,
         table: &Table,
         snapshot_id: i64,
+        schema: SchemaRef,
         predicate: IcebergPredicate,
     ) -> ConnectorResult<IcebergListResult> {
         let format_version = table.metadata().format_version();
-        let table_schema = table.metadata().current_schema();
-        tracing::debug!("iceberg_table_schema: {:?}", table_schema);
+        tracing::debug!("iceberg scan schema: {:?}", schema);
 
         let mut position_delete_files = vec![];
         let mut position_delete_files_set = HashSet::new();
@@ -402,7 +439,11 @@ impl IcebergSplitEnumerator {
         let mut equality_delete_files = vec![];
         let mut equality_delete_files_set = HashSet::new();
         let mut equality_delete_ids = None;
-        let mut scan_builder = table.scan().snapshot_id(snapshot_id).select_all();
+        let mut scan_builder = table
+            .scan()
+            .snapshot_id(snapshot_id)
+            .with_schema(schema.clone())
+            .select_all();
         if predicate != IcebergPredicate::AlwaysTrue {
             scan_builder = scan_builder.with_filter(predicate.clone());
         }
@@ -443,7 +484,6 @@ impl IcebergSplitEnumerator {
             // descriptors intact so the SDK reader can apply them when requested.
             data_files.push(task);
         }
-        let schema = table_schema.clone();
         let equality_delete_columns = equality_delete_ids
             .unwrap_or_default()
             .into_iter()
@@ -757,6 +797,46 @@ mod tests {
             HashMap::new(),
         )
         .unwrap()
+    }
+
+    /// A schema change does not create a snapshot, so the latest read and time travel to the same
+    /// snapshot use different schemas.
+    #[test]
+    fn test_resolve_version_schema() {
+        let field =
+            |id, name| NestedField::new(id, name, Type::Primitive(PrimitiveType::Long), false);
+        let schema = Schema::builder()
+            .with_fields(vec![field(1, "id").into(), field(2, "added").into()])
+            .build()
+            .unwrap();
+        let metadata = test_table_metadata_builder()
+            .set_branch_snapshot(test_snapshot(1, None, 1000), MAIN_BRANCH)
+            .unwrap()
+            .add_current_schema(schema)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let columns = |version| {
+            let (snapshot_id, schema) = IcebergSplitEnumerator::resolve_version(&metadata, version)
+                .unwrap()
+                .unwrap();
+            assert_eq!(snapshot_id, 1);
+            let fields = schema.as_struct().fields().iter();
+            fields.map(|field| field.name.clone()).collect::<Vec<_>>()
+        };
+
+        let latest = IcebergScanVersion::Latest {
+            snapshot_id: 1,
+            schema_id: metadata.current_schema_id(),
+        };
+        assert_eq!(columns(latest), ["id", "added"]);
+        for info in [
+            IcebergTimeTravelInfo::Version(1),
+            IcebergTimeTravelInfo::TimestampMs(i64::MAX),
+        ] {
+            assert_eq!(columns(IcebergScanVersion::TimeTravel(info)), ["id"]);
+        }
     }
 
     #[test]

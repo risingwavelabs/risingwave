@@ -1,0 +1,159 @@
+# Another writer changes the type of a partition column from INT to BIGINT. Old files keep the old type of their
+# partition value. New delete files and filters must still find them.
+
+system ok
+./risedev mc rm --recursive --force hummock-minio/hummock001/iceberg_promoted_partition/
+
+statement ok
+CREATE SECRET partition_secret WITH (
+  backend = 'meta'
+) AS 'hummockadmin';
+
+statement ok
+CREATE CONNECTION partition_conn WITH (
+  type = 'iceberg',
+  warehouse.path = 's3://hummock001/iceberg_promoted_partition',
+  s3.access.key = SECRET partition_secret,
+  s3.secret.key = SECRET partition_secret,
+  s3.endpoint = 'http://127.0.0.1:9301',
+  s3.region = 'us-west-2',
+  catalog.type = 'storage'
+);
+
+statement ok
+CREATE TABLE t_partition_int (id INT, n INT, v VARCHAR, PRIMARY KEY (id, n));
+
+statement ok
+INSERT INTO t_partition_int VALUES (1, 1, 'old'), (2, 1, 'old'), (3, 2, 'old'), (4, 2, 'old');
+
+statement ok
+CREATE SINK sink_partition_int FROM t_partition_int WITH (
+  connector = 'iceberg',
+  connection = partition_conn,
+  type = 'upsert',
+  primary_key = 'id,n',
+  partition_by = 'n',
+  database.name = 'db',
+  table.name = 't',
+  create_table_if_not_exists = 'true',
+  commit_checkpoint_interval = 1
+);
+
+statement ok
+CREATE SOURCE s_partition_int WITH (
+  connector = 'iceberg',
+  connection = partition_conn,
+  database.name = 'db',
+  table.name = 't'
+);
+
+query I retry 20 backoff 1s
+SELECT count(*) FROM s_partition_int;
+----
+4
+
+statement ok
+DROP SOURCE s_partition_int;
+
+statement ok
+DROP SINK sink_partition_int;
+
+system ok
+python3 e2e_test/iceberg/test_utils/promote_int_to_long.py http://127.0.0.1:9301 s3://hummock001/iceberg_promoted_partition/db/t n
+
+statement ok
+CREATE SOURCE s_partition WITH (
+  connector = 'iceberg',
+  connection = partition_conn,
+  database.name = 'db',
+  table.name = 't'
+);
+
+statement ok
+CREATE TABLE t_partition_bigint (id INT, n BIGINT, v VARCHAR, PRIMARY KEY (id, n));
+
+statement ok
+CREATE SINK sink_partition_bigint FROM t_partition_bigint WITH (
+  connector = 'iceberg',
+  connection = partition_conn,
+  type = 'upsert',
+  primary_key = 'id,n',
+  partition_by = 'n',
+  database.name = 'db',
+  table.name = 't',
+  commit_checkpoint_interval = 1
+);
+
+# The sink writes these rows again. The following changes then need equality deletes, which also delete the old rows.
+statement ok
+INSERT INTO t_partition_bigint VALUES (1, 1, 'new'), (3, 2, 'new'), (5, 3, 'new');
+
+query I retry 20 backoff 1s
+SELECT count(*) FROM s_partition WHERE v = 'new';
+----
+3
+
+statement ok
+DELETE FROM t_partition_bigint WHERE id = 1;
+
+statement ok
+UPDATE t_partition_bigint SET v = 'updated' WHERE id = 3;
+
+statement ok
+SET enable_datafusion_engine = false;
+
+query I retry 20 backoff 1s
+SELECT count(*) FROM s_partition WHERE v = 'updated';
+----
+1
+
+include ./iceberg_source_promoted_partition.slt.part
+
+statement ok
+SET enable_datafusion_engine = true;
+
+include ./iceberg_source_promoted_partition.slt.part
+
+statement ok
+CREATE TABLE r_partition (id INT PRIMARY KEY, n BIGINT, v VARCHAR) WITH (
+  connector = 'iceberg',
+  connection = partition_conn,
+  database.name = 'db',
+  table.name = 't',
+  refresh_mode = 'FULL_RELOAD'
+);
+
+statement ok
+REFRESH TABLE r_partition;
+
+query IIT retry 20 backoff 1s
+SELECT * FROM r_partition ORDER BY id;
+----
+2 1 old
+3 2 updated
+4 2 old
+5 3 new
+
+statement ok
+DROP TABLE r_partition;
+
+statement ok
+DROP SOURCE s_partition;
+
+statement ok
+DROP SINK sink_partition_bigint;
+
+statement ok
+DROP TABLE t_partition_bigint;
+
+statement ok
+DROP TABLE t_partition_int;
+
+statement ok
+DROP CONNECTION partition_conn;
+
+statement ok
+DROP SECRET partition_secret;
+
+system ok
+./risedev mc rm --recursive --force hummock-minio/hummock001/iceberg_promoted_partition/

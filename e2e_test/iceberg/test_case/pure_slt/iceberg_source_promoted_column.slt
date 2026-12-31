@@ -1,0 +1,190 @@
+# Another writer changes the type of a column from INT to BIGINT. Until its next commit, the current snapshot has
+# the old schema, and the data files keep the old type afterwards. A source with the new type must read them.
+
+system ok
+./risedev mc rm --recursive --force hummock-minio/hummock001/iceberg_promoted_column/
+
+statement ok
+CREATE SECRET promoted_secret WITH (
+  backend = 'meta'
+) AS 'hummockadmin';
+
+statement ok
+CREATE CONNECTION promoted_conn WITH (
+  type = 'iceberg',
+  warehouse.path = 's3://hummock001/iceberg_promoted_column',
+  s3.access.key = SECRET promoted_secret,
+  s3.secret.key = SECRET promoted_secret,
+  s3.endpoint = 'http://127.0.0.1:9301',
+  s3.region = 'us-west-2',
+  catalog.type = 'storage'
+);
+
+statement ok
+CREATE TABLE t_promoted (id INT, n INT);
+
+statement ok
+INSERT INTO t_promoted VALUES (1, 10), (2, 20), (3, NULL);
+
+statement ok
+CREATE SINK sink_promoted FROM t_promoted WITH (
+  connector = 'iceberg',
+  connection = promoted_conn,
+  type = 'append-only',
+  force_append_only = 'true',
+  database.name = 'db',
+  table.name = 't',
+  create_table_if_not_exists = 'true',
+  commit_checkpoint_interval = 1
+);
+
+statement ok
+CREATE SOURCE s_int WITH (
+  connector = 'iceberg',
+  connection = promoted_conn,
+  database.name = 'db',
+  table.name = 't'
+);
+
+query I retry 20 backoff 1s
+SELECT count(*) FROM s_int;
+----
+3
+
+statement ok
+DROP SOURCE s_int;
+
+statement ok
+DROP SINK sink_promoted;
+
+system ok
+python3 e2e_test/iceberg/test_utils/promote_int_to_long.py http://127.0.0.1:9301 s3://hummock001/iceberg_promoted_column/db/t n
+
+statement ok
+CREATE SOURCE s_promoted WITH (
+  connector = 'iceberg',
+  connection = promoted_conn,
+  database.name = 'db',
+  table.name = 't'
+);
+
+statement ok
+SET enable_datafusion_engine = false;
+
+include ./iceberg_source_promoted_column.slt.part
+
+statement ok
+SET enable_datafusion_engine = true;
+
+include ./iceberg_source_promoted_column.slt.part
+
+statement ok
+CREATE MATERIALIZED VIEW mv_promoted AS SELECT id, n FROM s_promoted;
+
+query II retry 10 backoff 1s
+SELECT * FROM mv_promoted ORDER BY id;
+----
+1 10
+2 20
+3 NULL
+
+statement ok
+CREATE TABLE r_promoted (id INT PRIMARY KEY, n BIGINT) WITH (
+  connector = 'iceberg',
+  connection = promoted_conn,
+  database.name = 'db',
+  table.name = 't',
+  refresh_mode = 'FULL_RELOAD'
+);
+
+statement ok
+REFRESH TABLE r_promoted;
+
+query II retry 20 backoff 1s
+SELECT * FROM r_promoted ORDER BY id;
+----
+1 10
+2 20
+3 NULL
+
+# After the next commit with the new type, the old file must still not be skipped by its metrics.
+statement ok
+CREATE TABLE t_promoted_next (id INT, n BIGINT);
+
+statement ok
+INSERT INTO t_promoted_next VALUES (4, 4000000000);
+
+statement ok
+CREATE SINK sink_promoted_next FROM t_promoted_next WITH (
+  connector = 'iceberg',
+  connection = promoted_conn,
+  type = 'append-only',
+  force_append_only = 'true',
+  database.name = 'db',
+  table.name = 't',
+  commit_checkpoint_interval = 1
+);
+
+query I retry 20 backoff 1s
+SELECT count(*) FROM s_promoted;
+----
+4
+
+statement ok
+SET enable_datafusion_engine = false;
+
+query I
+SELECT id FROM s_promoted WHERE n < 3000000000 ORDER BY id;
+----
+1
+2
+
+query I
+SELECT id FROM s_promoted WHERE n > 5 ORDER BY id;
+----
+1
+2
+4
+
+statement ok
+SET enable_datafusion_engine = true;
+
+query I
+SELECT id FROM s_promoted WHERE n < 3000000000 ORDER BY id;
+----
+1
+2
+
+query I
+SELECT id FROM s_promoted WHERE n > 5 ORDER BY id;
+----
+1
+2
+4
+
+statement ok
+DROP TABLE r_promoted;
+
+statement ok
+DROP MATERIALIZED VIEW mv_promoted;
+
+statement ok
+DROP SOURCE s_promoted;
+
+statement ok
+DROP SINK sink_promoted_next;
+
+statement ok
+DROP TABLE t_promoted_next;
+
+statement ok
+DROP TABLE t_promoted;
+
+statement ok
+DROP CONNECTION promoted_conn;
+
+statement ok
+DROP SECRET promoted_secret;
+
+system ok
+./risedev mc rm --recursive --force hummock-minio/hummock001/iceberg_promoted_column/

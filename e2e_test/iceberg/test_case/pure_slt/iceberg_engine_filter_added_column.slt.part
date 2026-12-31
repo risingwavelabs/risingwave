@@ -1,0 +1,131 @@
+# Queries of iceberg_engine_filter_added_column.slt, which runs them with both batch engines.
+
+query I
+SELECT id FROM t_filter_added WHERE c < 4 ORDER BY id;
+----
+3
+
+query I
+SELECT id FROM t_filter_added WHERE c <= 4 ORDER BY id;
+----
+3
+4
+
+query I
+SELECT id FROM t_filter_added WHERE 4 > c ORDER BY id;
+----
+3
+
+query I
+SELECT id FROM t_filter_added WHERE c > 4 ORDER BY id;
+----
+5
+
+query I
+SELECT id FROM t_filter_added WHERE c = 4 ORDER BY id;
+----
+4
+
+query I
+SELECT id FROM t_filter_added WHERE c <> 4 ORDER BY id;
+----
+3
+5
+
+query I
+SELECT id FROM t_filter_added WHERE c IN (1, 5) ORDER BY id;
+----
+3
+5
+
+query I
+SELECT id FROM t_filter_added WHERE c NOT IN (1, 5) ORDER BY id;
+----
+4
+
+query I
+SELECT id FROM t_filter_added WHERE c IS NULL ORDER BY id;
+----
+1
+2
+6
+
+query I
+SELECT id FROM t_filter_added WHERE c IS NOT NULL ORDER BY id;
+----
+3
+4
+5
+
+query I
+SELECT id FROM t_filter_added WHERE NOT (c > 4) ORDER BY id;
+----
+3
+4
+
+query I
+SELECT id FROM t_filter_added WHERE NOT (c < 4) ORDER BY id;
+----
+4
+5
+
+query I
+SELECT id FROM t_filter_added WHERE c NOT BETWEEN 2 AND 4 ORDER BY id;
+----
+3
+5
+
+query I
+SELECT id FROM t_filter_added WHERE s < 'm' ORDER BY id;
+----
+3
+
+query I
+SELECT id FROM t_filter_added WHERE s NOT IN ('a', 'x') ORDER BY id;
+----
+4
+
+query I
+SELECT id FROM t_filter_added WHERE s NOT LIKE 'a%' ORDER BY id;
+----
+4
+5
+
+query I
+SELECT id FROM t_filter_added WHERE c < 4 AND s < 'm' ORDER BY id;
+----
+3
+
+query I
+SELECT id FROM t_filter_added WHERE c < 4 AND id < 3 ORDER BY id;
+----
+
+query I
+SELECT id FROM t_filter_added WHERE c < 4 OR s = 'x' ORDER BY id;
+----
+3
+5
+
+query I
+SELECT id FROM t_filter_added WHERE c < 4 OR id = 2 ORDER BY id;
+----
+2
+3
+
+query I
+SELECT id FROM t_filter_added WHERE NOT (c >= 4 AND id < 3) ORDER BY id;
+----
+3
+4
+5
+6
+
+query I
+SELECT id FROM t_filter_added WHERE NOT (c >= 4 OR s = 'x') ORDER BY id;
+----
+3
+
+query I
+SELECT count(*) FROM t_filter_added WHERE c < 4;
+----
+1

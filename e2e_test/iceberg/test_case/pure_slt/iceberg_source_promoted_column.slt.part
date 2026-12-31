@@ -1,0 +1,37 @@
+# Queries of iceberg_source_promoted_column.slt, which runs them with both batch engines.
+# The small values are quoted, so that they are BIGINT literals. Filters with a cast are not pushed down.
+
+query II
+SELECT id, n FROM s_promoted ORDER BY id;
+----
+1 10
+2 20
+3 NULL
+
+query I
+SELECT id FROM s_promoted WHERE n > '15';
+----
+2
+
+# This value does not fit into the type of the data file.
+query I
+SELECT id FROM s_promoted WHERE n < 3000000000 ORDER BY id;
+----
+1
+2
+
+query I
+SELECT id FROM s_promoted WHERE n <> 3000000000 ORDER BY id;
+----
+1
+2
+
+query I
+SELECT id FROM s_promoted WHERE n IN ('20', '3000000000');
+----
+2
+
+query I
+SELECT count(*) FROM s_promoted WHERE n > -3000000000;
+----
+2
