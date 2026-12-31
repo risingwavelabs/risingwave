@@ -3217,6 +3217,52 @@ fn parse_derived_tables() {
 }
 
 #[test]
+fn parse_parenthesized_derived_query() {
+    for body in [
+        "(SELECT 1)",
+        "(SELECT 1) UNION ALL SELECT 2 INTERSECT SELECT 3",
+        "(VALUES (1)) EXCEPT SELECT 2 ORDER BY 1 LIMIT 1",
+        "((SELECT 1)) ORDER BY 1 OFFSET 1",
+    ] {
+        let select = verified_only_select(&format!("SELECT * FROM ({body}) AS d (n)"));
+        assert_eq!(
+            only(select.from).relation,
+            TableFactor::Derived {
+                lateral: false,
+                subquery: Box::new(verified_query(body)),
+                alias: Some(TableAlias {
+                    name: "d".into(),
+                    columns: vec!["n".into()],
+                }),
+            }
+        );
+    }
+
+    // An alias inside the parentheses belongs to a table factor, not a query.
+    assert!(parse_sql_statements("SELECT * FROM ((SELECT 1) AS d)").is_err());
+    assert!(parse_sql_statements("SELECT * FROM (LATERAL (SELECT 1))").is_err());
+}
+
+#[test]
+fn parse_nested_derived_table_joins() {
+    // Each level starts with a subquery and ends with a join. Parsing the
+    // subquery twice at each level would make the work grow exponentially.
+    let mut sql = "SELECT 1".to_owned();
+    for _ in 0..20 {
+        sql = format!("SELECT * FROM (({sql}) AS d CROSS JOIN t)");
+    }
+    // Leave room for recursive descent in debug builds.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            verified_only_select(&sql);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn parse_union() {
     // TODO: add assertions
     verified_stmt("SELECT 1 UNION SELECT 2");
