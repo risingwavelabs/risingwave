@@ -50,7 +50,8 @@ sea-orm = { workspace = true }
 serde = { workspace = true }
 serde_json = "1.0.107"
 shell-words = "1.1.0"
-sqllogictest = "0.29.1"
+# TODO: use 0.29.2 from crates.io after its release
+sqllogictest = { git = "https://github.com/risinglightdb/sqllogictest-rs.git", rev = "fb3fd6607dce5e22d47f6be61805114b2d3a7a0f" }
 tempfile = "3"
 tikv-jemallocator = { workspace = true }
 tokio = { workspace = true }

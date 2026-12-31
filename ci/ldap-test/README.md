@@ -54,7 +54,7 @@ Certificates are generated **inside the ldap-server container** during startup:
 
 1. The `ldap-server` entrypoint runs `setup-ldap-certs.sh` with `CERT_DIR=/container/service/slapd/assets/certs`
 2. Certificates (CA, server, client) are generated directly at the location where OpenLDAP expects them
-3. The same directory is bind-mounted to the host at `./ldap-test/certs/` so test scripts can access them
+3. The CA certificate and the client certificate and key are copied to the host at `./ldap-test/certs/` so test scripts can access them
 4. OpenLDAP then starts using the generated certificates
 
 ### Test Execution

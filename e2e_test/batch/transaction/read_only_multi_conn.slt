@@ -1,8 +1,9 @@
 statement ok
 create table t (v int);
 
+# The `txn` connection may use another frontend, which receives the new table asynchronously.
 connection txn
-statement ok
+statement ok retry 10 backoff 1s
 insert into t values (1), (2);
 
 connection txn
