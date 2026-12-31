@@ -27,7 +27,8 @@ use risingwave_common::catalog::{
 };
 use risingwave_common::hash::{VirtualNode, VnodeBitmapExt};
 use risingwave_common::row::{OwnedRow, RowExt};
-use risingwave_common::types::DataType;
+use risingwave_common::types::{DataType, ToOwnedDatum};
+use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common::util::sort_util::ColumnOrder;
 use risingwave_common::util::value_encoding::BasicSerde;
 use risingwave_pb::catalog::Table;
@@ -47,7 +48,7 @@ use crate::consistency::consistency_panic;
 use crate::executor::error::ErrorKind;
 use crate::executor::monitor::MaterializeMetrics;
 use crate::executor::mview::RefreshProgressTable;
-use crate::executor::mview::cache::{MaterializeCache, placeholder};
+use crate::executor::mview::cache::{EventDeletes, MaterializeCache, placeholder};
 use crate::executor::prelude::*;
 use crate::executor::{BarrierInner, BarrierMutationType, LoadAction};
 use crate::task::LocalBarrierManager;
@@ -102,6 +103,10 @@ pub struct MaterializeExecutor<S: StateStore, SD: ValueRowSerde> {
     /// Mirrors the value passed into `MaterializeCache`. Used at runtime to prevent the
     /// `Overwrite -> NoCheck` downgrade from bypassing the placeholder replacement path.
     placeholder_column_indices: Option<Vec<usize>>,
+
+    /// Indices of `INCLUDE ... EVENT` columns. A `Delete` emitted downstream carries the incoming
+    /// delete row's value for these columns instead of the stored one.
+    event_column_indices: Vec<usize>,
 
     conflict_behavior: ConflictBehavior,
 
@@ -236,6 +241,37 @@ fn get_op_consistency_level(
     }
 }
 
+/// Replace the event columns of `Op::Delete` rows with the values of the incoming delete row.
+fn patch_event_columns<S: StateStore, SD: ValueRowSerde>(
+    chunk: StreamChunk,
+    event_deletes: &EventDeletes,
+    event_column_indices: &[usize],
+    state_table: &StateTableInner<S, SD>,
+) -> StreamChunk {
+    let mut builder = StreamChunkBuilder::unlimited(chunk.data_types(), Some(chunk.cardinality()));
+    let mut key = vec![];
+    for (op, row) in chunk.rows() {
+        if op == Op::Delete {
+            key.clear();
+            state_table
+                .pk_serde()
+                .serialize(row.project(state_table.pk_indices()), &mut key);
+            if let Some(event) = event_deletes.get(&key) {
+                let mut row = row.into_owned_row().into_inner().into_vec();
+                for (i, datum) in event_column_indices.iter().zip_eq_fast(event.iter()) {
+                    row[*i] = datum.to_owned_datum();
+                }
+                let none = builder.append_row(op, OwnedRow::new(row));
+                debug_assert!(none.is_none());
+                continue;
+            }
+        }
+        let none = builder.append_row(op, row);
+        debug_assert!(none.is_none());
+    }
+    builder.take().expect("non-empty chunk")
+}
+
 impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
     /// Create a new `MaterializeExecutor` with distribution specified with `distribution_keys` and
     /// `vnodes`. For singleton distribution, `distribution_keys` should be empty and `vnodes`
@@ -300,6 +336,11 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
         } else {
             None
         };
+
+        let event_column_indices: Vec<usize> = table_columns
+            .iter()
+            .positions(|column| column.event_metadata)
+            .collect();
 
         let row_serde: BasicSerde = BasicSerde::new(
             Arc::from_iter(table_catalog.value_indices.iter().map(|val| *val as usize)),
@@ -371,9 +412,11 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
                 version_column_indices.clone(),
                 conflict_behavior,
                 placeholder_column_indices.clone(),
+                event_column_indices.clone(),
                 cache_metrics,
             ),
             placeholder_column_indices,
+            event_column_indices,
             conflict_behavior,
             cleaned_by_ttl_watermark,
             version_column_indices,
@@ -513,7 +556,7 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
                                         }
 
                                         let cache = self.materialize_cache.as_mut().unwrap();
-                                        let change_buffer =
+                                        let (change_buffer, event_deletes) =
                                             cache.handle_new(chunk, &self.state_table).await?;
 
                                         let output_chunk = if self.stream_key_indices
@@ -541,6 +584,16 @@ impl<S: StateStore, SD: ValueRowSerde> MaterializeExecutor<S, SD> {
                                             Some(output_chunk) => {
                                                 self.state_table.write_chunk(output_chunk.clone());
                                                 self.state_table.try_flush().await?;
+                                                let output_chunk = if event_deletes.is_empty() {
+                                                    output_chunk
+                                                } else {
+                                                    patch_event_columns(
+                                                        output_chunk,
+                                                        &event_deletes,
+                                                        &self.event_column_indices,
+                                                        &self.state_table,
+                                                    )
+                                                };
                                                 yield Message::Chunk(output_chunk);
                                             }
                                             None => continue,
@@ -1111,6 +1164,7 @@ impl<S: StateStore> MaterializeExecutor<S, BasicSerde> {
             None,
             None,
             None,
+            vec![],
             true,
         )
         .await
@@ -1139,6 +1193,7 @@ impl<S: StateStore> MaterializeExecutor<S, BasicSerde> {
             Some(stream_key),
             None,
             None,
+            vec![],
             true,
         )
         .await
@@ -1174,6 +1229,7 @@ impl<S: StateStore> MaterializeExecutor<S, BasicSerde> {
             Some(stream_key),
             Some(ttl_column),
             None,
+            vec![],
             true,
         )
         .await
@@ -1201,7 +1257,35 @@ impl<S: StateStore> MaterializeExecutor<S, BasicSerde> {
             None,
             None,
             Some(placeholder_column_indices),
+            vec![],
             false,
+        )
+        .await
+    }
+
+    /// Create a `MaterializeExecutor` of a table with `INCLUDE ... EVENT` columns, for test purpose.
+    #[cfg(any(test, feature = "test"))]
+    pub async fn for_test_with_event_columns(
+        input: Executor,
+        store: S,
+        table_id: TableId,
+        keys: Vec<ColumnOrder>,
+        column_ids: Vec<risingwave_common::catalog::ColumnId>,
+        event_column_indices: Vec<usize>,
+    ) -> Self {
+        Self::for_test_inner(
+            input,
+            store,
+            table_id,
+            keys,
+            column_ids,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ConflictBehavior::Overwrite,
+            None,
+            None,
+            None,
+            event_column_indices,
+            true,
         )
         .await
     }
@@ -1219,10 +1303,9 @@ impl<S: StateStore> MaterializeExecutor<S, BasicSerde> {
         stream_key: Option<Vec<usize>>,
         ttl_column: Option<usize>,
         placeholder_column_indices: Option<Vec<usize>>,
+        event_column_indices: Vec<usize>,
         may_have_downstream: bool,
     ) -> Self {
-        use risingwave_common::util::iter_util::ZipEqFast;
-
         let arrange_columns: Vec<usize> = keys.iter().map(|k| k.column_index).collect();
         let arrange_order_types = keys.iter().map(|k| k.order_type).collect();
         let schema = input.schema().clone();
@@ -1278,9 +1361,11 @@ impl<S: StateStore> MaterializeExecutor<S, BasicSerde> {
                 vec![],
                 conflict_behavior,
                 placeholder_column_indices.clone(),
+                event_column_indices.clone(),
                 cache_metrics,
             ),
             placeholder_column_indices,
+            event_column_indices,
             conflict_behavior,
             cleaned_by_ttl_watermark: ttl_column.is_some(),
             version_column_indices: vec![],
@@ -1603,6 +1688,108 @@ mod tests {
                 ]))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_event_column_delete() {
+        let memory_state_store = MemoryStateStore::new();
+        let table_id = TableId::new(1);
+        let schema = Schema::new(vec![
+            Field::unnamed(DataType::Int32),
+            Field::unnamed(DataType::Int32),
+            Field::unnamed(DataType::Int32),
+        ]);
+        let column_ids = vec![0.into(), 1.into(), 2.into()];
+
+        let chunks = [
+            " i i i
+            + 1 10 100
+            + 2 20 100",
+            // The emitted delete carries the stored value but the incoming event value.
+            " i i i
+            - 1 11 200",
+            // Delete then insert in one chunk compacts into an update, which is left untouched.
+            " i i i
+            - 2 20 300
+            + 2 21 400",
+        ];
+        let mut messages = vec![Message::Barrier(Barrier::new_test_barrier(test_epoch(1)))];
+        for (i, chunk) in chunks.iter().enumerate() {
+            messages.push(Message::Chunk(StreamChunk::from_pretty(chunk)));
+            messages.push(Message::Barrier(Barrier::new_test_barrier(test_epoch(
+                i as u64 + 2,
+            ))));
+        }
+        let source = MockSource::with_messages(messages).into_executor(schema, StreamKey::new());
+
+        let table = BatchTable::for_test(
+            memory_state_store.clone(),
+            table_id,
+            vec![
+                ColumnDesc::unnamed(column_ids[0], DataType::Int32),
+                ColumnDesc::unnamed(column_ids[1], DataType::Int32),
+                ColumnDesc::unnamed(column_ids[2], DataType::Int32),
+            ],
+            vec![OrderType::ascending()],
+            vec![0],
+            vec![0, 1, 2],
+        );
+
+        let mut materialize_executor = MaterializeExecutor::for_test_with_event_columns(
+            source,
+            memory_state_store,
+            table_id,
+            vec![ColumnOrder::new(0, OrderType::ascending())],
+            column_ids,
+            vec![2],
+        )
+        .await
+        .boxed()
+        .execute();
+
+        let mut next_chunk = async || loop {
+            match materialize_executor.next().await.transpose().unwrap() {
+                Some(Message::Chunk(chunk)) => break chunk,
+                Some(Message::Barrier(_)) => {}
+                _ => unreachable!(),
+            }
+        };
+        next_chunk().await;
+        assert_eq!(
+            next_chunk().await,
+            StreamChunk::from_pretty(
+                " i i i
+                - 1 10 200"
+            )
+        );
+        assert_eq!(
+            next_chunk().await,
+            StreamChunk::from_pretty(
+                " i i i
+                U- 2 20 100
+                U+ 2 21 400"
+            )
+        );
+        materialize_executor.next().await.transpose().unwrap();
+
+        let get_row = async |pk: i32| {
+            table
+                .get_row(
+                    &OwnedRow::new(vec![Some(pk.into())]),
+                    HummockReadEpoch::Committed(u64::MAX),
+                )
+                .await
+                .unwrap()
+        };
+        assert_eq!(get_row(1).await, None);
+        assert_eq!(
+            get_row(2).await,
+            Some(OwnedRow::new(vec![
+                Some(2_i32.into()),
+                Some(21_i32.into()),
+                Some(400_i32.into())
+            ]))
+        );
     }
 
     #[tokio::test]

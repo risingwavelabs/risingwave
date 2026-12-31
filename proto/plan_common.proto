@@ -61,6 +61,10 @@ message ColumnDesc {
   AdditionalColumn additional_column = 11;
 
   optional bool nullable = 12;
+
+  // `INCLUDE ... EVENT`: the additional column describes the event rather than the row. A delete
+  // emitted by the table carries the delete event's value for this column instead of the stored one.
+  optional bool event_metadata = 13;
 }
 
 message ColumnCatalog {

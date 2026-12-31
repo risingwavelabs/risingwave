@@ -129,6 +129,9 @@ pub struct ColumnDesc {
     /// If a column is not nullable, BatchInsert/BatchUpdate operations will throw an error when NULL is inserted/updated into.
     /// The row contains NULL for this column will be ignored when streaming data into the table.
     pub nullable: bool,
+    /// `INCLUDE ... EVENT`: the additional column describes the event rather than the row. A delete
+    /// emitted by the table carries the delete event's value for this column instead of the stored one.
+    pub event_metadata: bool,
 }
 
 impl AsRef<ColumnDesc> for ColumnDesc {
@@ -153,6 +156,7 @@ impl ColumnDesc {
             version: ColumnDescVersion::LATEST,
             system_column: None,
             nullable: true,
+            event_metadata: false,
         }
     }
 
@@ -213,6 +217,7 @@ impl ColumnDesc {
             additional_column: Some(self.additional_column.clone()),
             version: self.version as i32,
             nullable: Some(self.nullable),
+            event_metadata: Some(self.event_metadata),
         }
     }
 
@@ -272,6 +277,7 @@ impl From<PbColumnDesc> for ColumnDesc {
             version,
             system_column: None,
             nullable: prost.nullable.unwrap_or(true),
+            event_metadata: prost.event_metadata.unwrap_or(false),
         }
     }
 }

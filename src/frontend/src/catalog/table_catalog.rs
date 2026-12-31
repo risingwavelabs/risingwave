@@ -1045,6 +1045,7 @@ mod tests {
                             version: ColumnDescVersion::LATEST,
                             system_column: None,
                             nullable: true,
+                            event_metadata: false,
                         },
                         is_hidden: false
                     },

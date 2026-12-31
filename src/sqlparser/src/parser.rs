@@ -109,6 +109,9 @@ pub struct IncludeOptionItem {
     pub column_alias: Option<Ident>,
     pub inner_field: Option<String>,
     pub header_inner_expect_type: Option<DataType>,
+    /// `INCLUDE ... EVENT`: the column describes the event rather than the row, so a delete
+    /// emitted by the table carries the delete event's value instead of the stored one.
+    pub event: bool,
 }
 
 #[derive(Debug)]
@@ -2797,12 +2800,14 @@ impl Parser<'_> {
             if self.parse_keyword(Keyword::AS) {
                 column_alias = Some(self.parse_identifier()?);
             }
+            let event = self.parse_keyword(Keyword::EVENT);
 
             options.push(IncludeOptionItem {
                 column_type,
                 inner_field: column_inner_field,
                 column_alias,
                 header_inner_expect_type,
+                event,
             });
 
             // tolerate previous bug #18800 of displaying with comma separation

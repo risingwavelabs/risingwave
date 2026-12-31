@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref as _;
 
 use bytes::Bytes;
@@ -42,11 +42,14 @@ pub struct MaterializeCache {
     version_column_indices: Vec<u32>,
     conflict_behavior: ConflictBehavior,
     placeholder_column_indices: Option<Vec<usize>>,
+    event_column_indices: Vec<usize>,
     metrics: MaterializeCacheMetrics,
 }
 
 type CacheValue = Option<CompactedRow>;
 type ChangeBuffer = crate::common::change_buffer::ChangeBuffer<Vec<u8>, OwnedRow>;
+/// For each key deleted by an `Op::Delete`, the event column values of the incoming delete row.
+pub type EventDeletes = HashMap<Vec<u8>, OwnedRow>;
 
 /// Check whether the given row is below the latest watermark of the table. If so, we may want to
 /// treat them as non-existent. This extra step is necessary for TTL-ed tables because:
@@ -82,6 +85,7 @@ impl MaterializeCache {
     /// Create a new `MaterializeCache`.
     ///
     /// Returns `None` if the conflict behavior is `NoCheck`.
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         watermark_sequence: AtomicU64Ref,
         metrics_info: MetricsInfo,
@@ -89,6 +93,7 @@ impl MaterializeCache {
         version_column_indices: Vec<u32>,
         conflict_behavior: ConflictBehavior,
         placeholder_column_indices: Option<Vec<usize>>,
+        event_column_indices: Vec<usize>,
         materialize_cache_metrics: MaterializeCacheMetrics,
     ) -> Option<Self> {
         match conflict_behavior {
@@ -110,6 +115,7 @@ impl MaterializeCache {
             version_column_indices,
             conflict_behavior,
             placeholder_column_indices,
+            event_column_indices,
             metrics: materialize_cache_metrics,
         })
     }
@@ -120,7 +126,7 @@ impl MaterializeCache {
         &mut self,
         chunk: StreamChunk,
         table: &StateTableInner<S, SD>,
-    ) -> StreamExecutorResult<ChangeBuffer> {
+    ) -> StreamExecutorResult<(ChangeBuffer, EventDeletes)> {
         if table.value_indices().is_some() {
             // TODO(st1page): when materialize partial columns(), we should
             // construct some columns in the pk
@@ -160,7 +166,7 @@ impl MaterializeCache {
         &mut self,
         row_ops: Vec<(Op, Vec<u8>, Bytes)>,
         table: &StateTableInner<S, SD>,
-    ) -> StreamExecutorResult<ChangeBuffer> {
+    ) -> StreamExecutorResult<(ChangeBuffer, EventDeletes)> {
         let key_set: HashSet<Box<[u8]>> = row_ops
             .iter()
             .map(|(_, k, _)| k.as_slice().into())
@@ -172,6 +178,7 @@ impl MaterializeCache {
             .await?;
 
         let mut change_buffer = ChangeBuffer::new();
+        let mut event_deletes = EventDeletes::new();
         let row_serde = self.row_serde.clone();
         let version_column_indices = self.version_column_indices.clone();
         for (op, key, row) in row_ops {
@@ -335,6 +342,15 @@ impl MaterializeCache {
                     if let Some(old_row) = get_expected!() {
                         let old_row_deserialized =
                             row_serde.deserializer.deserialize(old_row.row.clone())?;
+                        if op == Op::Delete && !self.event_column_indices.is_empty() {
+                            let incoming = row_serde.deserializer.deserialize(row)?;
+                            event_deletes.insert(
+                                key.clone(),
+                                incoming
+                                    .project(&self.event_column_indices)
+                                    .into_owned_row(),
+                            );
+                        }
                         change_buffer.delete(key.clone(), old_row_deserialized);
                         // put a None into the cache to represent deletion
                         self.lru_cache.put(key, None);
@@ -345,7 +361,7 @@ impl MaterializeCache {
                 }
             }
         }
-        Ok(change_buffer)
+        Ok((change_buffer, event_deletes))
     }
 
     async fn fetch_keys<'a, S: StateStore, SD: ValueRowSerde>(
