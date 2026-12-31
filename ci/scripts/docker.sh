@@ -61,6 +61,7 @@ docker buildx build "${build_args[@]}" "${pull_args[@]}" \
   .
 
 echo "--- check the image can start correctly"
+docker run --rm "$test_image" --version | grep -F "(${BUILDKITE_COMMIT})"
 container_id=$(docker run -d "$test_image" playground)
 sleep 10
 container_status=$(docker inspect --format='{{.State.Status}}' "$container_id")
@@ -70,6 +71,9 @@ if [ "$container_status" != "running" ]; then
   docker logs "$container_id"
   exit 1
 fi
+
+# Check the revision used inside the services as well as the CLI version.
+docker logs "$container_id" 2>&1 | grep -F "> version:" | grep -F "(${BUILDKITE_COMMIT})"
 
 echo "--- export and push the image with debug symbols"
 # Publish single-architecture manifests for multi-arch-docker.sh.

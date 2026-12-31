@@ -388,7 +388,7 @@ pub async fn run(args: ObjectStoreArgs, shutdown: CancellationToken) -> Result<(
     let succeeded = report.succeeded();
     let mut terminal = json!(benchmark::terminal_summary(&report));
     let mut json = json!({
-        "build": { "version": risingwave_common::RW_VERSION, "git_sha": risingwave_common::GIT_SHA },
+        "build": { "version": risingwave_common::RW_VERSION, "git_sha": risingwave_common::git_sha() },
         "target": {
             "store": redact_url(store_url),
             "store_source": if store_from_env { "RW_HUMMOCK_URL" } else { "--store" },

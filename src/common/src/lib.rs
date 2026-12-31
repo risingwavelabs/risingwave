@@ -137,10 +137,28 @@ macro_rules! git_sha {
 // (https://github.com/rust-lang/rust/issues/143874), and it also treats an empty value as unknown.
 pub const GIT_SHA: &str = git_sha!("GIT_SHA");
 
+/// The image revision is compiled into the executable so a new commit does
+/// not invalidate every crate that depends on this library.
+static IMAGE_GIT_SHA: OnceLock<&'static str> = OnceLock::new();
+
+/// Called once by the image entry point before starting any component.
+pub fn init_image_git_sha(revision: &'static str) {
+    IMAGE_GIT_SHA
+        .set(revision)
+        .expect("image revision already set");
+}
+
+/// Revision for logs, telemetry and version queries, including non-image builds.
+pub fn git_sha() -> &'static str {
+    IMAGE_GIT_SHA.get().copied().unwrap_or(GIT_SHA)
+}
+
 pub fn current_cluster_version() -> String {
     format!(
         "PostgreSQL {}-RisingWave-{} ({})",
-        PG_VERSION, RW_VERSION, GIT_SHA
+        PG_VERSION,
+        RW_VERSION,
+        git_sha()
     )
 }
 

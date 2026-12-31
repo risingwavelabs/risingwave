@@ -27,7 +27,7 @@ use risingwave_common::telemetry::telemetry_env_enabled;
 use risingwave_common::util::addr::HostAddr;
 use risingwave_common::util::resource_util::memory::system_memory_available_bytes;
 use risingwave_common::util::tokio_util::sync::CancellationToken;
-use risingwave_common::{GIT_SHA, RW_VERSION};
+use risingwave_common::{RW_VERSION, git_sha};
 use risingwave_common_heap_profiling::HeapProfiler;
 use risingwave_common_service::{MetricsManager, ObserverManager};
 use risingwave_object_store::object::build_remote_object_store;
@@ -220,7 +220,7 @@ pub async fn compactor_serve(
         "> debug assertions: {}",
         if cfg!(debug_assertions) { "on" } else { "off" }
     );
-    info!("> version: {} ({})", RW_VERSION, GIT_SHA);
+    info!("> version: {} ({})", RW_VERSION, git_sha());
 
     let is_iceberg_compactor = matches!(
         compactor_mode,
@@ -404,7 +404,7 @@ pub async fn shared_compactor_serve(
         "> debug assertions: {}",
         if cfg!(debug_assertions) { "on" } else { "off" }
     );
-    info!("> version: {} ({})", RW_VERSION, GIT_SHA);
+    info!("> version: {} ({})", RW_VERSION, git_sha());
 
     let grpc_proxy_client = GrpcCompactorProxyClient::new(opts.proxy_rpc_endpoint.clone()).await;
     let system_params_response = grpc_proxy_client
