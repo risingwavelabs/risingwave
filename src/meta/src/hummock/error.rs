@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use risingwave_common::catalog::TableId;
-use risingwave_hummock_sdk::{HummockContextId, HummockSstableObjectId};
+use risingwave_hummock_sdk::{HummockContextId, HummockRawObjectId, HummockSstableObjectId};
 use risingwave_object_store::object::ObjectError;
 use risingwave_rpc_client::error::ToTonicStatus;
 use sea_orm::DbErr;
@@ -45,6 +45,8 @@ pub enum Error {
     CompactionGroup(String),
     #[error("SST {0} is invalid")]
     InvalidSst(HummockSstableObjectId),
+    #[error("object {0} is rejected because it has already been GCed")]
+    ObjectGced(HummockRawObjectId),
     #[error("invalid manual compaction option: {0}")]
     InvalidManualCompactionOption(String),
     #[error("invalid epoch range: {start_epoch}..={end_epoch}")]

@@ -133,7 +133,9 @@ pub type TransactionId = i32;
 pub type PrivilegeId = i32;
 pub type DefaultPrivilegeId = i32;
 
-pub use risingwave_pb::id::{CompactionGroupId, HummockSstableObjectId, HummockVersionId};
+pub use risingwave_pb::id::{
+    CompactionGroupId, HummockRawObjectId, HummockSstableObjectId, HummockVersionId,
+};
 pub type Epoch = i64;
 pub type CompactionTaskId = i64;
 

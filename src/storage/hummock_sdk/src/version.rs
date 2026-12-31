@@ -34,7 +34,7 @@ use crate::table_watermark::TableWatermarks;
 use crate::vector_index::{VectorIndex, VectorIndexDelta};
 use crate::{
     CompactionGroupId, FIRST_VERSION_ID, HummockEpoch, HummockObjectId, HummockSstableId,
-    HummockSstableObjectId, HummockVersionId,
+    HummockSstableObjectId, HummockVersionId, NewObjectInfo, newly_added_index_objects,
 };
 
 pub const MAX_HUMMOCK_VERSION_ID: HummockVersionId = HummockVersionId::new(i64::MAX as _);
@@ -592,24 +592,11 @@ where
     /// Note: the result can be false positive because we only collect the set of sst object ids in the `inserted_table_infos`,
     /// but it is possible that the object is moved or split from other compaction groups or levels.
     pub fn newly_added_object_ids(&self) -> HashSet<HummockObjectId> {
-        // DO NOT REMOVE THIS LINE
-        // This is to ensure that when adding new variant to `HummockObjectId`,
-        // the compiler will warn us if we forget to handle it here.
-        match HummockObjectId::Sstable(0.into()) {
-            HummockObjectId::Sstable(_) => {}
-            HummockObjectId::VectorFile(_) => {}
-            HummockObjectId::HnswGraphFile(_) => {}
-        };
         self.newly_added_sst_infos()
             .map(|sst| HummockObjectId::Sstable(sst.object_id()))
             .chain(
-                self.vector_index_delta
-                    .values()
-                    .flat_map(|vector_index_delta| {
-                        vector_index_delta
-                            .newly_added_objects()
-                            .map(|(object_id, _)| object_id)
-                    }),
+                self.newly_added_index_objects()
+                    .map(|object| object.object_id),
             )
             .collect()
     }
@@ -622,6 +609,10 @@ where
 }
 
 impl<T> HummockVersionDeltaCommon<T> {
+    pub fn newly_added_index_objects(&self) -> impl Iterator<Item = NewObjectInfo> + '_ {
+        newly_added_index_objects(&self.vector_index_delta)
+    }
+
     pub fn newly_added_sst_infos(&self) -> impl Iterator<Item = &'_ T> {
         self.group_deltas.values().flat_map(|group_deltas| {
             group_deltas.group_deltas.iter().flat_map(|group_delta| {

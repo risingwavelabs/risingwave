@@ -255,6 +255,10 @@ message VectorFileInfo {
   uint64 start_vector_id = 3;
   uint32 vector_count = 4;
   uint64 meta_offset = 5;
+  // Unix timestamp in seconds, taken before the upload starts. It is only used to check newly added
+  // objects before they are committed, and rejects those that full GC may have deleted. Do not rely
+  // on it for committed objects: it is absent, i.e. 0, in metadata persisted by older versions.
+  uint64 created_at = 6;
 }
 
 message FlatIndex {
@@ -289,6 +293,8 @@ message HnswGraph {
 message HnswGraphFileInfo {
   uint64 object_id = 1;
   uint64 file_size = 2;
+  // See `VectorFileInfo.created_at`.
+  uint64 created_at = 3;
 }
 
 message HnswFlatIndex {

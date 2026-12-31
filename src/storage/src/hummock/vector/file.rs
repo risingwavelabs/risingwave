@@ -23,8 +23,9 @@ use risingwave_hummock_sdk::HummockVectorFileId;
 use risingwave_hummock_sdk::vector_index::{HnswFlatIndex, VectorFileInfo};
 use risingwave_object_store::object::ObjectStreamingUploader;
 
+use crate::hummock::store::object_index_writer::ObjectIndexFileIdManagerRef;
 use crate::hummock::vector::monitor::VectorStoreCacheStats;
-use crate::hummock::vector::writer::{VectorObjectIdManagerRef, new_vector_file_builder};
+use crate::hummock::vector::writer::new_vector_file_builder;
 use crate::hummock::vector::{EnumVectorAccessor, get_vector_block, search_vector};
 use crate::hummock::{
     HummockError, HummockResult, SstableStoreRef, xxhash64_checksum, xxhash64_verify,
@@ -355,15 +356,20 @@ impl VectorFileMeta {
     }
 }
 
-pub type NewStreamingUploaderFn = Box<
-    dyn Fn() -> BoxFuture<'static, HummockResult<(HummockVectorFileId, ObjectStreamingUploader)>>
-        + Send
-        + Sync,
->;
+/// The upload of a vector file.
+pub struct VectorFileUploader {
+    pub object_id: HummockVectorFileId,
+    pub uploader: ObjectStreamingUploader,
+    /// See [`VectorFileInfo::created_at`]. It is taken before the upload starts.
+    pub created_at: u64,
+}
+
+pub type NewVectorFileUploaderFn =
+    Box<dyn Fn() -> BoxFuture<'static, HummockResult<VectorFileUploader>> + Send + Sync>;
 
 pub struct VectorFileBuilder {
     dimension: usize,
-    new_uploader: NewStreamingUploaderFn,
+    new_uploader: NewVectorFileUploaderFn,
     max_block_size: usize,
 
     // builder state
@@ -372,13 +378,13 @@ pub struct VectorFileBuilder {
     building_block: Option<(VectorBlockBuilder, usize)>,
     next_vector_id: usize,
     next_block_offset: usize,
-    uploader: Option<(HummockVectorFileId, ObjectStreamingUploader)>,
+    uploader: Option<VectorFileUploader>,
 }
 
 impl VectorFileBuilder {
     pub fn new(
         dimension: usize,
-        new_uploader: NewStreamingUploaderFn,
+        new_uploader: NewVectorFileUploaderFn,
         next_vector_id: usize,
         max_block_size: usize,
     ) -> Self {
@@ -420,7 +426,12 @@ impl VectorFileBuilder {
     ) -> HummockResult<Option<(VectorFileInfo, Vec<VectorBlock>, VectorFileMeta)>> {
         self.flush_inner().await?;
         assert!(self.building_block.is_none(), "unfinished block builder");
-        let ret = if let Some((object_id, mut uploader)) = self.uploader.take() {
+        let ret = if let Some(VectorFileUploader {
+            object_id,
+            mut uploader,
+            created_at,
+        }) = self.uploader.take()
+        {
             assert!(!self.block_metas.is_empty());
             let start_vector_id = self.block_metas.get(0).expect("non-empty").start_vector_id;
             let meta = VectorFileMeta {
@@ -437,6 +448,7 @@ impl VectorFileBuilder {
                 start_vector_id,
                 vector_count: self.blocks.iter().map(|b| b.count()).sum::<usize>(),
                 meta_offset,
+                created_at,
             };
             self.next_block_offset = 0;
             Ok(Some((file_info, take(&mut self.blocks), meta)))
@@ -472,8 +484,8 @@ impl VectorFileBuilder {
         if let Some((builder, start_vector_id)) = self.building_block.take() {
             let encoded_block_len = builder.encoded_len();
             if let Some(block) = builder.finish() {
-                let (_, uploader) = match &mut self.uploader {
-                    Some(uploader) => uploader,
+                let file = match &mut self.uploader {
+                    Some(file) => file,
                     None => self.uploader.insert((self.new_uploader)().await?),
                 };
                 let encoded_block = block.encode(encoded_block_len);
@@ -484,7 +496,7 @@ impl VectorFileBuilder {
                     start_vector_id,
                 };
                 self.next_block_offset += encoded_block.len();
-                uploader.write_bytes(encoded_block).await?;
+                file.uploader.write_bytes(encoded_block).await?;
                 self.block_metas.push(block_meta);
                 self.blocks.push(block);
             }
@@ -523,7 +535,7 @@ impl FileVectorStore {
         index: &HnswFlatIndex,
         dimension: usize,
         sstable_store: SstableStoreRef,
-        object_id_manager: VectorObjectIdManagerRef,
+        object_id_manager: ObjectIndexFileIdManagerRef,
         storage_opts: &StorageOpts,
     ) -> Self {
         let next_vector_id = index.vector_store_info.next_vector_id;
@@ -595,10 +607,14 @@ impl VectorStore for FileVectorStore {
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt;
     use itertools::Itertools;
     use risingwave_common::util::iter_util::ZipEqDebug;
 
-    use crate::hummock::vector::file::{VectorBlock, VectorBlockBuilder};
+    use crate::hummock::iterator::test_utils::mock_sstable_store;
+    use crate::hummock::vector::file::{
+        VectorBlock, VectorBlockBuilder, VectorFileBuilder, VectorFileUploader,
+    };
     use crate::vector::test_utils::{gen_info, gen_vector};
 
     const VECTOR_DIM: usize = 128;
@@ -625,6 +641,31 @@ mod tests {
             assert_eq!(expected_vec.to_ref(), actual_vec);
             assert_eq!(expected_info.iter().as_slice(), actual_info);
         }
+    }
+
+    #[tokio::test]
+    async fn test_created_at_of_upload_start() {
+        let store = mock_sstable_store().await;
+        let new_uploader = move || {
+            let store = store.clone();
+            async move {
+                Ok(VectorFileUploader {
+                    object_id: 1.into(),
+                    uploader: store.create_streaming_uploader("vector_file").await?,
+                    created_at: 42,
+                })
+            }
+            .boxed()
+        };
+        let mut builder = VectorFileBuilder::new(VECTOR_DIM, Box::new(new_uploader), 0, 1);
+        for i in 0..2 {
+            builder.add(gen_vector(VECTOR_DIM).to_ref(), &gen_info(i));
+            // It uploads a block.
+            builder.try_flush().await.unwrap();
+        }
+        let (file, ..) = builder.finish().await.unwrap().unwrap();
+        assert_eq!(file.vector_count, 2);
+        assert_eq!(file.created_at, 42);
     }
 
     #[test]

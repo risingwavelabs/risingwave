@@ -441,7 +441,7 @@ impl HummockManager {
         let now = self.now().await?;
         let dt = DateTime::from_timestamp(now.try_into().unwrap(), 0).unwrap();
         let mut models = object_ids.map(|o| hummock_gc_history::ActiveModel {
-            object_id: Set(o.as_raw().into()),
+            object_id: Set(o.as_raw()),
             mark_delete_at: Set(dt.naive_utc()),
         });
         let db = &self.meta_store_ref().conn;

@@ -15,13 +15,13 @@
 use sea_orm::entity::prelude::*;
 use sea_orm::{DeriveEntityModel, DeriveRelation, EnumIter};
 
-use crate::HummockSstableObjectId;
+use crate::HummockRawObjectId;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Default)]
 #[sea_orm(table_name = "hummock_gc_history")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
-    pub object_id: HummockSstableObjectId,
+    pub object_id: HummockRawObjectId,
     pub mark_delete_at: DateTime,
 }
 

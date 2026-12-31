@@ -101,6 +101,7 @@ impl HummockManager {
         self.commit_epoch_sanity_check(
             &tables_to_commit,
             &sstables,
+            &vector_index_delta,
             &sst_to_context,
             &versioning.current_version,
         )

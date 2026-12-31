@@ -59,7 +59,7 @@ pub use risingwave_pb::id::{
 };
 
 use crate::table_watermark::TableWatermarks;
-use crate::vector_index::VectorIndexAdd;
+use crate::vector_index::{VectorIndexAdd, VectorIndexDelta};
 
 pub type HummockRefCount = u64;
 pub type HummockContextId = risingwave_common::id::WorkerId;
@@ -212,7 +212,49 @@ pub struct SyncResult {
     pub table_watermarks: HashMap<TableId, TableWatermarks>,
     /// Sstable that holds the uncommitted old value
     pub old_value_ssts: Vec<LocalSstableInfo>,
-    pub vector_index_adds: HashMap<TableId, Vec<VectorIndexAdd>>,
+    /// Changes of the indexes whose data lives in their own objects instead of SSTs.
+    pub object_index_adds: HashMap<TableId, Vec<ObjectIndexAdd>>,
+}
+
+/// Changes that the writer of an object-backed index commits in one epoch.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ObjectIndexAdd {
+    Vector(VectorIndexAdd),
+}
+
+impl ObjectIndexAdd {
+    pub fn new_objects(&self) -> impl Iterator<Item = NewObjectInfo> + '_ {
+        match self {
+            ObjectIndexAdd::Vector(add) => add.new_objects(),
+        }
+    }
+}
+
+/// Returns the objects that the given changes of object-backed indexes add to a version.
+pub fn newly_added_index_objects(
+    vector_index_delta: &HashMap<TableId, VectorIndexDelta>,
+) -> impl Iterator<Item = NewObjectInfo> + '_ {
+    // DO NOT REMOVE THIS LINE
+    // This is to ensure that when adding new variant to `HummockObjectId`,
+    // the compiler will warn us if we forget to handle it here.
+    match HummockObjectId::Sstable(0.into()) {
+        HummockObjectId::Sstable(_) => {}
+        HummockObjectId::VectorFile(_) => {}
+        HummockObjectId::HnswGraphFile(_) => {}
+    };
+    vector_index_delta
+        .values()
+        .flat_map(|delta| delta.newly_added_objects())
+}
+
+/// An object that is uploaded by a writer and not yet committed to a version.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NewObjectInfo {
+    pub object_id: HummockObjectId,
+    pub file_size: u64,
+    /// Unix timestamp in seconds, taken by the writer before the upload starts. Meta uses it to
+    /// reject commits of objects that full GC may have deleted.
+    pub created_at: u64,
 }
 
 #[derive(Debug, Clone)]
