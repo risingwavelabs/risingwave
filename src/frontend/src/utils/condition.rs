@@ -1399,4 +1399,18 @@ mod tests {
         assert_eq!(res.1.conjunctions, vec![right]);
         assert_eq!(res.2.conjunctions, vec![other]);
     }
+
+    #[test]
+    fn test_self_eq_without_column_is_kept() {
+        // `CAST(NULL AS INT) = CAST(NULL AS INT)` is NULL, not TRUE, so it must not be dropped.
+        let null_int = ExprImpl::literal_null(DataType::Int32);
+        let eq: ExprImpl = FunctionCall::new(ExprType::Equal, vec![null_int.clone(), null_int])
+            .unwrap()
+            .into();
+
+        let cond = Condition::with_expr(eq.clone());
+
+        assert!(!cond.always_true());
+        assert_eq!(cond.conjunctions, vec![eq]);
+    }
 }
