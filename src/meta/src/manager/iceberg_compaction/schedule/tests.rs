@@ -629,6 +629,27 @@ fn test_finish_failed_after_force_keeps_force_backlog() {
 }
 
 #[test]
+fn test_failed_manual_compaction_retries_after_first_observed_snapshot() {
+    let now = Instant::now();
+    let mut track = new_track(now, 300, 10, 0);
+    track.config.write_mode = IcebergWriteMode::MergeOnRead;
+    SinkUpdateKind::ManualForceCompaction {
+        task_type: TaskType::Full,
+    }
+    .apply_to_track(&mut track, now);
+    assert!(track.should_trigger(now));
+    start_in_flight(&mut track, 1, now);
+    track.finish_failed(now, "injected failure".to_owned());
+
+    let retry_at = now + COMPACTION_RETRY_BACKOFF;
+    assert!(!track.should_trigger(retry_at));
+
+    commit_update(10, 1000).apply_to_track(&mut track, retry_at);
+    assert!(track.should_trigger(retry_at));
+    assert_eq!(track.start_attempt().max_file_sequence_number, Some(10));
+}
+
+#[test]
 fn test_finish_success_after_force_consumes_force_backlog() {
     let now = Instant::now();
     let mut track = new_track(now, 120, 10, 0);

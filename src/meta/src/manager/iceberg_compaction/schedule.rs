@@ -346,6 +346,7 @@ impl CompactionTrack {
     /// - The configured commit threshold is an early trigger
     /// - The configured interval is the maximum dirty wait
     /// - Force compaction works by setting `next_compaction_time` to now
+    /// - An automatic merge-on-read attempt starts from an observed snapshot
     /// - No legacy empty compaction runs (an active automatic round is intentionally retryable)
     fn should_trigger(&self, now: Instant) -> bool {
         if self.retry.is_waiting(now) {
@@ -360,6 +361,15 @@ impl CompactionTrack {
                     return true;
                 }
                 if self.config.pk_index_coordinated && !self.config.automatic_enabled {
+                    return false;
+                }
+                // An automatic merge-on-read round is bounded by an observed snapshot. A manual
+                // request does not need one, so it can leave demand behind before the first
+                // commit is observed. That demand waits for the commit.
+                if manual_task_type.is_none()
+                    && self.config.write_mode == IcebergWriteMode::MergeOnRead
+                    && self.latest_observed_snapshot.is_none()
+                {
                     return false;
                 }
                 *next_compaction_time
@@ -383,11 +393,9 @@ impl CompactionTrack {
         }
 
         if self.config.pk_index_coordinated {
-            // An empty manual Full can finish before the first snapshot is observed.
-            return self.latest_observed_snapshot.is_some()
-                && !self
-                    .next_check_not_before
-                    .is_some_and(|deadline| now < deadline)
+            return !self
+                .next_check_not_before
+                .is_some_and(|deadline| now < deadline)
                 && self.demand.is_ready(&self.config, now);
         }
         commit_ready || (time_ready && has_commits)
