@@ -180,3 +180,38 @@
     Not supported: streaming nested-loop join
     HINT: The non-equal join in the query requires a nested-loop join executor, which could be very expensive to run. Consider rewriting the query to use dynamic filter as a substitute if possible.
     See also: https://docs.risingwave.com/processing/sql/dynamic-filters
+- sql: |
+    select * from internal_backfill_progress() WITH ORDINALITY;
+  binder_error: |-
+    Feature is not yet implemented: WITH ORDINALITY for table function internal_backfill_progress
+    No tracking issue yet. Feel free to submit a feature request at https://github.com/risingwavelabs/risingwave/issues/new?labels=type%2Ffeature&template=feature_request.yml
+- sql: |
+    select * from internal_source_backfill_progress() WITH ORDINALITY;
+  binder_error: |-
+    Feature is not yet implemented: WITH ORDINALITY for table function internal_source_backfill_progress
+    No tracking issue yet. Feel free to submit a feature request at https://github.com/risingwavelabs/risingwave/issues/new?labels=type%2Ffeature&template=feature_request.yml
+- sql: |
+    select * from internal_get_channel_delta_stats() WITH ORDINALITY;
+  binder_error: |-
+    Feature is not yet implemented: WITH ORDINALITY for table function internal_get_channel_delta_stats
+    No tracking issue yet. Feel free to submit a feature request at https://github.com/risingwavelabs/risingwave/issues/new?labels=type%2Ffeature&template=feature_request.yml
+- sql: |
+    select * from file_scan('parquet', 's3', 'us-east-1', 'ak', 'sk', 's3://bucket/f.parquet') WITH ORDINALITY;
+  binder_error: |-
+    Feature is not yet implemented: WITH ORDINALITY for table function file_scan
+    No tracking issue yet. Feel free to submit a feature request at https://github.com/risingwavelabs/risingwave/issues/new?labels=type%2Ffeature&template=feature_request.yml
+- sql: |
+    select * from postgres_query('localhost', '5432', 'user', 'pw', 'db', 'select 1') WITH ORDINALITY;
+  binder_error: |-
+    Feature is not yet implemented: WITH ORDINALITY for table function postgres_query
+    No tracking issue yet. Feel free to submit a feature request at https://github.com/risingwavelabs/risingwave/issues/new?labels=type%2Ffeature&template=feature_request.yml
+- sql: |
+    select * from mysql_query('localhost', '3306', 'user', 'pw', 'db', 'select 1') WITH ORDINALITY;
+  binder_error: |-
+    Feature is not yet implemented: WITH ORDINALITY for table function mysql_query
+    No tracking issue yet. Feel free to submit a feature request at https://github.com/risingwavelabs/risingwave/issues/new?labels=type%2Ffeature&template=feature_request.yml
+- sql: |
+    select * from rw_catalog.internal_backfill_progress() WITH ORDINALITY;
+  binder_error: |-
+    Feature is not yet implemented: WITH ORDINALITY for table function internal_backfill_progress
+    No tracking issue yet. Feel free to submit a feature request at https://github.com/risingwavelabs/risingwave/issues/new?labels=type%2Ffeature&template=feature_request.yml
