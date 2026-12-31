@@ -88,6 +88,7 @@ drop table parquet_column_matching_case_insensitive;
 statement ok
 create table parquet_column_matching_ambiguous (
     id int,
+    dup int,
     "Dup" int
 ) with (
     connector = 'posix_fs',
@@ -101,12 +102,13 @@ select count(*) from parquet_column_matching_ambiguous;
 2
 
 # `"Dup"` has no exact match and two case-insensitive candidates, `dup` and `DUP`, so it is
-# ambiguous and reads as NULL.
-query II
-select id, "Dup" from parquet_column_matching_ambiguous order by id;
+# ambiguous and reads as NULL. It must stay NULL although `dup` is also declared: only `dup` is
+# then fetched from the file, and matching against the fetched columns alone would pick it.
+query III
+select id, dup, "Dup" from parquet_column_matching_ambiguous order by id;
 ----
-1 NULL
-2 NULL
+1 10 NULL
+2 20 NULL
 
 statement ok
 drop table parquet_column_matching_ambiguous;

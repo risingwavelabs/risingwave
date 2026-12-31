@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::IntoFuture;
 use std::ops::Range;
 use std::pin::Pin;
@@ -26,6 +26,7 @@ use iceberg::io::{
     FileIOBuilder, FileMetadata, FileRead, S3_ACCESS_KEY_ID, S3_REGION, S3_SECRET_ACCESS_KEY,
 };
 use iceberg_storage_opendal::OpenDalStorageFactory;
+use itertools::Itertools;
 use opendal::Operator;
 use opendal::layers::{LoggingLayer, RetryLayer};
 use opendal::services::{Azblob, Gcs, S3};
@@ -39,6 +40,7 @@ use risingwave_common::array::arrow::IcebergArrowConvert;
 use risingwave_common::array::arrow::arrow_schema_iceberg::Fields;
 use risingwave_common::catalog::{ColumnDesc, ColumnId};
 use risingwave_common::metrics::LabelGuardedMetric;
+use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common::util::tokio_util::compat::FuturesAsyncReadCompatExt;
 use url::Url;
 
@@ -211,31 +213,41 @@ pub async fn list_data_directory(
 /// Decides which columns of a Parquet file to read for the declared `columns`.
 ///
 /// Every declared column is matched against the file's top-level columns with
-/// [`match_parquet_columns`], which the parser also uses on each record batch. The returned mask
-/// selects the file columns that matched. A declared column that did not match is left out of the
-/// mask and is NULL-filled by the parser. The matches are returned as well, so that the caller can
-/// report the columns that will be NULL-filled.
+/// [`match_parquet_columns`]. Returns:
 ///
-/// Without declared `columns`, the mask selects every column and no matches are returned.
+/// - `ProjectionMask`: selects the file columns that matched, so only these are read.
+/// - `Vec<Option<usize>>`: for each declared column, its position in the record batches read with
+///   the mask, or `None` if it did not match and the parser must fill it with NULL. The parser
+///   relies on these positions because a batch only has the selected columns: a name that is
+///   ambiguous or has the wrong type in the file could match another column there.
+/// - `Vec<ParquetColumnMatch>`: for each declared column, the match outcome, so that the caller can
+///   report which columns will be NULL-filled and why.
 pub(crate) fn get_project_mask<'a>(
-    columns: Option<&'a [SourceColumnDesc]>,
+    columns: &'a [SourceColumnDesc],
     schema_descr: &SchemaDescriptor,
     file_columns: &'a Fields,
     case_insensitive: bool,
-) -> (ProjectionMask, Vec<ParquetColumnMatch<'a>>) {
-    let Some(columns) = columns else {
-        return (ProjectionMask::all(), vec![]);
-    };
+) -> (
+    ProjectionMask,
+    Vec<Option<usize>>,
+    Vec<ParquetColumnMatch<'a>>,
+) {
     let column_matches = match_parquet_columns(columns, file_columns, case_insensitive);
-    let matched_indices =
-        column_matches
-            .iter()
-            .filter_map(|column_match| match column_match.outcome {
-                ParquetMatchOutcome::Matched(index) => Some(index),
-                _ => None,
-            });
+    let file_indices = column_matches
+        .iter()
+        .map(|column_match| match column_match.outcome {
+            ParquetMatchOutcome::Matched(index) => Some(index),
+            _ => None,
+        })
+        .collect_vec();
+    let projected_indices: BTreeSet<usize> = file_indices.iter().copied().flatten().collect();
+    let batch_indices = file_indices
+        .iter()
+        .map(|file_index| file_index.map(|index| projected_indices.range(..index).count()))
+        .collect();
     (
-        ProjectionMask::roots(schema_descr, matched_indices),
+        ProjectionMask::roots(schema_descr, projected_indices),
+        batch_indices,
         column_matches,
     )
 }
@@ -245,49 +257,47 @@ fn warn_null_filled_columns(
     file_name: &str,
     source_ctx: Option<&SourceContext>,
 ) {
+    let null_filled_columns = column_matches
+        .iter()
+        .filter(|column_match| {
+            column_match.column.column_type == SourceColumnType::Normal
+                && column_match.column.additional_column.column_type.is_none()
+        })
+        .filter_map(|ParquetColumnMatch { column, outcome }| {
+            let reason = match outcome {
+                ParquetMatchOutcome::Matched(_) => return None,
+                ParquetMatchOutcome::Missing => "missing from the file".to_owned(),
+                ParquetMatchOutcome::TypeMismatch(file_column) => {
+                    match file_column.extension_type_name() {
+                        Some(extension) => format!(
+                            "type in the file is {} with extension {}",
+                            file_column.data_type(),
+                            extension
+                        ),
+                        None => format!("type in the file is {}", file_column.data_type()),
+                    }
+                }
+                ParquetMatchOutcome::Ambiguous => {
+                    "matches more than one file column case-insensitively".to_owned()
+                }
+            };
+            Some(format!("{} {}: {}", column.name, column.data_type, reason))
+        })
+        .collect_vec();
+    if null_filled_columns.is_empty() {
+        return;
+    }
     let source_id = source_ctx.map(|ctx| ctx.source_id.to_string());
     let source_name = source_ctx.map(|ctx| ctx.source_name.as_str());
     let fragment_id = source_ctx.map(|ctx| ctx.fragment_id.to_string());
-    for column_match in column_matches {
-        let column = column_match.column;
-        if column.column_type != SourceColumnType::Normal
-            || column.additional_column.column_type.is_some()
-        {
-            continue;
-        }
-        match column_match.outcome {
-            ParquetMatchOutcome::Matched(_) => {}
-            ParquetMatchOutcome::Missing => tracing::warn!(
-                file = file_name,
-                source_id = source_id.as_deref(),
-                source_name,
-                fragment_id = fragment_id.as_deref(),
-                column = %column.name,
-                declared_type = %column.data_type,
-                "parquet column is missing from the file; it will be NULL-filled",
-            ),
-            ParquetMatchOutcome::TypeMismatch(file_column) => tracing::warn!(
-                file = file_name,
-                source_id = source_id.as_deref(),
-                source_name,
-                fragment_id = fragment_id.as_deref(),
-                column = %column.name,
-                declared_type = %column.data_type,
-                parquet_type = %file_column.data_type(),
-                parquet_extension = ?file_column.extension_type_name(),
-                "parquet column does not match the declared source schema; it will be NULL-filled",
-            ),
-            ParquetMatchOutcome::Ambiguous => tracing::warn!(
-                file = file_name,
-                source_id = source_id.as_deref(),
-                source_name,
-                fragment_id = fragment_id.as_deref(),
-                column = %column.name,
-                declared_type = %column.data_type,
-                "parquet column name matches more than one column in the file when compared case-insensitively; it will be NULL-filled",
-            ),
-        }
-    }
+    tracing::warn!(
+        file = file_name,
+        source_id = source_id.as_deref(),
+        source_name,
+        fragment_id = fragment_id.as_deref(),
+        columns = ?null_filled_columns,
+        "parquet columns do not match the declared source schema; they will be NULL-filled",
+    );
 }
 
 /// Reads a specified Parquet file and converts its content into a stream of chunks.
@@ -356,22 +366,6 @@ pub async fn read_parquet_file(
         file_metadata.schema_descr(),
         file_metadata.key_value_metadata(),
     )?;
-    let (projection_mask, column_matches) = get_project_mask(
-        parser_columns.as_deref(),
-        file_metadata.schema_descr(),
-        &converted_arrow_schema.fields,
-        case_insensitive,
-    );
-    warn_null_filled_columns(&column_matches, &file_name, source_ctx);
-
-    // For the Parquet format, we directly convert from a record batch to a stream chunk.
-    // Therefore, the offset of the Parquet file represents the current position in terms of the number of rows read from the file.
-    let record_batch_stream = ParquetRecordBatchStreamBuilder::new(reader)
-        .await?
-        .with_batch_size(batch_size)
-        .with_projection(projection_mask)
-        .with_offset(offset)
-        .build()?;
     let columns = match parser_columns {
         Some(columns) => columns,
         None => converted_arrow_schema
@@ -397,7 +391,24 @@ pub async fn read_parquet_file(
             })
             .collect::<ConnectorResult<Vec<_>>>()?,
     };
-    let parquet_parser = ParquetParser::new(columns, file_name, offset, case_insensitive)?;
+    let (projection_mask, batch_indices, column_matches) = get_project_mask(
+        &columns,
+        file_metadata.schema_descr(),
+        &converted_arrow_schema.fields,
+        case_insensitive,
+    );
+    warn_null_filled_columns(&column_matches, &file_name, source_ctx);
+
+    // For the Parquet format, we directly convert from a record batch to a stream chunk.
+    // Therefore, the offset of the Parquet file represents the current position in terms of the number of rows read from the file.
+    let record_batch_stream = ParquetRecordBatchStreamBuilder::new(reader)
+        .await?
+        .with_batch_size(batch_size)
+        .with_projection(projection_mask)
+        .with_offset(offset)
+        .build()?;
+    let columns = columns.into_iter().zip_eq_fast(batch_indices).collect();
+    let parquet_parser = ParquetParser::new(columns, file_name, offset)?;
     let msg_stream: Pin<
         Box<dyn Stream<Item = Result<StreamChunk, crate::error::ConnectorError>> + Send>,
     > = parquet_parser.into_stream(

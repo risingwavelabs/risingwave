@@ -91,24 +91,23 @@ fn match_parquet_column<'a>(
 /// into a `streamChunk`.
 #[derive(Debug)]
 pub struct ParquetParser {
-    rw_columns: Vec<SourceColumnDesc>,
+    rw_columns: Vec<(SourceColumnDesc, Option<usize>)>,
     file_name: String,
     offset: usize,
-    case_insensitive: bool,
 }
 
 impl ParquetParser {
+    /// Each column in `rw_columns` comes with its position in the record batches, or `None` if it
+    /// is not read from the file.
     pub fn new(
-        rw_columns: Vec<SourceColumnDesc>,
+        rw_columns: Vec<(SourceColumnDesc, Option<usize>)>,
         file_name: String,
         offset: usize,
-        case_insensitive: bool,
     ) -> ConnectorResult<Self> {
         Ok(Self {
             rw_columns,
             file_name,
             offset,
-            case_insensitive,
         })
     }
 
@@ -146,9 +145,9 @@ impl ParquetParser {
     /// The function `convert_record_batch_to_stream_chunk` is designed to transform the given `RecordBatch` into a `StreamChunk`.
     ///
     /// For each column in the source column:
-    /// - If the column's schema matches a column in the `RecordBatch` (both the data type and column name are the same),
+    /// - If the column has a position in the `RecordBatch`, which was decided when the file was opened,
     ///   the corresponding records are converted into a column of the `StreamChunk`.
-    /// - If the column's schema does not match, null values are inserted.
+    /// - If the column has no position, null values are inserted.
     /// - Hidden columns are handled separately by filling in the appropriate fields to ensure the data chunk maintains the correct format.
     /// - If a column in the Parquet file does not exist in the source schema, it is skipped.
     ///
@@ -177,25 +176,15 @@ impl ParquetParser {
         let column_size = self.rw_columns.len();
         let mut chunk_columns = Vec::with_capacity(self.rw_columns.len() + MAX_HIDDEN_COLUMN_NUMS);
 
-        let rw_columns = self.rw_columns.clone();
-        let column_matches = match_parquet_columns(
-            &rw_columns,
-            record_batch.schema_ref().fields(),
-            self.case_insensitive,
-        );
-        for ParquetColumnMatch {
-            column: source_column,
-            outcome,
-        } in column_matches
-        {
+        for (source_column, batch_index) in self.rw_columns.clone() {
             match source_column.column_type {
                 crate::source::SourceColumnType::Normal => {
                     let rw_data_type: &risingwave_common::types::DataType =
                         &source_column.data_type;
                     let rw_column_name = &source_column.name;
-                    if let ParquetMatchOutcome::Matched(index) = outcome {
+                    if let Some(index) = batch_index {
                         let parquet_column = record_batch.column(index);
-                        // The match guard above verified this column converts to the
+                        // The match at file open verified this column converts to the
                         // declared type; decode by the declared-side field, which for
                         // variant carries the extension name that `from_array` routes on.
                         let arrow_field = IcebergArrowConvert
@@ -281,7 +270,7 @@ impl ParquetParser {
                 }
                 crate::source::SourceColumnType::RowId => {
                     let mut array_builder =
-                        ArrayBuilderImpl::with_type(column_size, source_column.data_type.clone());
+                        ArrayBuilderImpl::with_type(column_size, source_column.data_type);
                     let datum: Datum = None;
                     array_builder.append_n(record_batch.num_rows(), datum);
                     let res = array_builder.finish();
