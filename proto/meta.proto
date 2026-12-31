@@ -381,7 +381,11 @@ message ApplyThrottleResponse {
   common.Status status = 1;
 }
 
-message RecoverRequest {}
+message RecoverRequest {
+  // Omit the database ID to recover the entire cluster.
+  // Older Meta versions ignore this field and always perform global recovery.
+  optional uint32 database_id = 1;
+}
 
 message RecoverResponse {}
 

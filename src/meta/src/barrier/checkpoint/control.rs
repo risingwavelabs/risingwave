@@ -702,12 +702,9 @@ impl CheckpointControl {
                         if let Poll::Ready(action) = poll_result {
                             let this = this.take().expect("checked Some");
                             return Poll::Ready(match action {
-                                RecoveringStateAction::EnterInitializing(reset_workers) => {
+                                RecoveringStateAction::EnterInitializing(action) => {
                                     CheckpointControlEvent::EnteringInitializing(
-                                        this.new_database_status_action(
-                                            database_id,
-                                            EnterInitializing(reset_workers),
-                                        ),
+                                        this.new_database_status_action(database_id, action),
                                     )
                                 }
                                 RecoveringStateAction::EnterRunning => {
@@ -859,6 +856,29 @@ impl DatabaseCheckpointControl {
 
     pub(super) fn term_id(&self) -> &str {
         &self.term_id
+    }
+
+    /// Capture the old actor placement before discarding this database. Even a DROP
+    /// queued after reset starts must wait for these workers before releasing state.
+    pub(in crate::barrier) fn reset_partial_graphs(
+        &self,
+        manager: &mut PartialGraphManager,
+    ) -> HashSet<PartialGraphId> {
+        let mut resetting = HashSet::from([self.partial_graph_id]);
+        let mut graphs = vec![(
+            self.partial_graph_id,
+            InflightFragmentInfo::workers(self.database_info.fragment_infos()).collect(),
+        )];
+        for (&job_id, job) in &self.independent_checkpoint_job_controls {
+            let id = to_partial_graph_id(self.database_id, Some(job_id));
+            resetting.insert(id);
+            // An existing reset already owns its workers and DROP notifications.
+            if job.running().is_some() {
+                graphs.push((id, job.actor_workers()));
+            }
+        }
+        manager.reset_partial_graphs(graphs);
+        resetting
     }
 
     pub(crate) fn is_valid_after_worker_err(&self, worker_id: WorkerId) -> bool {
@@ -1262,6 +1282,14 @@ impl DatabaseCheckpointControl {
 }
 
 impl DatabaseCheckpointControl {
+    pub(super) fn has_running_jobs(&self) -> bool {
+        !self.database_info.is_empty()
+            || self
+                .independent_checkpoint_job_controls
+                .values()
+                .any(|job| job.running().is_some())
+    }
+
     /// Handle the new barrier from the scheduled queue and inject it.
     fn handle_new_barrier(
         &mut self,
@@ -1372,12 +1400,7 @@ impl DatabaseCheckpointControl {
             }
         }
 
-        if !matches!(&command, Some(Command::CreateStreamingJob { .. }))
-            && self.database_info.is_empty()
-            && self
-                .independent_checkpoint_job_controls
-                .values()
-                .all(|job| job.running().is_none())
+        if !matches!(&command, Some(Command::CreateStreamingJob { .. })) && !self.has_running_jobs()
         {
             // Drop the guard to remove the metric series of this database.
             self.last_committed_barrier_time = None;
@@ -1544,11 +1567,10 @@ mod tests {
                     // DROP has started resetting the target, but its acknowledgment is pending.
                     database.independent_checkpoint_job_controls.insert(
                         sink_id.as_job_id(),
-                        IndependentCheckpointJobControl::Resetting {
-                            pinned_upstream_tables: HashSet::new(),
-                            subscriptions_to_drop: vec![],
-                            notifiers: vec![],
-                        },
+                        IndependentCheckpointJobControl::resetting(
+                            to_partial_graph_id(database_id, Some(sink_id.as_job_id())),
+                            HashSet::new(),
+                        ),
                     );
                 }
                 let prev_epoch = database.state.in_flight_prev_epoch().value();

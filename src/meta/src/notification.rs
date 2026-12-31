@@ -18,26 +18,29 @@ use tokio::sync::oneshot;
 
 use crate::{MetaError, MetaResult};
 
-pub(crate) type CollectionReceiver = oneshot::Receiver<MetaResult<()>>;
+pub(crate) type CollectionReceiver = oneshot::Receiver<MetaResult<CommandCompletion>>;
 pub(crate) type StartReceiver = oneshot::Receiver<MetaResult<Vec<CollectionReceiver>>>;
 
-pub(crate) async fn wait_collection(receivers: Vec<CollectionReceiver>) -> MetaResult<()> {
-    let mut first_error = None;
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CommandCompletion {
+    Collected,
+    /// Recovery already cleaned up the dropped state.
+    PreApplied,
+}
+
+pub(crate) async fn wait_collection(
+    receivers: Vec<CollectionReceiver>,
+) -> MetaResult<CommandCompletion> {
+    // A single DROP can span several graphs. Await every part before propagating an error.
+    let mut completion = CommandCompletion::Collected;
     for result in join_all(receivers).await {
-        let result = match result {
-            Ok(result) => result,
-            Err(_) => Err(anyhow!("completion notifier dropped").into()),
-        };
-        if let Err(err) = result
-            && first_error.is_none()
+        if result.map_err(|_| anyhow!("completion notifier dropped"))??
+            == CommandCompletion::PreApplied
         {
-            first_error = Some(err);
+            completion = CommandCompletion::PreApplied;
         }
     }
-    match first_error {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+    Ok(completion)
 }
 
 /// Notifies a caller when an operation starts and when all of its parts complete.
@@ -50,6 +53,12 @@ impl Notifier {
     pub fn new() -> (Self, StartReceiver) {
         let (started, receiver) = oneshot::channel();
         (Self { started }, receiver)
+    }
+
+    pub fn notify_pre_applied(self) {
+        let mut starter = self.start();
+        starter.add_notify().notify_pre_applied();
+        starter.started();
     }
 
     pub fn start(self) -> NotifierStarter {
@@ -90,12 +99,16 @@ impl NotifierStarter {
 /// Notifies the completion of one part of a started operation.
 #[derive(Debug)]
 pub(crate) struct CollectionNotifier {
-    collected: oneshot::Sender<MetaResult<()>>,
+    collected: oneshot::Sender<MetaResult<CommandCompletion>>,
 }
 
 impl CollectionNotifier {
     pub fn notify_collected(self) {
-        self.collected.send(Ok(())).ok();
+        self.collected.send(Ok(CommandCompletion::Collected)).ok();
+    }
+
+    pub fn notify_pre_applied(self) {
+        self.collected.send(Ok(CommandCompletion::PreApplied)).ok();
     }
 
     /// Notify when one part failed. This function consumes `self`.
@@ -146,6 +159,23 @@ mod tests {
         assert!(timeout(Duration::from_millis(10), &mut wait).await.is_err());
         second.notify_collected();
         wait.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_recovery_takes_over_partially_collected_drop() {
+        let (notifier, started_rx) = Notifier::new();
+        let mut start = notifier.start();
+        let first = start.add_notify();
+        let second = start.add_notify();
+        start.started();
+
+        first.notify_pre_applied();
+        second.notify_collected();
+        let receivers = started_rx.await.unwrap().unwrap();
+        assert_eq!(
+            wait_collection(receivers).await.unwrap(),
+            CommandCompletion::PreApplied
+        );
     }
 
     #[tokio::test]

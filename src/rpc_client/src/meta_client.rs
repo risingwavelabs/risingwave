@@ -1215,9 +1215,8 @@ impl MetaClient {
             .ok_or_else(|| anyhow!("wait version not set"))?)
     }
 
-    pub async fn recover(&self) -> Result<()> {
-        let request = RecoverRequest {};
-        self.inner.recover(request).await?;
+    pub async fn recover(&self, database_id: Option<DatabaseId>) -> Result<()> {
+        self.inner.recover(RecoverRequest { database_id }).await?;
         Ok(())
     }
 
