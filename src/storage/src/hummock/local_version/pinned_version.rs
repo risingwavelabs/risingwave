@@ -39,6 +39,7 @@ pub enum PinVersionAction {
 
 struct PinnedVersionGuard {
     version_id: HummockVersionId,
+    pinned_at: Instant,
     pinned_version_manager_tx: UnboundedSender<PinVersionAction>,
 }
 
@@ -57,6 +58,7 @@ impl PinnedVersionGuard {
 
         Self {
             version_id,
+            pinned_at: Instant::now(),
             pinned_version_manager_tx,
         }
     }
@@ -157,6 +159,10 @@ impl PinnedVersion {
 
     pub fn id(&self) -> HummockVersionId {
         self.version.id
+    }
+
+    pub fn pinned_at(&self) -> Instant {
+        self.guard.pinned_at
     }
 
     pub fn is_valid(&self) -> bool {

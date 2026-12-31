@@ -400,6 +400,11 @@ impl HummockEventHandler {
             compactor_context
                 .storage_opts
                 .max_cached_recent_versions_number,
+            Duration::from_secs(
+                compactor_context
+                    .storage_opts
+                    .max_version_pinning_duration_sec,
+            ),
             state_store_metrics.clone(),
         );
         let buffer_tracker =
@@ -1069,6 +1074,7 @@ mod tests {
     use std::future::poll_fn;
     use std::sync::Arc;
     use std::task::Poll;
+    use std::time::Duration;
 
     use futures::FutureExt;
     use parking_lot::Mutex;
@@ -1163,7 +1169,7 @@ mod tests {
         let mut handler = HummockEventHandler::new_inner(
             unbounded_channel().1,
             metrics.clone(),
-            RecentVersions::new(version, 10, metrics.clone()),
+            RecentVersions::new(version, 10, Duration::MAX, metrics.clone()),
             BufferTracker::from_storage_opts(&opts, &metrics),
             spawn_upload_task,
             refiller,
@@ -1461,7 +1467,7 @@ mod tests {
         let mut event_handler = HummockEventHandler::new_inner(
             observer_event_rx,
             metrics.clone(),
-            RecentVersions::new(pinned_version, 10, metrics.clone()),
+            RecentVersions::new(pinned_version, 10, Duration::MAX, metrics.clone()),
             BufferTracker::from_storage_opts(&storage_opt, &metrics),
             spawn_upload_task,
             refiller,
@@ -1587,7 +1593,7 @@ mod tests {
         let event_handler = HummockEventHandler::new_inner(
             observer_event_rx,
             metrics.clone(),
-            RecentVersions::new(initial_version.clone(), 10, metrics.clone()),
+            RecentVersions::new(initial_version.clone(), 10, Duration::MAX, metrics.clone()),
             BufferTracker::from_storage_opts(&storage_opt, &metrics),
             Arc::new(move |_, info| {
                 assert_eq!(info.epochs.len(), 1);
@@ -1769,7 +1775,7 @@ mod tests {
         let event_handler = HummockEventHandler::new_inner(
             observer_event_rx,
             metrics.clone(),
-            RecentVersions::new(initial_version.clone(), 10, metrics.clone()),
+            RecentVersions::new(initial_version.clone(), 10, Duration::MAX, metrics.clone()),
             buffer_tracker,
             spawn_task,
             refiller,
