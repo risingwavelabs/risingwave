@@ -2108,13 +2108,16 @@ async fn plan_cdc_table_change(
     let before = &change.original_columns;
     let current = &fresh.original_columns;
     let target = &change.new_columns;
+    // Once the column names match, fresh validation skips type normalization.
+    // Compare the catalog directly with the already normalized target first.
+    if current == target {
+        return Ok(None);
+    }
+
     let compatible_add = before.is_subset(current) && current.is_subset(target);
     let compatible_drop = before.is_superset(current) && current.is_superset(target);
     if fresh.new_columns != *target || !(compatible_add || compatible_drop) {
         return Err(err);
-    }
-    if current == target {
-        return Ok(None);
     }
 
     plan(cdc_table_replace_plan_request(
@@ -2360,6 +2363,39 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+    }
+
+    #[tokio::test]
+    async fn test_cdc_revalidation_recognizes_applied_change_with_compatible_types() {
+        // MySQL reports v as INT, but the existing RisingWave column is BIGINT.
+        let mysql_table = |version, names: &[&str]| {
+            let mut table = cdc_table(version, names);
+            table.cdc_table_type = Some(PbCdcTableType::Mysql as _);
+            table.columns[1] = pb_column("v", DataType::Int64);
+            table
+        };
+        let base = &["id", "v"][..];
+        let extended = &["id", "v", "c1"][..];
+        for (before, after) in [(base, extended), (extended, base)] {
+            let table = mysql_table(0, before);
+            let latest = mysql_table(1, after);
+            let event = pb_table_change(cdc_table(0, after).columns);
+
+            let result = plan_cdc_table_change(
+                &table,
+                99,
+                &event,
+                prepare_cdc_table_change(&table, &event),
+                async { Ok(latest) },
+                async |req| {
+                    assert_eq!(req.expected_table_version, Some(0));
+                    Err(Status::failed_precondition("schema advanced"))
+                },
+            )
+            .await
+            .unwrap();
+            assert!(result.is_none());
+        }
     }
 
     #[tokio::test]
