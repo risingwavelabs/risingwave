@@ -33,7 +33,7 @@ use opendal::services::{Azblob, Gcs, S3};
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask, parquet_to_arrow_schema};
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
-use parquet::schema::types::SchemaDescriptor;
+use parquet::schema::types::{SchemaDescriptor, Type};
 use prometheus::core::GenericCounter;
 use risingwave_common::array::StreamChunk;
 use risingwave_common::array::arrow::IcebergArrowConvert;
@@ -227,29 +227,49 @@ pub(crate) fn get_project_mask<'a>(
     schema_descr: &SchemaDescriptor,
     file_columns: &'a Fields,
     case_insensitive: bool,
-) -> (
+) -> ConnectorResult<(
     ProjectionMask,
     Vec<Option<usize>>,
     Vec<ParquetColumnMatch<'a>>,
-) {
+)> {
     let column_matches = match_parquet_columns(columns, file_columns, case_insensitive);
-    let file_indices = column_matches
+    let arrow_indices = column_matches
         .iter()
         .map(|column_match| match column_match.outcome {
             ParquetMatchOutcome::Matched(index) => Some(index),
             _ => None,
         })
         .collect_vec();
-    let projected_indices: BTreeSet<usize> = file_indices.iter().copied().flatten().collect();
-    let batch_indices = file_indices
+    let projected_arrow_indices: BTreeSet<usize> =
+        arrow_indices.iter().copied().flatten().collect();
+    let batch_indices = arrow_indices
         .iter()
-        .map(|file_index| file_index.map(|index| projected_indices.range(..index).count()))
+        .map(|arrow_index| arrow_index.map(|index| projected_arrow_indices.range(..index).count()))
         .collect();
-    (
-        ProjectionMask::roots(schema_descr, projected_indices),
-        batch_indices,
-        column_matches,
-    )
+
+    // Arrow leaves out some root columns when it converts the file schema, such as a struct without
+    // fields, which shifts the positions of the columns after them. Reuse Arrow's own conversion to
+    // find the root columns it keeps, so that `parquet_root_indices` lines up with the Arrow fields.
+    let mut parquet_root_indices = Vec::with_capacity(file_columns.len());
+    for (index, root) in schema_descr.root_schema().get_fields().iter().enumerate() {
+        let root_schema = Type::group_type_builder(schema_descr.name())
+            .with_fields(vec![root.clone()])
+            .build()?;
+        let root_descr = SchemaDescriptor::new(Arc::new(root_schema));
+        if !parquet_to_arrow_schema(&root_descr, None)?
+            .fields
+            .is_empty()
+        {
+            parquet_root_indices.push(index);
+        }
+    }
+    let projection_mask = ProjectionMask::roots(
+        schema_descr,
+        projected_arrow_indices
+            .into_iter()
+            .map(|index| parquet_root_indices[index]),
+    );
+    Ok((projection_mask, batch_indices, column_matches))
 }
 
 fn warn_null_filled_columns(
@@ -396,7 +416,7 @@ pub async fn read_parquet_file(
         file_metadata.schema_descr(),
         &converted_arrow_schema.fields,
         case_insensitive,
-    );
+    )?;
     warn_null_filled_columns(&column_matches, &file_name, source_ctx);
 
     // For the Parquet format, we directly convert from a record batch to a stream chunk.

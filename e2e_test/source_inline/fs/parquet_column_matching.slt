@@ -112,3 +112,59 @@ select id, dup, "Dup" from parquet_column_matching_ambiguous order by id;
 
 statement ok
 drop table parquet_column_matching_ambiguous;
+
+# Arrow leaves out a struct without fields when it converts the schema of a Parquet file, so the
+# columns after it have different positions in the two schemas. Each column must still be read from
+# its own position in the file.
+#
+# The committed fixture `data/empty_struct_column/data.parquet` was generated with the Rust
+# `parquet` crate 58.4.1, because pyarrow refuses to write a struct without fields:
+#   a: struct<> (no fields)
+#   a: int32 = [1, 2]
+#   b: int32 = [10, 20]
+
+statement ok
+create table parquet_column_matching_empty_struct_b (
+    b int
+) with (
+    connector = 'posix_fs',
+    posix_fs.root = 'e2e_test/source_inline/fs/data/empty_struct_column'
+) format plain encode parquet;
+
+query I retry 60 backoff 1s
+select count(*) from parquet_column_matching_empty_struct_b;
+----
+2
+
+query I
+select b from parquet_column_matching_empty_struct_b order by b;
+----
+10
+20
+
+statement ok
+drop table parquet_column_matching_empty_struct_b;
+
+# The struct without fields and the integer column are both named `a`.
+statement ok
+create table parquet_column_matching_empty_struct_ab (
+    a int,
+    b int
+) with (
+    connector = 'posix_fs',
+    posix_fs.root = 'e2e_test/source_inline/fs/data/empty_struct_column'
+) format plain encode parquet;
+
+query I retry 60 backoff 1s
+select count(*) from parquet_column_matching_empty_struct_ab;
+----
+2
+
+query II
+select a, b from parquet_column_matching_empty_struct_ab order by a;
+----
+1 10
+2 20
+
+statement ok
+drop table parquet_column_matching_empty_struct_ab;
