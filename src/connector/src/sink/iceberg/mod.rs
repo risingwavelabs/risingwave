@@ -280,6 +280,11 @@ impl Sink for IcebergSink {
         let table = self.create_and_validate_table().await?;
         self.config
             .validate_manifest_rewrite_format(table.metadata().format_version())?;
+        // `validate` runs only when the sink is created, so a non-empty table here holds rows
+        // the new sink's pk index does not know about.
+        if self.config.enable_pk_index {
+            validate_pk_index_target_table_is_empty(&table).await?;
+        }
         Ok(())
     }
 
