@@ -26,9 +26,11 @@ use super::{ExprRewritable, generic};
 use crate::expr::Expr;
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
 use crate::optimizer::plan_node::{
-    PlanBase, PlanTreeNodeBinary, StreamNode, StreamPlanRef as PlanRef,
+    PlanBase, PlanTreeNodeBinary, PlanTreeNodeUnary, StreamNode, StreamPlanRef as PlanRef,
 };
-use crate::optimizer::property::{MonotonicityMap, StreamKind, WatermarkColumns};
+use crate::optimizer::property::{
+    MonotonicityDerivation, MonotonicityMap, StreamKind, WatermarkColumns, analyze_monotonicity,
+};
 use crate::stream_fragmenter::BuildFragmentGraphState;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -70,6 +72,22 @@ impl StreamDynamicFilter {
             core,
             cleaned_by_watermark,
         })
+    }
+
+    // A watermarked scalar subquery need not be a clock. Trace the projected
+    // column through expressions such as date_trunc('hour', now()).
+    fn follows_now(plan: &PlanRef, column: usize) -> bool {
+        if let Some(exchange) = plan.as_stream_exchange() {
+            return Self::follows_now(&exchange.input(), column);
+        }
+        if let Some(project) = plan.as_stream_project() {
+            return match analyze_monotonicity(&project.exprs()[column]) {
+                MonotonicityDerivation::FollowingInput(i) => Self::follows_now(&project.input(), i),
+                _ => false,
+            };
+        }
+        // StreamNow is append-only for generate_series and retractable for NOW().
+        plan.as_stream_now().is_some() && !plan.append_only()
     }
 
     fn derive_watermark_columns(core: &DynamicFilter<PlanRef>) -> WatermarkColumns {
@@ -174,6 +192,24 @@ impl StreamNode for StreamDynamicFilter {
         let left_table = infer_left_internal_table_catalog(&self.base, left_index)
             .with_id(state.gen_table_id_wrapped());
         let right = self.right();
+        let limit = self
+            .base
+            .ctx()
+            .session_ctx()
+            .config()
+            .streaming_temporal_filter_scan_rows_per_epoch();
+        // With a strict lower bound, rows equal to the initial cutoff survive
+        // watermark cleanup even though they were never emitted.
+        let temporal_filter_scan_rows_per_epoch = if limit > 0
+            && cleaned_by_watermark
+            && self.core.comparator() == ExprType::GreaterThanOrEqual
+            && right.columns_monotonicity()[0].is_non_decreasing()
+            && Self::follows_now(&right, 0)
+        {
+            limit
+        } else {
+            0
+        };
         let right_table = infer_right_internal_table_catalog(right.plan_base())
             .with_id(state.gen_table_id_wrapped());
         #[expect(deprecated)]
@@ -184,6 +220,7 @@ impl StreamNode for StreamDynamicFilter {
             right_table: Some(right_table.to_internal_table_prost()),
             condition_always_relax: false, // deprecated
             cleaned_by_watermark,
+            temporal_filter_scan_rows_per_epoch,
         }))
     }
 }
@@ -191,3 +228,61 @@ impl StreamNode for StreamDynamicFilter {
 impl ExprRewritable<Stream> for StreamDynamicFilter {}
 
 impl ExprVisitable for StreamDynamicFilter {}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::types::{DataType, Interval, Timestamptz};
+
+    use super::*;
+    use crate::OptimizerContext;
+    use crate::expr::{ExprImpl, FunctionCall, InputRef};
+    use crate::optimizer::plan_node::{StreamExchange, StreamNow, StreamProject};
+    use crate::optimizer::property::Distribution;
+
+    #[tokio::test]
+    async fn test_temporal_filter_scan_limit() {
+        let ctx = OptimizerContext::mock();
+        let now: PlanRef = StreamNow::new(generic::Now::update_current(ctx.clone())).into();
+        let hourly = |zone: &str| -> PlanRef {
+            let cutoff = FunctionCall::new(
+                ExprType::DateTrunc,
+                vec![
+                    ExprImpl::literal_varchar("hour".into()),
+                    InputRef::new(0, DataType::Timestamptz).into(),
+                    ExprImpl::literal_varchar(zone.into()),
+                ],
+            )
+            .unwrap();
+            StreamProject::new(generic::Project::new(vec![cutoff.into()], now.clone())).into()
+        };
+        let limit = |op, input| {
+            let right = StreamExchange::new(input, Distribution::Broadcast).into();
+            let core = DynamicFilter::new(op, 0, now.clone(), right);
+            let filter = StreamDynamicFilter::new(core).unwrap();
+            let NodeBody::DynamicFilter(node) =
+                filter.to_stream_prost_body(&mut BuildFragmentGraphState::default())
+            else {
+                unreachable!()
+            };
+            node.temporal_filter_scan_rows_per_epoch
+        };
+
+        let ge = ExprType::GreaterThanOrEqual;
+        assert_eq!(limit(ge, hourly("UTC")), 0);
+        ctx.session_ctx()
+            .set_config("streaming_temporal_filter_scan_rows_per_epoch", "64".into())
+            .unwrap();
+        assert_eq!(limit(ge, now.clone()), 64);
+        assert_eq!(limit(ge, hourly("UTC")), 64);
+        assert_eq!(limit(ge, hourly("America/New_York")), 0);
+        assert_eq!(limit(ExprType::GreaterThan, now.clone()), 0);
+        assert_eq!(limit(ExprType::LessThan, now.clone()), 0);
+
+        let series = StreamNow::new(generic::Now::generate_series(
+            ctx,
+            Timestamptz::from_secs(0).unwrap(),
+            Interval::from_month_day_usec(0, 0, 1_000_000),
+        ));
+        assert_eq!(limit(ge, series.into()), 0);
+    }
+}

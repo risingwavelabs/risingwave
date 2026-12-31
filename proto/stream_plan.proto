@@ -807,6 +807,9 @@ message DynamicFilterNode {
   bool condition_always_relax = 5 [deprecated = true];
   // Whether the dynamic filter can clean its left state table by watermark.
   bool cleaned_by_watermark = 6;
+  // Per-actor expiration scan limit for >= against a non-decreasing, watermarked NOW() expression.
+  // Zero preserves the original single-epoch scan, including for older plans.
+  uint32 temporal_filter_scan_rows_per_epoch = 7;
 }
 
 // Delta join with two indexes. This is a pseudo plan node generated on frontend. On meta

@@ -81,6 +81,7 @@ impl ExecutorBuilder for DynamicFilterExecutorBuilder {
             params.config.developer.chunk_size,
             cleaned_by_watermark,
         )
+        .with_temporal_filter_scan_limit(node.temporal_filter_scan_rows_per_epoch)
         .boxed();
 
         Ok((params.info, exec).into())
