@@ -88,3 +88,31 @@
   expected_outputs:
     - batch_plan
     - stream_error
+- sql: |
+    select * from internal_backfill_progress() WITH ORDINALITY;
+  expected_outputs:
+  - binder_error
+- sql: |
+    select * from internal_source_backfill_progress() WITH ORDINALITY;
+  expected_outputs:
+  - binder_error
+- sql: |
+    select * from internal_get_channel_delta_stats() WITH ORDINALITY;
+  expected_outputs:
+  - binder_error
+- sql: |
+    select * from file_scan('parquet', 's3', 'us-east-1', 'ak', 'sk', 's3://bucket/f.parquet') WITH ORDINALITY;
+  expected_outputs:
+  - binder_error
+- sql: |
+    select * from postgres_query('localhost', '5432', 'user', 'pw', 'db', 'select 1') WITH ORDINALITY;
+  expected_outputs:
+  - binder_error
+- sql: |
+    select * from mysql_query('localhost', '3306', 'user', 'pw', 'db', 'select 1') WITH ORDINALITY;
+  expected_outputs:
+  - binder_error
+- sql: |
+    select * from rw_catalog.internal_backfill_progress() WITH ORDINALITY;
+  expected_outputs:
+  - binder_error

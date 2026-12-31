@@ -98,6 +98,23 @@ impl Binder {
             .into());
         }
 
+        // These functions are not planned as `ProjectSet`, so they cannot produce the ordinality
+        // column. Match the last name part, as they can also be called with a schema.
+        let base_name = name.0.last().unwrap().real_value();
+        if with_ordinality
+            && (base_name.eq_ignore_ascii_case("file_scan")
+                || matches!(
+                    base_name.as_str(),
+                    "postgres_query"
+                        | "mysql_query"
+                        | "internal_backfill_progress"
+                        | "internal_source_backfill_progress"
+                        | "internal_get_channel_delta_stats"
+                ))
+        {
+            bail_not_implemented!("WITH ORDINALITY for table function {}", base_name);
+        }
+
         self.push_context();
         let mut clause = Some(Clause::From);
         std::mem::swap(&mut self.context.clause, &mut clause);
