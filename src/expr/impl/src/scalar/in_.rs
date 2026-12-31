@@ -114,13 +114,14 @@ fn build(return_type: DataType, children: Vec<BoxedExpression>) -> Result<BoxedE
     let mut iter = children.into_iter();
     let left_expr = iter.next().unwrap();
     let mut data = Vec::with_capacity(iter.size_hint().0);
-    let data_chunk = DataChunk::new_dummy(1);
+    let empty_row = OwnedRow::empty();
     for child in iter {
         let BoxedExpression::Sync(child) = child else {
             bail!("IN set expression must be sync")
         };
-        let array = child.eval(&data_chunk)?;
-        let datum = array.value_at(0).to_owned_datum();
+        // Use row evaluation so that short-circuited sub-expressions (e.g. `false AND $0`), which
+        // the frontend still treats as constant, are not evaluated against the empty input.
+        let datum = child.eval_row(&empty_row)?;
         data.push(datum);
     }
     Ok(match left_expr {
@@ -136,7 +137,7 @@ fn build(return_type: DataType, children: Vec<BoxedExpression>) -> Result<BoxedE
 #[cfg(test)]
 mod tests {
     use risingwave_common::array::DataChunk;
-    use risingwave_common::row::Row;
+    use risingwave_common::row::{OwnedRow, Row};
     use risingwave_common::test_prelude::DataChunkTestExt;
     use risingwave_common::types::ToOwnedDatum;
     use risingwave_common::util::iter_util::ZipEqDebug;
@@ -164,6 +165,25 @@ mod tests {
             let result = expr.eval_row(&row.to_owned_row()).await.unwrap();
             assert_eq!(result, expected.datum_at(0).to_owned_datum());
         }
+    }
+
+    #[tokio::test]
+    async fn test_in_expr_short_circuit_set_item() {
+        // `false IN (false AND $0)`: the set item references a column but is short-circuited.
+        let expr =
+            build_from_pretty("(in:boolean false:boolean (and:boolean false:boolean $0:boolean))");
+        let input = DataChunk::from_pretty(
+            "B
+             t
+             f
+             .",
+        );
+        let output = expr.eval(&input).await.unwrap();
+        for i in 0..3 {
+            assert_eq!(output.datum_at(i), Some(true.into()));
+        }
+        let result = expr.eval_row(&OwnedRow::empty()).await.unwrap();
+        assert_eq!(result, Some(true.into()));
     }
 
     #[tokio::test]
