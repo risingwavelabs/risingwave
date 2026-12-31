@@ -56,6 +56,7 @@ INSERT INTO t_pending_alter VALUES (4, 5, 6, 'seven');
 statement ok
 FLUSH;
 
+# Do not read `d`: until the next commit, this fails for rows that are already in Iceberg (#28651).
 # The commit to Iceberg can finish after the schema change returns, so retry the first read.
 query III retry 30 backoff 1s
 SELECT a, b, c FROM t_pending_alter ORDER BY a;
