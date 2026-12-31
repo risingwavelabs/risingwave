@@ -254,6 +254,12 @@ impl<PlanRef: GenericPlanRef> GenericPlanNode for Agg<PlanRef> {
 
     fn functional_dependency(&self) -> FunctionalDependencySet {
         let output_len = self.output_len();
+        if !self.grouping_sets.is_empty() {
+            // Each grouping set outputs NULL for the group key columns it doesn't contain, so input
+            // FDs may no longer hold. The group key may not be a key of the output either, because
+            // these NULLs are indistinguishable from NULLs in the input.
+            return FunctionalDependencySet::new(output_len);
+        }
         let _input_len = self.input.schema().len();
         let mut fd_set =
             FunctionalDependencySet::with_key(output_len, &(0..self.group_key.len()).collect_vec());

@@ -47,3 +47,21 @@
     explain (verbose) create index mv_idx on t1(v2, v1);
   expected_outputs:
     - explain_output
+# The primary key does not determine `name` after `ROLLUP`, since `name` is NULL in the subtotals.
+- name: test functional dependency for order key pruning (grouping sets, input fd)
+  sql: |
+    create table t1 (id int primary key, name varchar, amount int);
+    select id, name, sum(amount) as s from t1 group by rollup (id, name) order by id, name limit 1;
+  expected_outputs:
+    - logical_plan
+    - stream_plan
+    - batch_plan
+# The group key does not determine `s` after `ROLLUP`, since `k` can be NULL in both `t1` and the subtotal.
+- name: test functional dependency for order key pruning (grouping sets, group key)
+  sql: |
+    create table t1 (k int, amount int);
+    select k, sum(amount) as s from t1 group by rollup (k) order by k, s limit 1;
+  expected_outputs:
+    - logical_plan
+    - stream_plan
+    - batch_plan
