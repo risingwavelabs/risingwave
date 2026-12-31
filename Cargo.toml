@@ -171,10 +171,10 @@ hashbrown0_16 = { package = "hashbrown", version = "0.16.1", features = [
 ] }
 hytra = "0.1"
 # branch dev_rebase_main_20260807
-iceberg = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "6e974ce0b94b93a3bf0a1c5005628529794a96d4" }
-iceberg-catalog-glue = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "6e974ce0b94b93a3bf0a1c5005628529794a96d4" }
-iceberg-catalog-rest = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "6e974ce0b94b93a3bf0a1c5005628529794a96d4" }
-iceberg-storage-opendal = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "6e974ce0b94b93a3bf0a1c5005628529794a96d4", features = [
+iceberg = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "32065884199a4ffff35386af4ec4951ff91ee37d" }
+iceberg-catalog-glue = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "32065884199a4ffff35386af4ec4951ff91ee37d" }
+iceberg-catalog-rest = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "32065884199a4ffff35386af4ec4951ff91ee37d" }
+iceberg-storage-opendal = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "32065884199a4ffff35386af4ec4951ff91ee37d", features = [
     "opendal-azblob",
     "opendal-azdls",
     "opendal-fs",

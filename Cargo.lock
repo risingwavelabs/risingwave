@@ -6828,7 +6828,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.10.0"
-source = "git+https://github.com/risingwavelabs/iceberg-rust.git?rev=6e974ce0b94b93a3bf0a1c5005628529794a96d4#6e974ce0b94b93a3bf0a1c5005628529794a96d4"
+source = "git+https://github.com/risingwavelabs/iceberg-rust.git?rev=32065884199a4ffff35386af4ec4951ff91ee37d#32065884199a4ffff35386af4ec4951ff91ee37d"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -6887,7 +6887,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-glue"
 version = "0.10.0"
-source = "git+https://github.com/risingwavelabs/iceberg-rust.git?rev=6e974ce0b94b93a3bf0a1c5005628529794a96d4#6e974ce0b94b93a3bf0a1c5005628529794a96d4"
+source = "git+https://github.com/risingwavelabs/iceberg-rust.git?rev=32065884199a4ffff35386af4ec4951ff91ee37d#32065884199a4ffff35386af4ec4951ff91ee37d"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6902,7 +6902,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.10.0"
-source = "git+https://github.com/risingwavelabs/iceberg-rust.git?rev=6e974ce0b94b93a3bf0a1c5005628529794a96d4#6e974ce0b94b93a3bf0a1c5005628529794a96d4"
+source = "git+https://github.com/risingwavelabs/iceberg-rust.git?rev=32065884199a4ffff35386af4ec4951ff91ee37d#32065884199a4ffff35386af4ec4951ff91ee37d"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6924,7 +6924,7 @@ dependencies = [
 [[package]]
 name = "iceberg-compaction-core"
 version = "0.1.0"
-source = "git+https://github.com/nimtable/iceberg-compaction.git?rev=6266b43366d0b1ff11ef24f690528134babfbf47#6266b43366d0b1ff11ef24f690528134babfbf47"
+source = "git+https://github.com/nimtable/iceberg-compaction.git?rev=68984242a96d1be6652344a113f5bd114607474a#68984242a96d1be6652344a113f5bd114607474a"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -6953,7 +6953,7 @@ dependencies = [
 [[package]]
 name = "iceberg-datafusion"
 version = "0.10.0"
-source = "git+https://github.com/risingwavelabs/iceberg-rust.git?rev=6e974ce0b94b93a3bf0a1c5005628529794a96d4#6e974ce0b94b93a3bf0a1c5005628529794a96d4"
+source = "git+https://github.com/risingwavelabs/iceberg-rust.git?rev=32065884199a4ffff35386af4ec4951ff91ee37d#32065884199a4ffff35386af4ec4951ff91ee37d"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6969,7 +6969,7 @@ dependencies = [
 [[package]]
 name = "iceberg-storage-opendal"
 version = "0.10.0"
-source = "git+https://github.com/risingwavelabs/iceberg-rust.git?rev=6e974ce0b94b93a3bf0a1c5005628529794a96d4#6e974ce0b94b93a3bf0a1c5005628529794a96d4"
+source = "git+https://github.com/risingwavelabs/iceberg-rust.git?rev=32065884199a4ffff35386af4ec4951ff91ee37d#32065884199a4ffff35386af4ec4951ff91ee37d"
 dependencies = [
  "anyhow",
  "async-trait",

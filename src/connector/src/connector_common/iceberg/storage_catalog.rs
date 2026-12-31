@@ -20,9 +20,10 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::TryStreamExt;
 use iceberg::io::{
     AZBLOB_ACCOUNT_KEY, AZBLOB_ACCOUNT_NAME, AZBLOB_ENDPOINT, FileIO, FileIOBuilder,
@@ -74,7 +75,15 @@ pub struct StorageCatalogAzblobConfig {
     endpoint: Option<String>,
 }
 
-/// File system catalog.
+/// File system catalog, with the file layout of Iceberg's `HadoopCatalog`.
+///
+/// Version `N` of a table is the file `metadata/v{N}.metadata.json`. A commit creates the file of
+/// the next version, which only succeeds if that file does not exist, so concurrent commits
+/// conflict instead of overwriting each other.
+///
+/// `metadata/version-hint.text` is written after the commit and only saves readers from
+/// searching the latest version. It can be missing or too low, because a writer can die before it
+/// writes the hint or write it late.
 #[derive(Debug)]
 pub struct StorageCatalog {
     warehouse: String,
@@ -140,28 +149,13 @@ impl StorageCatalog {
         Ok(StorageCatalog { warehouse, file_io })
     }
 
-    /// Check if version hint file exist.
-    ///
-    /// `table_path`: relative path of table dir under warehouse root.
-    async fn is_version_hint_exist(&self, table_path: &str) -> Result<bool> {
-        self.file_io
-            .exists(format!("{table_path}/metadata/version-hint.text").as_str())
-            .await
-            .map_err(|err| {
-                Error::new(
-                    ErrorKind::DataInvalid,
-                    format!("check if version hint exist failed: {}", err.as_report()),
-                )
-            })
-    }
-
     /// Read version hint of table.
     ///
     /// `table_path`: relative path of table dir under warehouse root.
     async fn read_version_hint(&self, table_path: &str) -> Result<i32> {
         let content = self
             .file_io
-            .new_input(format!("{table_path}/metadata/version-hint.text").as_str())?
+            .new_input(version_hint_path(table_path))?
             .read()
             .await?;
         let version_hint = String::from_utf8(content.to_vec()).map_err(|err| {
@@ -179,10 +173,6 @@ impl StorageCatalog {
             .map_err(|_| Error::new(ErrorKind::DataInvalid, "parse version hint failed"))
     }
 
-    pub fn file_io(&self) -> &FileIO {
-        &self.file_io
-    }
-
     fn namespace_path(&self, namespace: &NamespaceIdent) -> String {
         std::iter::once(self.warehouse.trim_end_matches('/'))
             .chain(namespace.iter().map(String::as_str))
@@ -193,36 +183,133 @@ impl StorageCatalog {
         format!("{}/{}", self.namespace_path(&table.namespace), table.name)
     }
 
-    async fn commit_table(&self, table_path: &str, next_metadata: TableMetadata) -> Result<()> {
-        let current_version = if self.is_version_hint_exist(table_path).await? {
+    /// Find the latest committed version of a table, going forward from the version hint.
+    async fn latest_version(&self, table_path: &str) -> Result<i32> {
+        let mut version = if self.file_io.exists(version_hint_path(table_path)).await? {
             self.read_version_hint(table_path).await?
         } else {
+            0
+        };
+        while self
+            .file_io
+            .exists(metadata_file_path(table_path, version + 1))
+            .await?
+        {
+            version += 1;
+        }
+        if version == 0 {
             return Err(Error::new(
                 ErrorKind::DataInvalid,
-                "no version hint found for table",
+                format!("no version hint or metadata file found for table {table_path}"),
             ));
-        };
+        }
+        Ok(version)
+    }
 
-        // # NOTE
-        // Iceberg rust didn't support rename operation now, so this commit operation is not atomic.
-        let final_metadata_file_path = format!(
-            "{table_path}/metadata/v{}.metadata.json",
-            current_version + 1
-        );
-        self.file_io()
-            .new_output(final_metadata_file_path)?
-            .write(serde_json::to_string(&next_metadata)?.into())
+    async fn load_metadata(&self, table_path: &str, version: i32) -> Result<TableMetadata> {
+        let content = self
+            .file_io
+            .new_input(metadata_file_path(table_path, version))?
+            .read()
             .await?;
+        Ok(serde_json::from_slice(&content)?)
+    }
 
-        // write version hint
-        let final_file_path = format!("{table_path}/metadata/version-hint.text");
-        self.file_io()
-            .new_output(final_file_path)?
-            .write(format!("{}", current_version + 1).into())
+    fn build_table(&self, table: &TableIdent, metadata: TableMetadata) -> Result<Table> {
+        Table::builder()
+            .metadata(metadata)
+            .identifier(table.clone())
+            .file_io(self.file_io.clone())
+            .runtime(Runtime::try_current()?)
+            // Only support readonly table for storage catalog now.
+            .readonly(true)
+            .build()
+    }
+
+    /// Commit `metadata` as the given version. Returns `false` if this version already exists.
+    async fn try_commit(
+        &self,
+        table_path: &str,
+        version: i32,
+        metadata: &TableMetadata,
+    ) -> Result<bool> {
+        let path = metadata_file_path(table_path, version);
+        let content = Bytes::from(serde_json::to_vec(metadata)?);
+        let output = self.file_io.new_output(&path)?;
+        match output.write_if_not_exists(content.clone()).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::PreconditionFailed => {
+                // If the response to a successful write is lost, the retry in the storage layer
+                // finds the file of this commit.
+                if output.to_input_file().read().await? != content {
+                    return Ok(false);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::FeatureUnsupported => {
+                static WARN_ONCE: Once = Once::new();
+                WARN_ONCE.call_once(|| {
+                    tracing::warn!(
+                        path,
+                        error = %err.as_report(),
+                        "object store does not support conditional writes, concurrent commits to an Iceberg table in a storage catalog can be lost",
+                    );
+                });
+                if output.exists().await? {
+                    return Ok(false);
+                }
+                output.write(content).await?;
+            }
+            Err(err) => return Err(err),
+        }
+
+        // The table is committed, so an outdated hint must not fail the commit.
+        if let Err(err) = self
+            .file_io
+            .new_output(version_hint_path(table_path))?
+            .write(version.to_string().into())
+            .await
+        {
+            tracing::warn!(
+                path,
+                error = %err.as_report(),
+                "failed to write the version hint of an Iceberg table",
+            );
+        }
+        Ok(true)
+    }
+
+    /// Remove the metadata files of a dropped table from the path of a new one. A commit that runs
+    /// while the table is dropped can leave them, and they look like later versions of the new table.
+    async fn remove_dropped_metadata(&self, table_path: &str) -> Result<()> {
+        let entries: Vec<_> = self
+            .file_io
+            .list(format!("{table_path}/metadata"), false)
+            .await?
+            .try_collect()
             .await?;
-
+        // The first version is always written first, so with it the files belong to a table that has
+        // been created at the same time.
+        if entries
+            .iter()
+            .any(|entry| entry.path.ends_with("/v1.metadata.json"))
+        {
+            return Ok(());
+        }
+        for entry in entries {
+            if entry.path.ends_with(".metadata.json") {
+                self.file_io.delete(&entry.path).await?;
+            }
+        }
         Ok(())
     }
+}
+
+fn metadata_file_path(table_path: &str, version: i32) -> String {
+    format!("{table_path}/metadata/v{version}.metadata.json")
+}
+
+fn version_hint_path(table_path: &str) -> String {
+    format!("{table_path}/metadata/version-hint.text")
 }
 
 #[async_trait]
@@ -307,22 +394,24 @@ impl Catalog for StorageCatalog {
             .properties
             .remove(TableProperties::PROPERTY_FORMAT_VERSION);
 
-        // Create the metadata directory
-        let metadata_path = format!("{table_path}/metadata");
-
-        // Create the initial table metadata
         let table_metadata = TableMetadataBuilder::from_table_creation(creation)?.build()?;
 
-        // Write the initial metadata file
-        let metadata_file_path = format!("{metadata_path}/v1.metadata.json");
-        let metadata_json = serde_json::to_string(&table_metadata.metadata)?;
-        let output = self.file_io.new_output(&metadata_file_path)?;
-        output.write(metadata_json.into()).await?;
-
-        // Write the version hint file
-        let version_hint_path = format!("{table_path}/metadata/version-hint.text");
-        let version_hint_output = self.file_io.new_output(&version_hint_path)?;
-        version_hint_output.write("1".into()).await?;
+        let already_exists = || {
+            Error::new(
+                ErrorKind::TableAlreadyExists,
+                format!("table {table_ident} already exists"),
+            )
+        };
+        if self.table_exists(&table_ident).await? {
+            return Err(already_exists());
+        }
+        self.remove_dropped_metadata(&table_path).await?;
+        if !self
+            .try_commit(&table_path, 1, &table_metadata.metadata)
+            .await?
+        {
+            return Err(already_exists());
+        }
 
         Table::builder()
             .metadata(table_metadata.metadata)
@@ -335,28 +424,9 @@ impl Catalog for StorageCatalog {
     /// Load table from the catalog.
     async fn load_table(&self, table: &TableIdent) -> iceberg::Result<Table> {
         let table_path = self.table_path(table);
-        let path = if self.is_version_hint_exist(&table_path).await? {
-            let version_hint = self.read_version_hint(&table_path).await?;
-            format!("{table_path}/metadata/v{}.metadata.json", version_hint)
-        } else {
-            return Err(Error::new(
-                ErrorKind::DataInvalid,
-                "no version hint found for table",
-            ));
-        };
-
-        let metadata_file = self.file_io.new_input(path)?;
-        let metadata_file_content = metadata_file.read().await?;
-        let table_metadata = serde_json::from_slice::<TableMetadata>(&metadata_file_content)?;
-
-        Table::builder()
-            .metadata(table_metadata)
-            .identifier(table.clone())
-            .file_io(self.file_io.clone())
-            .runtime(Runtime::try_current()?)
-            // Only support readonly table for storage catalog now.
-            .readonly(true)
-            .build()
+        let version = self.latest_version(&table_path).await?;
+        let metadata = self.load_metadata(&table_path, version).await?;
+        self.build_table(table, metadata)
     }
 
     /// Drop a table from the catalog.
@@ -375,13 +445,12 @@ impl Catalog for StorageCatalog {
     /// Check if a table exists in the catalog.
     async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
         let table_path = self.table_path(table);
-        let metadata_path = format!("{table_path}/metadata/version-hint.text");
-        self.file_io.exists(&metadata_path).await.map_err(|err| {
-            Error::new(
-                ErrorKind::Unexpected,
-                format!("Failed to check if table exists: {}", err.as_report()),
-            )
-        })
+        // The hint is missing if the creation was interrupted after the first version.
+        Ok(self.file_io.exists(version_hint_path(&table_path)).await?
+            || self
+                .file_io
+                .exists(metadata_file_path(&table_path, 1))
+                .await?)
     }
 
     /// Rename a table in the catalog.
@@ -391,11 +460,12 @@ impl Catalog for StorageCatalog {
 
     /// Update a table to the catalog.
     async fn update_table(&self, mut commit: TableCommit) -> iceberg::Result<Table> {
-        let table = self.load_table(commit.identifier()).await?;
+        let table_path = self.table_path(commit.identifier());
+        let version = self.latest_version(&table_path).await?;
+        let metadata = self.load_metadata(&table_path, version).await?;
         let requirements = commit.take_requirements();
         let updates = commit.take_updates();
 
-        let metadata = table.metadata().clone();
         for requirement in requirements {
             requirement.check(Some(&metadata))?;
         }
@@ -405,13 +475,21 @@ impl Catalog for StorageCatalog {
             metadata_builder = update.apply(metadata_builder)?;
         }
 
-        self.commit_table(
-            &self.table_path(table.identifier()),
-            metadata_builder.build()?.metadata,
-        )
-        .await?;
+        let metadata = metadata_builder.build()?.metadata;
+        // The checks above only hold for the loaded version, so this must be the version after it.
+        if !self.try_commit(&table_path, version + 1, &metadata).await? {
+            return Err(Error::new(
+                ErrorKind::CatalogCommitConflicts,
+                format!(
+                    "version {} of table {} has been committed concurrently",
+                    version + 1,
+                    commit.identifier()
+                ),
+            )
+            .with_retryable(true));
+        }
 
-        self.load_table(commit.identifier()).await
+        self.build_table(commit.identifier(), metadata)
     }
 
     async fn register_table(
@@ -428,42 +506,230 @@ impl Catalog for StorageCatalog {
 
 #[cfg(test)]
 mod tests {
+    use iceberg::io::{MemoryStorageFactory, StorageFactory};
     use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
+    use iceberg::transaction::{ApplyTransactionAction, Transaction};
 
     use super::*;
 
-    #[cfg_attr(madsim, ignore = "requires Iceberg's native Tokio runtime")]
-    #[tokio::test]
-    async fn test_list_tables() {
-        let catalog = StorageCatalog {
+    fn catalog_with(storage: impl StorageFactory + 'static) -> StorageCatalog {
+        StorageCatalog {
             warehouse: "memory:/warehouse/".to_owned(),
-            file_io: FileIOBuilder::new(Arc::new(OpenDalStorageFactory::memory())).build(),
-        };
+            file_io: FileIOBuilder::new(Arc::new(storage)).build(),
+        }
+    }
+
+    fn memory_catalog() -> StorageCatalog {
+        catalog_with(OpenDalStorageFactory::memory())
+    }
+
+    fn table_ident() -> TableIdent {
+        TableIdent::from_strs(["db", "t"]).unwrap()
+    }
+
+    async fn create_table(catalog: &StorageCatalog, table: &TableIdent) -> Result<Table> {
         let schema = Schema::builder()
             .with_fields(vec![
                 NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
             ])
             .build()
             .unwrap();
+        let creation = TableCreation::builder()
+            .name(table.name().to_owned())
+            .location(catalog.table_path(table))
+            .schema(schema)
+            // Many conflicts must not exhaust the retries of a transaction.
+            .properties([
+                ("commit.retry.num-retries".to_owned(), "100".to_owned()),
+                ("commit.retry.min-wait-ms".to_owned(), "1".to_owned()),
+                ("commit.retry.max-wait-ms".to_owned(), "10".to_owned()),
+            ])
+            .build();
+        catalog.create_table(table.namespace(), creation).await
+    }
+
+    /// Commits a change that can be found again in the table, whatever is committed after it.
+    async fn set_property(catalog: &StorageCatalog, key: &str) -> Result<Table> {
+        let table = catalog.load_table(&table_ident()).await?;
+        let txn = Transaction::new(&table);
+        txn.update_table_properties()
+            .set(key.to_owned(), "true".to_owned())
+            .apply(txn)?
+            .commit(catalog)
+            .await
+    }
+
+    async fn write_file(catalog: &StorageCatalog, path: String, content: impl Into<Bytes>) {
+        let output = catalog.file_io.new_output(path).unwrap();
+        output.write(content.into()).await.unwrap();
+    }
+
+    async fn check_concurrent_commits(catalog: StorageCatalog) {
+        let table = create_table(&catalog, &table_ident()).await.unwrap();
+        let path = catalog.table_path(&table_ident());
+
+        // Of two commits that are based on the same version, only the first one succeeds.
+        let with_property = |key: &str| {
+            let builder = table.metadata().clone().into_builder(None);
+            let properties = HashMap::from([(key.to_owned(), "true".to_owned())]);
+            let builder = builder.set_properties(properties).unwrap();
+            builder.build().unwrap().metadata
+        };
+        assert!(
+            catalog
+                .try_commit(&path, 2, &with_property("first"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !catalog
+                .try_commit(&path, 2, &with_property("second"))
+                .await
+                .unwrap()
+        );
+        let table = set_property(&catalog, "second").await.unwrap();
+        assert_eq!(catalog.latest_version(&path).await.unwrap(), 3);
+        for key in ["first", "second"] {
+            assert!(table.metadata().properties().contains_key(key));
+        }
+    }
+
+    #[cfg_attr(madsim, ignore = "requires Iceberg's native Tokio runtime")]
+    #[tokio::test]
+    async fn test_commits_from_the_same_version_conflict() {
+        check_concurrent_commits(memory_catalog()).await;
+        // This storage does not support conditional writes.
+        check_concurrent_commits(catalog_with(MemoryStorageFactory)).await;
+    }
+
+    #[cfg_attr(madsim, ignore = "requires Iceberg's native Tokio runtime")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_no_concurrent_commit_is_lost() {
+        let catalog = Arc::new(memory_catalog());
+        create_table(&catalog, &table_ident()).await.unwrap();
+        let writers = (0..4).map(|writer| {
+            let catalog = catalog.clone();
+            tokio::spawn(async move {
+                for commit in 0..20 {
+                    set_property(&catalog, &format!("{writer}-{commit}"))
+                        .await
+                        .unwrap();
+                }
+            })
+        });
+        futures::future::try_join_all(writers).await.unwrap();
+
+        let table = catalog.load_table(&table_ident()).await.unwrap();
+        for (writer, commit) in (0..4).cartesian_product(0..20) {
+            let key = format!("{writer}-{commit}");
+            assert!(table.metadata().properties().contains_key(&key), "{key}");
+        }
+        let path = catalog.table_path(&table_ident());
+        assert_eq!(catalog.latest_version(&path).await.unwrap(), 81);
+    }
+
+    #[cfg_attr(madsim, ignore = "requires Iceberg's native Tokio runtime")]
+    #[tokio::test]
+    async fn test_outdated_version_hint() {
+        let catalog = memory_catalog();
+        create_table(&catalog, &table_ident()).await.unwrap();
+        let hint = version_hint_path(&catalog.table_path(&table_ident()));
+
+        // The creation is interrupted before the hint is written.
+        catalog.file_io.delete(&hint).await.unwrap();
+        assert!(catalog.table_exists(&table_ident()).await.unwrap());
+
+        // A late writer sets the hint back, or a commit is interrupted before it writes the hint.
+        set_property(&catalog, "a").await.unwrap();
+        set_property(&catalog, "b").await.unwrap();
+        write_file(&catalog, hint.clone(), "1").await;
+        let table = set_property(&catalog, "c").await.unwrap();
+        for key in ["a", "b", "c"] {
+            assert!(table.metadata().properties().contains_key(key));
+        }
+        assert_eq!(
+            catalog
+                .file_io
+                .new_input(hint)
+                .unwrap()
+                .read()
+                .await
+                .unwrap(),
+            "4"
+        );
+    }
+
+    #[cfg_attr(madsim, ignore = "requires Iceberg's native Tokio runtime")]
+    #[tokio::test]
+    async fn test_commit_with_lost_response_succeeds() {
+        let catalog = memory_catalog();
+        let table = create_table(&catalog, &table_ident()).await.unwrap();
+        let path = catalog.table_path(&table_ident());
+        // The first attempt has written the file, and the retry sends the same content.
+        let content = serde_json::to_vec(table.metadata()).unwrap();
+        write_file(&catalog, metadata_file_path(&path, 2), content).await;
+        assert!(
+            catalog
+                .try_commit(&path, 2, table.metadata())
+                .await
+                .unwrap()
+        );
+    }
+
+    #[cfg_attr(madsim, ignore = "requires Iceberg's native Tokio runtime")]
+    #[tokio::test]
+    async fn test_create_existing_table_fails() {
+        let catalog = memory_catalog();
+        create_table(&catalog, &table_ident()).await.unwrap();
+        let err = create_table(&catalog, &table_ident()).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TableAlreadyExists);
+
+        // A creation that has not seen the table yet must not remove its commits.
+        let table = set_property(&catalog, "a").await.unwrap();
+        let path = catalog.table_path(&table_ident());
+        catalog.remove_dropped_metadata(&path).await.unwrap();
+        let loaded = catalog.load_table(&table_ident()).await.unwrap();
+        assert_eq!(loaded.metadata(), table.metadata());
+    }
+
+    #[cfg_attr(madsim, ignore = "requires Iceberg's native Tokio runtime")]
+    #[tokio::test]
+    async fn test_create_table_after_drop() {
+        let catalog = memory_catalog();
+        create_table(&catalog, &table_ident()).await.unwrap();
+        let old = set_property(&catalog, "old").await.unwrap();
+        catalog.drop_table(&table_ident()).await.unwrap();
+        // A commit that runs while the table is dropped leaves its metadata file.
+        let path = catalog.table_path(&table_ident());
+        let content = serde_json::to_vec(old.metadata()).unwrap();
+        write_file(&catalog, metadata_file_path(&path, 2), content).await;
+        assert!(!catalog.table_exists(&table_ident()).await.unwrap());
+
+        let new = create_table(&catalog, &table_ident()).await.unwrap();
+        let loaded = catalog.load_table(&table_ident()).await.unwrap();
+        assert_eq!(loaded.metadata(), new.metadata());
+        let committed = set_property(&catalog, "new").await.unwrap();
+        assert_eq!(committed.metadata().uuid(), new.metadata().uuid());
+        assert!(!committed.metadata().properties().contains_key("old"));
+    }
+
+    #[cfg_attr(madsim, ignore = "requires Iceberg's native Tokio runtime")]
+    #[tokio::test]
+    async fn test_list_tables() {
+        let catalog = memory_catalog();
         let db = NamespaceIdent::new("db".to_owned());
         let nested = NamespaceIdent::from_strs(["db", "nested"]).unwrap();
         for (namespace, name) in [(&db, "t2"), (&db, "t1"), (&nested, "t3")] {
-            let location = catalog.table_path(&TableIdent::new(namespace.clone(), name.to_owned()));
-            let creation = TableCreation::builder()
-                .name(name.to_owned())
-                .location(location)
-                .schema(schema.clone())
-                .build();
-            catalog.create_table(namespace, creation).await.unwrap();
+            let table = TableIdent::new(namespace.clone(), name.to_owned());
+            create_table(&catalog, &table).await.unwrap();
         }
         // A directory without a version hint is not a table.
-        catalog
-            .file_io()
-            .new_output("memory:/warehouse/db/not_a_table/data/0.parquet")
-            .unwrap()
-            .write("".into())
-            .await
-            .unwrap();
+        write_file(
+            &catalog,
+            "memory:/warehouse/db/not_a_table/data/0.parquet".to_owned(),
+            "",
+        )
+        .await;
 
         let list = async |namespace: &NamespaceIdent| {
             let mut tables = catalog.list_tables(namespace).await.unwrap();
