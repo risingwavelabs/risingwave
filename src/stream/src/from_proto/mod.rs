@@ -64,6 +64,7 @@ mod sink;
 mod sort;
 mod source;
 mod source_backfill;
+mod stateless_hash_agg;
 mod stateless_simple_agg;
 mod stream_cdc_scan;
 mod stream_scan;

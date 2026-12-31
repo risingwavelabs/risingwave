@@ -1199,6 +1199,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .boxed(".stream_plan.StreamNode.node_body.project")
         .boxed(".stream_plan.StreamNode.node_body.filter")
         .boxed(".stream_plan.StreamNode.node_body.materialize")
+        .boxed(".stream_plan.StreamNode.node_body.stateless_hash_agg")
         .boxed(".stream_plan.StreamNode.node_body.stateless_simple_agg")
         .boxed(".stream_plan.StreamNode.node_body.simple_agg")
         .boxed(".stream_plan.StreamNode.node_body.hash_agg")

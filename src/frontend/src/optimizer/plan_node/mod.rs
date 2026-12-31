@@ -1100,6 +1100,7 @@ mod stream_sink;
 mod stream_sort;
 mod stream_source;
 mod stream_source_scan;
+mod stream_stateless_hash_agg;
 mod stream_stateless_simple_agg;
 mod stream_sync_log_store;
 mod stream_table_scan;
@@ -1257,6 +1258,7 @@ pub use stream_sink::{IcebergPartitionInfo, PartitionComputeInfo, StreamSink};
 pub use stream_sort::StreamEowcSort;
 pub use stream_source::StreamSource;
 pub use stream_source_scan::StreamSourceScan;
+pub use stream_stateless_hash_agg::StreamStatelessHashAgg;
 pub use stream_stateless_simple_agg::StreamStatelessSimpleAgg;
 pub use stream_sync_log_store::StreamSyncLogStore;
 pub(crate) use stream_sync_log_store::ensure_sync_log_store_fragment_root;
@@ -1386,6 +1388,7 @@ macro_rules! for_all_plan_nodes {
             , { Stream, Exchange }
             , { Stream, HashAgg }
             , { Stream, SimpleAgg }
+            , { Stream, StatelessHashAgg }
             , { Stream, StatelessSimpleAgg }
             , { Stream, Materialize }
             , { Stream, TopN }

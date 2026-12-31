@@ -1,0 +1,74 @@
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+SET RW_FORCE_TWO_PHASE_AGG=true;
+
+statement ok
+create table t(k int, v int) append only;
+
+statement ok
+insert into t values (1, 10), (2, 20), (1, 30);
+
+statement ok
+create materialized view m as
+select k, count(*) as c, sum(v) as s, min(v) as mn, max(v) as mx
+from t group by k;
+
+query IIIII
+select * from m order by k;
+----
+1 2 40 10 30
+2 1 20 20 20
+
+statement ok
+insert into t values (1, 5), (3, 7), (2, 1);
+
+query IIIII
+select * from m order by k;
+----
+1 3 45 5 30
+2 2 21 1 20
+3 1 7 7 7
+
+statement ok
+drop materialized view m;
+
+statement ok
+drop table t;
+
+statement ok
+create table bids_by_day(id int, a int, v int, b int) append only;
+
+statement ok
+insert into bids_by_day values (1, null, 10, 7), (2, 1, 20, 7), (3, null, 30, 7), (4, null, 40, 8);
+
+statement ok
+create materialized view bids_by_key as
+select b, a, count(*) as c, sum(v) as s, min(v) as mn, max(v) as mx,
+       count(*) filter (where v < 20) as small
+from bids_by_day group by b, a;
+
+query IIIIIII
+select * from bids_by_key order by b, a nulls first;
+----
+7 NULL 2 40 10 30 1
+7 1 1 20 20 20 0
+8 NULL 1 40 40 40 0
+
+statement ok
+insert into bids_by_day values (5, null, 5, 7), (6, null, 50, 7), (7, 2, null, 8), (8, 1, 12, 7);
+
+query IIIIIII
+select * from bids_by_key order by b, a nulls first;
+----
+7 NULL 4 95 5 50 2
+7 1 2 32 12 20 1
+8 NULL 1 40 40 40 0
+8 2 1 NULL NULL NULL 0
+
+statement ok
+drop materialized view bids_by_key;
+
+statement ok
+drop table bids_by_day;
