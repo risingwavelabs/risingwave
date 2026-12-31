@@ -79,7 +79,7 @@ use opendal::Error as OpendalError;
 use prometheus::Registry;
 use risingwave_common::array::ArrayError;
 use risingwave_common::bitmap::Bitmap;
-use risingwave_common::catalog::{ColumnDesc, Field, Schema};
+use risingwave_common::catalog::{ColumnCatalog, ColumnDesc, Field, Schema};
 use risingwave_common::config::{MetricLevel, StreamingConfig};
 use risingwave_common::hash::{ActorId, VnodeBitmapExt};
 use risingwave_common::metrics::{
@@ -90,6 +90,7 @@ use risingwave_common::metrics::{
 use risingwave_common::monitor::GLOBAL_METRICS_REGISTRY;
 use risingwave_common::secret::{LocalSecretManager, SecretError};
 use risingwave_common::session_config::sink_decouple::SinkDecouple;
+use risingwave_common::util::column_index_mapping::ColIndexMapping;
 use risingwave_common::{
     register_guarded_histogram_vec_with_registry, register_guarded_int_counter_vec_with_registry,
     register_guarded_int_gauge_vec_with_registry,
@@ -438,6 +439,37 @@ impl SinkParam {
         self.downstream_pk.clone().unwrap_or_default()
     }
 
+    /// `BigQuery` resolves key columns against its visible output schema.
+    pub fn project_primary_key(mut self, full_columns: &[ColumnCatalog]) -> Result<Self> {
+        if !self.sink_type.is_append_only()
+            && let Some(pk) = &mut self.downstream_pk
+            && self
+                .properties
+                .get(CONNECTOR_TYPE_KEY)
+                .is_some_and(|name| name.eq_ignore_ascii_case(big_query::BIGQUERY_SINK))
+        {
+            let visible_indices: Vec<_> = full_columns
+                .iter()
+                .enumerate()
+                .filter_map(|(i, col)| (!col.is_hidden).then_some(i))
+                .collect();
+            let projection =
+                ColIndexMapping::with_remaining_columns(&visible_indices, full_columns.len());
+            for index in pk {
+                *index = projection.try_map(*index).ok_or_else(|| {
+                    SinkError::Config(match full_columns.get(*index) {
+                        Some(col) => anyhow!(
+                            "BigQuery primary key column `{}` is hidden. Include it in the sink output.",
+                            col.name()
+                        ),
+                        None => anyhow!("Invalid BigQuery primary key column index {index}"),
+                    })
+                })?;
+            }
+        }
+        Ok(self)
+    }
+
     // `SinkParams` should only be used when there is a secret context.
     // FIXME: Use a new type for `SinkFormatDesc` with properties contain filled secrets.
     pub fn fill_secret_for_format_desc(
@@ -462,7 +494,7 @@ impl SinkParam {
         let properties_with_secret = LocalSecretManager::global()
             .fill_secrets(sink_catalog.properties, sink_catalog.secret_refs)?;
         let format_desc_with_secret = Self::fill_secret_for_format_desc(sink_catalog.format_desc)?;
-        Ok(Self {
+        Self {
             sink_id: sink_catalog.id,
             sink_name: sink_catalog.name,
             properties: properties_with_secret,
@@ -473,7 +505,8 @@ impl SinkParam {
             format_desc: format_desc_with_secret,
             db_name: sink_catalog.db_name,
             sink_from_name: sink_catalog.sink_from_name,
-        })
+        }
+        .project_primary_key(&sink_catalog.columns)
     }
 }
 
@@ -1381,6 +1414,49 @@ mod tests {
             .into_iter()
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn test_bigquery_primary_key_uses_visible_columns() {
+        use risingwave_common::catalog::ColumnId;
+        use risingwave_common::types::DataType;
+
+        let desc = |name, id| ColumnDesc::named(name, ColumnId::new(id), DataType::Int64);
+        let full_columns = [
+            ColumnCatalog::visible(desc("tenant", 1)),
+            ColumnCatalog::hidden(desc("upstream_id", 2)),
+            ColumnCatalog::visible(desc("event_id", 3)),
+            ColumnCatalog::hidden(desc("row_id", 4)),
+        ];
+        let project = |pk| {
+            SinkParam {
+                sink_id: 1.into(),
+                sink_name: "test_sink".to_owned(),
+                properties: btreemap([(CONNECTOR_TYPE_KEY, "bigquery")]),
+                columns: full_columns
+                    .iter()
+                    .filter(|col| !col.is_hidden)
+                    .map(|col| col.column_desc.clone())
+                    .collect(),
+                downstream_pk: Some(pk),
+                sink_type: SinkType::Upsert,
+                ignore_delete: false,
+                format_desc: None,
+                db_name: "dev".to_owned(),
+                sink_from_name: "test_table".to_owned(),
+            }
+            .project_primary_key(&full_columns)
+        };
+
+        let param = project(vec![2, 0]).unwrap();
+        let pk = param.downstream_pk.unwrap();
+        assert_eq!(pk, [1, 0]);
+        assert_eq!(param.columns[pk[0]].name, "event_id");
+
+        // Reject hidden columns and indices outside the full schema.
+        for index in [1, 3, full_columns.len()] {
+            assert!(project(vec![0, index]).is_err());
+        }
     }
 
     #[test]

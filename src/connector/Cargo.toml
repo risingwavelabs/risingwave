@@ -91,7 +91,7 @@ gcloud-googleapis = { version = "1", features = [
     "bigquery",
 ], optional = true }
 gcloud-pubsub = "1.5"
-gcp-bigquery-client = { version = "0.28.0", optional = true }
+gcp-bigquery-client = { git = "https://github.com/risingwavelabs/gcp-bigquery-client", rev = "fe62f94ef5474991e4c528b9a06cdbb026ffdb1e", optional = true }
 glob = "0.3"
 iceberg = { workspace = true }
 iceberg-catalog-glue = { workspace = true }
