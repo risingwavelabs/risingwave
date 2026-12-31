@@ -706,6 +706,8 @@ pub struct SinkWriterParam {
     pub connector: String,
     pub streaming_config: StreamingConfig,
     pub time_zone: Tz,
+    /// Whether the sink is decoupled from barriers by a log store persisted in Hummock.
+    pub sink_decouple: bool,
 }
 
 #[derive(Clone)]
@@ -807,6 +809,7 @@ impl SinkWriterParam {
             connector: "test_connector".to_owned(),
             streaming_config: StreamingConfig::default(),
             time_zone: UTC,
+            sink_decouple: false,
         }
     }
 }

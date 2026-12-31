@@ -320,6 +320,8 @@ impl LogStoreBufferInner {
         while let Some((epoch, item)) = self.pop_consumed_front() {
             if epoch > rewind_start_epoch {
                 self.push_unconsumed_back(epoch, item);
+            } else if let LogStoreBufferItem::StreamChunk { chunk, .. } = item {
+                self.row_count -= chunk.cardinality();
             }
         }
         self.update_buffer_metrics();
@@ -794,5 +796,27 @@ mod tests {
         let inner = rx.buffer.inner();
         assert_eq!(inner.consumed_stats, BufferQueueStats::default());
         assert_eq!(inner.unconsumed_stats, BufferQueueStats::default());
+    }
+
+    #[tokio::test]
+    async fn test_rewind_releases_rows_before_start_epoch() {
+        let (tx, rx) = new_log_store_buffer(2, 4, KvLogStoreMetrics::for_test());
+        let chunk = || {
+            StreamChunk::from_pretty(
+                " I I
+                + 1 2
+                + 3 4",
+            )
+        };
+        let epoch1 = test_epoch(1);
+        let epoch2 = test_epoch(2);
+        assert!(tx.try_add_stream_chunk(epoch1, chunk(), 0, 1).is_none());
+        tx.barrier(epoch1, true, epoch2, None, false);
+        rx.next_item().await;
+        rx.next_item().await;
+        // The buffer is full until the rewind drops the items of epoch 1.
+        assert!(tx.try_add_stream_chunk(epoch2, chunk(), 0, 1).is_some());
+        rx.rewind(Some(epoch1));
+        assert!(tx.try_add_stream_chunk(epoch2, chunk(), 0, 1).is_none());
     }
 }

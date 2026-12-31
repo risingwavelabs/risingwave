@@ -150,6 +150,9 @@ pub const ICEBERG_SINK_PREFIX: &str = "__iceberg_sink_";
 /// Iceberg snapshot summary property containing the highest RisingWave epoch committed by the
 /// sink. Append-only Iceberg engine batch reads use it to exclude committed rows from the sink
 /// log store.
+///
+/// The sinks of append-only engine tables also set it as a table property, which stays when the
+/// snapshot of the last sink commit expires.
 pub const RISINGWAVE_ICEBERG_COMMIT_EPOCH: &str = "risingwave.commit.epoch";
 
 /// The local system catalog reader in the frontend node.

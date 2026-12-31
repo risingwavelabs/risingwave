@@ -286,6 +286,10 @@ message CoordinateResponse {
 
   message CommitResponse {
     uint64 epoch = 1;
+    // The latest epoch whose data is visible in the external system, or 0 if there is none yet.
+    // It can be earlier than `epoch`, because a two-phase commit is acknowledged after the
+    // pre-commit. Unset if the meta node is of an older version.
+    optional uint64 committed_epoch = 2;
   }
 
   oneof msg {

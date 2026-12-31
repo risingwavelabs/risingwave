@@ -427,6 +427,7 @@ impl CoordinationHandleManager {
     fn ack_commit(
         &mut self,
         epoch: u64,
+        committed_epoch: u64,
         handle_ids: impl IntoIterator<Item = HandleId>,
     ) -> anyhow::Result<()> {
         for handle_id in handle_ids {
@@ -437,7 +438,7 @@ impl CoordinationHandleManager {
                     epoch
                 )
             })?;
-            handle.ack_commit(epoch).map_err(|_| {
+            handle.ack_commit(epoch, committed_epoch).map_err(|_| {
                 anyhow!(
                     "failed to acknowledge the commit for epoch {} on handle {}",
                     epoch,
@@ -1152,7 +1153,8 @@ impl CoordinatorWorker {
                     metadatas.push(metadata);
                 }
 
-                match &mut *coordinator {
+                // The latest epoch that the external system has, see `CommitResponse`.
+                let committed_epoch = match &mut *coordinator {
                     SinkCommitCoordinator::SinglePhase(coordinator) => {
                         if !metadatas.is_empty() {
                             let start_time = Instant::now();
@@ -1183,6 +1185,7 @@ impl CoordinatorWorker {
                             .await?;
                             two_phase_handler.push_new_item(epoch, None, first_schema_change);
                         }
+                        epoch
                     }
                     SinkCommitCoordinator::TwoPhase(coordinator) => {
                         let commit_metadata = coordinator
@@ -1194,8 +1197,8 @@ impl CoordinatorWorker {
                             ))
                             .await?;
                         // Persist every acknowledged epoch, even when there is no metadata or
-                        // schema change. Writers may truncate the epoch as soon as they receive
-                        // the acknowledgement, so recovery must retain the same progress. The
+                        // schema change. Writers never send an acknowledged epoch again, and may
+                        // truncate it, so recovery must retain the same progress. The
                         // commit handler treats a `None`/`None` item as an external no-op before
                         // marking it committed, and recovery re-enqueues it through the same path.
                         persist_pre_commit_metadata(
@@ -1211,11 +1214,15 @@ impl CoordinatorWorker {
                             commit_metadata,
                             first_schema_change,
                         );
+                        two_phase_handler.last_committed_epoch.unwrap_or(0)
                     }
-                }
+                };
 
-                self.handle_manager
-                    .ack_commit(epoch, commit_requests.handle_ids)?;
+                self.handle_manager.ack_commit(
+                    epoch,
+                    committed_epoch,
+                    commit_requests.handle_ids,
+                )?;
                 self.last_writer_acked_epoch = Some(epoch);
             }
         }

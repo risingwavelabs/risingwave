@@ -882,10 +882,7 @@ source: {:?}",
                             .current_snapshot()
                             .map(|snapshot| IcebergSnapshotInfo {
                                 snapshot_id: snapshot.snapshot_id(),
-                                commit_epoch: risingwave_iceberg_commit_epoch(
-                                    metadata,
-                                    snapshot.snapshot_id(),
-                                ),
+                                commit_epoch: current_risingwave_iceberg_commit_epoch(metadata),
                             })
                     })
                 })
@@ -1056,16 +1053,24 @@ source: {:?}",
 /// Find the latest known RisingWave commit boundary. A `replace` snapshot never changes table
 /// contents, so its boundary is always its parent's. Any marker on it is ignored: compaction copies
 /// the marker of the snapshot it planned against, but commits on top of the latest head, so a sink
-/// commit that lands in between makes the copied marker stale. We deliberately stop at any other
+/// commit that lands in between makes the copied marker stale. If the parent has expired, use the
+/// table property, which the sink sets in every commit. We deliberately stop at any other
 /// unmarked operation: an external or legacy append cannot be assigned a safe log-store boundary.
-fn risingwave_iceberg_commit_epoch(metadata: &TableMetadata, snapshot_id: i64) -> Option<u64> {
-    let mut snapshot = metadata.snapshot_by_id(snapshot_id)?;
+///
+/// Only valid for the current snapshot, because the table property has no history.
+fn current_risingwave_iceberg_commit_epoch(metadata: &TableMetadata) -> Option<u64> {
+    let mut snapshot = metadata.current_snapshot()?;
+    let mut properties = &snapshot.summary().additional_properties;
     while snapshot.summary().operation == Operation::Replace {
-        snapshot = metadata.snapshot_by_id(snapshot.parent_snapshot_id()?)?;
+        let parent_id = snapshot.parent_snapshot_id()?;
+        let Some(parent) = metadata.snapshot_by_id(parent_id) else {
+            properties = metadata.properties();
+            break;
+        };
+        snapshot = parent;
+        properties = &snapshot.summary().additional_properties;
     }
-    snapshot
-        .summary()
-        .additional_properties
+    properties
         .get(RISINGWAVE_ICEBERG_COMMIT_EPOCH)?
         .parse()
         .ok()
@@ -1105,7 +1110,7 @@ mod tests {
         );
         let replace = snapshot(2, Some(1), Operation::Replace, HashMap::new());
         let metadata = metadata_with_current(vec![append, replace]);
-        assert_eq!(risingwave_iceberg_commit_epoch(&metadata, 2), Some(42));
+        assert_eq!(current_risingwave_iceberg_commit_epoch(&metadata), Some(42));
 
         let external_append = snapshot(3, Some(2), Operation::Append, HashMap::new());
         let metadata = metadata_with_current(vec![
@@ -1118,7 +1123,7 @@ mod tests {
             snapshot(2, Some(1), Operation::Replace, HashMap::new()),
             external_append,
         ]);
-        assert_eq!(risingwave_iceberg_commit_epoch(&metadata, 3), None);
+        assert_eq!(current_risingwave_iceberg_commit_epoch(&metadata), None);
 
         // Compaction planned at epoch 41 but committed after the sink commit of epoch 42, so the
         // marker it copied from the planned snapshot is stale.
@@ -1142,7 +1147,44 @@ mod tests {
                 HashMap::from([(RISINGWAVE_ICEBERG_COMMIT_EPOCH.to_owned(), "41".to_owned())]),
             ),
         ]);
-        assert_eq!(risingwave_iceberg_commit_epoch(&metadata, 3), Some(42));
+        assert_eq!(current_risingwave_iceberg_commit_epoch(&metadata), Some(42));
+    }
+
+    #[test]
+    fn test_risingwave_commit_epoch_after_parent_expired() {
+        let epoch = |epoch: &str| {
+            HashMap::from([(RISINGWAVE_ICEBERG_COMMIT_EPOCH.to_owned(), epoch.to_owned())])
+        };
+        let with_property = |metadata: TableMetadata| {
+            metadata
+                .into_builder(None)
+                .set_properties(epoch("42"))
+                .unwrap()
+                .build()
+                .unwrap()
+                .metadata
+        };
+
+        // Compaction planned at epoch 41, so the marker it copied is stale.
+        let metadata =
+            metadata_with_current(vec![snapshot(3, Some(2), Operation::Replace, epoch("41"))]);
+        assert_eq!(current_risingwave_iceberg_commit_epoch(&metadata), None);
+        assert_eq!(
+            current_risingwave_iceberg_commit_epoch(&with_property(metadata)),
+            Some(42)
+        );
+
+        // The property says nothing about an external append.
+        let metadata = metadata_with_current(vec![snapshot(
+            3,
+            Some(2),
+            Operation::Append,
+            HashMap::new(),
+        )]);
+        assert_eq!(
+            current_risingwave_iceberg_commit_epoch(&with_property(metadata)),
+            None
+        );
     }
 
     fn metadata_with_current(mut snapshots: Vec<Snapshot>) -> TableMetadata {

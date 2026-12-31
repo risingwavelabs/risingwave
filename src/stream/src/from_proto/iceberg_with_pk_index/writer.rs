@@ -102,6 +102,7 @@ impl ExecutorBuilder for IcebergWithPkIndexWriterExecutorBuilder {
             connector: ICEBERG_SINK.to_owned(),
             streaming_config: params.config.as_ref().clone(),
             time_zone: params.actor_context.time_zone,
+            sink_decouple: false,
         };
         let data_file_locator = if config.pk_index_stores_file_uuid() {
             Some(

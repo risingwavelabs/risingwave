@@ -3496,6 +3496,151 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_ack_committed_epoch_across_recovery() {
+        let db = prepare_db_backend().await;
+
+        let param = SinkParam {
+            sink_id: SinkId::from(1),
+            sink_name: "test".into(),
+            properties: Default::default(),
+            columns: vec![],
+            downstream_pk: None,
+            sink_type: SinkType::AppendOnly,
+            ignore_delete: false,
+            format_desc: None,
+            db_name: "test".into(),
+            sink_from_name: "test".into(),
+        };
+
+        let epoch0 = 232;
+        let epoch1 = 233;
+        let epoch2 = 234;
+        let epoch3 = 235;
+
+        let all_vnode = (0..VirtualNode::COUNT_FOR_TEST).collect_vec();
+        let build_bitmap = |indexes: &[usize]| {
+            let mut builder = BitmapBuilder::zeroed(VirtualNode::COUNT_FOR_TEST);
+            for i in indexes {
+                builder.set(*i, true);
+            }
+            builder.finish()
+        };
+        let vnode = build_bitmap(&all_vnode);
+
+        let metadata = vec![1u8, 2u8];
+
+        let sender = Arc::new(tokio::sync::Mutex::new(None));
+        let mock_subscriber: SinkCommittedEpochSubscriber = {
+            let captured_sender = sender.clone();
+            Arc::new(move |_sink_id: SinkId| {
+                let (sender, receiver) = unbounded_channel();
+                let captured_sender = captured_sender.clone();
+                async move {
+                    let mut guard = captured_sender.lock().await;
+                    *guard = Some(sender);
+                    Ok((epoch0, receiver))
+                }
+                .boxed()
+            })
+        };
+
+        let (manager, (_join_handle, _stop_tx)) =
+            SinkCoordinatorManager::start_worker_with_spawn_worker({
+                let expected_param = param.clone();
+                let metadata = metadata.clone();
+                let db = db.clone();
+                move |param, new_writer_rx, control_rx, stop_rx| {
+                    let metadata = metadata.clone();
+                    let expected_param = expected_param.clone();
+                    let db = db.clone();
+                    tokio::spawn({
+                        let subscriber = mock_subscriber.clone();
+                        async move {
+                            // validate the start request
+                            assert_eq!(param, expected_param);
+                            CoordinatorWorker::execute_coordinator(
+                                db,
+                                param.clone(),
+                                new_writer_rx,
+                                control_rx,
+                                stop_rx,
+                                MockTwoPhaseCoordinator::new_coordinator(
+                                    move |_epoch, metadata_list, _schema_change| {
+                                        let metadata =
+                                            Itertools::exactly_one(metadata_list.into_iter())
+                                                .unwrap();
+                                        Ok(match metadata.metadata {
+                                            Some(Metadata::Serialized(SerializedMetadata {
+                                                metadata,
+                                            })) => Some(metadata),
+                                            _ => unreachable!(),
+                                        })
+                                    },
+                                    move |_epoch, commit_metadata| {
+                                        assert_eq!(commit_metadata, metadata);
+                                        Ok(())
+                                    },
+                                    move |_epoch, _schema_change| unreachable!(),
+                                ),
+                                subscriber.clone(),
+                            )
+                            .await;
+                        }
+                    })
+                }
+            });
+
+        let build_client = |vnode| async {
+            CoordinatorStreamHandle::new_with_init_stream(param.to_proto(), vnode, |rx| async {
+                Ok(tonic::Response::new(
+                    manager
+                        .handle_new_request(ReceiverStream::new(rx).map(Ok).boxed())
+                        .await
+                        .unwrap()
+                        .boxed(),
+                ))
+            })
+            .await
+            .unwrap()
+        };
+
+        let sink_metadata = || SinkMetadata {
+            metadata: Some(Metadata::Serialized(SerializedMetadata {
+                metadata: vec![1u8, 2u8],
+            })),
+        };
+        let restart = || manager.stop_sink_coordinators_for_jobs(vec![JobId::from(1)]);
+
+        let (mut client, start_epoch) = build_client(vnode.clone()).await;
+        assert_eq!(start_epoch, None);
+        client.align_initial_epoch(epoch1).await.unwrap();
+        let committed_epoch = client.commit(epoch1, sink_metadata(), None).await.unwrap();
+        assert_eq!(committed_epoch, Some(0));
+
+        // Recover before epoch 1 is committed externally. The writer does not send epoch 1 again,
+        // but the acknowledgement still tells that it is not committed.
+        restart().await;
+        let (mut client, start_epoch) = build_client(vnode.clone()).await;
+        assert_eq!(start_epoch, Some(epoch1));
+        let committed_epoch = client.commit(epoch2, sink_metadata(), None).await.unwrap();
+        assert_eq!(committed_epoch, Some(0));
+
+        // Commit epoch 1 externally, but not epoch 2, and recover again.
+        sender.lock().await.as_ref().unwrap().send(epoch1).unwrap();
+        for _ in 0..100 {
+            if list_rows(&db).await[0].2 == "COMMITTED" {
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+        }
+        restart().await;
+        let (mut client, start_epoch) = build_client(vnode).await;
+        assert_eq!(start_epoch, Some(epoch2));
+        let committed_epoch = client.commit(epoch3, sink_metadata(), None).await.unwrap();
+        assert_eq!(committed_epoch, Some(epoch1));
+    }
+
+    #[tokio::test]
     async fn test_flush_when_reschedule() {
         let db = prepare_db_backend().await;
 

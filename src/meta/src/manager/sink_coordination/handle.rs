@@ -92,11 +92,12 @@ impl SinkWriterCoordinationHandle {
         let _ = self.response_tx.send(Err(status));
     }
 
-    pub(super) fn ack_commit(&mut self, epoch: u64) -> anyhow::Result<()> {
+    pub(super) fn ack_commit(&mut self, epoch: u64, committed_epoch: u64) -> anyhow::Result<()> {
         self.response_tx
             .send(Ok(CoordinateResponse {
                 msg: Some(coordinate_response::Msg::CommitResponse(CommitResponse {
                     epoch,
+                    committed_epoch: Some(committed_epoch),
                 })),
             }))
             .map_err(|_| anyhow!("failed to send the commit response for epoch {}", epoch))
