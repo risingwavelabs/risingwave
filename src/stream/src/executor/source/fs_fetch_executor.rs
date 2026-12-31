@@ -28,6 +28,7 @@ use risingwave_common::hash::VnodeBitmapExt;
 use risingwave_common::id::SourceId;
 use risingwave_common::metrics::GLOBAL_ERROR_METRICS;
 use risingwave_common::types::ScalarRef;
+use risingwave_connector::parser::EncodingProperties;
 use risingwave_connector::source::filesystem::OpendalFsSplit;
 use risingwave_connector::source::filesystem::opendal_source::{
     OpendalAzblob, OpendalGcs, OpendalPosixFs, OpendalS3, OpendalSource,
@@ -319,6 +320,22 @@ impl<S: StateStore, Src: OpendalSource> FsFetchExecutor<S, Src> {
             .metrics
             .file_source_failed_split_count
             .with_guarded_label_values(&[&actor_id, &source_id, &source_name, &fragment_id]);
+        // Held for the executor's lifetime to prevent the counter from being dropped across files.
+        let _file_source_input_row_count_guard = source_desc
+            .metrics
+            .file_source_input_row_count
+            .with_guarded_label_values(&[&actor_id, &source_id, &source_name, &fragment_id]);
+        // Held for the executor's lifetime to prevent the counter from being dropped across files.
+        let _parquet_source_null_filled_value_count_guard = matches!(
+            source_desc.source.parser_config.encoding_config,
+            EncodingProperties::Parquet(_)
+        )
+        .then(|| {
+            source_desc
+                .metrics
+                .parquet_source_null_filled_value_count
+                .with_guarded_label_values(&[&actor_id, &source_id, &source_name, &fragment_id])
+        });
         dirty_split_count_metrics.set(0);
 
         // pulsar's `message_id_data_idx` is not used in this executor, so we don't need to get it.

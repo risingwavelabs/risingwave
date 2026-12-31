@@ -23,6 +23,7 @@ use futures_async_stream::try_stream;
 use risingwave_common::catalog::ColumnId;
 use risingwave_common::id::TableId;
 use risingwave_common_rate_limit::RateLimiter;
+use risingwave_connector::parser::EncodingProperties;
 use risingwave_connector::source::filesystem::OpendalFsSplit;
 use risingwave_connector::source::filesystem::opendal_source::OpendalSource;
 use risingwave_connector::source::reader::desc::SourceDesc;
@@ -197,6 +198,26 @@ where
             .unwrap()
             .build()
             .map_err(StreamExecutorError::connector_error)?;
+        let actor_id = self.actor_ctx.id.to_string();
+        let fragment_id = self.actor_ctx.fragment_id.to_string();
+        let source_id = core.source_id.to_string();
+        let source_name = core.source_name.clone();
+        // Held for the executor's lifetime to prevent the counter from being dropped across files.
+        let _file_source_input_row_count_guard = source_desc
+            .metrics
+            .file_source_input_row_count
+            .with_guarded_label_values(&[&actor_id, &source_id, &source_name, &fragment_id]);
+        // Held for the executor's lifetime to prevent the counter from being dropped across files.
+        let _parquet_source_null_filled_value_count_guard = matches!(
+            source_desc.source.parser_config.encoding_config,
+            EncodingProperties::Parquet(_)
+        )
+        .then(|| {
+            source_desc
+                .metrics
+                .parquet_source_null_filled_value_count
+                .with_guarded_label_values(&[&actor_id, &source_id, &source_name, &fragment_id])
+        });
 
         let (Some(split_idx), Some(offset_idx), _) = get_split_offset_col_idx(&source_desc.columns)
         else {
