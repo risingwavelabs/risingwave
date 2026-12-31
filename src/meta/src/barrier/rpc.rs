@@ -1393,6 +1393,9 @@ impl ControlStreamManager {
 
         node_actors.iter()
             .try_for_each(|(worker_id, actor_ids_to_collect)| {
+                fail_point!("inject_stop_barrier_err", matches!(&mutation, Some(Mutation::Stop(_))), |_| {
+                    bail!("inject_stop_barrier_err")
+                });
                 assert!(!actor_ids_to_collect.is_empty(), "empty actor_ids_to_collect on worker {worker_id} in node_actors {node_actors:?}");
                 let table_ids_to_sync = if nodes_to_sync_table.contains(worker_id) {
                     table_ids_to_sync.clone()

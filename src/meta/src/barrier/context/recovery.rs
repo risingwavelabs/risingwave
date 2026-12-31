@@ -468,7 +468,27 @@ impl GlobalBarrierWorkerContextImpl {
         &self,
         database_id: Option<DatabaseId>,
     ) -> MetaResult<bool> {
-        let drop_cancel = self.scheduled_barriers.pre_apply_drop_cancel(database_id);
+        let mut drop_cancel = self.scheduled_barriers.pre_apply_drop_cancel(database_id);
+        if let Some(database_id) = database_id {
+            // A DROP can fail after dequeue, even midway through sending the stop barrier.
+            // All workers have reset this database now. Include its unfinished catalog drops
+            // and keep them in the catalog until Hummock cleanup succeeds.
+            let catalog = self
+                .metadata_manager
+                .catalog_controller
+                .get_inner_read_guard()
+                .await;
+            for table in catalog
+                .dropped_tables
+                .values()
+                .filter(|t| t.database_id == database_id)
+            {
+                drop_cancel
+                    .streaming_job_ids
+                    .insert(table.job_id.unwrap_or_else(|| table.id.as_job_id()));
+                drop_cancel.dropped_state_table_ids.insert(table.id);
+            }
+        }
         let has_drop_streaming_jobs = !drop_cancel.streaming_job_ids.is_empty();
         cleanup_dropped_streaming_jobs(
             &self.refresh_manager,
@@ -477,7 +497,7 @@ impl GlobalBarrierWorkerContextImpl {
             &self.sink_manager,
             &self.iceberg_pk_index_sink_manager,
             drop_cancel.streaming_job_ids,
-            drop_cancel.dropped_state_table_ids,
+            drop_cancel.dropped_state_table_ids.into_iter().collect(),
             "drop_streaming_jobs",
         )
         .await?;

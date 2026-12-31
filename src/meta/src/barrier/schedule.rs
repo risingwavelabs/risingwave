@@ -591,9 +591,10 @@ pub(super) enum MarkReadyOptions {
     },
 }
 
+#[derive(Default)]
 pub(super) struct PreApplyDropCancel {
-    pub streaming_job_ids: Vec<JobId>,
-    pub dropped_state_table_ids: Vec<TableId>,
+    pub streaming_job_ids: HashSet<JobId>,
+    pub dropped_state_table_ids: HashSet<TableId>,
 }
 
 impl ScheduledBarriers {
@@ -736,10 +737,7 @@ impl ScheduledBarriers {
         database_id: Option<DatabaseId>,
     ) -> PreApplyDropCancel {
         let mut queue = self.inner.queue.lock();
-        let mut drop_cancel = PreApplyDropCancel {
-            streaming_job_ids: vec![],
-            dropped_state_table_ids: vec![],
-        };
+        let mut drop_cancel = PreApplyDropCancel::default();
 
         let mut pre_apply_drop_cancel = |queue: &mut DatabaseScheduledQueue| {
             while let Some(ScheduledQueueItem {
