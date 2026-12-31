@@ -78,7 +78,6 @@ pub(crate) fn resolve_index_schema(
     let (table, schema_name) =
         read_guard.get_created_table_by_name(db_name, schema_path, &table_name)?;
     reject_internal_table_dependency(table.as_ref(), "CREATE INDEX")?;
-    reject_table_without_rows_in_hummock(table.as_ref(), "CREATE INDEX")?;
     Ok((schema_name.to_owned(), table.clone(), index_table_name))
 }
 
@@ -158,6 +157,7 @@ pub(crate) fn gen_create_index_plan(
             ErrorCode::InvalidInputSyntax(format!("\"{}\" is an index", table.name)).into(),
         );
     }
+    reject_table_without_rows_in_hummock(table.as_ref(), "CREATE INDEX")?;
 
     // A relation without primary key holds at most one row, e.g. a materialized view of a global
     // aggregation. The index is still created for compatibility, but the planner will never
