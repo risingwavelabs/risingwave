@@ -176,6 +176,17 @@ pub(crate) static AGG_FUNC_TABLE: LazyLock<HashMap<DataType, Vec<&'static FuncSi
                         PbAggKind::VarSamp, // ENABLE: https://github.com/risingwavelabs/risingwave/issues/16293
                     ]
                     .contains(&func.name.as_aggregate())
+                    // Exclude aggregates which are computed from float or decimal sums.
+                    // Streaming subtracts deleted values from the running sum, while batch sums up the
+                    // remaining rows. The results can differ since the additions may be rounded, and a
+                    // decimal sum keeps the scale of the deleted values, e.g. `1.0` instead of `1`.
+                    && !(matches!(
+                        func.name.as_aggregate(),
+                        PbAggKind::Sum | PbAggKind::Avg | PbAggKind::StddevPop | PbAggKind::VarPop
+                    ) && matches!(
+                        func.inputs_type[0].as_exact(),
+                        DataType::Float32 | DataType::Float64 | DataType::Decimal
+                    ))
                     // Exclude 2 phase agg global sum.
                     // Sum(Int64) -> Int64.
                     // Otherwise it conflicts with normal aggregation:
