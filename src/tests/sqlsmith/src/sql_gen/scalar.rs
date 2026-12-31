@@ -210,10 +210,13 @@ impl<R: Rng> SqlGenerator<'_, R> {
             // }
             T::Time => tm.format("%T").to_string(),
             T::Interval => {
-                if self.rng.random_bool(0.5) {
-                    (-(secs as i64)).to_string()
+                let sign = if self.rng.random_bool(0.5) { "-" } else { "" };
+                // Use days instead of seconds where possible. `24:00:00` and `1 day` are equal but
+                // displayed differently, and `GROUP BY` may return either of them.
+                if secs > 0 && secs.is_multiple_of(day) {
+                    format!("{sign}{} days", secs / day)
                 } else {
-                    secs.to_string()
+                    format!("{sign}{secs}")
                 }
             }
             _ => unreachable!(),
