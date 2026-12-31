@@ -907,7 +907,7 @@ source: {:?}",
         let Some(sink_name) = table_catalog.iceberg_sink_name() else {
             return Ok(None);
         };
-        let log_store_table = {
+        let (sink, log_store_table) = {
             let catalog_reader = self.ctx.session_ctx().env().catalog_reader().read_guard();
             let Ok(schema) =
                 catalog_reader.get_schema_by_id(table_catalog.database_id, table_catalog.schema_id)
@@ -917,7 +917,7 @@ source: {:?}",
             let Some(sink) = schema.get_created_sink_by_name(&sink_name) else {
                 return Ok(None);
             };
-            schema
+            let log_store_table = schema
                 .iter_internal_table()
                 .find(|table| {
                     table.job_id == Some(sink.id.as_job_id())
@@ -930,7 +930,8 @@ source: {:?}",
                             .iter()
                             .any(|column| column.name() == ROW_OP_COLUMN_NAME)
                 })
-                .cloned()
+                .cloned();
+            (sink.clone(), log_store_table)
         };
         let Some(log_store_table) = log_store_table else {
             return Ok(None);
@@ -950,24 +951,27 @@ source: {:?}",
         else {
             return Ok(None);
         };
-        // The log-store payload can contain hidden upstream columns such as `_rw_timestamp`
-        // that are not part of the Iceberg table schema. Do not let those implementation-only
-        // columns prevent the pending rows from being planned.
+        // The catalog of every table ends with system columns such as `_rw_timestamp`, which are not
+        // stored in the log store.
         let payload_col_idx = log_store_table
             .columns()
             .iter()
             .enumerate()
             .skip(row_op_idx + 1)
-            .filter_map(|(idx, column)| (!column.is_hidden).then_some(idx))
+            .filter_map(|(idx, column)| (!column.is_rw_sys_column()).then_some(idx))
             .collect_vec();
-        if source_columns.len() != target_schema.len()
-            || payload_col_idx.len()
-                != source_columns
-                    .iter()
-                    .filter(|column| !column.is_hidden)
-                    .count()
-        {
-            return Ok(None);
+        // The payload has the columns of the sink in the same order. Find them by the names in the
+        // sink, because the names in the log store have the name of the upstream table as a prefix.
+        // The order in the Iceberg source is different after `ALTER TABLE ... ADD COLUMN`.
+        let sink_columns = sink.full_columns();
+        if payload_col_idx.len() != sink_columns.len() {
+            return Err(ErrorCode::InternalError(format!(
+                "failed to read pending rows of Iceberg table \"{}\": its sink has {} columns, but the log store has {}",
+                table_catalog.name(),
+                sink_columns.len(),
+                payload_col_idx.len(),
+            ))
+            .into());
         }
 
         let row_op_predicate: ExprImpl = FunctionCall::new(
@@ -1012,7 +1016,6 @@ source: {:?}",
 
         let source_types = log_store_scan.schema().data_types();
         let target_types = target_schema.data_types();
-        let mut payload_idx = 0;
         let project_exprs = source_columns
             .iter()
             .zip_eq_fast(target_types)
@@ -1021,9 +1024,18 @@ source: {:?}",
                     return Ok(Literal::new(None, target_type).into());
                 }
 
+                let payload_idx = sink_columns
+                    .iter()
+                    .position(|column| column.name() == source_column.name())
+                    .ok_or_else(|| {
+                        ErrorCode::InternalError(format!(
+                            "failed to read pending rows of Iceberg table \"{}\": its sink has no column \"{}\"",
+                            table_catalog.name(),
+                            source_column.name(),
+                        ))
+                    })?;
                 let source_type = source_types[payload_idx].clone();
                 let mut expr: ExprImpl = InputRef::new(payload_idx, source_type).into();
-                payload_idx += 1;
                 FunctionCall::cast_mut(&mut expr, &target_type, CastContext::Explicit).map_err(
                     |error| {
                         ErrorCode::InternalError(format!(
