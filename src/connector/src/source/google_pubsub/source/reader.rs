@@ -22,11 +22,11 @@ use futures_async_stream::try_stream;
 use gcloud_pubsub::subscriber::SubscriberConfig;
 use gcloud_pubsub::subscription::{MessageStream, SubscribeConfig, Subscription};
 use risingwave_common::ensure;
+use risingwave_pb::plan_common::additional_column::ColumnType as AdditionalColumnType;
 
-use super::TaggedReceivedMessage;
 use crate::error::{ConnectorError, ConnectorResult as Result};
 use crate::parser::ParserConfig;
-use crate::source::google_pubsub::{PubsubProperties, PubsubSplit};
+use crate::source::google_pubsub::{GooglePubsubMeta, PubsubProperties, PubsubSplit};
 use crate::source::{
     BoxSourceChunkStream, Column, SourceContextRef, SourceMessage, SplitId, SplitMetaData,
     SplitReader, into_chunk_stream,
@@ -85,6 +85,17 @@ impl PubsubSplitReader {
 
     #[try_stream(ok = Vec<SourceMessage>, error = ConnectorError)]
     async fn into_data_stream(self) {
+        let require_meta = self.parser_config.common.rw_columns.iter().any(|col_desc| {
+            (col_desc.additional_column.column_type.as_ref())
+                .is_some_and(GooglePubsubMeta::contains_column)
+        });
+        let require_header = self.parser_config.common.rw_columns.iter().any(|col_desc| {
+            matches!(
+                col_desc.additional_column.column_type,
+                Some(AdditionalColumnType::Headers(_) | AdditionalColumnType::HeaderInner(_))
+            )
+        });
+
         loop {
             let subscribe_config = self.build_subscribe_config();
             let raw_stream = self
@@ -96,19 +107,23 @@ impl PubsubSplitReader {
 
             while let Some(first) = stream.next().await {
                 let mut batch = Vec::with_capacity(MAX_BATCH_SIZE);
-                batch.push(SourceMessage::from(TaggedReceivedMessage(
+                batch.push(SourceMessage::from_pubsub_message(
                     self.split_id.clone(),
                     first,
-                )));
+                    require_meta,
+                    require_header,
+                ));
 
                 // Drain remaining ready messages without blocking
                 while batch.len() < MAX_BATCH_SIZE {
                     match stream.next().now_or_never() {
                         Some(Some(msg)) => {
-                            batch.push(SourceMessage::from(TaggedReceivedMessage(
+                            batch.push(SourceMessage::from_pubsub_message(
                                 self.split_id.clone(),
                                 msg,
-                            )));
+                                require_meta,
+                                require_header,
+                            ));
                         }
                         _ => break,
                     }

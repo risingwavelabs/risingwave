@@ -141,6 +141,7 @@ pub fn extract_timestamp_from_meta(meta: &SourceMeta) -> DatumRef<'_> {
         SourceMeta::Kafka(kafka_meta) => kafka_meta.extract_timestamp(),
         SourceMeta::DebeziumCdc(cdc_meta) => cdc_meta.extract_timestamp(),
         SourceMeta::Kinesis(kinesis_meta) => kinesis_meta.extract_timestamp(),
+        SourceMeta::GooglePubsub(pubsub_meta) => pubsub_meta.extract_timestamp(),
         _ => None,
     }
 }
@@ -150,6 +151,7 @@ pub fn extract_headers_from_meta(meta: &SourceMeta) -> Option<Datum> {
         SourceMeta::Kafka(kafka_meta) => kafka_meta.extract_headers(), /* expect output of type `array[struct<varchar, bytea>]` */
         SourceMeta::Pulsar(pulsar_meta) => pulsar_meta.extract_headers(), /* expect output of type `array[struct<varchar, bytea>]` */
         SourceMeta::Nats(nats_meta) => nats_meta.extract_headers(), /* expect output of type `array[struct<varchar, bytea>]` */
+        SourceMeta::GooglePubsub(pubsub_meta) => pubsub_meta.extract_headers(), /* expect output of type `array[struct<varchar, bytea>]` */
         _ => None,
     }
 }
@@ -173,6 +175,9 @@ pub fn extract_header_inner_from_meta<'a>(
         SourceMeta::Kafka(kafka_meta) => kafka_meta.extract_header_inner(inner_field, data_type), /* expect output of type `bytea` or `varchar` */
         SourceMeta::Pulsar(pulsar_meta) => pulsar_meta.extract_header_inner(inner_field, data_type),
         SourceMeta::Nats(nats_meta) => nats_meta.extract_header_inner(inner_field, data_type), /* expect output of type `bytea` or `varchar` */
+        SourceMeta::GooglePubsub(pubsub_meta) => {
+            pubsub_meta.extract_header_inner(inner_field, data_type) /* expect output of type `bytea` or `varchar` */
+        }
         _ => None,
     }
 }
@@ -180,6 +185,20 @@ pub fn extract_header_inner_from_meta<'a>(
 pub fn extract_subject_from_meta(meta: &SourceMeta) -> Option<DatumRef<'_>> {
     match meta {
         SourceMeta::Nats(nats_meta) => Some(nats_meta.extract_subject()),
+        _ => None,
+    }
+}
+
+pub fn extract_message_id_from_meta(meta: &SourceMeta) -> Option<DatumRef<'_>> {
+    match meta {
+        SourceMeta::GooglePubsub(pubsub_meta) => Some(pubsub_meta.extract_message_id()),
+        _ => None,
+    }
+}
+
+pub fn extract_delivery_attempt_from_meta(meta: &SourceMeta) -> Option<DatumRef<'_>> {
+    match meta {
+        SourceMeta::GooglePubsub(pubsub_meta) => Some(pubsub_meta.extract_delivery_attempt()),
         _ => None,
     }
 }

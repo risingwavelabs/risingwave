@@ -29,9 +29,9 @@ use thiserror_ext::AsReport;
 
 use super::MessageMeta;
 use crate::parser::utils::{
-    extract_header_inner_from_meta, extract_headers_from_meta,
-    extract_pulsar_message_id_data_from_meta, extract_subject_from_meta,
-    extract_timestamp_from_meta,
+    extract_delivery_attempt_from_meta, extract_header_inner_from_meta, extract_headers_from_meta,
+    extract_message_id_from_meta, extract_pulsar_message_id_data_from_meta,
+    extract_subject_from_meta, extract_timestamp_from_meta,
 };
 use crate::source::{SourceColumnDesc, SourceColumnType, SourceCtrlOpts, SourceMeta};
 
@@ -347,6 +347,24 @@ impl SourceStreamChunkRowWriter<'_> {
                     ))
                 }
 
+                (_, Some(column_type))
+                    if desc.is_pk
+                        && self.visible
+                        && let Some(SourceMeta::GooglePubsub(pubsub_meta)) =
+                            self.row_meta.map(|ele| ele.source_meta)
+                        && pubsub_meta.is_missing(column_type) =>
+                {
+                    // Reject the message like the parser does for a missing primary key. Otherwise
+                    // all messages without the metadata would overwrite each other. The message is
+                    // not acknowledged, so Pub/Sub redelivers it or moves it to the dead-letter topic.
+                    //
+                    // Invisible rows are kept, because their offsets are needed to acknowledge messages.
+                    Err(AccessError::Undefined {
+                        name: desc.name.clone(),
+                        path: String::new(),
+                    })
+                }
+
                 (
                     _,
                     &Some(AdditionalColumnType::DatabaseName(_))
@@ -358,6 +376,13 @@ impl SourceStreamChunkRowWriter<'_> {
                     ))),
                     None => parse_field(desc), // parse from payload
                 },
+                (_, &Some(AdditionalColumnType::Key(_)))
+                    if let Some(SourceMeta::GooglePubsub(pubsub_meta)) =
+                        self.row_meta.map(|ele| ele.source_meta) =>
+                {
+                    // The ordering key is not passed to the parser as the message key.
+                    Ok(A::output_for(pubsub_meta.extract_ordering_key()))
+                }
                 (_, &Some(AdditionalColumnType::CollectionName(_))) => {
                     // collection name for `mongodb-cdc` should be parsed from the message payload
                     parse_field(desc)
@@ -415,6 +440,18 @@ impl SourceStreamChunkRowWriter<'_> {
                             .unwrap_or(None),
                     ))
                 }
+                (_, &Some(AdditionalColumnType::MessageId(_))) => Ok(A::output_for(
+                    self.row_meta
+                        .as_ref()
+                        .and_then(|ele| extract_message_id_from_meta(ele.source_meta))
+                        .unwrap_or(None),
+                )),
+                (_, &Some(AdditionalColumnType::DeliveryAttempt(_))) => Ok(A::output_for(
+                    self.row_meta
+                        .as_ref()
+                        .and_then(|ele| extract_delivery_attempt_from_meta(ele.source_meta))
+                        .unwrap_or(None),
+                )),
                 (_, &Some(AdditionalColumnType::Filename(_))) => {
                     // Filename is used as partition in FS connectors
                     Ok(A::output_for(
@@ -639,11 +676,18 @@ impl RowWriterAction for UpdateAction {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use risingwave_common::array::{JsonbArray, ListValue, MapValue};
     use risingwave_common::catalog::ColumnId;
-    use risingwave_common::types::{DataType, JsonbVal, MapType, ScalarImpl};
+    use risingwave_common::row::Row;
+    use risingwave_common::types::{DataType, JsonbVal, MapType, ScalarImpl, Timestamptz};
 
     use super::*;
+    use crate::parser::additional_columns::build_additional_column_desc;
+    use crate::source::google_pubsub::GooglePubsubMeta;
+    use crate::source::kafka::KafkaMeta;
+    use crate::source::{GOOGLE_PUBSUB_CONNECTOR, KAFKA_CONNECTOR};
 
     #[test]
     fn test_jsonb_bytes_split_transaction() {
@@ -678,5 +722,257 @@ mod tests {
 
         // 256 rows of 1 MiB reach `MAX_JSONB_ARRAY_BYTES`.
         assert_eq!(chunk_lens, vec![256, 256, 8]);
+    }
+
+    #[test]
+    fn test_google_pubsub_additional_columns() {
+        let columns = [
+            "key",
+            "timestamp",
+            "message_id",
+            "delivery_attempt",
+            "header",
+        ]
+        .map(|col_type| {
+            let desc = build_additional_column_desc(
+                ColumnId::from(0),
+                GOOGLE_PUBSUB_CONNECTOR,
+                col_type,
+                None,
+                None,
+                None,
+                true,
+                false,
+            )
+            .unwrap();
+            SourceColumnDesc::from(&desc)
+        })
+        .to_vec();
+        let mut builder = SourceStreamChunkBuilder::new(columns, SourceCtrlOpts::for_test());
+
+        let publish_time = Timestamptz::from_secs(1_700_000_000).unwrap();
+        let metas = [
+            GooglePubsubMeta {
+                publish_time: Some(publish_time),
+                attributes: HashMap::from([("a".to_owned(), "1".to_owned())]),
+                ordering_key: Some("order-1".to_owned()),
+                message_id: "42".to_owned(),
+                delivery_attempt: Some(3),
+            },
+            GooglePubsubMeta {
+                publish_time: None,
+                attributes: HashMap::new(),
+                ordering_key: None,
+                message_id: "43".to_owned(),
+                delivery_attempt: None,
+            },
+        ];
+        for meta in metas {
+            builder
+                .row_writer()
+                .with_meta(MessageMeta {
+                    source_meta: &SourceMeta::GooglePubsub(Box::new(meta)),
+                    split_id: "0",
+                    offset: "ack-1",
+                })
+                .do_insert(|desc| -> AccessResult<Datum> {
+                    panic!("column {} should be read from the metadata", desc.name)
+                })
+                .unwrap();
+        }
+        builder.finish_current_chunk();
+
+        let chunk = builder.consume_ready_chunks().next().unwrap();
+        let row = chunk.row_at(0).1;
+        assert_eq!(row.datum_at(0), Some(ScalarRefImpl::Bytea(b"order-1")));
+        assert_eq!(
+            row.datum_at(1),
+            Some(ScalarRefImpl::Timestamptz(publish_time))
+        );
+        assert_eq!(row.datum_at(2), Some(ScalarRefImpl::Utf8("42")));
+        assert_eq!(row.datum_at(3), Some(ScalarRefImpl::Int32(3)));
+        assert!(row.datum_at(4).is_some());
+
+        let row = chunk.row_at(1).1;
+        assert_eq!(row.datum_at(0), None);
+        assert_eq!(row.datum_at(1), None);
+        assert_eq!(row.datum_at(2), Some(ScalarRefImpl::Utf8("43")));
+        assert_eq!(row.datum_at(3), None);
+        assert_eq!(row.datum_at(4), None);
+    }
+
+    #[test]
+    fn test_google_pubsub_metadata_as_primary_key() {
+        let full_meta = GooglePubsubMeta {
+            publish_time: Timestamptz::from_secs(1_700_000_000),
+            attributes: HashMap::from([("a".to_owned(), "1".to_owned())]),
+            ordering_key: Some("order-1".to_owned()),
+            message_id: "42".to_owned(),
+            delivery_attempt: Some(3),
+        };
+        let empty_meta = GooglePubsubMeta {
+            publish_time: None,
+            attributes: HashMap::new(),
+            ordering_key: None,
+            message_id: "43".to_owned(),
+            delivery_attempt: None,
+        };
+        let [full_meta, empty_meta] =
+            [full_meta, empty_meta].map(|meta| SourceMeta::GooglePubsub(Box::new(meta)));
+
+        for (col_type, inner_field) in [
+            ("key", None),
+            ("timestamp", None),
+            ("header", None),
+            ("header", Some("a")),
+            ("delivery_attempt", None),
+        ] {
+            // The primary key is `(message_id, col_type)`.
+            let columns = [
+                ("message_id", None),
+                (col_type, inner_field),
+                ("offset", None),
+            ]
+            .map(|(col_type, inner_field)| {
+                let desc = build_additional_column_desc(
+                    ColumnId::from(0),
+                    GOOGLE_PUBSUB_CONNECTOR,
+                    col_type,
+                    None,
+                    inner_field,
+                    None,
+                    true,
+                    false,
+                )
+                .unwrap();
+                SourceColumnDesc {
+                    is_pk: col_type != "offset",
+                    ..SourceColumnDesc::from(&desc)
+                }
+            })
+            .to_vec();
+            let mut builder = SourceStreamChunkBuilder::new(columns, SourceCtrlOpts::for_test());
+
+            let mut insert = |source_meta| {
+                builder
+                    .row_writer()
+                    .with_meta(MessageMeta {
+                        source_meta,
+                        split_id: "0",
+                        offset: "ack-1",
+                    })
+                    .do_insert(|_| Ok(Datum::None))
+            };
+            assert!(
+                matches!(insert(&empty_meta), Err(AccessError::Undefined { .. })),
+                "{col_type}"
+            );
+            insert(&full_meta).unwrap();
+
+            // A message without data still needs a row to be acknowledged.
+            builder.heartbeat(MessageMeta {
+                source_meta: &empty_meta,
+                split_id: "0",
+                offset: "ack-2",
+            });
+
+            let chunks = builder.consume_ready_chunks().collect::<Vec<_>>();
+            assert_eq!(chunks.len(), 2);
+            assert_eq!(chunks[0].capacity(), 1);
+            let (_, row) = chunks[0].rows().next().unwrap();
+            assert_eq!(row.datum_at(0), Some(ScalarRefImpl::Utf8("42")));
+            assert!(row.datum_at(1).is_some(), "{col_type}");
+
+            assert_eq!(chunks[1].capacity(), 1);
+            assert_eq!(chunks[1].cardinality(), 0);
+            assert_eq!(
+                chunks[1].column_at(2).value_at(0),
+                Some(ScalarRefImpl::Utf8("ack-2"))
+            );
+        }
+    }
+
+    #[test]
+    fn test_additional_columns_with_internal_names() {
+        let timestamp = Timestamptz::from_secs(1_700_000_000).unwrap();
+        let kafka_meta = SourceMeta::Kafka(KafkaMeta {
+            timestamp: rdkafka::Timestamp::CreateTime(timestamp.timestamp_millis()),
+            headers: None,
+        });
+        let pubsub_meta = SourceMeta::GooglePubsub(Box::new(GooglePubsubMeta {
+            publish_time: Some(timestamp),
+            attributes: HashMap::new(),
+            ordering_key: Some("order-1".to_owned()),
+            message_id: "42".to_owned(),
+            delivery_attempt: Some(3),
+        }));
+
+        for (connector, source_meta, columns) in [
+            (
+                KAFKA_CONNECTOR,
+                kafka_meta,
+                vec![
+                    ("partition", "_rw_offset", ScalarRefImpl::Utf8("0")),
+                    ("offset", "_rw_table_name_1", ScalarRefImpl::Utf8("100")),
+                    (
+                        "timestamp",
+                        "_rw_kafka_timestamp",
+                        ScalarRefImpl::Timestamptz(timestamp),
+                    ),
+                ],
+            ),
+            (
+                GOOGLE_PUBSUB_CONNECTOR,
+                pubsub_meta,
+                vec![
+                    ("delivery_attempt", "_rw_offset", ScalarRefImpl::Int32(3)),
+                    ("message_id", "_row_id", ScalarRefImpl::Utf8("42")),
+                    ("key", "_rw_table_name", ScalarRefImpl::Bytea(b"order-1")),
+                    (
+                        "offset",
+                        "_rw_kafka_timestamp_1",
+                        ScalarRefImpl::Utf8("100"),
+                    ),
+                ],
+            ),
+        ] {
+            let descs = columns
+                .iter()
+                .map(|(col_type, name, _)| {
+                    let desc = build_additional_column_desc(
+                        ColumnId::from(1),
+                        connector,
+                        col_type,
+                        Some(name.to_string()),
+                        None,
+                        None,
+                        true,
+                        false,
+                    )
+                    .unwrap();
+                    SourceColumnDesc::from(&desc)
+                })
+                .collect();
+            let mut builder = SourceStreamChunkBuilder::new(descs, SourceCtrlOpts::for_test());
+
+            builder
+                .row_writer()
+                .with_meta(MessageMeta {
+                    source_meta: &source_meta,
+                    split_id: "0",
+                    offset: "100",
+                })
+                .do_insert(|desc| -> AccessResult<Datum> {
+                    panic!("column {} should be read from the metadata", desc.name)
+                })
+                .unwrap();
+            builder.finish_current_chunk();
+
+            let chunk = builder.consume_ready_chunks().next().unwrap();
+            let row = chunk.row_at(0).1;
+            for (i, (_, name, expected)) in columns.into_iter().enumerate() {
+                assert_eq!(row.datum_at(i), Some(expected), "{connector} {name}");
+            }
+        }
     }
 }

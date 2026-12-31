@@ -945,7 +945,8 @@ pub enum SourceMeta {
     Kinesis(KinesisMeta),
     Pulsar(PulsarMeta),
     Nexmark(NexmarkMeta),
-    GooglePubsub(GooglePubsubMeta),
+    // Boxed because it is much larger than the other variants.
+    GooglePubsub(Box<GooglePubsubMeta>),
     Datagen(DatagenMeta),
     DebeziumCdc(DebeziumCdcMeta),
     Nats(NatsMeta),
