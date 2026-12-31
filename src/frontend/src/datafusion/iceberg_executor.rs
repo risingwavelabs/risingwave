@@ -30,6 +30,7 @@ use datafusion_common::stats::Precision;
 use datafusion_common::{DataFusionError, Statistics, exec_err};
 use futures::StreamExt;
 use futures_async_stream::try_stream;
+use iceberg::metadata_columns::RESERVED_FIELD_ID_POS;
 use iceberg::scan::FileScanTask;
 use iceberg::table::Table;
 use risingwave_common::catalog::{
@@ -254,12 +255,16 @@ impl IcebergScanInner {
                 return Ok(());
             }
 
+            let mut read_task = task.clone();
+            if self.need_file_path_and_pos {
+                // Positions cannot be counted here: the reader drops rows for predicates.
+                read_task.project_field_ids.push(RESERVED_FIELD_ID_POS);
+            }
             let stream = reader
                 .clone()
-                .read(tokio_stream::once(Ok(task.clone())).boxed())
+                .read(tokio_stream::once(Ok(read_task)).boxed())
                 .map_err(to_datafusion_error)?
                 .stream();
-            let mut pos_start: i64 = 0;
 
             #[for_await]
             for batch in stream {
@@ -270,7 +275,6 @@ impl IcebergScanInner {
                         self.need_seq_num,
                         self.need_file_path_and_pos,
                         task,
-                        pos_start,
                     )?;
                 }
                 if let Some(projection) = &self.projection {
@@ -285,14 +289,12 @@ impl IcebergScanInner {
                     }
 
                     *remaining -= batch.num_rows();
-                    pos_start += i64::try_from(batch.num_rows()).unwrap();
                     yield batch;
 
                     if *remaining == 0 {
                         return Ok(());
                     }
                 } else {
-                    pos_start += i64::try_from(batch.num_rows()).unwrap();
                     yield batch;
                 }
             }
@@ -319,10 +321,14 @@ fn append_metadata(
     need_seq_num: bool,
     need_file_path_and_pos: bool,
     task: &FileScanTask,
-    pos_start: i64,
 ) -> Result<RecordBatch, DataFusionError> {
     let mut columns = batch.columns().to_vec();
     let mut fields = batch.schema().fields().to_vec();
+    let file_pos_array = need_file_path_and_pos.then(|| {
+        // The reader returns the positions as the last column.
+        fields.pop();
+        columns.pop().unwrap()
+    });
 
     if need_seq_num {
         let seq_num_array = Int64Array::from_value(task.sequence_number, batch.num_rows());
@@ -334,14 +340,13 @@ fn append_metadata(
         )));
     }
 
-    if need_file_path_and_pos {
+    if let Some(file_pos_array) = file_pos_array {
         let file_path_array = StringArray::from_iter_values(std::iter::repeat_n(
             task.data_file_path(),
             batch.num_rows(),
         ));
-        let file_pos_array = Int64Array::from_iter((pos_start..).take(batch.num_rows()));
         columns.push(Arc::new(file_path_array));
-        columns.push(Arc::new(file_pos_array));
+        columns.push(file_pos_array);
         fields.push(Arc::new(Field::new(
             ICEBERG_FILE_PATH_COLUMN_NAME,
             DataType::Utf8,
