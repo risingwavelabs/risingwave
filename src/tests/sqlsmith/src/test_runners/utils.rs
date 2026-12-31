@@ -16,9 +16,11 @@ use anyhow::{anyhow, bail};
 use itertools::Itertools;
 #[cfg(madsim)]
 use rand::rngs::ChaCha20Rng;
+#[cfg(not(madsim))]
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use risingwave_sqlparser::ast::Statement;
+use thiserror_ext::AsReport;
 use tokio::time::{Duration, sleep, timeout};
 use tokio_postgres::error::Error as PgError;
 use tokio_postgres::{Client, SimpleQueryMessage};
@@ -41,7 +43,21 @@ pub(super) async fn update_base_tables<R: Rng>(
     inserts: &[Statement],
     config: &Configuration,
 ) {
-    let update_statements = generate_update_statements(rng, base_tables, inserts, config).unwrap();
+    // Append-only tables reject updates and deletes, so skip the rows inserted into them.
+    let updatable_inserts = inserts
+        .iter()
+        .filter(|stmt| {
+            let Statement::Insert { table_name, .. } = stmt else {
+                return false;
+            };
+            base_tables
+                .iter()
+                .any(|table| !table.is_append_only && table.name == table_name.base_name())
+        })
+        .cloned()
+        .collect_vec();
+    let update_statements =
+        generate_update_statements(rng, base_tables, &updatable_inserts, config).unwrap();
     for update_statement in update_statements {
         let sql = update_statement.to_string();
         tracing::info!("[EXECUTING UPDATES]: {}", &sql);
@@ -133,8 +149,11 @@ pub(super) async fn test_population_count(
     let mut actual_count = 0;
     for t in base_tables {
         let q = format!("select * from {};", t.name);
-        let rows = client.simple_query(&q).await.unwrap();
-        actual_count += rows.len();
+        let messages = client.simple_query(&q).await.unwrap();
+        actual_count += messages
+            .iter()
+            .filter(|m| matches!(m, SimpleQueryMessage::Row(_)))
+            .count();
     }
     if actual_count < expected_count / 2 {
         panic!(
@@ -352,7 +371,7 @@ pub(super) fn validate_response(
             }
             // consolidate error reason for deterministic test
             tracing::info!("[UNEXPECTED ERROR]: {:#?}", e);
-            Err(anyhow!("Encountered unexpected error: {e}"))
+            Err(anyhow!("Encountered unexpected error: {}", e.as_report()))
         }
     }
 }
@@ -422,17 +441,9 @@ pub(super) async fn run_query_inner(
     Ok((0, rows))
 }
 
-pub(super) fn generate_rng(seed: Option<u64>) -> impl Rng {
+pub(super) fn generate_rng(seed: u64) -> impl Rng {
     #[cfg(madsim)]
-    if let Some(seed) = seed {
-        ChaCha20Rng::seed_from_u64(seed)
-    } else {
-        rand::make_rng()
-    }
+    return ChaCha20Rng::seed_from_u64(seed);
     #[cfg(not(madsim))]
-    if let Some(seed) = seed {
-        SmallRng::seed_from_u64(seed)
-    } else {
-        rand::make_rng()
-    }
+    return SmallRng::seed_from_u64(seed);
 }

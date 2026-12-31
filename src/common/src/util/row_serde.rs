@@ -14,7 +14,7 @@
 
 use std::borrow::Cow;
 
-use bytes::BufMut;
+use bytes::{BufMut, BytesMut};
 
 use crate::row::{OwnedRow, Row};
 use crate::types::{DataType, ToDatumRef};
@@ -73,12 +73,27 @@ impl OrderedRowSerde {
     pub fn serialize_datums(
         &self,
         datum_refs: impl Iterator<Item = impl ToDatumRef>,
-        mut append_to: impl BufMut,
+        append_to: impl BufMut,
     ) {
-        let mut serializer = memcomparable::Serializer::new(&mut append_to);
-        for (datum, order) in datum_refs.zip_eq_debug(self.order_types.iter().copied()) {
-            memcmp_encoding::serialize_datum(datum, order, &mut serializer).unwrap();
-        }
+        serialize_ordered_datums(
+            datum_refs.zip_eq_debug(self.order_types.iter().copied()),
+            append_to,
+        );
+    }
+
+    /// Serializes `row`, and returns the encoded length of its first `prefix_len` columns.
+    pub fn serialize_with_prefix_len(
+        &self,
+        row: impl Row,
+        prefix_len: usize,
+        append_to: &mut BytesMut,
+    ) -> usize {
+        let mut datums = row.iter().zip_eq_debug(self.order_types.iter().copied());
+        let start = append_to.len();
+        serialize_ordered_datums(datums.by_ref().take(prefix_len), &mut *append_to);
+        let encoded_prefix_len = append_to.len() - start;
+        serialize_ordered_datums(datums, append_to);
+        encoded_prefix_len
     }
 
     pub fn deserialize(&self, data: &[u8]) -> memcomparable::Result<OwnedRow> {
@@ -116,6 +131,16 @@ impl OrderedRowSerde {
                 memcmp_encoding::calculate_encoded_size(data_type, self.order_types[index], data)?;
         }
         Ok(len)
+    }
+}
+
+fn serialize_ordered_datums(
+    datums: impl Iterator<Item = (impl ToDatumRef, OrderType)>,
+    mut append_to: impl BufMut,
+) {
+    let mut serializer = memcomparable::Serializer::new(&mut append_to);
+    for (datum, order) in datums {
+        memcmp_encoding::serialize_datum(datum, order, &mut serializer).unwrap();
     }
 }
 

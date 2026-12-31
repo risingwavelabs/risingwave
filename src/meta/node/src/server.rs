@@ -627,6 +627,7 @@ pub async fn start_service_as_election_leader(
     let system_params_srv = SystemParamsServiceImpl::new(
         env.system_params_manager_impl_ref(),
         metadata_manager.clone(),
+        env.opts.compute_client_config.clone(),
         env.opts.license_key_path.is_some(),
     );
     let session_params_srv = SessionParamsServiceImpl::new(env.session_params_manager_impl_ref());
@@ -890,14 +891,10 @@ pub async fn start_service_as_election_leader(
 
 fn is_correct_data_directory(data_directory: &str) -> bool {
     let data_directory_regex = Regex::new(r"^[0-9a-zA-Z_/-]{1,}$").unwrap();
-    if data_directory.is_empty()
+    !(data_directory.is_empty()
         || !data_directory_regex.is_match(data_directory)
         || data_directory.ends_with('/')
         || data_directory.starts_with('/')
         || data_directory.contains("//")
-        || data_directory.len() > 800
-    {
-        return false;
-    }
-    true
+        || data_directory.len() > 800)
 }

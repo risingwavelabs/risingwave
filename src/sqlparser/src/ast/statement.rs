@@ -21,7 +21,7 @@ use winnow::ModalResult;
 use super::ddl::SourceWatermark;
 use super::legacy_source::{CompatibleFormatEncode, parse_format_encode};
 use super::value::escape_single_quote_string;
-use super::{EmitMode, Ident, ObjectType, Query, Value};
+use super::{EmitMode, Ident, ObjectType, Query, Sensitive, Value};
 use crate::ast::{
     CdcTableInfo, ColumnDef, ObjectName, SQL_OPTION_REDACTION, SqlOption, TableConstraint,
     display_comma_separated, display_separated,
@@ -872,7 +872,7 @@ impl fmt::Display for CreateConnectionStatement {
 pub struct CreateSecretStatement {
     pub if_not_exists: bool,
     pub secret_name: ObjectName,
-    pub credential: Value,
+    pub credential: Sensitive<Value>,
     pub with_properties: WithProperties,
 }
 
@@ -888,7 +888,7 @@ impl ParseTo for CreateSecretStatement {
         Ok(Self {
             if_not_exists,
             secret_name,
-            credential,
+            credential: Sensitive::new(credential),
             with_properties,
         })
     }
@@ -900,7 +900,7 @@ impl fmt::Display for CreateSecretStatement {
         impl_fmt_display!(if_not_exists => [Keyword::IF, Keyword::NOT, Keyword::EXISTS], v, self);
         impl_fmt_display!(secret_name, v, self);
         impl_fmt_display!(with_properties, v, self);
-        if self.credential != Value::Null {
+        if *self.credential.inner() != Value::Null {
             v.push("AS".to_owned());
             impl_fmt_display!(credential, v, self);
         }

@@ -19,8 +19,12 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
+#[cfg(any(test, feature = "test"))]
+use prometheus::Registry;
 use risingwave_common::array::VectorRef;
 use risingwave_common::catalog::{TableId, TableOption};
+#[cfg(any(test, feature = "test"))]
+use risingwave_common::config::MetricLevel;
 use risingwave_common::config::Role;
 use risingwave_common::dispatch_distance_measurement;
 use risingwave_common::util::epoch::is_max_epoch;
@@ -988,7 +992,11 @@ impl HummockStorage {
             hummock_meta_client,
             notification_client,
             compaction_catalog_manager,
-            Arc::new(HummockStateStoreMetrics::unused()),
+            // Not the global metrics, so that a test can check the counts of its own storage.
+            Arc::new(HummockStateStoreMetrics::new(
+                &Registry::new(),
+                MetricLevel::Debug,
+            )),
             Arc::new(CompactorMetrics::unused()),
             None,
         )

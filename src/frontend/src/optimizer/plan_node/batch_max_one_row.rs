@@ -20,8 +20,8 @@ use super::batch::prelude::*;
 use super::generic::DistillUnit;
 use super::utils::Distill;
 use super::{
-    BatchPlanRef as PlanRef, ExprRewritable, PlanBase, PlanTreeNodeUnary, ToBatchPb,
-    ToDistributedBatch, generic,
+    BatchPlanRef as PlanRef, ExprRewritable, LocalPlan, PlanBase, PlanTreeNodeUnary, ToBatchPb,
+    ToDistributedBatch, enforce_frontend_single, generic,
 };
 use crate::error::Result;
 use crate::optimizer::plan_node::ToLocalBatch;
@@ -81,10 +81,12 @@ impl ToBatchPb for BatchMaxOneRow {
 }
 
 impl ToLocalBatch for BatchMaxOneRow {
-    fn to_local(&self) -> Result<PlanRef> {
-        let new_input = RequiredDist::single()
-            .batch_enforce_if_not_satisfies(self.input().to_local()?, &Order::any())?;
-        Ok(self.clone_with_input(new_input).into())
+    fn to_local(&self) -> Result<LocalPlan> {
+        let new_input = enforce_frontend_single(self.input().to_local()?, &Order::any())?;
+        Ok(LocalPlan {
+            plan: self.clone_with_input(new_input.plan).into(),
+            location: new_input.location,
+        })
     }
 }
 

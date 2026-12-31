@@ -273,9 +273,9 @@ impl EqJoinPredicate {
         for idx in reorder_idx {
             new_eq_keys.push(self.eq_keys[*idx].clone());
         }
-        for idx in 0..self.eq_keys.len() {
+        for (idx, eq_key) in self.eq_keys.iter().enumerate() {
             if !reorder_idx.contains(&idx) {
-                new_eq_keys.push(self.eq_keys[idx].clone());
+                new_eq_keys.push(eq_key.clone());
             }
         }
 

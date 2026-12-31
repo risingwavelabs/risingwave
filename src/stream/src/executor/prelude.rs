@@ -20,12 +20,13 @@ pub use std::sync::Arc;
 
 pub use await_tree::InstrumentAwait;
 pub use futures::{Stream, StreamExt, pin_mut};
-pub use futures_async_stream::{for_await, try_stream};
+pub use futures_async_stream::for_await;
 pub use risingwave_common::array::{RowRef, StreamChunk, StreamChunkBuilder};
 pub use risingwave_common::catalog::Schema;
 pub use risingwave_common::row::{OwnedRow, Row};
 pub use risingwave_common::types::{DataType, Datum, DatumRef, ScalarImpl, ScalarRefImpl};
 pub use risingwave_storage::StateStore;
+pub use rw_futures_util::try_stream;
 
 pub use crate::common::table::state_table::StateTable;
 pub use crate::error::StreamResult;

@@ -239,6 +239,12 @@ pub trait HashKey:
 
     /// Get the null bitmap of the hash key.
     fn null_bitmap(&self) -> &Self::Bitmap;
+
+    /// Feeds what keys are compared by, the serialized values and the null bitmap, to `state`:
+    /// equal keys feed the same bytes and unequal keys different ones. [`Hash`] feeds the
+    /// precomputed hash code instead, which is the same for some unequal keys, such as `int[]`
+    /// values holding a NULL and -16.
+    fn hash_contents<H: Hasher>(&self, state: &mut H);
 }
 
 /// The implementation of the hash key.
@@ -360,6 +366,11 @@ impl<S: KeyStorage, N: NullBitmap> HashKey for HashKeyImpl<S, N> {
 
     fn null_bitmap(&self) -> &Self::Bitmap {
         &self.null_bitmap
+    }
+
+    fn hash_contents<H: Hasher>(&self, state: &mut H) {
+        self.key.as_ref().hash(state);
+        self.null_bitmap.hash(state);
     }
 }
 

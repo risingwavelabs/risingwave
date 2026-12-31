@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #![feature(coroutines)]
-#![feature(proc_macro_hygiene)]
 #![recursion_limit = "256"]
 
 use core::str::FromStr;

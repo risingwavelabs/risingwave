@@ -426,7 +426,7 @@ fn resolve_secret_refs_inner(
             secret_id: secret_catalog.id,
             ref_as: ref_as.into(),
         };
-        resolved_secret_refs.insert(key.clone(), pb_secret_ref);
+        resolved_secret_refs.insert(key, pb_secret_ref);
     }
     Ok(resolved_secret_refs)
 }

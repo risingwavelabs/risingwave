@@ -17,6 +17,8 @@
 package com.risingwave.connector.source.common;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 import com.risingwave.proto.ConnectorServiceProto;
 import com.risingwave.proto.Data;
@@ -77,6 +79,37 @@ public class OracleArrowBatchWriterTest {
         }
     }
 
+    @Test
+    public void batchIsFullAtByteLimitOrRowLimit() throws Exception {
+        var schema =
+                tableSchema(
+                        Map.of(
+                                "VARCHAR_VALUE", Data.DataType.TypeName.VARCHAR,
+                                "BYTEA_VALUE", Data.DataType.TypeName.BYTEA),
+                        "VARCHAR_VALUE",
+                        "BYTEA_VALUE");
+        var largeRow = resultSet(Map.of(1, "x".repeat(500_000), 2, new byte[500_000]));
+        var smallRow = resultSet(Map.of(2, new byte[1]));
+
+        try (var allocator = new RootAllocator();
+                var writer = new OracleArrowBatchWriter(allocator, schema)) {
+            for (int row = 1; row <= 16; row++) {
+                writer.append(largeRow);
+                assertFalse("row " + row, writer.isFull());
+            }
+            writer.append(largeRow);
+            assertTrue(writer.isFull());
+
+            writer.finishBatch();
+            for (int row = 1; row <= 255; row++) {
+                writer.append(smallRow);
+                assertFalse("row " + row, writer.isFull());
+            }
+            writer.append(smallRow);
+            assertTrue(writer.isFull());
+        }
+    }
+
     private static ConnectorServiceProto.TableSchema tableSchema(
             Map<String, Data.DataType.TypeName> types, String... columnNames) {
         var builder = ConnectorServiceProto.TableSchema.newBuilder();
@@ -103,6 +136,7 @@ public class OracleArrowBatchWriterTest {
                                 switch (method.getName()) {
                                     case "getObject" ->
                                             ((Class<?>) args[1]).cast(values.get(args[0]));
+                                    case "getString", "getBytes" -> values.get(args[0]);
                                     case "getTimestamp" ->
                                             java.sql.Timestamp.valueOf(
                                                     (LocalDateTime) values.get(args[0]));

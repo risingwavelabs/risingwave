@@ -133,7 +133,7 @@ async fn migrate_legacy_streaming_parallelism_session_params(
             insert.values_panic([name.into(), value.into()]);
         }
 
-        manager.exec_stmt(insert.to_owned()).await?;
+        manager.exec_stmt(insert.clone()).await?;
     }
 
     manager

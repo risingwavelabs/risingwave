@@ -136,7 +136,7 @@ impl HummockServiceOpts {
         };
 
         let state_store_impl = StateStoreImpl::new(
-            &self.hummock_url,
+            self.hummock_url.as_str().into(),
             Role::None,
             Arc::new(opts),
             Arc::new(MonitoredHummockMetaClient::new(

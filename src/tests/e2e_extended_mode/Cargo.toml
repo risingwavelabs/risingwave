@@ -13,6 +13,7 @@ chrono = { workspace = true, features = ['serde'] }
 clap = { workspace = true }
 pg_interval = "0.6"
 rust_decimal = { version = "1.40", features = ["db-postgres"] }
+thiserror-ext = { workspace = true }
 tokio = { workspace = true }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
 tracing = "0.1"

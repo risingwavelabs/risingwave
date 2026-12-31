@@ -20,6 +20,7 @@ pub mod update_state;
 
 pub mod metrics;
 use std::collections::{HashMap, HashSet};
+use std::mem::DropGuard;
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -28,6 +29,7 @@ use futures::StreamExt;
 use futures_async_stream::{for_await, try_stream};
 use iceberg::Catalog;
 use iceberg::expr::{BoundPredicate, Predicate as IcebergPredicate};
+use iceberg::metadata_columns::RESERVED_FIELD_ID_POS;
 use iceberg::scan::FileScanTask;
 use iceberg::spec::{FormatVersion, Schema, TableMetadata};
 use iceberg::table::Table;
@@ -39,6 +41,8 @@ pub use planner::{
     PersistedFileScanTask,
 };
 use risingwave_common::array::arrow::IcebergArrowConvert;
+use risingwave_common::array::arrow::arrow_array_iceberg::cast::AsArray;
+use risingwave_common::array::arrow::arrow_array_iceberg::types::Int64Type;
 use risingwave_common::array::{
     ArrayBuilder, ArrayImpl, DataChunk, I64Array, Utf8Array, VariantArrayBuilder,
 };
@@ -504,7 +508,7 @@ pub async fn scan_task_to_chunk_with_deletes(
     let file_start = std::time::Instant::now();
 
     let read_metrics = metrics.clone();
-    let mut read_bytes = scopeguard::guard(0u64, move |read_bytes| {
+    let mut read_bytes = DropGuard::new(0u64, move |read_bytes| {
         if let Some(metrics) = read_metrics {
             metrics.record_read_bytes(read_bytes);
         }
@@ -523,6 +527,13 @@ pub async fn scan_task_to_chunk_with_deletes(
     if !handle_delete_files {
         // Keep the delete files from being applied when the caller opts out.
         data_file_scan_task.deletes.clear();
+    }
+    if need_file_path_and_pos {
+        // Only the reader knows the position of a row in the file: batches end at row group
+        // boundaries, and predicates and deletes drop rows.
+        data_file_scan_task
+            .project_field_ids
+            .push(RESERVED_FIELD_ID_POS);
     }
 
     // Read the data file; delete application is delegated to the reader.
@@ -569,14 +580,19 @@ pub async fn scan_task_to_chunk_with_deletes(
             }
             first => Box::pin(futures::stream::iter(first).chain(record_batch_stream)),
         };
-    let mut record_batch_stream = record_batch_stream.enumerate();
 
     let mut total_rows_read: u64 = 0;
 
     // Process each record batch. Delete application is handled by the SDK.
-    while let Some((batch_index, record_batch)) = record_batch_stream.next().await {
-        let record_batch = record_batch?;
-        let batch_start_pos = (batch_index * chunk_size) as i64;
+    #[for_await]
+    for record_batch in record_batch_stream {
+        let mut record_batch = record_batch?;
+        let row_positions = need_file_path_and_pos.then(|| {
+            // The reader returns the positions as the last column. Take them out here, because the
+            // conversion below does not support the extension type of this column.
+            let positions = record_batch.remove_column(record_batch.num_columns() - 1);
+            I64Array::from(positions.as_primitive::<Int64Type>())
+        });
 
         let mut chunk = IcebergArrowConvert.chunk_from_record_batch(&record_batch)?;
         if let Some(positions) = &null_padded_variant_positions {
@@ -594,17 +610,12 @@ pub async fn scan_task_to_chunk_with_deletes(
             chunk = DataChunk::from_parts(columns.into(), visibility);
         }
 
-        if need_file_path_and_pos {
+        if let Some(row_positions) = row_positions {
             let (mut columns, visibility) = chunk.into_parts();
             columns.push(Arc::new(ArrayImpl::Utf8(Utf8Array::from_iter(
                 std::iter::repeat_n(data_file_path.as_str(), row_count),
             ))));
-
-            // Generate position values for each row in the batch
-            let positions: Vec<i64> =
-                (batch_start_pos..(batch_start_pos + row_count as i64)).collect();
-            columns.push(Arc::new(ArrayImpl::Int64(I64Array::from_iter(positions))));
-
+            columns.push(Arc::new(ArrayImpl::Int64(row_positions)));
             chunk = DataChunk::from_parts(columns.into(), visibility);
         }
 

@@ -99,7 +99,7 @@ public class DbzSourceHandler implements SourceHandler {
 
         try {
             // Start the engine
-            runner.start();
+            runner.startGRPC();
             LOG.info("Start consuming events of table {}", config.getSourceId());
 
             final OnReadyHandler onReadyHandler = new OnReadyHandler(runner, responseObserver);

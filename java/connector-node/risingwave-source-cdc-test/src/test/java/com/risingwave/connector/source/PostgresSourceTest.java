@@ -123,6 +123,8 @@ public class PostgresSourceTest {
         SourceTestClient.performQuery(connection, query);
         query = "COPY orders FROM '/home/orders.tbl' WITH DELIMITER '|'";
         SourceTestClient.performQuery(connection, query);
+        query = "CREATE PUBLICATION rw_publication FOR TABLE orders";
+        SourceTestClient.performQuery(connection, query);
         Iterator<ConnectorServiceProto.GetEventStreamResponse> eventStream =
                 testClient.getEventStreamStart(
                         pg, ConnectorServiceProto.SourceType.POSTGRES, "test", "orders");
@@ -154,6 +156,8 @@ public class PostgresSourceTest {
         } finally {
             // cleanup
             query = testClient.sqlStmts.getProperty("tpch.drop.orders");
+            SourceTestClient.performQuery(connection, query);
+            query = "DROP PUBLICATION rw_publication";
             SourceTestClient.performQuery(connection, query);
             connection.close();
         }
@@ -217,7 +221,7 @@ public class PostgresSourceTest {
             assertEquals(
                     "INVALID_ARGUMENT: The publication 'rw_publication' does not cover all columns of the table 'public.orders'",
                     resp.getError().getErrorMessage());
-            query = "DROP PUBLICATION dbz_publication";
+            query = "DROP PUBLICATION rw_publication";
             SourceTestClient.performQuery(connDbz, query);
             // revoke superuser and replication, check if reports error
             query = "ALTER USER debezium nosuperuser noreplication";
@@ -405,9 +409,9 @@ public class PostgresSourceTest {
                             true);
             assertEquals("", resp.getError().getErrorMessage());
 
-            query = "REVOKE rds_replication FROM dbz_group";
+            query = "REVOKE rds_replication FROM debezium";
             SourceTestClient.performQuery(connPg, query);
-            query = "GRANT rds_superuser TO dbz_group";
+            query = "GRANT rds_superuser TO debezium";
             SourceTestClient.performQuery(connPg, query);
             resp =
                     testClient.validateSource(

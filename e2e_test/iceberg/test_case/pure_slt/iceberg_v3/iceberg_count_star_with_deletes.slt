@@ -40,6 +40,18 @@ select count(*) from t_count_star_dv;
 ----
 10
 
+# DataFusion answers the count of this literal from the scan statistics if they are exact. They must
+# not be exact when the reader drops rows for a predicate or, below, for deletion vectors.
+query I
+select count(1::bigint) from t_count_star_dv;
+----
+10
+
+query I
+select count(1::bigint) from t_count_star_dv where id > 5;
+----
+5
+
 statement ok
 delete from t_count_star_dv where id % 2 = 0;
 
@@ -68,6 +80,16 @@ query I
 select count(*) from (select id from t_count_star_dv order by id) x;
 ----
 5
+
+query I
+select count(1::bigint) from t_count_star_dv;
+----
+5
+
+query I
+select count(1::bigint) from t_count_star_dv where id > 5;
+----
+2
 
 statement ok
 drop table t_count_star_dv;

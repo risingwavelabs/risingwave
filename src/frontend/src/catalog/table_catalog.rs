@@ -173,6 +173,10 @@ pub struct TableCatalog {
     /// If it is creating, we should hide it.
     pub stream_job_status: StreamJobStatus,
 
+    /// The epoch that completed the streaming job. The table is incomplete at earlier epochs.
+    /// `None` if the job is not finished.
+    pub finish_epoch: Option<Epoch>,
+
     /// description of table, set by `comment on`.
     pub description: Option<String>,
 
@@ -616,6 +620,7 @@ impl TableCatalog {
             #[expect(deprecated)]
             cleaned_by_watermark: false,
             stream_job_status: self.stream_job_status.to_proto().into(),
+            finish_epoch: self.finish_epoch.map(|epoch| epoch.0),
             create_type: self.create_type.to_proto().into(),
             description: self.description.clone(),
             #[expect(deprecated)]
@@ -888,6 +893,7 @@ impl From<PbTable> for TableCatalog {
             initialized_at_epoch: tb.initialized_at_epoch.map(Epoch::from),
             create_type: CreateType::from_proto(create_type),
             stream_job_status: StreamJobStatus::from_proto(stream_job_status),
+            finish_epoch: tb.finish_epoch.map(Epoch::from),
             description: tb.description,
             created_at_cluster_version: tb.created_at_cluster_version.clone(),
             initialized_at_cluster_version: tb.initialized_at_cluster_version.clone(),
@@ -990,6 +996,7 @@ mod tests {
             #[expect(deprecated)]
             cleaned_by_watermark: false,
             stream_job_status: PbStreamJobStatus::Created.into(),
+            finish_epoch: None,
             create_type: PbCreateType::Foreground.into(),
             description: Some("description".to_owned()),
             #[expect(deprecated)]
@@ -1065,6 +1072,7 @@ mod tests {
                 created_at_epoch: None,
                 initialized_at_epoch: None,
                 stream_job_status: StreamJobStatus::Created,
+                finish_epoch: None,
                 create_type: CreateType::Foreground,
                 description: Some("description".to_owned()),
                 created_at_cluster_version: None,

@@ -1,0 +1,3 @@
+# Syntax error in the Parse message -> 42601.
+statement error (42601)
+selec 1;

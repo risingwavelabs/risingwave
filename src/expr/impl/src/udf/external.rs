@@ -50,7 +50,7 @@ static EXTERNAL: UdfImplDescriptor = UdfImplDescriptor {
             opts.arg_types
                 .iter()
                 .map(to_field)
-                .try_collect::<Fields>()?,
+                .collect::<Result<Fields, _>>()?,
         );
         let returns = arrow_schema_udf::Schema::new(if opts.kind.is_table() {
             vec![

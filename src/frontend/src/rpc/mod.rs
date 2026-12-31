@@ -14,6 +14,8 @@
 
 mod monitor_service;
 
+use std::mem::DropGuard;
+
 use itertools::Itertools;
 pub use monitor_service::MonitorServiceImpl;
 use pgwire::pg_server::{Session, SessionManager};
@@ -170,7 +172,7 @@ async fn get_new_table_plan(
     // get a session object for the corresponding user and database
     let session = session_mgr.create_dummy_session(database_id)?;
 
-    let _guard = scopeguard::guard((), |_| {
+    let _guard = DropGuard::new((), |_| {
         session_mgr.end_session(&session);
     });
 

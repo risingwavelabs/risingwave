@@ -46,6 +46,10 @@ impl UserInfoManager {
         self.user_by_name.values().cloned().collect_vec()
     }
 
+    pub(crate) fn iter_users(&self) -> impl Iterator<Item = &UserCatalog> {
+        self.user_by_name.values()
+    }
+
     pub fn get_user_by_name(&self, user_name: &str) -> Option<&UserCatalog> {
         self.user_by_name.get(user_name)
     }

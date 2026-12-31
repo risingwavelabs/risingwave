@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use futures_async_stream::try_stream;
 use risingwave_common::array::DataChunk;
 use risingwave_common::catalog::{Field, Schema};
 use risingwave_common::row::{OwnedRow, Row, RowExt};
@@ -24,6 +23,7 @@ use risingwave_expr::window_function::{
     StateKey, WindowFuncCall, WindowStates, create_window_state,
 };
 use risingwave_pb::batch_plan::plan_node::NodeBody;
+use rw_futures_util::try_stream;
 
 use super::{BoxedDataChunkStream, BoxedExecutor, BoxedExecutorBuilder, Executor, ExecutorBuilder};
 use crate::error::{BatchError, Result};
@@ -159,14 +159,11 @@ impl SortOverWindowExecutor {
                 let part_key = this.get_partition_key(row);
                 if Some(&part_key) != curr_part_key.as_ref() {
                     if !curr_part_rows.is_empty() {
-                        #[for_await]
-                        for output_chunk in Self::gen_output_for_partition(
+                        yield_from!(Self::gen_output_for_partition(
                             &this,
                             &mut curr_part_rows,
                             &mut chunk_builder,
-                        ) {
-                            yield output_chunk?;
-                        }
+                        ));
                         assert!(curr_part_rows.is_empty(), "all rows should be consumed");
                     }
                     curr_part_key = Some(part_key);
@@ -175,12 +172,11 @@ impl SortOverWindowExecutor {
             }
         }
         if !curr_part_rows.is_empty() {
-            #[for_await]
-            for output_chunk in
-                Self::gen_output_for_partition(&this, &mut curr_part_rows, &mut chunk_builder)
-            {
-                yield output_chunk?;
-            }
+            yield_from!(Self::gen_output_for_partition(
+                &this,
+                &mut curr_part_rows,
+                &mut chunk_builder
+            ));
             assert!(curr_part_rows.is_empty(), "all rows should be consumed");
         }
         if let Some(output_chunk) = chunk_builder.consume_all() {

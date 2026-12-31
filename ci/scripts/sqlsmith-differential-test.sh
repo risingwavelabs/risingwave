@@ -42,10 +42,16 @@ echo "--- e2e, ci-3cn-1fe, build"
 risedev ci-start ci-3cn-1fe
 
 echo "--- e2e, ci-3cn-1fe, run fuzzing"
-./target/debug/sqlsmith test \
+# Do not chain `rm` with `&&` here: `set -e` ignores failures on the left side of `&&`.
+if ! ./target/debug/sqlsmith test \
   --count "$SQLSMITH_COUNT" \
   --testdata ./src/tests/sqlsmith/tests/testdata \
-  --differential-testing 1>.risingwave/log/diff.log 2>&1 && rm .risingwave/log/diff.log
+  --differential-testing 1>.risingwave/log/diff.log 2>&1; then
+    echo "Differential testing failed, see the artifact diff.log for the full log"
+    tail -n 50 .risingwave/log/diff.log
+    exit 1
+fi
+rm .risingwave/log/diff.log
 
 # Sqlsmith does not write to stdout, so we need this to ensure buildkite
 # shows the right timing.

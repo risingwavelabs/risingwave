@@ -41,7 +41,7 @@ mod merge_inner;
 pub use forward_user::*;
 pub use merge_inner::MergeIterator;
 use risingwave_hummock_sdk::key::{FullKey, TableKey, UserKey};
-use risingwave_hummock_sdk::{EpochWithGap, HummockSstableObjectId};
+use risingwave_hummock_sdk::{EpochWithGap, HummockEpoch, HummockSstableObjectId};
 
 use crate::hummock::iterator::HummockIteratorUnion::{First, Fourth, Second, Third};
 
@@ -55,6 +55,15 @@ pub use skip_watermark::*;
 
 use crate::hummock::shared_buffer::shared_buffer_batch::SharedBufferBatch;
 use crate::monitor::StoreLocalStatistic;
+
+fn is_epoch_visible(
+    epoch_with_gap: EpochWithGap,
+    min_epoch: HummockEpoch,
+    read_epoch: HummockEpoch,
+) -> bool {
+    let epoch = epoch_with_gap.pure_epoch();
+    min_epoch <= epoch && epoch <= read_epoch
+}
 
 #[derive(Default)]
 pub struct ValueMeta {

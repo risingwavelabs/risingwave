@@ -84,6 +84,7 @@ async fn insert_sink(manager: &IcebergPkIndexSinkManager, status: JobStatus) -> 
         specific_resource_group: Set(None),
         is_serverless_backfill: Set(false),
         refresh_interval_sec: Set(None),
+        finish_epoch: Set(None),
     }
     .insert(&txn)
     .await

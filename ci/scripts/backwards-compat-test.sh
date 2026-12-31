@@ -192,6 +192,7 @@ setup_new_cluster() {
   download_and_prepare_rw "$profile" common
   # Reuse the Java connector artifact produced by the `build-other` step
   # instead of rebuilding it from source during `risedev d`.
+  rm -rf ./connector-node
   download_connector_node_artifact
   # Make sure we always start w/o old config
   rm -r .risingwave/config
@@ -202,6 +203,9 @@ main() {
   # Make sure we have all the branches
   git fetch --all
   get_rw_versions
+
+  install_sqlserver_client
+  export SQLCMDSERVER=sqlserver-server SQLCMDUSER=SA SQLCMDPASSWORD="SomeTestOnly@SA" SQLCMDPORT=1433
 
   setup_old_cluster
   seed_old_cluster "$OLD_VERSION"

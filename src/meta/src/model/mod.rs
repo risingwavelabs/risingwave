@@ -23,9 +23,11 @@ use std::ops::{Deref, DerefMut};
 use async_trait::async_trait;
 pub use error::*;
 pub use risingwave_common::id::{ActorId, FragmentId, SubscriptionId};
-use sea_orm::ConnectionTrait;
+use sea_orm::{ConnectionTrait, DatabaseTransaction};
 pub use stream::*;
 use uuid::Uuid;
+
+use crate::controller::SqlMetaStore;
 
 /// Should be used together with `ActorId` to uniquely identify a dispatcher
 pub type DispatcherId = FragmentId;
@@ -81,6 +83,12 @@ pub trait InMemValTransaction: Sized {
 pub trait ValTransaction<TXN>: InMemValTransaction {
     /// Apply the change (upsert or delete) to `txn`
     async fn apply_to_txn(&self, txn: &mut TXN) -> MetadataModelResult<()>;
+
+    /// Whether `txn` has been committed, although its commit returned an error. `false` if the stored
+    /// data does not tell.
+    async fn is_persisted(&self, _meta_store: &SqlMetaStore) -> bool {
+        false
+    }
 }
 
 /// Transaction wrapper for a variable.
@@ -156,6 +164,13 @@ where
         } else {
             Ok(())
         }
+    }
+}
+
+/// For a counter that is only kept in memory, but has to change together with the persisted values.
+impl ValTransaction<DatabaseTransaction> for VarTransaction<'_, u64> {
+    async fn apply_to_txn(&self, _txn: &mut DatabaseTransaction) -> MetadataModelResult<()> {
+        Ok(())
     }
 }
 
@@ -528,6 +543,13 @@ impl<T: ValTransaction<TXN>, TXN> ValTransaction<TXN> for Option<T> {
             inner.apply_to_txn(txn).await?;
         }
         Ok(())
+    }
+
+    async fn is_persisted(&self, meta_store: &SqlMetaStore) -> bool {
+        match self {
+            Some(inner) => inner.is_persisted(meta_store).await,
+            None => false,
+        }
     }
 }
 

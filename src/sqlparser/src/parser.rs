@@ -4108,7 +4108,7 @@ impl Parser<'_> {
                 let new_credential = self.ensure_parse_value()?;
                 AlterSecretOperation::ChangeCredential {
                     with_options,
-                    new_credential,
+                    new_credential: Sensitive::new(new_credential),
                 }
             } else {
                 return self.expected("Keyword AS after Options");
@@ -4117,7 +4117,7 @@ impl Parser<'_> {
             let new_credential = self.ensure_parse_value()?;
             AlterSecretOperation::ChangeCredential {
                 with_options: vec![],
-                new_credential,
+                new_credential: Sensitive::new(new_credential),
             }
         } else if self.parse_keywords(&[Keyword::OWNER, Keyword::TO]) {
             let owner_name: Ident = self.parse_identifier()?;
@@ -6833,6 +6833,11 @@ impl Parser<'_> {
             Token::Word(w) if w.keyword == Keyword::TABLE => {
                 let object_name = self.parse_object_name()?;
                 (CommentObject::Table, object_name)
+            }
+            Token::Word(w) if w.keyword == Keyword::MATERIALIZED => {
+                self.expect_keyword(Keyword::VIEW)?;
+                let object_name = self.parse_object_name()?;
+                (CommentObject::MaterializedView, object_name)
             }
             _ => self.expected_at(checkpoint, "comment object_type")?,
         };

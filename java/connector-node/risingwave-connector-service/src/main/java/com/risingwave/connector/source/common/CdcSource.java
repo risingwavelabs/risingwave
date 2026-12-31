@@ -51,6 +51,11 @@ public abstract class CdcSource {
         return config;
     }
 
+    /** Whether the heartbeat carries a safe resume position for RisingWave to checkpoint. */
+    public boolean shouldForwardHeartbeat(Map<String, ?> offset) {
+        return true;
+    }
+
     /** Returns the offset that RisingWave persists for a change event. */
     public Map<String, ?> getEventSourceOffset(SourceRecord record, CdcEventType eventType) {
         return record.sourceOffset();

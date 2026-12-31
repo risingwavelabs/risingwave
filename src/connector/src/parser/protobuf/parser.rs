@@ -25,6 +25,7 @@ use crate::error::ConnectorResult;
 use crate::parser::unified::AccessImpl;
 use crate::parser::utils::bytes_from_url;
 use crate::parser::{AccessBuilder, EncodingProperties, SchemaLocation};
+use crate::schema::pulsar_schema::{self, PulsarSchema, parse_partitioned_topic};
 use crate::schema::schema_registry::{Client, WireFormatError, extract_schema_id, handle_sr_list};
 use crate::schema::{
     ConfluentSchemaLoader, InvalidOptionError, SchemaLoader, bail_invalid_option_error,
@@ -95,9 +96,7 @@ impl TryFrom<&SchemaLocation> for WireType {
             SchemaLocation::Glue { .. } => bail_invalid_option_error!(
                 "encode protobuf from aws glue schema registry not supported yet"
             ),
-            SchemaLocation::Pulsar { .. } => bail_invalid_option_error!(
-                "encode protobuf from Pulsar schema registry not supported yet"
-            ),
+            SchemaLocation::Pulsar { .. } => Ok(Self::None),
         }
     }
 }
@@ -144,19 +143,33 @@ impl ProtobufParserConfig {
             SchemaLocation::File {
                 url,
                 aws_auth_props,
+                gcs_auth_props,
             } => {
                 let url = handle_sr_list(url.as_str())?;
                 let url = url.first().unwrap();
-                let schema_bytes = bytes_from_url(url, aws_auth_props.as_ref()).await?;
+                let schema_bytes =
+                    bytes_from_url(url, aws_auth_props.as_ref(), gcs_auth_props.as_ref()).await?;
                 DescriptorPool::decode(schema_bytes.as_slice())
                     .with_context(|| format!("cannot build descriptor pool from schema `{url}`"))?
             }
             SchemaLocation::Glue { .. } => bail_invalid_option_error!(
                 "encode protobuf from aws glue schema registry not supported yet"
             ),
-            SchemaLocation::Pulsar { .. } => bail_invalid_option_error!(
-                "encode protobuf from Pulsar schema registry not supported yet"
-            ),
+            SchemaLocation::Pulsar {
+                client_config,
+                topic,
+            } => {
+                let client = pulsar_schema::Client::new(&client_config)?;
+                let topic = parse_partitioned_topic(&topic)?;
+                let raw_schema = client.get_schema(&topic, None).await?;
+                let PulsarSchema::ProtobufNative(root_message) = raw_schema.parse()? else {
+                    bail!(
+                        "expected Pulsar PROTOBUF_NATIVE schema, got {}",
+                        raw_schema.r#type
+                    );
+                };
+                root_message.parent_pool().clone()
+            }
         };
 
         let message_descriptor = pool

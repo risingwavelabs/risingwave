@@ -374,7 +374,7 @@ where
                     //
                     // If rate limit is set, respect the rate limit, check if we can read,
                     // If we can't, skip it. If no rate limit set, we can read.
-                    let rate_limit_ready = self.rate_limiter.check(1).is_ok();
+                    let rate_limit_ready = self.rate_limiter.check_only(1);
                     if !has_snapshot_read && !paused && rate_limit_ready {
                         debug_assert!(builders.values().all(|b| b.is_empty()));
                         let (_, snapshot) = backfill_stream.into_inner();
@@ -437,8 +437,6 @@ where
                 // - switch snapshot
 
                 // consume snapshot rows left in builder.
-                // NOTE(kwannoel): `zip_eq_debug` does not work here,
-                // we encounter "higher-ranked lifetime error".
                 for (vnode, chunk) in builders.iter_mut().map(|(vnode, b)| {
                     let chunk = b.consume_all().map(|chunk| {
                         let ops = vec![Op::Insert; chunk.capacity()];
@@ -818,10 +816,7 @@ where
         // TODO(kwannoel): We can provide an option between snapshot read in parallel vs serial.
         let vnode_row_iter = select_all(iterators);
 
-        #[for_await]
-        for vnode_and_row in vnode_row_iter {
-            yield Some(vnode_and_row?);
-        }
+        yield_from!(vnode_row_iter.map_ok(Some));
         yield None;
         return Ok(());
     }

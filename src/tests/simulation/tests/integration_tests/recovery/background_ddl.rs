@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
+use itertools::Itertools;
 use risingwave_common::config::RwConfig;
 use risingwave_common::error::AsReport;
 use risingwave_common::util::addr::HostAddr;
@@ -579,7 +580,7 @@ async fn test_ddl_cancel() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_cancel_snapshot_backfill_unregisters_table_ids() -> Result<()> {
+async fn test_cancel_snapshot_backfill_cleans_up_table_ids_and_actor_placements() -> Result<()> {
     init_logger();
     let mut cluster = Cluster::start(Configuration::for_background_ddl()).await?;
     let mut session = cluster.start_session();
@@ -601,22 +602,12 @@ async fn test_cancel_snapshot_backfill_unregisters_table_ids() -> Result<()> {
 
     let baseline_member_tables = member_table_ids(&mut session).await?;
 
-    let mut create_session = cluster.start_session();
-    let create_handle = tokio::spawn(async move {
-        create_session.run("set streaming_parallelism = 1;").await?;
-        create_session.run("set backfill_rate_limit = 1;").await?;
-        create_session
-            .run("set streaming_use_snapshot_backfill = true;")
-            .await?;
-        create_session.run("set background_ddl = true;").await?;
-        create_session
-            .run("create materialized view mv as select * from t;")
-            .await
-    });
+    session
+        .run("create materialized view mv as select * from t;")
+        .await?;
 
     let running_jobs = wait_jobs_running(&mut session).await?;
     tracing::info!("running jobs before cancel: {running_jobs}");
-    sleep(Duration::from_secs(2)).await;
 
     let member_tables_before_cancel = member_table_ids(&mut session).await?;
     assert!(
@@ -629,10 +620,32 @@ async fn test_cancel_snapshot_backfill_unregisters_table_ids() -> Result<()> {
         .find(|line| !line.trim().is_empty())
         .and_then(|line| line.split_whitespace().next())
         .ok_or_else(|| anyhow!("failed to parse job id from show jobs output: {running_jobs}"))?;
+
+    let fragment_ids = session
+        .run(format!(
+            "select fragment_id from rw_catalog.rw_fragments where table_id = {job_id}"
+        ))
+        .await?;
+    assert!(!fragment_ids.is_empty(), "no fragments for job {job_id}");
+    let fragment_ids = fragment_ids.lines().join(",");
+
+    let actor_query =
+        format!("select * from rw_catalog.rw_actors where fragment_id in ({fragment_ids})");
+    assert!(
+        !session.run(&actor_query).await?.is_empty(),
+        "no actor placements for job {job_id}"
+    );
+
     let cancel_result = session.run(format!("cancel job {job_id};")).await?;
     assert!(
         cancel_result.contains(job_id),
         "unexpected cancel result: {cancel_result}"
+    );
+
+    let remaining_actors = session.run(&actor_query).await?;
+    assert!(
+        remaining_actors.is_empty(),
+        "cancelled job {job_id} retained actor placements: {remaining_actors}"
     );
 
     wait_for_jobs_cleared(&mut session).await?;
@@ -640,16 +653,6 @@ async fn test_cancel_snapshot_backfill_unregisters_table_ids() -> Result<()> {
 
     let member_tables_after_cancel = member_table_ids(&mut session).await?;
     assert_eq!(member_tables_after_cancel, baseline_member_tables);
-
-    let create_result = create_handle.await.unwrap();
-    if let Err(err) = create_result {
-        assert!(
-            err.to_string().contains("cancel")
-                || err.to_string().contains("drop")
-                || err.to_string().contains("not found"),
-            "unexpected create mv result after cancel: {err}"
-        );
-    }
 
     session.run("drop table t;").await?;
     Ok(())

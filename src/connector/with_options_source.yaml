@@ -150,6 +150,16 @@ DatagenProperties:
       datagen will create v1 by self-incrementing from 1 to 1000
       datagen will create v2 by randomly generating from `default_min` to `default_max`
     required: false
+GcsAuthProps:
+  fields:
+  - name: gcs.credential
+    field_type: String
+    comments: The base64 encoded credential key. If not set, ADC will be used.
+    required: false
+  - name: gcs.service_account
+    field_type: String
+    comments: The service account to fetch a token for from the VM metadata server.
+    required: false
 GcsProperties:
   fields:
   - name: gcs.bucket_name
@@ -462,6 +472,13 @@ KafkaProperties:
     required: true
     alias:
     - kafka.brokers
+  - name: properties.enable.metrics.push
+    field_type: bool
+    comments: |-
+      Whether librdkafka pushes client metrics to Kafka brokers.
+      If unset, uses librdkafka's default (`true`).
+    required: false
+    allow_alter_on_fly: true
   - name: properties.security.protocol
     field_type: String
     comments: |-

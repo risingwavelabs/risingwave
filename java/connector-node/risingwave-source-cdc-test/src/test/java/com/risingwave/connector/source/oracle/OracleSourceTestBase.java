@@ -49,12 +49,12 @@ abstract class OracleSourceTestBase {
         }
     }
 
-    protected void createTable(String name, String sql) {
+    protected void createTable(String name, String sql) throws SQLException {
         execute(sql);
         tables.add(name);
     }
 
-    protected void execute(String sql) {
+    protected void execute(String sql) throws SQLException {
         SourceTestClient.performQuery(pdb, sql);
     }
 }

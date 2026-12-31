@@ -18,8 +18,8 @@ use risingwave_pb::batch_plan::plan_node::NodeBody;
 use super::batch::prelude::*;
 use super::utils::impl_distill_by_unit;
 use super::{
-    BatchPlanRef as PlanRef, ExprRewritable, PlanBase, PlanTreeNodeUnary, ToBatchPb,
-    ToDistributedBatch, generic,
+    BatchPlanRef as PlanRef, ExprRewritable, LocalPlan, PlanBase, PlanTreeNodeUnary, ToBatchPb,
+    ToDistributedBatch, enforce_frontend_single, generic,
 };
 use crate::error::Result;
 use crate::optimizer::plan_node::ToLocalBatch;
@@ -85,10 +85,13 @@ impl ToBatchPb for BatchGroupTopN {
 }
 
 impl ToLocalBatch for BatchGroupTopN {
-    fn to_local(&self) -> Result<PlanRef> {
+    fn to_local(&self) -> Result<LocalPlan> {
         let input = self.input().to_local()?;
-        let input = RequiredDist::single().batch_enforce_if_not_satisfies(input, &Order::any())?;
-        Ok(self.clone_with_input(input).into())
+        let input = enforce_frontend_single(input, &Order::any())?;
+        Ok(LocalPlan {
+            plan: self.clone_with_input(input.plan).into(),
+            location: input.location,
+        })
     }
 }
 

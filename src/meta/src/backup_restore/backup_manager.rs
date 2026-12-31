@@ -23,6 +23,7 @@ use risingwave_backup::{MetaBackupJobId, MetaSnapshotId, MetaSnapshotManifest};
 use risingwave_common::bail;
 use risingwave_common::config::ObjectStoreConfig;
 use risingwave_common::system_param::reader::SystemParamsRead;
+use risingwave_common::system_param::{StateStoreUrl, StateStoreUrlRef};
 use risingwave_hummock_sdk::HummockRawObjectId;
 use risingwave_object_store::object::build_remote_object_store;
 use risingwave_object_store::object::object_metrics::ObjectStoreMetrics;
@@ -64,7 +65,7 @@ impl BackupJobHandle {
 
 pub type BackupManagerRef = Arc<BackupManager>;
 /// (url, dir)
-type StoreConfig = (String, String);
+type StoreConfig = (StateStoreUrl, String);
 
 /// `BackupManager` manages lifecycle of all existent backups and the running backup job.
 pub struct BackupManager {
@@ -91,10 +92,10 @@ impl BackupManager {
         env: MetaSrvEnv,
         hummock_manager: HummockManagerRef,
         metrics: Arc<MetaMetrics>,
-        store_url: &str,
+        store_url: StateStoreUrlRef<'_>,
         store_dir: &str,
     ) -> MetaResult<Arc<Self>> {
-        let store_config = (store_url.to_owned(), store_dir.to_owned());
+        let store_config = (store_url.into(), store_dir.to_owned());
         let store = create_snapshot_store(
             &store_config,
             metrics.object_store_metric.clone(),
@@ -123,7 +124,7 @@ impl BackupManager {
                     Some(notification) => {
                         if let LocalNotification::SystemParamsChange(p) = notification {
                             let new_config = (
-                                p.backup_storage_url().to_owned(),
+                                p.backup_storage_url().into(),
                                 p.backup_storage_directory().to_owned(),
                             );
                             this.handle_new_config(new_config).await;
@@ -145,7 +146,7 @@ impl BackupManager {
         if let Err(e) = self.set_store(new_config.clone()).await {
             // Retry is driven by periodic system params notification.
             tracing::warn!(
-                url = &new_config.0,
+                url = new_config.0.to_string(),
                 dir = &new_config.1,
                 error = %e.as_report(),
                 "failed to apply new backup config",
@@ -397,7 +398,7 @@ async fn create_snapshot_store(
 ) -> MetaResult<ObjectStoreMetaSnapshotStorage> {
     let object_store = Arc::new(
         build_remote_object_store(
-            &config.0,
+            config.0.expose(),
             metric,
             "Meta Backup",
             Arc::new(object_store_config.clone()),

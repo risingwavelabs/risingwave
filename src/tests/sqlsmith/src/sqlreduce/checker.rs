@@ -18,6 +18,7 @@ use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use risingwave_sqlparser::ast::Statement;
+use thiserror_ext::AsReport;
 use tokio_postgres::{Client, NoTls};
 
 /// Information about a detected panic in component logs.
@@ -118,7 +119,7 @@ pub async fn run_query(client: &mut Client, query: &str, restore_cmd: &str) -> (
     match client.simple_query(query).await {
         Ok(_) => (true, String::new()),
         Err(e) => {
-            let error_msg = e.to_string();
+            let error_msg = e.to_report_string();
             tracing::debug!("Query failed with error: {}", error_msg);
 
             // Step 1: Check if this is a frontend-only error (SQL syntax, type errors, etc.)
@@ -130,7 +131,7 @@ pub async fn run_query(client: &mut Client, query: &str, restore_cmd: &str) -> (
                 if let Ok((new_client, connection)) = reconnect_frontend().await {
                     tokio::spawn(async move {
                         if let Err(e) = connection.await {
-                            tracing::error!("connection error: {}", e);
+                            tracing::error!("connection error: {}", e.as_report());
                         }
                     });
                     *client = new_client;
@@ -183,7 +184,7 @@ pub async fn run_query(client: &mut Client, query: &str, restore_cmd: &str) -> (
                     if let Ok((new_client, connection)) = reconnect_frontend().await {
                         tokio::spawn(async move {
                             if let Err(e) = connection.await {
-                                tracing::error!("connection error: {}", e);
+                                tracing::error!("connection error: {}", e.as_report());
                             }
                         });
                         *client = new_client;
@@ -208,7 +209,7 @@ pub async fn run_query(client: &mut Client, query: &str, restore_cmd: &str) -> (
                     if let Ok((new_client, connection)) = reconnect_frontend().await {
                         tokio::spawn(async move {
                             if let Err(e) = connection.await {
-                                tracing::error!("connection error: {}", e);
+                                tracing::error!("connection error: {}", e.as_report());
                             }
                         });
                         *client = new_client;

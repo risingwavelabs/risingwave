@@ -313,3 +313,73 @@ parallel snapshot split generation/readers.
 Bypassing validation does not make incompatible orders equivalent: snapshot/CDC merging
 can produce incorrect results if the upstream key order differs. It also does not make
 previously persisted snapshot positions compatible with a changed ordering contract.
+
+### PostgreSQL CDC from a physical standby
+
+A `postgres-cdc` source can read both the initial snapshot and the logical change
+stream from the same physical standby. RisingWave detects recovery automatically.
+Use a stable endpoint for one replica. A load-balanced reader endpoint can route
+snapshot queries and replication connections to different servers with different
+replay positions and slots.
+
+1. Use [PostgreSQL 16 or later](https://www.postgresql.org/docs/16/logicaldecoding-explanation.html)
+   with `wal_level = logical` on both servers, enough replication slots and WAL
+   senders, and `hot_standby_feedback = on` on the standby. Use a physical slot
+   between the primary and standby to protect catalog history across disconnects.
+   On [RDS for PostgreSQL 16.1 or later](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PostgreSQL.Replication.ReadReplicas.LogicalDecoding.html),
+   enable `rds.logical_replication = 1` on both instances and apply the parameter
+   changes before creating the source.
+2. On the primary, grant the CDC user replication and table read privileges and
+   create the publication, for example `CREATE PUBLICATION orders_pub FOR TABLE public.orders`.
+   Wait until the standby has replayed the DDL. Make future publication changes on
+   the primary, including adding tables before creating their RisingWave tables.
+3. Point RisingWave at the standby and give each source its own logical slot.
+   RisingWave can create the slot there. On an idle primary, running
+   `SELECT pg_log_standby_snapshot()` on the primary while the slot is being created
+   can speed up initialization.
+
+```sql
+CREATE SOURCE orders_pg WITH (
+    connector = 'postgres-cdc',
+    hostname = 'orders-replica.example.com',
+    port = '5432',
+    username = 'cdc_reader',
+    password = 'replace_me',
+    database.name = 'shop',
+    publication.name = 'orders_pub',
+    publication.create.enable = 'false',
+    slot.name = 'rw_orders'
+);
+
+CREATE TABLE orders (*) FROM orders_pg TABLE 'public.orders';
+```
+
+On both primaries and standbys, RisingWave checks at table creation that a snapshot
+can stay consistent with the change stream. The publication must include all rows
+of the table and publish inserts, updates, and deletes. To consume only future
+changes from a publication that filters rows or omits operations, use
+`CREATE TABLE orders (*) WITH (snapshot = 'false') FROM orders_pg TABLE 'public.orders'`.
+
+Backfill uses the replay LSN because received WAL can contain changes that are
+still invisible to SQL queries. The difference between `pg_cdc_upstream_max_lsn`
+and `pg_cdc_confirmed_flush_lsn` measures local logical slot lag in bytes. Monitor
+physical replication lag separately on the primary, along with retained WAL on
+both servers and slot conflicts on the standby.
+
+On both primaries and standbys, RisingWave ignores Debezium heartbeats until
+their offsets include a processed LSN (`lsn_proc`). A transaction ID alone does
+not establish a resume position. On a standby, Debezium sends heartbeats without
+running SQL, so the CDC user needs no `EXECUTE` privilege on `pg_logical_emit_message`.
+On recovery, a standby reader can report a live replication connection while
+it waits for the next transaction to locate the resume point. Slot feedback
+remains disabled during that search.
+
+If published tables are idle while other tables generate WAL, the slot may
+retain WAL. Operators can optionally schedule
+`SELECT pg_logical_emit_message(true, 'heartbeat', now()::text)`
+on the primary in the published database. RisingWave needs no primary credentials.
+
+After a promotion or replica replacement, verify the endpoint and the original
+slot's validity and continuity before resuming. A new slot with the same name on
+another replica does not guarantee continuity. If the slot was invalidated or the
+required WAL is gone, recreate the source and backfill its tables.

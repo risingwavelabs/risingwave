@@ -17,7 +17,10 @@ use risingwave_pb::batch_plan::plan_node::NodeBody;
 
 use super::batch::prelude::*;
 use super::utils::impl_distill_by_unit;
-use super::{BatchPlanRef as PlanRef, ExprRewritable, ToBatchPb, ToDistributedBatch, generic};
+use super::{
+    BatchPlanRef as PlanRef, ExprRewritable, LocalModeLocation, LocalPlan, ToBatchPb,
+    ToDistributedBatch, enforce_frontend_single, generic,
+};
 use crate::error::Result;
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
 use crate::optimizer::plan_node::{PlanBase, PlanTreeNode, ToLocalBatch};
@@ -84,16 +87,26 @@ impl ToBatchPb for BatchUnion {
 }
 
 impl ToLocalBatch for BatchUnion {
-    fn to_local(&self) -> Result<PlanRef> {
+    fn to_local(&self) -> Result<LocalPlan> {
         let new_inputs: Result<Vec<_>> = self
             .inputs()
             .iter()
-            .map(|input| {
-                RequiredDist::single()
-                    .batch_enforce_if_not_satisfies(input.to_local()?, &Order::any())
-            })
+            .map(|input| enforce_frontend_single(input.to_local()?, &Order::any()))
             .collect();
-        Ok(self.clone_with_inputs(&new_inputs?))
+        let inputs = new_inputs?;
+        let location = if inputs
+            .iter()
+            .any(|input| input.location == LocalModeLocation::Frontend)
+        {
+            LocalModeLocation::Frontend
+        } else {
+            LocalModeLocation::Either
+        };
+        let plans: Vec<_> = inputs.into_iter().map(|input| input.plan).collect();
+        Ok(LocalPlan {
+            plan: self.clone_with_inputs(&plans),
+            location,
+        })
     }
 }
 

@@ -52,7 +52,7 @@ pub async fn do_telemetry_event_report(event_stash: &mut Vec<PbEventMessage>) {
     }
 
     const TELEMETRY_EVENT_REPORT_TYPE: &str = "events"; // the batch report url
-    let url = (TELEMETRY_REPORT_URL.to_owned() + "/" + TELEMETRY_EVENT_REPORT_TYPE).to_owned();
+    let url = TELEMETRY_REPORT_URL.to_owned() + "/" + TELEMETRY_EVENT_REPORT_TYPE;
     let batch_message = PbBatchEventMessage {
         events: std::mem::take(event_stash),
     };
@@ -76,7 +76,7 @@ pub fn report_event_common(
 ) {
     let event_tracking_id: String;
     if let Some(tracking_id) = TELEMETRY_TRACKING_ID.get() {
-        event_tracking_id = tracking_id.to_string();
+        event_tracking_id = tracking_id.clone();
     } else {
         static LOG_SUPPRESSOR: LazyLock<LogSuppressor> =
             LazyLock::new(|| LogSuppressor::per_minute(1));
@@ -118,7 +118,7 @@ pub fn request_to_telemetry_event(
         tracking_id,
         event_time_sec: current_timestamp(),
         event_stage: event_stage as i32,
-        event_name: event_name.to_string(),
+        event_name: event_name.to_owned(),
         connector_name,
         object: object.map(|c| c as i32),
         catalog_id,

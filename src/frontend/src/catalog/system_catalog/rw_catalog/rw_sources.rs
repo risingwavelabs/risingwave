@@ -19,7 +19,7 @@ use serde_json::{Map as JsonMap, json};
 
 use crate::WithOptionsSecResolved;
 use crate::catalog::catalog_service::CatalogReadGuard;
-use crate::catalog::system_catalog::{SysCatalogReaderImpl, get_acl_items};
+use crate::catalog::system_catalog::{CatalogAcl, SysCatalogReaderImpl};
 use crate::error::Result;
 use crate::handler::create_source::UPSTREAM_SOURCE_KEY;
 
@@ -58,8 +58,7 @@ fn read_rw_sources_info(reader: &SysCatalogReaderImpl) -> Result<Vec<RwSource>> 
     let current_user = user_reader
         .get_user_by_name(&reader.auth_context.user_name)
         .expect("user not found");
-    let users = user_reader.get_all_users();
-    let username_map = user_reader.get_user_name_map();
+    let acl = CatalogAcl::new(&user_reader);
 
     Ok(schemas
         .flat_map(|schema| {
@@ -94,7 +93,7 @@ fn read_rw_sources_info(reader: &SysCatalogReaderImpl) -> Result<Vec<RwSource>> 
                     associated_table_id: source.associated_table_id,
                     connection_id: source.connection_id,
                     definition: source.create_sql_purified(),
-                    acl: get_acl_items(source.id, false, &users, username_map),
+                    acl: acl.for_object(source.id, false),
                     initialized_at: source.initialized_at_epoch.map(|e| e.as_timestamptz()),
                     created_at: source.created_at_epoch.map(|e| e.as_timestamptz()),
                     initialized_at_cluster_version: source.initialized_at_cluster_version.clone(),

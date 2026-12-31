@@ -13,6 +13,14 @@ tokio = { version = "0.2", package = "madsim-tokio", features = [
     "signal",
     "fs",
 ] }
+
+# When pin-project-lite releases a new version, every older 0.2.x is yanked while
+# the new one is still newer than `registry.global-min-publish-age`. The workspace
+# keeps a yanked version through its Cargo.lock; this script has no lockfile, so it
+# patches to a git source, which is subject to neither check. The rev is v0.2.16,
+# the version in the workspace Cargo.lock; a test script need not follow newer ones.
+[patch.crates-io]
+pin-project-lite = { git = "https://github.com/taiki-e/pin-project-lite", rev = "cca1e8ae094ceff53e74abbfec8c9f2221ebd202" }
 ---
 
 use google_cloud_googleapis::pubsub::v1::PubsubMessage;

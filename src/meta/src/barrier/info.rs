@@ -346,10 +346,22 @@ impl SharedActorInfoWriter<'_> {
         }
     }
 
-    pub(super) fn remove(&mut self, info: &InflightFragmentInfo) {
+    pub(super) fn remove_fragment(&mut self, fragment_id: FragmentId) {
         if let Some(database) = self.write_guard.info.get_mut(&self.database_id)
-            && let Some(fragment) = database.remove(&info.fragment_id)
+            && let Some(fragment) = database.remove(&fragment_id)
         {
+            self.deleted_fragment_mapping
+                .get_or_insert_default()
+                .push(rebuild_fragment_mapping(&fragment));
+        }
+    }
+
+    pub(super) fn remove_job(&mut self, job_id: JobId) {
+        let Some(database) = self.write_guard.info.get_mut(&self.database_id) else {
+            return;
+        };
+
+        for (_, fragment) in database.extract_if(|_, fragment| fragment.job_id == job_id) {
             self.deleted_fragment_mapping
                 .get_or_insert_default()
                 .push(rebuild_fragment_mapping(&fragment));
@@ -600,19 +612,28 @@ impl InflightDatabaseInfo {
     pub(super) fn assign_cdc_backfill_splits(
         &mut self,
         job_id: JobId,
+        new_fragment_id: Option<FragmentId>,
     ) -> MetaResult<Option<HashMap<ActorId, PbCdcTableSnapshotSplits>>> {
         let job = self.jobs.get_mut(&job_id).expect("should exist");
-        if let Some(tracker) = &mut job.cdc_table_backfill_tracker {
-            let cdc_scan_fragment_id = tracker.cdc_scan_fragment_id();
-            let actors = job.fragment_infos[&cdc_scan_fragment_id]
-                .actors
-                .keys()
-                .copied()
-                .collect();
-            tracker.reassign_splits(actors).map(Some)
-        } else {
-            Ok(None)
+
+        let Some(tracker) = &mut job.cdc_table_backfill_tracker else {
+            return Ok(None);
+        };
+
+        let fragment_id = new_fragment_id.unwrap_or_else(|| tracker.cdc_scan_fragment_id());
+        let actors = job.fragment_infos[&fragment_id]
+            .actors
+            .keys()
+            .copied()
+            .collect();
+
+        let assignment = tracker.reassign_splits(actors)?;
+
+        if let Some(new_fragment_id) = new_fragment_id {
+            tracker.set_cdc_scan_fragment_id(new_fragment_id);
         }
+
+        Ok(Some(assignment))
     }
 
     pub(super) fn apply_collected_command(
@@ -1335,11 +1356,10 @@ impl InflightDatabaseInfo {
                             .remove(&fragment_id)
                             .expect("should exist");
                         let job = self.jobs.get_mut(&job_id).expect("should exist");
-                        let fragment = job
-                            .fragment_infos
+                        job.fragment_infos
                             .remove(&fragment_id)
                             .expect("should exist");
-                        shared_actor_writer.remove(&fragment);
+                        shared_actor_writer.remove_fragment(fragment_id);
                         if job.fragment_infos.is_empty() {
                             self.jobs.remove(&job_id).expect("should exist");
                         }
@@ -1357,11 +1377,11 @@ impl InflightDatabaseInfo {
         let job = self.jobs.remove(&job_id)?;
         let inner = self.shared_actor_infos.clone();
         let mut shared_actor_writer = inner.start_writer(self.database_id);
-        for (fragment_id, fragment) in &job.fragment_infos {
+        for &fragment_id in job.fragment_infos.keys() {
             self.fragment_location
-                .remove(fragment_id)
+                .remove(&fragment_id)
                 .expect("should exist");
-            shared_actor_writer.remove(fragment);
+            shared_actor_writer.remove_fragment(fragment_id);
         }
         shared_actor_writer.finish();
         Some(job)

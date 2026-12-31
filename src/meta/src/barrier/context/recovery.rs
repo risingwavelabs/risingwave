@@ -451,13 +451,13 @@ impl GlobalBarrierWorkerContextImpl {
                 job_type,
                 "finish completed independent snapshot job during recovery"
             );
-            self.finish_creating_job(TrackingJob::recovered_from_fragment_nodes(
+            let job = TrackingJob::recovered_from_fragment_nodes(
                 job_id,
                 fragments
                     .iter()
                     .map(|(fragment_id, fragment)| (*fragment_id, &fragment.nodes)),
-            ))
-            .await?;
+            );
+            self.finish_creating_job(job, committed_epoch).await?;
             creating_jobs.remove(&job_id);
         }
 

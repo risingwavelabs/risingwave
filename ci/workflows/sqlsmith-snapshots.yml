@@ -1,24 +1,37 @@
 # Generate Sqlsmith weekly snapshots.
+anchors:
+  - auto-retry: &auto-retry
+      automatic:
+        # Agent terminated because the AWS EC2 spot instance killed by AWS.
+        - signal_reason: agent_stop
+          limit: 3
+        - exit_status: -1
+          signal_reason: none
+          limit: 3
+  - plugins:
+    - docker-compose: &docker-compose
+        run: rw-build-env
+        config: ci/docker-compose.yml
+        mount-buildkite-agent: true
+        # Pass `CI` to the container. Otherwise `cargo llvm-cov` prompts for confirmation and hangs.
+        propagate-environment: true
+
 steps:
   - label: "build"
     command: "ci/scripts/build.sh -p ci-dev"
     key: "build"
     plugins:
-      - docker-compose#v5.5.0:
-          run: rw-build-env
-          config: ci/docker-compose.yml
-          mount-buildkite-agent: true
+      - docker-compose#v5.5.0: *docker-compose
     timeout_in_minutes: 30
+    retry: *auto-retry
 
   - label: "build (deterministic simulation)"
     command: "ci/scripts/build-simulation.sh"
     key: "build-simulation"
     plugins:
-      - docker-compose#v5.5.0:
-          run: rw-build-env
-          config: ci/docker-compose.yml
-          mount-buildkite-agent: true
+      - docker-compose#v5.5.0: *docker-compose
     timeout_in_minutes: 30
+    retry: *auto-retry
 
   - label: "Generate sqlsmith snapshots"
     command: "ci/scripts/gen-sqlsmith-snapshots.sh"
@@ -30,9 +43,9 @@ steps:
           env:
             GITHUB_TOKEN: github-token
       - docker-compose#v5.5.0:
-          run: rw-build-env
-          config: ci/docker-compose.yml
-          mount-buildkite-agent: true
+          <<: *docker-compose
           environment:
             - GITHUB_TOKEN
-    timeout_in_minutes: 60
+    # Generation takes up to 30 minutes. Validating the generated queries takes about 20 more.
+    timeout_in_minutes: 90
+    retry: *auto-retry

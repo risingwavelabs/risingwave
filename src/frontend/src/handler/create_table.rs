@@ -74,7 +74,7 @@ use crate::catalog::source_catalog::SourceCatalog;
 use crate::catalog::table_catalog::TableVersion;
 use crate::catalog::{ColumnId, DatabaseId, SchemaId, SourceId, check_column_name_not_reserved};
 use crate::error::{ErrorCode, Result, RwError, bail_bind_error};
-use crate::expr::{Expr, ExprImpl, ExprRewriter};
+use crate::expr::{Expr, ExprImpl, ExprRewriter, rewrite_now_to_proctime};
 use crate::handler::HandlerArgs;
 use crate::handler::cdc::{
     bind_cdc_pk_comparisons_externally, bind_cdc_table_schema, bind_cdc_table_schema_externally,
@@ -328,8 +328,7 @@ pub fn bind_sql_column_constraints(
                         column_catalogs[idx].column_desc.generated_or_default_column =
                             Some(GeneratedOrDefaultColumn::DefaultColumn(DefaultColumnDesc {
                                 snapshot_value: Some(snapshot_value.to_protobuf()),
-                                expr: Some(expr_impl.to_expr_proto()),
-                                // persist the original expression
+                                expr: Some(rewrite_now_to_proctime(expr_impl).to_expr_proto()),
                             }));
                     } else {
                         return Err(ErrorCode::BindError(format!(
@@ -352,8 +351,12 @@ pub fn bind_sql_column_constraints(
                         );
                     }
 
-                    let desc = DefaultColumnDesc::decode(&**persisted)
+                    let mut desc = DefaultColumnDesc::decode(&**persisted)
                         .expect("failed to decode persisted `DefaultColumnDesc`");
+                    if let Some(expr) = desc.expr.take() {
+                        let expr_impl = ExprImpl::from_expr_proto(&expr)?;
+                        desc.expr = Some(rewrite_now_to_proctime(expr_impl).to_expr_proto());
+                    }
 
                     column_catalogs[idx].column_desc.generated_or_default_column =
                         Some(GeneratedOrDefaultColumn::DefaultColumn(desc));

@@ -456,6 +456,18 @@ mod tests {
             }
             _ => panic!("unexpected parse result: {:?}", res),
         }
+
+        // A key-only delete has no `source` to read from, so additional columns are NULL.
+        let key = r#"{ "payload": { "O_ORDERKEY": 5 } }"#;
+        let res = parser
+            .parse_one_with_txn(Some(key.as_bytes().to_vec()), None, builder.row_writer())
+            .await;
+        assert!(matches!(res, Ok(ParseResult::Rows)));
+        builder.finish_current_chunk();
+        let chunk = builder.consume_ready_chunks().next().unwrap();
+        let (op, row) = chunk.rows().next().unwrap();
+        assert_eq!(op, Op::Delete);
+        assert!(row.datum_at(5).is_none());
     }
 
     #[tokio::test]

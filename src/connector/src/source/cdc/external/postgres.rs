@@ -19,13 +19,14 @@ use std::sync::LazyLock;
 use anyhow::Context;
 use futures::stream::BoxStream;
 use futures::{StreamExt, pin_mut};
-use futures_async_stream::{for_await, try_stream};
+use futures_async_stream::for_await;
 use itertools::Itertools;
 use risingwave_common::catalog::{Field, Schema};
 use risingwave_common::log::LogSuppressor;
 use risingwave_common::row::{OwnedRow, Row};
 use risingwave_common::types::{DataType, Datum, ScalarImpl, ToOwnedDatum};
 use risingwave_common::util::iter_util::ZipEqFast;
+use rw_futures_util::try_stream;
 use serde::{Deserialize, Serialize};
 use thiserror_ext::AsReport;
 use tokio_postgres::types::{PgLsn, Type as PgType};
@@ -42,6 +43,7 @@ use crate::source::cdc::external::{
     CDC_TABLE_SPLIT_ID_START, CdcOffset, CdcOffsetParseFunc, CdcTableSnapshotSplitOption,
     DebeziumOffset, ExternalTableConfig, ExternalTableReader, SchemaTableName,
 };
+use crate::source::cdc::postgres::CURRENT_LSN;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PostgresOffset {
@@ -200,23 +202,21 @@ impl PostgresTextOrdering {
 
 impl ExternalTableReader for PostgresExternalTableReader {
     async fn current_cdc_offset(&self) -> ConnectorResult<CdcOffset> {
-        let mut client = self.client.lock().await;
-        // start a transaction to read current lsn and txid
-        let trxn = client.transaction().await?;
-        let row = trxn.query_one("SELECT pg_current_wal_lsn()", &[]).await?;
-        let mut pg_offset = PostgresOffset::default();
-        let pg_lsn = row.get::<_, PgLsn>(0);
-        tracing::debug!("current lsn: {}", pg_lsn);
-        pg_offset.lsn = pg_lsn.into();
-
-        let txid_row = trxn.query_one("SELECT txid_current()", &[]).await?;
-        let txid: i64 = txid_row.get::<_, i64>(0);
-        pg_offset.txid = txid;
-
-        // commit the transaction
-        trxn.commit().await?;
-
-        Ok(CdcOffset::Postgres(pg_offset))
+        let client = self.client.lock().await;
+        // A standby cannot assign an XID. Use zero for this snapshot-only
+        // offset because PostgreSQL offset ordering uses only LSNs.
+        let query = format!(
+            "SELECT {CURRENT_LSN}, CASE WHEN pg_is_in_recovery() THEN 0::bigint ELSE txid_current() END"
+        );
+        let row = client.query_one(&query, &[]).await?;
+        let lsn: PgLsn = row
+            .try_get(0)
+            .context("PostgreSQL WAL position is unavailable")?;
+        Ok(CdcOffset::Postgres(PostgresOffset {
+            lsn: lsn.into(),
+            txid: row.try_get(1)?,
+            ..Default::default()
+        }))
     }
 
     fn snapshot_read(
@@ -257,12 +257,7 @@ impl ExternalTableReader for PostgresExternalTableReader {
             tracing::info!(?self.schema_table_name, ?self.rw_schema, ?self.pk_indices, ?split_column, "Get parallel cdc table snapshot uneven splits.");
             self.as_uneven_splits(options)
         };
-        pin_mut!(row_stream);
-        #[for_await]
-        for row in row_stream {
-            let row = row?;
-            yield row;
-        }
+        yield_from!(row_stream);
     }
 
     fn split_snapshot_read(
@@ -824,12 +819,7 @@ impl PostgresExternalTableReader {
                 .map_err(ConnectorError::from)
         });
 
-        pin_mut!(row_stream);
-        #[for_await]
-        for row in row_stream {
-            let row = row?;
-            yield row;
-        }
+        yield_from!(row_stream);
     }
 
     // row filter expression: (v1, v2, v3) > ($1, $2, $3)
@@ -1149,12 +1139,7 @@ impl PostgresExternalTableReader {
                 .map_err(ConnectorError::from)
         });
 
-        pin_mut!(row_stream);
-        #[for_await]
-        for row in row_stream {
-            let row = row?;
-            yield row;
-        }
+        yield_from!(row_stream);
     }
 
     #[try_stream(boxed, ok = CdcTableSnapshotSplit, error = ConnectorError)]
@@ -1361,6 +1346,9 @@ pub fn type_name_to_pg_type(ty_name: &str) -> Option<PgType> {
             "bit" => Some(PgType::BIT),
             "int" | "int4" => Some(PgType::INT4),
             "int8" => Some(PgType::INT8),
+            "smallserial" => Some(PgType::INT2),
+            "serial" => Some(PgType::INT4),
+            "bigserial" => Some(PgType::INT8),
             "float4" => Some(PgType::FLOAT4),
             "float8" => Some(PgType::FLOAT8),
             "numeric" => Some(PgType::NUMERIC),

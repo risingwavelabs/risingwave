@@ -825,6 +825,9 @@ fn is_sink_support_commit_checkpoint_interval(sink_name: &str) -> bool {
 pub trait Sink: TryFrom<SinkParam, Error = SinkError> {
     const SINK_NAME: &'static str;
 
+    /// Whether auto schema changes must be checked by the running coordinator before scheduling.
+    const AUTO_SCHEMA_CHANGE_REQUIRES_PRECHECK: bool = true;
+
     type LogSinker: LogSinker;
 
     /// Return whether this sink uses exactly-once commit state for the loaded properties.
@@ -980,6 +983,14 @@ pub trait SinglePhaseCommitCoordinator {
     /// Initialize the sink committer coordinator.
     async fn init(&mut self) -> Result<()>;
 
+    /// Check a proposed schema change without modifying external resources or commit state.
+    async fn check_schema_change(&mut self, _schema_change: &PbSinkSchemaChange) -> Result<()> {
+        Err(SinkError::Coordinator(anyhow!(
+            "Schema change precheck is not implemented for {}",
+            std::any::type_name::<Self>()
+        )))
+    }
+
     /// Commit data directly using single-phase strategy.
     async fn commit_data(&mut self, epoch: u64, metadata: Vec<SinkMetadata>) -> Result<()>;
 
@@ -1001,6 +1012,14 @@ pub trait SinglePhaseCommitCoordinator {
 pub trait TwoPhaseCommitCoordinator {
     /// Initialize the sink committer coordinator.
     async fn init(&mut self) -> Result<()>;
+
+    /// Check a proposed schema change without modifying external resources or commit state.
+    async fn check_schema_change(&mut self, _schema_change: &PbSinkSchemaChange) -> Result<()> {
+        Err(SinkError::Coordinator(anyhow!(
+            "Schema change precheck is not implemented for {}",
+            std::any::type_name::<Self>()
+        )))
+    }
 
     /// Return serialized commit metadata to be passed to `commit`.
     async fn pre_commit(

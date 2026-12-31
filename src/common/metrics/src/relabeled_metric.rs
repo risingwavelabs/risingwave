@@ -95,7 +95,7 @@ impl<M> RelabeledMetricVec<M> {
                 .map(|v| v.as_ref().to_owned())
                 .collect::<Vec<_>>();
             for label in relabeled_vals.iter_mut().take(self.relabel_num) {
-                *label = String::new();
+                label.clear();
             }
             Some(relabeled_vals)
         } else {

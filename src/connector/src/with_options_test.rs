@@ -29,7 +29,7 @@ fn connector_crate_path() -> PathBuf {
     Path::new(&connector_crate_path).to_path_buf()
 }
 
-fn common_files() -> impl IntoIterator<Item = walkdir::Result<DirEntry>> {
+fn common_files() -> impl IntoIterator<Item = Result<DirEntry, walkdir::Error>> {
     WalkDir::new(
         connector_crate_path()
             .join("src")

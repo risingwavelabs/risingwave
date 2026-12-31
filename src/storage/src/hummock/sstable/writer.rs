@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::future::{Future, ready};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use bytes::Bytes;
 use fail::fail_point;
 use foyer::HybridCacheProperties;
+use futures::TryFutureExt;
+use futures::future::Either;
 use risingwave_hummock_sdk::HummockSstableObjectId;
 use risingwave_object_store::object::ObjectStreamingUploader;
 use tokio::task::JoinHandle;
@@ -30,21 +34,39 @@ use crate::hummock::{
     SstableMeta, SstableStore, SstableStoreRef,
 };
 
+fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("Clock may have gone backwards")
+        .as_secs()
+}
+
 /// A consumer of SST data.
-#[async_trait::async_trait]
 pub trait SstableWriter: Send {
     type Output;
 
     /// Write an SST block to the writer.
-    async fn write_block(&mut self, block: &[u8], meta: &BlockMeta) -> HummockResult<()>;
+    fn write_block(
+        &mut self,
+        block: &[u8],
+        meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send;
 
-    async fn write_block_bytes(&mut self, block: Bytes, meta: &BlockMeta) -> HummockResult<()>;
+    fn write_block_bytes(
+        &mut self,
+        block: Bytes,
+        meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send;
 
     /// Finish writing the SST.
-    async fn finish(self, meta: SstableMeta) -> HummockResult<Self::Output>;
+    fn finish(self, meta: SstableMeta) -> impl Future<Output = HummockResult<Self::Output>> + Send;
 
     /// Get the length of data that has already been written.
     fn data_len(&self) -> usize;
+
+    /// Unix timestamp in seconds that precedes the start of the upload, and thus the
+    /// `last_modified` of the object. Call it right before `finish`.
+    fn created_at(&self) -> u64;
 }
 
 /// Append SST data to a buffer. Used for tests and benchmarks.
@@ -66,18 +88,25 @@ impl From<&SstableBuilderOptions> for InMemWriter {
     }
 }
 
-#[async_trait::async_trait]
 impl SstableWriter for InMemWriter {
     type Output = (Bytes, SstableMeta);
 
-    async fn write_block(&mut self, block: &[u8], _meta: &BlockMeta) -> HummockResult<()> {
+    fn write_block(
+        &mut self,
+        block: &[u8],
+        _meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send {
         self.buf.extend_from_slice(block);
-        Ok(())
+        ready(Ok(()))
     }
 
-    async fn write_block_bytes(&mut self, block: Bytes, _meta: &BlockMeta) -> HummockResult<()> {
+    fn write_block_bytes(
+        &mut self,
+        block: Bytes,
+        _meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send {
         self.buf.extend_from_slice(&block);
-        Ok(())
+        ready(Ok(()))
     }
 
     async fn finish(mut self, meta: SstableMeta) -> HummockResult<Self::Output> {
@@ -87,6 +116,11 @@ impl SstableWriter for InMemWriter {
 
     fn data_len(&self) -> usize {
         self.buf.len()
+    }
+
+    fn created_at(&self) -> u64 {
+        // Nothing is uploaded before `finish`.
+        unix_timestamp_secs()
     }
 }
 
@@ -170,30 +204,45 @@ impl BatchUploadWriter {
             tracker: options.tracker,
         }
     }
+
+    fn cache_block(&mut self, block: Bytes, meta: &BlockMeta) -> HummockResult<()> {
+        self.block_info
+            .push(Block::decode(block, meta.uncompressed_size as usize)?);
+        Ok(())
+    }
 }
 
-#[async_trait::async_trait]
+// Block writes only buffer data, so they return ready futures. An `async` body would capture
+// `&mut self`, and rustc would have to prove `SstableStore: Sync` again for every such future.
 impl SstableWriter for BatchUploadWriter {
     type Output = JoinHandle<HummockResult<()>>;
 
-    async fn write_block(&mut self, block: &[u8], meta: &BlockMeta) -> HummockResult<()> {
+    fn write_block(
+        &mut self,
+        block: &[u8],
+        meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send {
         self.buf.extend_from_slice(block);
-        if let CachePolicy::Fill(_) = self.policy {
-            self.block_info.push(Block::decode(
-                Bytes::from(block.to_vec()),
-                meta.uncompressed_size as usize,
-            )?);
-        }
-        Ok(())
+        let result = if let CachePolicy::Fill(_) = self.policy {
+            self.cache_block(Bytes::from(block.to_vec()), meta)
+        } else {
+            Ok(())
+        };
+        ready(result)
     }
 
-    async fn write_block_bytes(&mut self, block: Bytes, meta: &BlockMeta) -> HummockResult<()> {
+    fn write_block_bytes(
+        &mut self,
+        block: Bytes,
+        meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send {
         self.buf.extend_from_slice(&block);
-        if let CachePolicy::Fill(_) = self.policy {
-            self.block_info
-                .push(Block::decode(block, meta.uncompressed_size as usize)?);
-        }
-        Ok(())
+        let result = if let CachePolicy::Fill(_) = self.policy {
+            self.cache_block(block, meta)
+        } else {
+            Ok(())
+        };
+        ready(result)
     }
 
     async fn finish(mut self, meta: SstableMeta) -> HummockResult<Self::Output> {
@@ -244,6 +293,11 @@ impl SstableWriter for BatchUploadWriter {
     fn data_len(&self) -> usize {
         self.buf.len()
     }
+
+    fn created_at(&self) -> u64 {
+        // Nothing is uploaded before `finish`.
+        unix_timestamp_secs()
+    }
 }
 
 pub struct StreamingUploadWriter {
@@ -256,16 +310,22 @@ pub struct StreamingUploadWriter {
     blocks: Vec<Block>,
     data_len: usize,
     tracker: Option<MemoryTracker>,
+    /// Taken before `object_uploader` is created. See [`SstableWriter::created_at`].
+    created_at: u64,
 }
 
 impl StreamingUploadWriter {
-    pub fn new(
+    pub async fn new(
         object_id: HummockSstableObjectId,
         sstable_store: SstableStoreRef,
-        object_uploader: ObjectStreamingUploader,
         options: SstableWriterOptions,
-    ) -> Self {
-        Self {
+    ) -> HummockResult<Self> {
+        // The `last_modified` of an S3 multipart upload is the time when the upload is initiated,
+        // rather than completed.
+        let created_at = unix_timestamp_secs();
+        let path = sstable_store.get_sst_data_path(object_id);
+        let object_uploader = sstable_store.create_streaming_uploader(&path).await?;
+        Ok(Self {
             object_id,
             sstable_store,
             policy: options.policy,
@@ -273,37 +333,46 @@ impl StreamingUploadWriter {
             blocks: Vec::new(),
             data_len: 0,
             tracker: options.tracker,
+            created_at,
+        })
+    }
+
+    /// Returns the upload future directly instead of wrapping it in an `async` body, so the
+    /// future only borrows the uploader and does not capture `&mut self`. The upload future is
+    /// boxed so that it does not inflate the futures of the SST builders that await it.
+    fn upload_block(
+        &mut self,
+        block: Bytes,
+        meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send {
+        self.data_len += block.len();
+        if let CachePolicy::Fill(_) = self.policy {
+            match Block::decode(block.clone(), meta.uncompressed_size as usize) {
+                Ok(decoded) => self.blocks.push(decoded),
+                Err(e) => return Either::Left(ready(Err(e))),
+            }
         }
+        Either::Right(Box::pin(self.object_uploader.write_bytes(block).err_into()))
     }
 }
 
-#[async_trait::async_trait]
 impl SstableWriter for StreamingUploadWriter {
     type Output = JoinHandle<HummockResult<()>>;
 
-    async fn write_block(&mut self, block_data: &[u8], meta: &BlockMeta) -> HummockResult<()> {
-        self.data_len += block_data.len();
-        let block_data = Bytes::from(block_data.to_vec());
-        if let CachePolicy::Fill(_) = self.policy {
-            let block = Block::decode(block_data.clone(), meta.uncompressed_size as usize)?;
-            self.blocks.push(block);
-        }
-        self.object_uploader
-            .write_bytes(block_data)
-            .await
-            .map_err(Into::into)
+    fn write_block(
+        &mut self,
+        block_data: &[u8],
+        meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send {
+        self.upload_block(Bytes::from(block_data.to_vec()), meta)
     }
 
-    async fn write_block_bytes(&mut self, block: Bytes, meta: &BlockMeta) -> HummockResult<()> {
-        self.data_len += block.len();
-        if let CachePolicy::Fill(_) = self.policy {
-            let block = Block::decode(block.clone(), meta.uncompressed_size as usize)?;
-            self.blocks.push(block);
-        }
-        self.object_uploader
-            .write_bytes(block)
-            .await
-            .map_err(Into::into)
+    fn write_block_bytes(
+        &mut self,
+        block: Bytes,
+        meta: &BlockMeta,
+    ) -> impl Future<Output = HummockResult<()>> + Send {
+        self.upload_block(block, meta)
     }
 
     async fn finish(mut self, meta: SstableMeta) -> HummockResult<UploadJoinHandle> {
@@ -350,6 +419,10 @@ impl SstableWriter for StreamingUploadWriter {
     fn data_len(&self) -> usize {
         self.data_len
     }
+
+    fn created_at(&self) -> u64 {
+        self.created_at
+    }
 }
 
 pub struct StreamingSstableWriterFactory {
@@ -371,15 +444,7 @@ impl SstableWriterFactory for StreamingSstableWriterFactory {
         object_id: impl Into<HummockSstableObjectId> + Send,
         options: SstableWriterOptions,
     ) -> HummockResult<Self::Writer> {
-        let object_id = object_id.into();
-        let path = self.sstable_store.get_sst_data_path(object_id);
-        let uploader = self.sstable_store.create_streaming_uploader(&path).await?;
-        Ok(StreamingUploadWriter::new(
-            object_id,
-            self.sstable_store.clone(),
-            uploader,
-            options,
-        ))
+        StreamingUploadWriter::new(object_id.into(), self.sstable_store.clone(), options).await
     }
 }
 

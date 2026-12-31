@@ -987,7 +987,7 @@ impl SubscriptionCursor {
                         index: column_index,
                         data_type: data_type.clone(),
                     });
-                    let value_string = String::from_utf8(seek_pk.clone().into()).unwrap();
+                    let value_string = String::from_utf8(seek_pk.into()).unwrap();
                     let value_data = ScalarImpl::from_text(&value_string, data_type).unwrap();
                     values.push((Some(value_data), data_type.clone()));
                 }

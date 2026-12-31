@@ -582,6 +582,7 @@ pub(crate) mod tests {
             created_at_epoch: None,
             initialized_at_epoch: None,
             stream_job_status: StreamJobStatus::Creating,
+            finish_epoch: None,
             create_type: CreateType::Foreground,
             description: None,
             initialized_at_cluster_version: None,

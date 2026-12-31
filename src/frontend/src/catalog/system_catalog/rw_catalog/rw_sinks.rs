@@ -19,7 +19,7 @@ use risingwave_connector::WithOptionsSecResolved;
 use risingwave_frontend_macro::system_catalog;
 
 use crate::catalog::system_catalog::rw_catalog::rw_sources::serialize_props_with_secret;
-use crate::catalog::system_catalog::{SysCatalogReaderImpl, get_acl_items};
+use crate::catalog::system_catalog::{CatalogAcl, SysCatalogReaderImpl};
 use crate::error::Result;
 use crate::handler::create_source::UPSTREAM_SOURCE_KEY;
 
@@ -56,8 +56,7 @@ fn read_rw_sinks_info(reader: &SysCatalogReaderImpl) -> Result<Vec<RwSink>> {
     let current_user = user_reader
         .get_user_by_name(&reader.auth_context.user_name)
         .expect("user not found");
-    let users = user_reader.get_all_users();
-    let username_map = user_reader.get_user_name_map();
+    let acl = CatalogAcl::new(&user_reader);
 
     Ok(schemas
         .flat_map(|schema| {
@@ -100,7 +99,7 @@ fn read_rw_sinks_info(reader: &SysCatalogReaderImpl) -> Result<Vec<RwSink>> {
                     sink_type: sink.sink_type.to_proto().as_str_name().into(),
                     connection_id: sink.connection_id,
                     definition: sink.create_sql(),
-                    acl: get_acl_items(sink.id, false, &users, username_map),
+                    acl: acl.for_object(sink.id, false),
                     initialized_at: sink.initialized_at_epoch.map(|e| e.as_timestamptz()),
                     created_at: sink.created_at_epoch.map(|e| e.as_timestamptz()),
                     initialized_at_cluster_version: sink.initialized_at_cluster_version.clone(),

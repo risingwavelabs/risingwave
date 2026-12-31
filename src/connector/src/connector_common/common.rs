@@ -24,8 +24,12 @@ use async_nats::jetstream::consumer::DeliverPolicy;
 use async_nats::jetstream::{self};
 use aws_sdk_kinesis::Client as KinesisClient;
 use aws_sdk_kinesis::config::{AsyncSleep, SharedAsyncSleep, Sleep};
+use base64::prelude::*;
 use moka::future::Cache as MokaCache;
 use moka::ops::compute::Op;
+use opendal::Operator;
+use opendal::layers::{LoggingLayer, RetryLayer};
+use opendal::services::Gcs;
 use phf::{Set, phf_set};
 use pulsar::authentication::oauth2::{OAuth2Authentication, OAuth2Params};
 use pulsar::{Authentication, OperationRetryOptions, Pulsar, TokioExecutor};
@@ -41,7 +45,7 @@ use time::OffsetDateTime;
 use url::Url;
 use with_options::WithOptions;
 
-use crate::aws_utils::load_file_descriptor_from_s3;
+use crate::aws_utils::load_file_from_s3;
 use crate::deserialize_duration_from_string;
 use crate::enforce_secret::EnforceSecret;
 use crate::error::ConnectorResult;
@@ -196,11 +200,73 @@ impl AwsAuthProps {
     }
 }
 
+/// A flatten config map for GCS auth, with the same keys as the GCS file source and sink.
+#[derive(Deserialize, Debug, Clone, WithOptions, PartialEq)]
+pub struct GcsAuthProps {
+    /// The base64 encoded credential key. If not set, ADC will be used.
+    #[serde(rename = "gcs.credential")]
+    pub credential: Option<String>,
+    /// The service account to fetch a token for from the VM metadata server.
+    #[serde(rename = "gcs.service_account")]
+    pub service_account: Option<String>,
+}
+
+impl EnforceSecret for GcsAuthProps {
+    const ENFORCE_SECRET_PROPERTIES: Set<&'static str> = phf_set! {
+        "gcs.credential",
+        "gcs.service_account",
+    };
+}
+
+impl GcsAuthProps {
+    pub fn build_operator(&self, bucket: &str) -> ConnectorResult<Operator> {
+        self.build_operator_inner(bucket, env_var_is_true(DISABLE_DEFAULT_CREDENTIAL))
+    }
+
+    fn build_operator_inner(
+        &self,
+        bucket: &str,
+        disable_default_credential: bool,
+    ) -> ConnectorResult<Operator> {
+        if disable_default_credential && self.credential.is_none() {
+            bail!("`gcs.credential` must be provided when `{DISABLE_DEFAULT_CREDENTIAL}` is set");
+        }
+
+        let mut builder = Gcs::default().bucket(bucket);
+        if let Some(credential) = &self.credential {
+            // opendal drops a credential it cannot decode and falls back to ADC.
+            let decoded = BASE64_STANDARD
+                .decode(credential)
+                .context("`gcs.credential` is not valid base64")?;
+            String::from_utf8(decoded).context("`gcs.credential` is not valid UTF-8")?;
+            builder = builder.credential(credential);
+        }
+        if let Some(service_account) = &self.service_account {
+            builder = builder.service_account(service_account);
+        }
+        if disable_default_credential {
+            builder = builder.disable_config_load().disable_vm_metadata();
+        }
+
+        let operator = Operator::new(builder)?
+            .layer(LoggingLayer::default())
+            .layer(RetryLayer::default());
+        Ok(operator)
+    }
+}
+
 #[serde_as]
 #[derive(Debug, Clone, Deserialize, WithOptions, PartialEq, Hash, Eq)]
 pub struct KafkaConnectionProps {
     #[serde(rename = "properties.bootstrap.server", alias = "kafka.brokers")]
     pub brokers: String,
+
+    /// Whether librdkafka pushes client metrics to Kafka brokers.
+    /// If unset, uses librdkafka's default (`true`).
+    #[serde(rename = "properties.enable.metrics.push")]
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[with_option(allow_alter_on_fly)]
+    enable_metrics_push: Option<bool>,
 
     /// Security protocol used for RisingWave to communicate with Kafka brokers. Could be
     /// PLAINTEXT, SSL, `SASL_PLAINTEXT` or `SASL_SSL`.
@@ -485,6 +551,7 @@ impl KafkaConnectionProps {
     pub fn test_default() -> Self {
         Self {
             brokers: "localhost:9092".to_owned(),
+            enable_metrics_push: None,
             security_protocol: None,
             ssl_ca_location: None,
             ssl_certificate_location: None,
@@ -511,7 +578,14 @@ impl KafkaConnectionProps {
         }
     }
 
-    pub(crate) fn set_security_properties(&self, config: &mut ClientConfig) {
+    pub(crate) fn set_client_properties(&self, config: &mut ClientConfig) {
+        if let Some(enable_metrics_push) = self.enable_metrics_push {
+            config.set("enable.metrics.push", enable_metrics_push.to_string());
+        }
+        self.set_security_properties(config);
+    }
+
+    fn set_security_properties(&self, config: &mut ClientConfig) {
         // AWS_MSK_IAM
         if self.is_aws_msk_iam() {
             config.set("security.protocol", "SASL_SSL");
@@ -767,7 +841,7 @@ impl PulsarCommon {
     ) -> ConnectorResult<(String, Option<NamedTempFile>)> {
         match url.scheme() {
             "s3" => {
-                let credentials = load_file_descriptor_from_s3(url, aws_auth_props).await?;
+                let credentials = load_file_from_s3(url, aws_auth_props).await?;
                 let temp_file = create_credential_temp_file(&credentials)
                     .context("failed to create temp file for pulsar credentials")?;
 
@@ -1389,7 +1463,89 @@ where
 
 #[cfg(all(test, not(madsim)))]
 mod tests {
+    use thiserror_ext::AsReport;
+
     use super::*;
+    use crate::connector_common::KafkaConnection;
+    use crate::sink::kafka::KafkaConfig;
+    use crate::source::TryFromBTreeMap;
+    use crate::source::kafka::KafkaProperties;
+
+    #[test]
+    fn test_kafka_metrics_push_config() {
+        for value in [None, Some("false"), Some("true")] {
+            let mut options = BTreeMap::from([(
+                "properties.bootstrap.server".to_owned(),
+                "localhost:9092".to_owned(),
+            )]);
+            if let Some(value) = value {
+                options.insert(
+                    "properties.enable.metrics.push".to_owned(),
+                    value.to_owned(),
+                );
+            }
+
+            let connection: KafkaConnection =
+                serde_json::from_value(serde_json::to_value(&options).unwrap()).unwrap();
+            let mut connection_config = ClientConfig::new();
+            connection
+                .inner
+                .set_client_properties(&mut connection_config);
+
+            options.insert("topic".to_owned(), "test".to_owned());
+            let source = KafkaProperties::try_from_btreemap(options.clone(), true).unwrap();
+            let mut source_config = ClientConfig::new();
+            source.connection.set_client_properties(&mut source_config);
+            source.set_client(&mut source_config);
+
+            let sink = KafkaConfig::from_btreemap(options).unwrap();
+            let mut sink_config = ClientConfig::new();
+            sink.connection.set_client_properties(&mut sink_config);
+            sink.set_client(&mut sink_config);
+
+            for config in [connection_config, source_config, sink_config] {
+                // Check librdkafka's parsed configuration, including its default when omitted.
+                assert_eq!(
+                    config
+                        .create_native_config()
+                        .unwrap()
+                        .get("enable.metrics.push")
+                        .unwrap(),
+                    value.unwrap_or("true")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_kafka_metrics_push_validation() {
+        for (key, value) in [
+            ("properties.enable.metrics.push", "not-a-boolean"),
+            ("properties.enable.metrics.pus", "false"),
+        ] {
+            let options = BTreeMap::from([
+                (
+                    "properties.bootstrap.server".to_owned(),
+                    "localhost:9092".to_owned(),
+                ),
+                ("topic".to_owned(), "test".to_owned()),
+                (key.to_owned(), value.to_owned()),
+            ]);
+            assert!(KafkaProperties::try_from_btreemap(options, true).is_err());
+        }
+    }
+
+    #[test]
+    fn test_kafka_metrics_push_with_aws_msk_iam() {
+        let mut props = KafkaConnectionProps::test_default();
+        props.enable_metrics_push = Some(false);
+        props.sasl_mechanism = Some("AWS_MSK_IAM".to_owned());
+        let mut config = ClientConfig::new();
+        props.set_client_properties(&mut config);
+        assert_eq!(config.get("enable.metrics.push"), Some("false"));
+        assert_eq!(config.get("security.protocol"), Some("SASL_SSL"));
+        assert_eq!(config.get("sasl.mechanism"), Some("OAUTHBEARER"));
+    }
 
     #[test]
     fn test_kinit_cmd_quoted_and_args_validated() {
@@ -1511,5 +1667,64 @@ mod tests {
             map.get("sasl.oauthbearer.extensions").unwrap(),
             "logicalCluster=lkc-abc,identityPoolId=pool-xyz"
         );
+    }
+
+    fn gcs_auth_props(options: &[(&str, &str)]) -> GcsAuthProps {
+        let options: BTreeMap<String, String> = options
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        serde_json::from_value(serde_json::to_value(options).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_gcs_auth_props_from_format_encode_options() {
+        let props = gcs_auth_props(&[
+            ("schema.location", "gs://bucket/schema.pb"),
+            ("message", "test.Message"),
+            ("gcs.credential", "e30="),
+            ("gcs.service_account", "sa@project.iam.gserviceaccount.com"),
+        ]);
+        assert_eq!(props.credential.as_deref(), Some("e30="));
+        assert_eq!(
+            props.service_account.as_deref(),
+            Some("sa@project.iam.gserviceaccount.com")
+        );
+
+        let props = gcs_auth_props(&[("schema.location", "gs://bucket/schema.pb")]);
+        assert_eq!(props.credential, None);
+        assert_eq!(props.service_account, None);
+    }
+
+    #[test]
+    fn test_gcs_auth_props_rejects_undecodable_credential() {
+        let props = gcs_auth_props(&[("gcs.credential", "not base64!")]);
+        let err = props.build_operator_inner("bucket", false).unwrap_err();
+        assert!(
+            err.to_report_string().contains("not valid base64"),
+            "{err:?}"
+        );
+
+        let props = gcs_auth_props(&[("gcs.credential", &BASE64_STANDARD.encode([0xff, 0xfe]))]);
+        let err = props.build_operator_inner("bucket", false).unwrap_err();
+        assert!(
+            err.to_report_string().contains("not valid UTF-8"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_gcs_auth_props_disable_default_credential() {
+        let props = gcs_auth_props(&[]);
+        props.build_operator_inner("bucket", false).unwrap();
+        let err = props.build_operator_inner("bucket", true).unwrap_err();
+        assert!(
+            err.to_report_string()
+                .contains("`gcs.credential` must be provided"),
+            "{err:?}"
+        );
+
+        let props = gcs_auth_props(&[("gcs.credential", &BASE64_STANDARD.encode("{}"))]);
+        props.build_operator_inner("bucket", true).unwrap();
     }
 }

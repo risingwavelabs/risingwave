@@ -50,7 +50,7 @@ pub use vector_index_reader::VectorIndexReader;
 use crate::StateStore;
 use crate::error::{StorageError, StorageResult};
 use crate::hummock::CachePolicy;
-use crate::row_serde::row_serde_util::{serialize_pk, serialize_pk_with_vnode};
+use crate::row_serde::row_serde_util::serialize_pk;
 use crate::row_serde::value_serde::{ValueRowSerde, ValueRowSerdeNew};
 use crate::row_serde::{ColumnMapping, find_columns_by_ids};
 use crate::store::timeout_auto_rebuild::iter_with_timeout_rebuild;
@@ -60,7 +60,8 @@ use crate::store::{
 };
 use crate::table::merge_sort::NodePeek;
 use crate::table::{
-    ChangeLogRow, KeyedRow, TableDistribution, TableIter, should_calculate_prefix_hint,
+    ChangeLogRow, KeyedRow, TableDistribution, TableIter, calculate_prefix_hint,
+    serialize_pk_with_prefix_hint,
 };
 
 pub type PkRangeBounds = (Bound<OwnedRow>, Bound<OwnedRow>);
@@ -583,19 +584,13 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         pk: impl Row,
         wait_epoch: HummockReadEpoch,
     ) -> StorageResult<Option<OwnedRow>> {
-        let serialized_pk = serialize_pk_with_vnode(
+        let (serialized_pk, prefix_hint) = serialize_pk_with_prefix_hint(
             &pk,
+            self.read_prefix_len_hint,
             &self.pk_serializer,
             self.distribution.compute_vnode_by_pk(&pk),
         );
         assert!(pk.len() <= self.pk_indices.len());
-
-        let prefix_hint =
-            if should_calculate_prefix_hint(self.read_prefix_len_hint, pk.len(), false) {
-                Some(serialized_pk.slice(VirtualNode::SIZE..))
-            } else {
-                None
-            };
 
         let read_options = ReadOptions {
             prefix_hint,
@@ -1019,27 +1014,8 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
             .map(|index| self.pk_indices[index])
             .collect_vec();
 
-        let prefix_hint = if should_calculate_prefix_hint(
-            self.read_prefix_len_hint,
-            pk_prefix.len(),
-            true,
-        ) {
-            let encoded_prefix = if let Bound::Included(start_key) = start_key.as_ref() {
-                start_key
-            } else {
-                unreachable!()
-            };
-            let prefix_len = self
-                .pk_serializer
-                .deserialize_prefix_len(encoded_prefix, self.read_prefix_len_hint)?;
-            Some(Bytes::from(encoded_prefix[..prefix_len].to_vec()))
-        } else {
-            trace!(
-                "iter_with_pk_bounds dist_key_indices table_id {} not match prefix pk_prefix {:?}  pk_prefix_indices {:?}",
-                self.table_id, pk_prefix, pk_prefix_indices
-            );
-            None
-        };
+        let prefix_hint =
+            calculate_prefix_hint(&pk_prefix, self.read_prefix_len_hint, &self.pk_serializer);
 
         trace!(
             "iter_with_pk_bounds table_id {} prefix_hint {:?} start_key: {:?}, end_key: {:?} pk_prefix {:?}  pk_prefix_indices {:?}",
@@ -1216,16 +1192,7 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         };
 
         let prefix_hint =
-            if self.read_prefix_len_hint != 0 && self.read_prefix_len_hint <= pk_prefix.len() {
-                let pk_prefix_serializer = self.pk_serializer.prefix(pk_prefix.len());
-                let serialized_pk_prefix = serialize_pk(pk_prefix, &pk_prefix_serializer);
-                let prefix_len = self
-                    .pk_serializer
-                    .deserialize_prefix_len(&serialized_pk_prefix, self.read_prefix_len_hint)?;
-                Some(Bytes::from(serialized_pk_prefix[..prefix_len].to_vec()))
-            } else {
-                None
-            };
+            calculate_prefix_hint(pk_prefix, self.read_prefix_len_hint, &self.pk_serializer);
 
         let snapshot = Arc::new(
             self.store

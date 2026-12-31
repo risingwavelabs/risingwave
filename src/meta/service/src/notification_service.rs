@@ -554,7 +554,7 @@ mod tests {
             env.clone(),
             hummock_manager.clone(),
             Arc::new(MetaMetrics::default()),
-            "memory",
+            "memory".into(),
             "notification_snapshot_test",
         )
         .await?;
@@ -643,7 +643,7 @@ mod tests {
             env.clone(),
             hummock_manager.clone(),
             Arc::new(MetaMetrics::default()),
-            "memory",
+            "memory".into(),
             "notification_snapshot_lock_test",
         )
         .await?;

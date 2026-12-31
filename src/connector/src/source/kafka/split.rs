@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use risingwave_common::bail;
 use risingwave_common::types::JsonbVal;
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +56,26 @@ impl SplitMetaData for KafkaSplit {
 }
 
 impl KafkaSplit {
+    pub(super) fn is_empty(&self) -> bool {
+        self.stop_offset.is_some_and(|stop| {
+            stop <= 0 || self.start_offset.is_some_and(|start| start >= stop - 1)
+        })
+    }
+
+    pub(super) fn validate_high_watermark(&self, high: i64) -> ConnectorResult<()> {
+        if let Some(stop) = self.stop_offset
+            && stop > high
+            && !self.is_empty()
+        {
+            bail!(
+                "Kafka topic {} partition {} has high watermark {high} below the planned stop offset {stop}",
+                self.topic,
+                self.partition
+            );
+        }
+        Ok(())
+    }
+
     pub fn new(
         partition: i32,
         start_offset: Option<i64>,

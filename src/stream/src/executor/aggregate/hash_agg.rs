@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 
 use futures::future::try_join_all;
-use futures::stream;
+use futures::{TryStreamExt, stream};
 use itertools::Itertools;
 use risingwave_common::bitmap::{Bitmap, BitmapBuilder};
 use risingwave_common::hash::{HashKey, PrecomputedBuildHasher};
@@ -36,7 +36,7 @@ use super::{AggExecutorArgs, HashAggExecutorExtraArgs, agg_call_filter_res, iter
 use crate::cache::ManagedLruCache;
 use crate::common::metrics::MetricsInfo;
 use crate::common::table::state_table::StateTablePostCommit;
-use crate::executor::eowc::SortBuffer;
+use crate::executor::eowc::{SortBuffer, skip_null_rows};
 use crate::executor::monitor::HashAggMetrics;
 use crate::executor::prelude::*;
 
@@ -636,23 +636,25 @@ impl<K: HashKey, S: StateStore> HashAggExecutor<K, S> {
                     }
                 }
                 Message::Chunk(chunk) => {
+                    let chunk = if this.emit_on_window_close {
+                        let Some(chunk) = skip_null_rows(chunk, window_col_idx)? else {
+                            continue;
+                        };
+                        chunk
+                    } else {
+                        chunk
+                    };
                     Self::apply_chunk(&mut this, &mut vars, chunk).await?;
 
                     if vars.dirty_groups.estimated_heap_size() >= this.max_dirty_groups_heap_size {
                         // flush dirty groups if heap size is too large, to better prevent from OOM
-                        #[for_await]
-                        for chunk in Self::flush_data(&mut this, &mut vars) {
-                            yield Message::Chunk(chunk?);
-                        }
+                        yield_from!(Self::flush_data(&mut this, &mut vars).map_ok(Message::Chunk));
                     }
 
                     Self::try_flush_data(&mut this).await?;
                 }
                 Message::Barrier(barrier) => {
-                    #[for_await]
-                    for chunk in Self::flush_data(&mut this, &mut vars) {
-                        yield Message::Chunk(chunk?);
-                    }
+                    yield_from!(Self::flush_data(&mut this, &mut vars).map_ok(Message::Chunk));
                     Self::flush_metrics(&this, &mut vars);
                     let emit_on_window_close = this.emit_on_window_close;
                     let post_commits = Self::commit_state_tables(&mut this, barrier.epoch).await?;

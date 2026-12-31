@@ -117,6 +117,8 @@ public abstract class DbzConnectorConfig {
         var substitutionProps = new HashMap<>(userProps);
         substitutionProps.put("source.id", Long.toString(sourceId));
         this.substitutor = new StringSubstitutor(substitutionProps);
+        // User values, including resolved secrets, are literal text, not templates.
+        this.substitutor.setDisableSubstitutionInValues(true);
 
         var dbzProps = loadPropertiesTemplate(DBZ_CONFIG_FILE);
         customizeDebeziumProperties(dbzProps);
@@ -156,6 +158,10 @@ public abstract class DbzConnectorConfig {
         return isCdcSourceJob;
     }
 
+    public int getWaitStreamingStartTimeout() {
+        return this.waitStreamingStartTimeout;
+    }
+
     public boolean isBackfillSource() {
         return isBackfillSource;
     }
@@ -171,6 +177,11 @@ public abstract class DbzConnectorConfig {
 
     public Properties getResolvedDebeziumProps() {
         return resolvedDbzProps;
+    }
+
+    /** Resolves any settings that depend on the upstream server at reader startup. */
+    public Properties prepareForStreaming() {
+        return getResolvedDebeziumProps();
     }
 
     public String getHost() {

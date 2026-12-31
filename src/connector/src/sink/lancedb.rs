@@ -25,7 +25,7 @@ use lance::dataset::fragment::FileFragment;
 use lance::dataset::transaction::{Operation, TransactionBuilder};
 use lance::dataset::write::WriteParams;
 use lance::io::ObjectStoreParams;
-use lance_table::format::Fragment;
+use lance::table::format::Fragment;
 use lancedb::arrow::{
     SendableRecordBatchStream, SendableRecordBatchStreamExt, SimpleRecordBatchStream,
 };

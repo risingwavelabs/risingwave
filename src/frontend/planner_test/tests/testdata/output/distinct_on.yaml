@@ -242,3 +242,406 @@
     create table t (x int);
     select distinct on(x) count(*) from t;
   planner_error: 'Invalid input syntax: column must appear in the GROUP BY clause or be used in an aggregate function'
+- sql: |
+    select distinct on ((exists (select 1))) (exists (select 1)) as res;
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchGroupTopN { order: [], limit: 1, offset: 0, group_key: [$expr1] }
+      └─BatchExchange { order: [], dist: HashShard($expr1) }
+        └─BatchNestedLoopJoin { type: LeftOuter, predicate: true, output: all }
+          ├─BatchValues { rows: [[]] }
+          └─BatchProject { exprs: [(count >= 1:Int32) as $expr1] }
+            └─BatchSimpleAgg { aggs: [count] }
+              └─BatchValues { rows: [[]] }
+- sql: |
+    create table t0 (f1 boolean);
+    select distinct on ((q0.f1 <= (false or exists (select 1 from t0 as q1 where q1.f1 = q0.f1))))
+           (q0.f1 <= (false or exists (select 1 from t0 as q1 where q1.f1 = q0.f1))) as f1
+    from t0 as q0;
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchGroupTopN { order: [], limit: 1, offset: 0, group_key: [$expr2] }
+      └─BatchExchange { order: [], dist: HashShard($expr2) }
+        └─BatchProject { exprs: [(t0.f1 <= (false:Boolean OR $expr1)) as $expr2] }
+          └─BatchHashJoin { type: LeftOuter, predicate: t0.f1 IS NOT DISTINCT FROM t0.f1, output: [t0.f1, $expr1] }
+            ├─BatchExchange { order: [], dist: HashShard(t0.f1) }
+            │ └─BatchScan { table: t0, columns: [t0.f1], distribution: SomeShard }
+            └─BatchProject { exprs: [t0.f1, (count(1:Int32) >= 1:Int32) as $expr1] }
+              └─BatchHashAgg { group_key: [t0.f1], aggs: [count(1:Int32)] }
+                └─BatchHashJoin { type: LeftOuter, predicate: t0.f1 IS NOT DISTINCT FROM t0.f1, output: [t0.f1, 1:Int32] }
+                  ├─BatchHashAgg { group_key: [t0.f1], aggs: [] }
+                  │ └─BatchExchange { order: [], dist: HashShard(t0.f1) }
+                  │   └─BatchScan { table: t0, columns: [t0.f1], distribution: SomeShard }
+                  └─BatchExchange { order: [], dist: HashShard(t0.f1) }
+                    └─BatchProject { exprs: [t0.f1, 1:Int32] }
+                      └─BatchFilter { predicate: IsNotNull(t0.f1) }
+                        └─BatchScan { table: t0, columns: [t0.f1], distribution: SomeShard }
+- sql: |
+    select distinct on (exists (select 1)) exists (select 1) as res order by (exists (select 1));
+  batch_plan: |-
+    BatchExchange { order: [$expr1 ASC], dist: Single }
+    └─BatchSort { order: [$expr1 ASC] }
+      └─BatchGroupTopN { order: [$expr1 ASC], limit: 1, offset: 0, group_key: [$expr1] }
+        └─BatchExchange { order: [], dist: HashShard($expr1) }
+          └─BatchNestedLoopJoin { type: LeftOuter, predicate: true, output: all }
+            ├─BatchValues { rows: [[]] }
+            └─BatchProject { exprs: [(count >= 1:Int32) as $expr1] }
+              └─BatchSimpleAgg { aggs: [count] }
+                └─BatchValues { rows: [[]] }
+- sql: |
+    select distinct on (exists (select 1)) exists (select 1) as res order by (exists (select 2));
+  planner_error: 'Invalid input syntax: the SELECT DISTINCT ON expressions must match the leftmost ORDER BY expressions'
+- sql: |
+    select distinct on (exists (select 1)) exists (select 1) as res order by 1;
+  batch_plan: |-
+    BatchExchange { order: [$expr1 ASC], dist: Single }
+    └─BatchSort { order: [$expr1 ASC] }
+      └─BatchGroupTopN { order: [$expr1 ASC], limit: 1, offset: 0, group_key: [$expr1] }
+        └─BatchExchange { order: [], dist: HashShard($expr1) }
+          └─BatchNestedLoopJoin { type: LeftOuter, predicate: true, output: all }
+            ├─BatchValues { rows: [[]] }
+            └─BatchProject { exprs: [(count >= 1:Int32) as $expr1] }
+              └─BatchSimpleAgg { aggs: [count] }
+                └─BatchValues { rows: [[]] }
+- name: distinct on uses a subquery outside the select list
+  sql: |
+    create table t (x int, y int);
+    select distinct on (exists (select 1)) x from t;
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchProject { exprs: [t.x] }
+      └─BatchGroupTopN { order: [], limit: 1, offset: 0, group_key: [$expr1] }
+        └─BatchExchange { order: [], dist: HashShard($expr1) }
+          └─BatchNestedLoopJoin { type: LeftOuter, predicate: true, output: all }
+            ├─BatchExchange { order: [], dist: Single }
+            │ └─BatchScan { table: t, columns: [t.x], distribution: SomeShard }
+            └─BatchProject { exprs: [(count >= 1:Int32) as $expr1] }
+              └─BatchSimpleAgg { aggs: [count] }
+                └─BatchValues { rows: [[]] }
+- name: distinct on and order by share an extra subquery column
+  sql: |
+    create table t (x int, y int);
+    select distinct on (exists (select 1)) x from t
+    order by exists (select 1), y desc limit 1;
+  batch_plan: |-
+    BatchProject { exprs: [t.x] }
+    └─BatchTopN { order: [$expr1 ASC, t.y DESC], limit: 1, offset: 0 }
+      └─BatchExchange { order: [], dist: Single }
+        └─BatchTopN { order: [$expr1 ASC, t.y DESC], limit: 1, offset: 0 }
+          └─BatchGroupTopN { order: [$expr1 ASC, t.y DESC], limit: 1, offset: 0, group_key: [$expr1] }
+            └─BatchExchange { order: [], dist: HashShard($expr1) }
+              └─BatchNestedLoopJoin { type: LeftOuter, predicate: true, output: [t.x, $expr1, t.y] }
+                ├─BatchExchange { order: [], dist: Single }
+                │ └─BatchScan { table: t, columns: [t.x, t.y], distribution: SomeShard }
+                └─BatchProject { exprs: [(count >= 1:Int32) as $expr1] }
+                  └─BatchSimpleAgg { aggs: [count] }
+                    └─BatchValues { rows: [[]] }
+- name: preserve the extra order column when trimming a distinct-only subquery
+  sql: |
+    create table t (x int, y int);
+    select distinct on (x, exists (select 1)) y from t
+    order by x limit 1;
+  logical_plan: |-
+    LogicalProject { exprs: [t.y] }
+    └─LogicalTopN { order: [t.x ASC], limit: 1, offset: 0 }
+      └─LogicalProject { exprs: [t.y, t.x] }
+        └─LogicalTopN { order: [t.x ASC], limit: 1, offset: 0, group_key: [t.x, $expr1] }
+          └─LogicalProject { exprs: [t.y, t.x, $expr1] }
+            └─LogicalApply { type: LeftOuter, on: true, correlated_id: 1, max_one_row: true }
+              ├─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+              └─LogicalProject { exprs: [(count >= 1:Int32) as $expr1] }
+                └─LogicalAgg { aggs: [count] }
+                  └─LogicalProject { exprs: [1:Int32] }
+                    └─LogicalValues { rows: [[]], schema: Schema { fields: [] } }
+  batch_plan: |-
+    BatchProject { exprs: [t.y] }
+    └─BatchTopN { order: [t.x ASC], limit: 1, offset: 0 }
+      └─BatchExchange { order: [], dist: Single }
+        └─BatchTopN { order: [t.x ASC], limit: 1, offset: 0 }
+          └─BatchProject { exprs: [t.y, t.x] }
+            └─BatchGroupTopN { order: [t.x ASC], limit: 1, offset: 0, group_key: [t.x, $expr1] }
+              └─BatchExchange { order: [], dist: HashShard(t.x, $expr1) }
+                └─BatchNestedLoopJoin { type: LeftOuter, predicate: true, output: [t.y, t.x, $expr1] }
+                  ├─BatchExchange { order: [], dist: Single }
+                  │ └─BatchScan { table: t, columns: [t.x, t.y], distribution: SomeShard }
+                  └─BatchProject { exprs: [(count >= 1:Int32) as $expr1] }
+                    └─BatchSimpleAgg { aggs: [count] }
+                      └─BatchValues { rows: [[]] }
+- name: repeated non-projected keys require only one order by match
+  sql: |
+    create table t (x int, y int);
+    select distinct on (x, x) y from t order by x, y desc;
+  batch_plan: |-
+    BatchProject { exprs: [t.y] }
+    └─BatchExchange { order: [t.x ASC, t.y DESC], dist: Single }
+      └─BatchSort { order: [t.x ASC, t.y DESC] }
+        └─BatchGroupTopN { order: [t.x ASC, t.y DESC], limit: 1, offset: 0, group_key: [t.x, t.x] }
+          └─BatchExchange { order: [], dist: HashShard(t.x, t.x) }
+            └─BatchProject { exprs: [t.y, t.x] }
+              └─BatchScan { table: t, columns: [t.x, t.y], distribution: SomeShard }
+- name: repeated subquery keys share one order by column
+  sql: |
+    create table t (x int, y int);
+    select distinct on (exists (select 1), exists (select 1)) y
+    from t order by exists (select 1), y desc;
+  batch_plan: |-
+    BatchProject { exprs: [t.y] }
+    └─BatchExchange { order: [$expr1 ASC, t.y DESC], dist: Single }
+      └─BatchSort { order: [$expr1 ASC, t.y DESC] }
+        └─BatchGroupTopN { order: [$expr1 ASC, t.y DESC], limit: 1, offset: 0, group_key: [$expr1, $expr1] }
+          └─BatchExchange { order: [], dist: HashShard($expr1, $expr1) }
+            └─BatchNestedLoopJoin { type: LeftOuter, predicate: true, output: all }
+              ├─BatchExchange { order: [], dist: Single }
+              │ └─BatchScan { table: t, columns: [t.y], distribution: SomeShard }
+              └─BatchProject { exprs: [(count >= 1:Int32) as $expr1] }
+                └─BatchSimpleAgg { aggs: [count] }
+                  └─BatchValues { rows: [[]] }
+- name: preserve subquery identity after wildcard expansion
+  sql: |
+    create table t (x int, y int);
+    select distinct on (exists (select 1)) *, exists (select 1) as res
+    from t order by 3, y desc;
+  batch_plan: |-
+    BatchExchange { order: [$expr1 ASC, t.y DESC], dist: Single }
+    └─BatchSort { order: [$expr1 ASC, t.y DESC] }
+      └─BatchGroupTopN { order: [$expr1 ASC, t.y DESC], limit: 1, offset: 0, group_key: [$expr1] }
+        └─BatchExchange { order: [], dist: HashShard($expr1) }
+          └─BatchNestedLoopJoin { type: LeftOuter, predicate: true, output: all }
+            ├─BatchExchange { order: [], dist: Single }
+            │ └─BatchScan { table: t, columns: [t.x, t.y], distribution: SomeShard }
+            └─BatchProject { exprs: [(count >= 1:Int32) as $expr1] }
+              └─BatchSimpleAgg { aggs: [count] }
+                └─BatchValues { rows: [[]] }
+- name: reject a table function before project set shifts the distinct key
+  sql: |
+    create table t (x int, y int);
+    select distinct on (x) x, generate_series(1, 2, 1) from t;
+  planner_error: |
+    Expr error
+
+    Caused by:
+      Unsupported function: table function
+- name: preserve both aliased keys when ordering by the second alias first
+  sql: |
+    create table t (x int, y int);
+    select distinct on (a, b) x as a, x as b from t order by b, a;
+  batch_plan: |-
+    BatchExchange { order: [t.x ASC, t.x ASC], dist: Single }
+    └─BatchSort { order: [t.x ASC, t.x ASC] }
+      └─BatchGroupTopN { order: [t.x ASC, t.x ASC], limit: 1, offset: 0, group_key: [t.x, t.x] }
+        └─BatchExchange { order: [], dist: HashShard(t.x, t.x) }
+          └─BatchProject { exprs: [t.x, t.x] }
+            └─BatchScan { table: t, columns: [t.x], distribution: SomeShard }
+- name: an intervening sort column cannot precede the second aliased key
+  sql: |
+    create table t (x int, y int);
+    select distinct on (a, b) x as a, x as b from t order by a, y, b;
+  planner_error: 'Invalid input syntax: the SELECT DISTINCT ON expressions must match the leftmost ORDER BY expressions'
+- name: matching an input column must not overwrite both alias indices
+  sql: |
+    create table t (x int, y int);
+    select distinct on (a, b) x as a, x as b from t order by x, y;
+  planner_error: 'Invalid input syntax: the SELECT DISTINCT ON expressions must match the leftmost ORDER BY expressions'
+- name: a subquery after wildcard except uses the remaining column count
+  sql: |
+    create table t (v1 int, v2 int, v3 int);
+    select distinct on (exists (select 1)) * except (v2), exists (select 1) as flag
+    from t order by 3, v1 desc;
+  batch_plan: |-
+    BatchExchange { order: [$expr1 ASC, t.v1 DESC], dist: Single }
+    └─BatchSort { order: [$expr1 ASC, t.v1 DESC] }
+      └─BatchGroupTopN { order: [$expr1 ASC, t.v1 DESC], limit: 1, offset: 0, group_key: [$expr1] }
+        └─BatchExchange { order: [], dist: HashShard($expr1) }
+          └─BatchNestedLoopJoin { type: LeftOuter, predicate: true, output: all }
+            ├─BatchExchange { order: [], dist: Single }
+            │ └─BatchScan { table: t, columns: [t.v1, t.v3], distribution: SomeShard }
+            └─BatchProject { exprs: [(count >= 1:Int32) as $expr1] }
+              └─BatchSimpleAgg { aggs: [count] }
+                └─BatchValues { rows: [[]] }
+- name: match the first resolved column after qualified wildcard except
+  sql: |
+    create table t (v1 int, v2 int, v3 int);
+    select distinct on (t.v3) t.* except (t.v2), t.v3 as z
+    from t order by 2, v1 desc;
+  batch_plan: |-
+    BatchExchange { order: [t.v3 ASC, t.v1 DESC], dist: Single }
+    └─BatchSort { order: [t.v3 ASC, t.v1 DESC] }
+      └─BatchGroupTopN { order: [t.v3 ASC, t.v1 DESC], limit: 1, offset: 0, group_key: [t.v3] }
+        └─BatchExchange { order: [], dist: HashShard(t.v3) }
+          └─BatchProject { exprs: [t.v1, t.v3, t.v3] }
+            └─BatchScan { table: t, columns: [t.v1, t.v3], distribution: SomeShard }
+- name: a duplicate column alias keeps its own ordinal after wildcard except
+  sql: |
+    create table t (v1 int, v2 int, v3 int);
+    select distinct on (z) t.* except (t.v2), t.v3 as z
+    from t order by 3, v1 desc;
+  batch_plan: |-
+    BatchExchange { order: [t.v3 ASC, t.v1 DESC], dist: Single }
+    └─BatchSort { order: [t.v3 ASC, t.v1 DESC] }
+      └─BatchGroupTopN { order: [t.v3 ASC, t.v1 DESC], limit: 1, offset: 0, group_key: [t.v3] }
+        └─BatchExchange { order: [], dist: HashShard(t.v3) }
+          └─BatchProject { exprs: [t.v1, t.v3, t.v3] }
+            └─BatchScan { table: t, columns: [t.v1, t.v3], distribution: SomeShard }
+- name: an explicit alias cannot redirect ordering on the first matching column
+  sql: |
+    create table t (v1 int, v2 int, v3 int);
+    select distinct on (z) t.* except (t.v2), t.v3 as z
+    from t order by t.v3, v1 desc;
+  planner_error: 'Invalid input syntax: the SELECT DISTINCT ON expressions must match the leftmost ORDER BY expressions'
+- name: an ordinal can select the second of two identical subquery projections
+  sql: |
+    select distinct on (b) exists (select 1) as a, exists (select 1) as b
+    order by 2;
+  batch_plan: |-
+    BatchExchange { order: [$expr2 ASC], dist: Single }
+    └─BatchSort { order: [$expr2 ASC] }
+      └─BatchGroupTopN { order: [$expr2 ASC], limit: 1, offset: 0, group_key: [$expr2] }
+        └─BatchExchange { order: [], dist: HashShard($expr2) }
+          └─BatchNestedLoopJoin { type: LeftOuter, predicate: true, output: all }
+            ├─BatchValues { rows: [[]] }
+            └─BatchNestedLoopJoin { type: FullOuter, predicate: true, output: all }
+              ├─BatchProject { exprs: [(count >= 1:Int32) as $expr1] }
+              │ └─BatchSimpleAgg { aggs: [count] }
+              │   └─BatchValues { rows: [[]] }
+              └─BatchProject { exprs: [(count >= 1:Int32) as $expr2] }
+                └─BatchSimpleAgg { aggs: [count] }
+                  └─BatchValues { rows: [[]] }
+- name: a subquery sort expression matches the first projection even when the key names the second
+  sql: |
+    select distinct on (b) exists (select 1) as a, exists (select 1) as b
+    order by exists (select 1);
+  planner_error: 'Invalid input syntax: the SELECT DISTINCT ON expressions must match the leftmost ORDER BY expressions'
+- name: distinct on and order by share a volatile key
+  sql: |
+    select distinct on (random()) 1 as x order by random();
+  batch_plan: |-
+    BatchProject { exprs: [1:Int32] }
+    └─BatchExchange { order: [$expr1 ASC], dist: Single }
+      └─BatchSort { order: [$expr1 ASC] }
+        └─BatchGroupTopN { order: [$expr1 ASC], limit: 1, offset: 0, group_key: [$expr1] }
+          └─BatchExchange { order: [], dist: HashShard($expr1) }
+            └─BatchProject { exprs: [1:Int32, Random as $expr1] }
+              └─BatchValues { rows: [[]] }
+- name: distinct on reuses a projected volatile expression
+  sql: |
+    create table t (x int);
+    select distinct on (floor(random() * 2)) floor(random() * 2) as r from t;
+  logical_plan: |-
+    LogicalDedup { dedup_cols: [$expr1] }
+    └─LogicalProject { exprs: [Floor((Random * 2:Int32::Float64)) as $expr1] }
+      └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchGroupTopN { order: [], limit: 1, offset: 0, group_key: [$expr1] }
+      └─BatchExchange { order: [], dist: HashShard($expr1) }
+        └─BatchProject { exprs: [Floor((Random * 2:Float64)) as $expr1] }
+          └─BatchScan { table: t, columns: [], distribution: SomeShard }
+- name: a correlation only in a distinct key is detected under an aggregate
+  sql: |
+    create table t (a int, x int);
+    select count(*), (select distinct on (exists (select 1 where t.x = 1)) 1) from t;
+  planner_error: |-
+    Feature is not yet implemented: correlated subquery in HAVING or SELECT with agg
+    Tracking issue: https://github.com/risingwavelabs/risingwave/issues/2275
+- name: distinct on keeps its original key when a set operation casts the column
+  sql: |
+    create table t (x bigint);
+    select distinct on (x) x from t union all select 0::double precision;
+  logical_plan: |-
+    LogicalUnion { all: true }
+    ├─LogicalProject { exprs: [t.x::Float64 as $expr1] }
+    │ └─LogicalDedup { dedup_cols: [t.x] }
+    │   └─LogicalProject { exprs: [t.x] }
+    │     └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
+    └─LogicalProject { exprs: [0:Int32::Float64 as $expr2] }
+      └─LogicalValues { rows: [[]], schema: Schema { fields: [] } }
+  batch_plan: |-
+    BatchUnion { all: true }
+    ├─BatchExchange { order: [], dist: Single }
+    │ └─BatchProject { exprs: [t.x::Float64 as $expr1] }
+    │   └─BatchGroupTopN { order: [], limit: 1, offset: 0, group_key: [t.x] }
+    │     └─BatchExchange { order: [], dist: HashShard(t.x) }
+    │       └─BatchScan { table: t, columns: [t.x], distribution: SomeShard }
+    └─BatchValues { rows: [[0:Float64]] }
+- name: distinct on keeps its original key on the right side of a set operation
+  sql: |
+    create table t (x bigint);
+    select 0::double precision as x union all select distinct on (1) x from t;
+  logical_plan: |-
+    LogicalUnion { all: true }
+    ├─LogicalProject { exprs: [0:Int32::Float64 as $expr1] }
+    │ └─LogicalValues { rows: [[]], schema: Schema { fields: [] } }
+    └─LogicalProject { exprs: [t.x::Float64 as $expr2] }
+      └─LogicalDedup { dedup_cols: [t.x] }
+        └─LogicalProject { exprs: [t.x] }
+          └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
+- name: distinct on still shares the column when a set operation needs no cast
+  sql: |
+    create table t (x bigint);
+    select distinct on (x) x from t union all select 0::bigint;
+  logical_plan: |-
+    LogicalUnion { all: true }
+    ├─LogicalDedup { dedup_cols: [t.x] }
+    │ └─LogicalProject { exprs: [t.x] }
+    │   └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
+    └─LogicalProject { exprs: [0:Int32::Int64 as $expr1] }
+      └─LogicalValues { rows: [[]], schema: Schema { fields: [] } }
+- name: distinct on deduplicates row fields before set operation coercion
+  sql: |
+    create table t (x bigint);
+    select distinct on (row(x)) row(x) from t union all select row(0::double precision);
+  logical_plan: |-
+    LogicalUnion { all: true }
+    ├─LogicalProject { exprs: [$expr1::Struct(Float64) as $expr2] }
+    │ └─LogicalDedup { dedup_cols: [$expr1] }
+    │   └─LogicalProject { exprs: [Row(t.x) as $expr1] }
+    │     └─LogicalScan { table: t, columns: [t.x, t._row_id, t._rw_timestamp, t._rw_vnode] }
+    └─LogicalProject { exprs: [Row(0:Int32::Float64) as $expr3] }
+      └─LogicalValues { rows: [[]], schema: Schema { fields: [] } }
+  batch_plan: |-
+    BatchUnion { all: true }
+    ├─BatchExchange { order: [], dist: Single }
+    │ └─BatchProject { exprs: [$expr1::Struct(Float64) as $expr2] }
+    │   └─BatchGroupTopN { order: [], limit: 1, offset: 0, group_key: [$expr1] }
+    │     └─BatchExchange { order: [], dist: HashShard($expr1) }
+    │       └─BatchProject { exprs: [Row(t.x) as $expr1] }
+    │         └─BatchScan { table: t, columns: [t.x], distribution: SomeShard }
+    └─BatchValues { rows: [['(0)':Struct(Float64)]] }
+- name: a coerced row used as a distinct key evaluates its volatile field once
+  sql: |
+    select row(0::double precision)
+    union all select distinct on (1) row(floor(random() * 2)::bigint);
+  logical_plan: |-
+    LogicalUnion { all: true }
+    ├─LogicalProject { exprs: [Row(0:Int32::Float64) as $expr1] }
+    │ └─LogicalValues { rows: [[]], schema: Schema { fields: [] } }
+    └─LogicalProject { exprs: [$expr2::Struct(Float64) as $expr3] }
+      └─LogicalDedup { dedup_cols: [$expr2] }
+        └─LogicalProject { exprs: [Row(Floor((Random * 2:Int32::Float64))::Int64) as $expr2] }
+          └─LogicalValues { rows: [[]], schema: Schema { fields: [] } }
+  batch_plan: |-
+    BatchUnion { all: true }
+    ├─BatchValues { rows: [['(0)':Struct(Float64)]] }
+    └─BatchExchange { order: [], dist: Single }
+      └─BatchProject { exprs: [$expr1::Struct(Float64) as $expr2] }
+        └─BatchGroupTopN { order: [], limit: 1, offset: 0, group_key: [$expr1] }
+          └─BatchExchange { order: [], dist: HashShard($expr1) }
+            └─BatchProject { exprs: [Row(Floor((Random * 2:Float64))::Int64) as $expr1] }
+              └─BatchValues { rows: [[]] }
+- name: distinct on resolves an alias after an unnamed select item
+  sql: |
+    create table t (x int, y int);
+    select distinct on (b) x + 1, y as b from t order by 2;
+  logical_plan: |-
+    LogicalTopN { order: [t.y ASC], limit: 1, offset: 0, group_key: [t.y] }
+    └─LogicalProject { exprs: [(t.x + 1:Int32) as $expr1, t.y] }
+      └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }
+- name: group by resolves an alias after an unnamed select item
+  sql: |
+    create table t (x int, y int);
+    select x + 1, y as b from t group by b, x;
+  logical_plan: |-
+    LogicalProject { exprs: [(t.x + 1:Int32) as $expr1, t.y] }
+    └─LogicalAgg { group_key: [t.y, t.x], aggs: [] }
+      └─LogicalProject { exprs: [t.y, t.x] }
+        └─LogicalScan { table: t, columns: [t.x, t.y, t._row_id, t._rw_timestamp, t._rw_vnode] }

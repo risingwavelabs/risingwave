@@ -58,8 +58,7 @@ pub fn mysql_row_to_owned_row(
     schema: &Schema,
 ) -> Result<OwnedRow, BatchError> {
     let mut datums = vec![];
-    for i in 0..schema.fields.len() {
-        let rw_field = &schema.fields[i];
+    for (i, rw_field) in schema.fields.iter().enumerate() {
         let name = rw_field.name.as_str();
         let datum = match mysql_datum_to_rw_datum(&mut row, i, name, &rw_field.data_type) {
             Ok(val) => val,

@@ -124,19 +124,15 @@ async fn test_filter_buffered_exchange_requests_by_partial_graph_term() -> Strea
 
     let actor_op_tx = test_env.actor_op_tx.clone();
     let take_receiver = move |term_id: &str, upstream_actor_id: ActorId| {
-        let actor_op_tx = actor_op_tx.clone();
-        let term_id = term_id.to_owned();
-        tokio::spawn(async move {
-            actor_op_tx
-                .send_and_await(|result_sender| LocalActorOperation::TakeReceiver {
-                    partial_graph_id: TEST_PARTIAL_GRAPH_ID,
-                    term_id,
-                    ids: (upstream_actor_id, 3.into()),
-                    request: NewOutputRequest::Remote(result_sender),
-                })
-                .await
-                .unwrap()
-        })
+        let (result_sender, result_receiver) = oneshot::channel();
+        // Enqueue before flushing: spawning a task does not guarantee it has sent its request.
+        actor_op_tx.send_event(LocalActorOperation::TakeReceiver {
+            partial_graph_id: TEST_PARTIAL_GRAPH_ID,
+            term_id: term_id.to_owned(),
+            ids: (upstream_actor_id, 3.into()),
+            request: NewOutputRequest::Remote(result_sender),
+        });
+        result_receiver
     };
     let stale_request = take_receiver("for_test", 1.into());
     let matching_request = take_receiver("next_term", 2.into());
@@ -156,7 +152,8 @@ async fn test_filter_buffered_exchange_requests_by_partial_graph_term() -> Strea
         }))
         .unwrap();
 
-    assert!(stale_request.await.unwrap().is_err());
+    let stale_error = stale_request.await.unwrap().err().unwrap();
+    assert!(stale_error.to_string().contains("stale partial graph term"));
     let pending = test_env.take_pending_new_output_requests(2.into()).await;
     assert!(matching_request.await.unwrap().is_ok());
     assert_eq!(pending.len(), 1);

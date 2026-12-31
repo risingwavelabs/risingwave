@@ -47,6 +47,10 @@ labels:
   files:
   - "src\\/meta\\/model\\/migration\\/.*.rs"
 
+- label: "ci/run-preload-memory-tests"
+  files:
+  - "src\\/stream\\/src\\/common\\/table\\/state_table\\.rs"
+
 - label: "ci/run-e2e-iceberg-tests"
   files:
   - ".*iceberg.*"
@@ -127,6 +131,18 @@ labels:
   - "e2e_test\\/source_legacy\\/cdc\\/.*"
   - "e2e_test\\/source_legacy\\/cdc_inline\\/.*"
   - "src\\/connector\\/src\\/source\\/cdc\\/.*"
+
+- label: "ci/run-e2e-oracle-cdc-source-tests"
+  files:
+  - "ci\\/scripts\\/e2e-source-oracle-cdc-test\\.sh"
+  - "e2e_test\\/source_inline\\/cdc\\/oracle\\/.*"
+  - "java\\/connector-node\\/risingwave-connector-service\\/src\\/main\\/java\\/com\\/risingwave\\/connector\\/source\\/.*"
+  - "java\\/connector-node\\/risingwave-connector-service\\/src\\/main\\/resources\\/.*"
+  - "java\\/connector-node\\/risingwave-source-cdc\\/.*"
+  - "java\\/debezium"
+  - "src\\/connector\\/src\\/parser\\/debezium\\/.*"
+  - "src\\/connector\\/src\\/source\\/cdc\\/.*"
+  - "src\\/stream\\/src\\/executor\\/backfill\\/cdc\\/.*"
 
 - label: "ci/run-e2e-pulsar-source-tests"
   files:

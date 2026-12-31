@@ -15,7 +15,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::mem;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use await_tree::{InstrumentAwait, SpanExt};
 use bytes::{Bytes, BytesMut};
@@ -691,25 +690,20 @@ impl<W: SstableWriter, F: FilterBuilder> SstableBuilder<W, F> {
             }
         }
 
-        let writer_output = self
-            .writer
-            .finish(meta)
-            .instrument_await("sstable_writer_finish".verbose())
-            .await?;
-        // The timestamp is only used during full GC.
+        // The timestamp is compared with the retention watermark of full GC when the SST is committed.
         //
         // Ideally object store object's last_modified should be used.
         // However, it'll incur additional IO overhead since S3 lacks an interface to retrieve the last_modified timestamp after the PUT operation on an object.
         //
-        // The local timestamp below is expected to precede the last_modified of object store object, given that the object store object is created afterward.
-        // It should help alleviate the clock drift issue.
-
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("Clock may have gone backwards")
-            .as_secs();
+        // The local timestamp below is taken before the upload starts, so it is expected to precede the last_modified of object store object.
+        // Otherwise full GC may delete an object that still passes the check. It should also help alleviate the clock drift issue.
+        let created_at = self.writer.created_at();
+        // Boxed so that the writer's finish future does not inflate the builder future.
+        let writer_output = Box::pin(self.writer.finish(meta))
+            .instrument_await("sstable_writer_finish".verbose())
+            .await?;
         Ok(SstableBuilderOutput::<W::Output> {
-            sst_info: LocalSstableInfo::new(sst_info, self.table_stats, now),
+            sst_info: LocalSstableInfo::new(sst_info, self.table_stats, created_at),
             writer_output,
             stats: SstableBuilderOutputStats {
                 filter_size,
@@ -973,6 +967,7 @@ impl SstableBuilderOutputStats {
 #[cfg(test)]
 pub(super) mod tests {
     use std::collections::{Bound, HashMap};
+    use std::time::{Duration, SystemTime};
 
     use risingwave_common::catalog::TableId;
     use risingwave_common::hash::VirtualNode;
@@ -990,7 +985,10 @@ pub(super) mod tests {
         TEST_KEYS_COUNT, default_builder_opt_for_test, gen_test_sstable_impl, mock_sst_writer,
         test_key_of, test_value_of,
     };
-    use crate::hummock::{CachePolicy, Sstable, SstableWriterOptions, Xor8FilterBuilder};
+    use crate::hummock::{
+        CachePolicy, Sstable, SstableWriterFactory, SstableWriterOptions,
+        StreamingSstableWriterFactory, Xor8FilterBuilder,
+    };
     use crate::monitor::StoreLocalStatistic;
 
     #[tokio::test]
@@ -1014,6 +1012,38 @@ pub(super) mod tests {
         );
 
         b.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_created_at_precedes_streaming_upload() {
+        let sstable_store = mock_sstable_store().await;
+        let writer = StreamingSstableWriterFactory::new(sstable_store)
+            .create_sst_writer(1, SstableWriterOptions::default())
+            .await
+            .unwrap();
+        let uploader_created_at = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut builder = SstableBuilder::for_test(
+            1,
+            writer,
+            default_builder_opt_for_test(),
+            HashMap::from_iter([(0, VirtualNode::COUNT_FOR_TEST)]),
+            HashMap::from_iter([(0, None)]),
+        );
+        builder
+            .add_for_test(
+                test_key_of(0).to_ref(),
+                HummockValue::put(test_value_of(0).as_slice()),
+            )
+            .await
+            .unwrap();
+        // `created_at` is in seconds, so wait until the clock reaches the next second.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let output = builder.finish().await.unwrap();
+        output.writer_output.await.unwrap().unwrap();
+        assert!(output.sst_info.created_at <= uploader_created_at);
     }
 
     fn encode_full_key(vnode: VirtualNode, table_key_suffix: &[u8]) -> Vec<u8> {

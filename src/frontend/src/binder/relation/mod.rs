@@ -117,7 +117,9 @@ impl Relation {
                 with_ordinality: _,
             } => table_function.has_correlated_input_ref_by_scope(scope),
             Relation::Share(share) => match &share.input {
-                BoundShareInput::Query(query) => query.is_correlated_by_scope(scope),
+                BoundShareInput::Query(query) | BoundShareInput::View { query, .. } => {
+                    query.is_correlated_by_scope(scope)
+                }
                 BoundShareInput::ChangeLog { relation, .. } => {
                     relation.is_correlated_by_scope(scope)
                 }
@@ -148,7 +150,7 @@ impl Relation {
                 with_ordinality: _,
             } => table_function.has_correlated_input_ref_by_correlated_id(correlated_id),
             Relation::Share(share) => match &share.input {
-                BoundShareInput::Query(query) => {
+                BoundShareInput::Query(query) | BoundShareInput::View { query, .. } => {
                     query.is_correlated_by_correlated_id(correlated_id)
                 }
                 BoundShareInput::ChangeLog { relation, .. } => {
@@ -197,7 +199,7 @@ impl Relation {
                 .collect_correlated_indices_by_scope_and_assign_id(scope, correlated_id),
             Relation::Share(share) => {
                 match &mut share.input {
-                    BoundShareInput::Query(query) => query
+                    BoundShareInput::Query(query) | BoundShareInput::View { query, .. } => query
                         .collect_correlated_indices_by_scope_and_assign_id(scope, correlated_id),
                     BoundShareInput::ChangeLog { relation, .. } => relation
                         .collect_correlated_indices_by_scope_and_assign_id(scope, correlated_id),

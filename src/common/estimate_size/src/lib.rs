@@ -215,7 +215,7 @@ impl KvSize {
 
     /// Update the size of the collection by `to - from` atomically, i.e., without a mutable reference.
     pub fn update_size_atomic(&self, from: usize, to: usize) {
-        let _ = (self.0).fetch_update(Ordering::Relaxed, Ordering::Relaxed, |this| {
+        let _ = (self.0).try_update(Ordering::Relaxed, Ordering::Relaxed, |this| {
             Some(this.saturating_add(to).saturating_sub(from))
         });
     }

@@ -420,8 +420,12 @@ PGDATABASE=sink_test psql -c "DROP TABLE pg_types_table"
 
 ################### Test pg special types
 
+# Keep the enum in a schema outside the sink connection's default search_path.
 system ok
-PGDATABASE=sink_test psql -c "CREATE TYPE MY_ENUM AS ENUM ('a', 'b', 'c');"
+PGDATABASE=sink_test psql -v ON_ERROR_STOP=1 -c "
+    CREATE SCHEMA sink_enum_types;
+    CREATE TYPE sink_enum_types.my_enum AS ENUM ('a', 'b', 'c');
+"
 
 system ok
 PGDATABASE=sink_test psql -c "CREATE TABLE pg_types_table (
@@ -442,10 +446,10 @@ PGDATABASE=sink_test psql -c "CREATE TABLE pg_types_table (
     jsonb_column JSONB,
     uuid_column UUID,
     numeric_column NUMERIC,
-    myenum_column MY_ENUM,
+    myenum_column sink_enum_types.my_enum,
     numeric_decimal_array_column NUMERIC[],
     numeric_utf8_array_column NUMERIC[],
-    enum_array_column MY_ENUM[],
+    enum_array_column sink_enum_types.my_enum[],
     int_column int[]
 )"
 

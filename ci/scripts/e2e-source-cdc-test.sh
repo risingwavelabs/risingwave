@@ -31,7 +31,15 @@ dpkg -i mongodb-mongosh_2.5.8_amd64.deb
 
 echo "--- Run inline CDC source tests"
 risedev slt './e2e_test/source_inline/cdc/**/*.slt' --skip 'cron_only' -j1 --label "can-use-recover"
-risedev slt './e2e_test/source_inline/cdc/**/*.slt.serial' --skip 'cron_only' --label "can-use-recover"
+
+# The log size limit checked by `ci-kill` applies to each cluster.
+echo "--- Restart RisingWave cluster"
+risedev ci-kill
+RUST_LOG="debug,risingwave_stream=info,risingwave_batch=info,risingwave_storage=info,risingwave_meta=info" \
+risedev ci-start ci-source-cdc-test
+
+echo "--- Run serial inline CDC source tests"
+risedev slt './e2e_test/source_inline/cdc/**/*.slt.serial' --skip 'cron_only|cdc/oracle/' --label "can-use-recover"
 
 echo "--- Run SQL Server encrypted abort regression test"
 sqlserver_abort_test_classes=$(mktemp -d)

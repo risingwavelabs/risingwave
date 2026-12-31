@@ -31,7 +31,7 @@ use crate::expr::{
     SubqueryKind,
 };
 pub use crate::optimizer::plan_node::LogicalFilter;
-use crate::optimizer::plan_node::generic::{Agg, GenericPlanRef, Project, ProjectBuilder};
+use crate::optimizer::plan_node::generic::{Agg, GenericPlanRef, Project};
 use crate::optimizer::plan_node::{
     LogicalAgg, LogicalApply, LogicalDedup, LogicalJoin, LogicalOverWindow,
     LogicalPlanRef as PlanRef, LogicalProject, LogicalProjectSet, LogicalTopN, LogicalValues,
@@ -50,7 +50,7 @@ impl Planner {
             mut select_items,
             group_by,
             mut having,
-            mut distinct,
+            distinct,
             ..
         }: BoundSelect,
         extra_order_exprs: Vec<ExprImpl>,
@@ -64,20 +64,61 @@ impl Planner {
             .into());
         }
         select_items.extend(extra_order_exprs);
+        let keep_len = select_items.len();
+        let mut deferred_casts = Vec::new();
+        let distinct_on_indices: Vec<usize> = match &distinct {
+            BoundDistinct::DistinctOn(entries) => {
+                let mut indices: Vec<usize> = Vec::with_capacity(entries.len());
+                for (entry_index, entry) in entries.iter().enumerate() {
+                    // Alias and ordinal references retain their output positions, even
+                    // when different select items have the same source expression.
+                    if let Some(index) = entry.column_index {
+                        // Set operations can coerce ROW fields in place. Deduplicate on the
+                        // original expression and cast its result without evaluating it twice.
+                        let target = select_items[index].return_type();
+                        if !entry.expr.is_untyped() && target != entry.expr.return_type() {
+                            deferred_casts.push((index, target));
+                            select_items[index] = entry.expr.clone();
+                        }
+                        indices.push(index);
+                        continue;
+                    }
+                    let duplicate_index = entries[..entry_index]
+                        .iter()
+                        .position(|previous| {
+                            previous.matches(&entry.expr, entry.source_expr.as_ref())
+                        })
+                        .map(|previous_index| indices[previous_index]);
+                    // Append each hidden `DISTINCT ON` key once so it goes through the
+                    // same aggregate rewriting as SELECT and ORDER BY expressions.
+                    // This maps group-key references and rejects columns that are
+                    // neither grouped nor aggregated (matching PostgreSQL).
+                    let index = duplicate_index.unwrap_or_else(|| {
+                        select_items.push(entry.expr.clone());
+                        select_items.len() - 1
+                    });
+                    indices.push(index);
+                }
+                indices
+            }
+            _ => vec![],
+        };
         // The DISTINCT ON expression(s) must match the leftmost ORDER BY expression(s).
-        if let BoundDistinct::DistinctOn(exprs) = &distinct {
-            let mut distinct_on_exprs: HashMap<ExprImpl, bool> =
-                exprs.iter().map(|expr| (expr.clone(), false)).collect();
-            let mut uncovered_distinct_on_exprs_cnt = distinct_on_exprs.len();
-            let mut order_iter = order.iter().map(|o| &select_items[o.column_index]);
-            while uncovered_distinct_on_exprs_cnt > 0
+        if matches!(&distinct, BoundDistinct::DistinctOn(_)) {
+            let mut covered: HashMap<usize, bool> = distinct_on_indices
+                .iter()
+                .map(|index| (*index, false))
+                .collect();
+            let mut uncovered = covered.len();
+            let mut order_iter = order.iter();
+            while uncovered > 0
                 && let Some(order_expr) = order_iter.next()
             {
-                match distinct_on_exprs.get_mut(order_expr) {
+                match covered.get_mut(&order_expr.column_index) {
                     Some(has_been_covered) => {
                         if !*has_been_covered {
                             *has_been_covered = true;
-                            uncovered_distinct_on_exprs_cnt -= 1;
+                            uncovered -= 1;
                         }
                     }
                     None => {
@@ -104,25 +145,8 @@ impl Planner {
         // TODO: select-agg, group-by, having can also contain subquery exprs.
         let has_agg_call = select_items.iter().any(|expr| expr.has_agg_call());
         if !group_by.is_empty() || having.is_some() || has_agg_call {
-            // The `DISTINCT ON` expressions must also be rewritten to reference the
-            // aggregated results, just like the SELECT and ORDER BY expressions. By
-            // appending them to `select_items` they go through the same agg rewriting,
-            // which maps group-key references and rejects any column that neither
-            // appears in GROUP BY nor inside an aggregate (matching PostgreSQL).
-            let n_distinct_on = if let BoundDistinct::DistinctOn(exprs) = &distinct {
-                select_items.extend(exprs.iter().cloned());
-                exprs.len()
-            } else {
-                0
-            };
-
             (root, select_items, having) =
                 LogicalAgg::create(select_items, group_by, having, root)?;
-
-            if n_distinct_on > 0 {
-                let rewritten = select_items.split_off(select_items.len() - n_distinct_on);
-                distinct = BoundDistinct::DistinctOn(rewritten);
-            }
         }
 
         if let Some(having) = having {
@@ -137,48 +161,18 @@ impl Planner {
             (root, select_items) = LogicalOverWindow::create(root, select_items)?;
         }
 
-        let original_select_items_len = select_items.len();
-
-        // variable `distinct_list_index_to_select_items_index` is meaningful iff
-        // `matches!(&distinct, BoundDistinct::DistinctOn(_))`
-        let mut distinct_list_index_to_select_items_index = vec![];
-        if let BoundDistinct::DistinctOn(distinct_list) = &distinct {
-            distinct_list_index_to_select_items_index.reserve(distinct_list.len());
-            let mut builder_index_to_select_items_index =
-                Vec::with_capacity(original_select_items_len);
-            let mut input_proj_builder = ProjectBuilder::default();
-            for (select_item_index, select_item) in select_items.iter().enumerate() {
-                let builder_index = input_proj_builder
-                    .add_expr(select_item)
-                    .map_err(|msg| ExprError::UnsupportedFunction(String::from(msg)))?;
-                if builder_index >= builder_index_to_select_items_index.len() {
-                    debug_assert_eq!(builder_index, builder_index_to_select_items_index.len());
-                    builder_index_to_select_items_index.push(select_item_index);
-                }
-            }
-            for distinct_expr in distinct_list {
-                let builder_index = input_proj_builder
-                    .add_expr(distinct_expr)
-                    .map_err(|msg| ExprError::UnsupportedFunction(String::from(msg)))?;
-                if builder_index >= builder_index_to_select_items_index.len() {
-                    debug_assert_eq!(builder_index, builder_index_to_select_items_index.len());
-                    select_items.push(distinct_expr.clone());
-                    builder_index_to_select_items_index.push(select_items.len() - 1);
-                }
-                distinct_list_index_to_select_items_index
-                    .push(builder_index_to_select_items_index[builder_index]);
-            }
+        if matches!(&distinct, BoundDistinct::DistinctOn(_))
+            && select_items.iter().any(|expr| expr.has_table_function())
+        {
+            return Err(ExprError::UnsupportedFunction("table function".into()).into());
         }
 
-        let need_restore_select_items = select_items.len() > original_select_items_len;
-
+        let need_restore_select_items = select_items.len() > keep_len;
         root = LogicalProjectSet::create(root, select_items);
 
         if matches!(&distinct, BoundDistinct::DistinctOn(_)) {
             root = if order.is_empty() {
-                // We only support deduplicating `DISTINCT ON` columns when there is no `ORDER BY`
-                // clause now.
-                LogicalDedup::new(root, distinct_list_index_to_select_items_index).into()
+                LogicalDedup::new(root, distinct_on_indices).into()
             } else {
                 LogicalTopN::new(
                     root,
@@ -186,18 +180,20 @@ impl Planner {
                     0,
                     false,
                     Order::new(order.to_vec()),
-                    distinct_list_index_to_select_items_index,
+                    distinct_on_indices,
                 )
                 .into()
             };
         }
 
-        if need_restore_select_items {
-            root = LogicalProject::with_core(Project::with_out_col_idx(
-                root,
-                0..original_select_items_len,
-            ))
-            .into();
+        if need_restore_select_items || !deferred_casts.is_empty() {
+            let mut exprs = Project::out_col_idx_exprs(&root, 0..keep_len).collect_vec();
+            for (index, target) in deferred_casts {
+                exprs[index]
+                    .cast_implicit_mut(&target)
+                    .map_err(ErrorCode::from)?;
+            }
+            root = LogicalProject::create(root, exprs);
         }
 
         if let BoundDistinct::Distinct = distinct {

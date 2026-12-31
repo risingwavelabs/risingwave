@@ -69,7 +69,7 @@ use super::log_store::{LogStoreReadItem, TruncateOffset};
 use super::{
     LogSinker, SINK_TYPE_APPEND_ONLY, SINK_TYPE_OPTION, SINK_TYPE_UPSERT, SinkError, SinkLogReader,
 };
-use crate::aws_utils::load_file_descriptor_from_s3;
+use crate::aws_utils::load_file_from_s3;
 use crate::connector_common::AwsAuthProps;
 use crate::enforce_secret::EnforceSecret;
 use crate::sink::{Result, Sink, SinkParam, SinkWriterParam};
@@ -245,7 +245,7 @@ impl BigQueryCommon {
         } else if let Some(s3_path) = &self.s3_path {
             let url =
                 Url::parse(s3_path).map_err(|err| SinkError::BigQuery(anyhow::anyhow!(err)))?;
-            let auth_vec = load_file_descriptor_from_s3(&url, aws_auth_props)
+            let auth_vec = load_file_from_s3(&url, aws_auth_props)
                 .await
                 .map_err(|err| SinkError::BigQuery(anyhow::anyhow!(err)))?;
             Ok(String::from_utf8(auth_vec).map_err(|e| SinkError::BigQuery(e.into()))?)

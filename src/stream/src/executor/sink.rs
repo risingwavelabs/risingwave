@@ -849,10 +849,11 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
             let mut future = Box::pin(async {
                 loop {
                     let attempt_started_at = Instant::now();
-                    let Err(e) = sink
+                    let e = sink
                         .new_log_sinker(sink_writer_param.clone())
                         .and_then(|log_sinker| log_sinker.consume_log_and_sink(&mut log_reader))
-                        .await;
+                        .await
+                        .into_err();
                     let attempt_duration = attempt_started_at.elapsed();
                     GLOBAL_ERROR_METRICS.user_sink_error.report([
                         "sink_executor_error".to_owned(),

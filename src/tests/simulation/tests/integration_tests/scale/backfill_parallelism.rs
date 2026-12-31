@@ -166,6 +166,46 @@ async fn test_backfill_parallelism_switches_to_normal_after_completion() -> Resu
 }
 
 #[tokio::test]
+async fn test_adaptive_backfill_switches_to_fixed_parallelism() -> Result<()> {
+    let config = Configuration::for_background_ddl();
+    let total_cores = config.total_streaming_cores();
+    assert!(total_cores > 4);
+    let mut cluster = Cluster::start(config).await?;
+    let mut session = cluster.start_session();
+
+    session.run("set streaming_parallelism = 4;").await?;
+    session.run("create table t(v int);").await?;
+    session
+        .run("insert into t select * from generate_series(1, 12);")
+        .await?;
+    session
+        .run("set streaming_parallelism_for_backfill = adaptive;")
+        .await?;
+    session.run("set background_ddl = true;").await?;
+    // Pause the snapshot read so the job cannot finish before we inspect its parallelism.
+    session.run("set backfill_rate_limit = 0;").await?;
+    session
+        .run("create materialized view m as select * from t;")
+        .await?;
+
+    wait_parallelism(&mut session, "m", &total_cores.to_string()).await?;
+    wait_streaming_parallelism(&mut session, "m", "adaptive").await?;
+
+    session
+        .run("alter materialized view m set backfill_rate_limit = default;")
+        .await?;
+    wait_jobs_finished(&mut session).await?;
+    wait_parallelism(&mut session, "m", "4").await?;
+    wait_streaming_parallelism(&mut session, "m", "4").await?;
+    session
+        .run("select count(*) from m;")
+        .await?
+        .assert_result_eq("12");
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_backfill_parallelism_switches_to_normal_for_multiple_jobs() -> Result<()> {
     let config = Configuration::for_background_ddl();
     let mut cluster = Cluster::start(config).await?;

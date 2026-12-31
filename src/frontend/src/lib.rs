@@ -17,7 +17,6 @@
 #![feature(coroutines)]
 #![feature(proc_macro_hygiene, stmt_expr_attributes)]
 #![feature(trait_alias)]
-#![feature(box_patterns)]
 #![feature(min_specialization)]
 #![feature(extend_one)]
 #![feature(impl_trait_in_assoc_type)]
@@ -25,7 +24,6 @@
 #![feature(iterator_try_collect)]
 #![feature(used_with_arg)]
 #![feature(try_trait_v2)]
-#![feature(never_type)]
 #![recursion_limit = "256"]
 
 #[cfg(test)]

@@ -159,7 +159,8 @@ async fn build(store: MemoryStateStore) -> (MessageSender, BoxedMessageStream) {
         skip: SkipMode::PastLastRow,
         eval_error_report: report,
         state_table,
-    });
+    })
+    .unwrap();
     let mut stream = executor.boxed().execute();
 
     tx.push_barrier(test_epoch(1), false);

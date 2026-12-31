@@ -140,3 +140,74 @@ drop table if exists car_info cascade;
 
 statement ok
 drop table if exists car_regions cascade;
+
+# Order two views that share the tables `orders` and `customers`
+statement ok
+drop table if exists orders cascade;
+
+statement ok
+drop table if exists customers cascade;
+
+statement ok
+drop table if exists payments cascade;
+
+statement ok
+create table orders(id int primary key, cust int, amt int);
+
+statement ok
+create table customers(id int primary key, name varchar);
+
+statement ok
+create table payments(id int primary key, order_id int, paid int);
+
+statement ok
+insert into orders values (1, 1, 100), (2, 2, 200), (3, 1, 300), (4, 9, 400);
+
+statement ok
+insert into customers values (1, 'Alice'), (2, 'Bob');
+
+statement ok
+insert into payments values (1, 1, 60), (2, 1, 40), (3, 2, 200), (4, 4, 400);
+
+statement ok
+create view stg_orders as
+  select o.id, o.amt, c.name from orders o join customers c on o.cust = c.id;
+
+statement ok
+create view int_paid_orders as
+  select s.id, s.name, p.paid from stg_orders s join payments p on p.order_id = s.id;
+
+query T
+explain (backfill, format dot)
+create materialized view order_payments
+  with (backfill_order = FIXED(stg_orders -> int_paid_orders))
+as select s.id, s.amt, i.paid
+  from stg_orders s left join int_paid_orders i on s.id = i.id;
+----
+digraph G {
+  "public.customers" -> "public.payments";
+  "public.orders" -> "public.payments";
+}
+
+statement ok
+create materialized view order_payments
+  with (backfill_order = FIXED(stg_orders -> int_paid_orders))
+as select s.id, s.amt, i.paid
+  from stg_orders s left join int_paid_orders i on s.id = i.id;
+
+query III
+select id, amt, paid from order_payments order by id, paid;
+----
+1 100 40
+1 100 60
+2 200 200
+3 300 NULL
+
+statement ok
+drop table if exists orders cascade;
+
+statement ok
+drop table if exists customers cascade;
+
+statement ok
+drop table if exists payments cascade;

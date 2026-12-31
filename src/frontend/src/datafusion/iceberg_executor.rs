@@ -30,6 +30,7 @@ use datafusion_common::stats::Precision;
 use datafusion_common::{DataFusionError, Statistics, exec_err};
 use futures::StreamExt;
 use futures_async_stream::try_stream;
+use iceberg::metadata_columns::RESERVED_FIELD_ID_POS;
 use iceberg::scan::FileScanTask;
 use iceberg::table::Table;
 use risingwave_common::catalog::{
@@ -206,9 +207,13 @@ impl IcebergScan {
         );
         let statistics = tasks
             .iter()
-            .map(|tasks| Arc::new(calculate_statistics(tasks.iter(), &arrow_schema)))
-            .collect();
-        let total_statistics = Arc::new(calculate_statistics(scan_tasks.iter(), &arrow_schema));
+            .map(|tasks| calculate_statistics(tasks.iter(), limit, &arrow_schema).map(Arc::new))
+            .collect::<DFResult<_>>()?;
+        let total_statistics = Arc::new(calculate_statistics(
+            scan_tasks.iter(),
+            limit,
+            &arrow_schema,
+        )?);
         let plan_properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(arrow_schema.clone()),
             Partitioning::UnknownPartitioning(tasks.len()),
@@ -250,12 +255,16 @@ impl IcebergScanInner {
                 return Ok(());
             }
 
+            let mut read_task = task.clone();
+            if self.need_file_path_and_pos {
+                // Positions cannot be counted here: the reader drops rows for predicates.
+                read_task.project_field_ids.push(RESERVED_FIELD_ID_POS);
+            }
             let stream = reader
                 .clone()
-                .read(tokio_stream::once(Ok(task.clone())).boxed())
+                .read(tokio_stream::once(Ok(read_task)).boxed())
                 .map_err(to_datafusion_error)?
                 .stream();
-            let mut pos_start: i64 = 0;
 
             #[for_await]
             for batch in stream {
@@ -266,7 +275,6 @@ impl IcebergScanInner {
                         self.need_seq_num,
                         self.need_file_path_and_pos,
                         task,
-                        pos_start,
                     )?;
                 }
                 if let Some(projection) = &self.projection {
@@ -281,14 +289,12 @@ impl IcebergScanInner {
                     }
 
                     *remaining -= batch.num_rows();
-                    pos_start += i64::try_from(batch.num_rows()).unwrap();
                     yield batch;
 
                     if *remaining == 0 {
                         return Ok(());
                     }
                 } else {
-                    pos_start += i64::try_from(batch.num_rows()).unwrap();
                     yield batch;
                 }
             }
@@ -315,10 +321,14 @@ fn append_metadata(
     need_seq_num: bool,
     need_file_path_and_pos: bool,
     task: &FileScanTask,
-    pos_start: i64,
 ) -> Result<RecordBatch, DataFusionError> {
     let mut columns = batch.columns().to_vec();
     let mut fields = batch.schema().fields().to_vec();
+    let file_pos_array = need_file_path_and_pos.then(|| {
+        // The reader returns the positions as the last column.
+        fields.pop();
+        columns.pop().unwrap()
+    });
 
     if need_seq_num {
         let seq_num_array = Int64Array::from_value(task.sequence_number, batch.num_rows());
@@ -330,14 +340,13 @@ fn append_metadata(
         )));
     }
 
-    if need_file_path_and_pos {
+    if let Some(file_pos_array) = file_pos_array {
         let file_path_array = StringArray::from_iter_values(std::iter::repeat_n(
             task.data_file_path(),
             batch.num_rows(),
         ));
-        let file_pos_array = Int64Array::from_iter((pos_start..).take(batch.num_rows()));
         columns.push(Arc::new(file_path_array));
-        columns.push(Arc::new(file_pos_array));
+        columns.push(file_pos_array);
         fields.push(Arc::new(Field::new(
             ICEBERG_FILE_PATH_COLUMN_NAME,
             DataType::Utf8,
@@ -384,28 +393,39 @@ fn cast_batch(
 
 fn calculate_statistics<'a>(
     tasks: impl Iterator<Item = &'a FileScanTask>,
+    limit: Option<usize>,
     schema: &Schema,
-) -> Statistics {
-    let mut total_rows: Option<usize> = Some(0);
+) -> DFResult<Statistics> {
+    let mut num_rows = Precision::Exact(0);
     let mut total_bytes: usize = 0;
     for task in tasks {
-        match (task.record_count, &mut total_rows) {
-            (Some(count), Some(rows)) => *rows += count as usize,
-            (None, rows) => *rows = None,
-            _ => {}
-        }
+        let task_rows = match task.record_count {
+            // `record_count` is the number of rows in the file, but the reader drops rows for the
+            // predicate and the deletes. DataFusion answers `count` from an exact number of rows
+            // without scanning, so it must not be exact here.
+            Some(count) if task.predicate.is_some() || !task.deletes.is_empty() => {
+                Precision::Inexact(count as usize)
+            }
+            Some(count) => Precision::Exact(count as usize),
+            None => Precision::Absent,
+        };
+        num_rows = num_rows.add(&task_rows);
         total_bytes += task.file_size_in_bytes as usize;
     }
 
-    let num_rows = match total_rows {
-        Some(rows) => Precision::Exact(rows),
-        None => Precision::Absent,
-    };
-    Statistics {
+    let statistics = Statistics {
         num_rows,
-        total_byte_size: Precision::Exact(total_bytes),
+        // Files are compressed and contain columns and rows that the scan does not return.
+        total_byte_size: Precision::Inexact(total_bytes),
         column_statistics: Statistics::unknown_column(schema),
+    };
+    if limit.is_none() {
+        return Ok(statistics);
     }
+    // The size must shrink together with the number of rows. The limit node above the scan does not
+    // scale it again if the scan already reports no more rows than the limit, and DataFusion picks
+    // the build side of a hash join by size.
+    statistics.with_fetch(limit, 0, 1)
 }
 
 fn pretty_write_vector(f: &mut std::fmt::Formatter<'_>, vec: &[String]) -> std::fmt::Result {
@@ -417,4 +437,36 @@ fn pretty_write_vector(f: &mut std::fmt::Formatter<'_>, vec: &[String]) -> std::
         write!(f, "{}", item)?;
     }
     write!(f, "]")
+}
+
+#[cfg(test)]
+mod tests {
+    use iceberg::spec::DataFileFormat;
+
+    use super::*;
+
+    #[test]
+    fn test_limit_scales_rows_and_bytes() {
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(1 << 20)
+            .with_start(0)
+            .with_length(1 << 20)
+            .with_record_count(Some(512))
+            .with_data_file_path("test.parquet".to_owned())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(Arc::new(iceberg::spec::Schema::builder().build().unwrap()))
+            .with_project_field_ids(vec![])
+            .with_case_sensitive(true)
+            .build();
+        let tasks = [task.clone(), task];
+        let schema = Schema::new(vec![Field::new("v", DataType::Utf8, true)]);
+
+        let statistics = calculate_statistics(tasks.iter(), None, &schema).unwrap();
+        assert_eq!(statistics.num_rows, Precision::Exact(1024));
+        assert_eq!(statistics.total_byte_size, Precision::Inexact(2 << 20));
+
+        let statistics = calculate_statistics(tasks.iter(), Some(16), &schema).unwrap();
+        assert_eq!(statistics.num_rows, Precision::Exact(16));
+        assert_eq!(statistics.total_byte_size, Precision::Inexact(32 << 10));
+    }
 }

@@ -126,7 +126,7 @@ impl MigrationTrait for Migration {
                 ]);
             }
 
-            manager.exec_stmt(insert.to_owned()).await?;
+            manager.exec_stmt(insert.clone()).await?;
         }
 
         Ok(())

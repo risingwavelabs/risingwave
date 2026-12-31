@@ -40,7 +40,7 @@ use tokio::sync::Mutex;
 use tokio_openssl::SslStream;
 use tracing::Instrument;
 
-use crate::error::{PsqlError, PsqlResult};
+use crate::error::{PsqlError, PsqlResult, SqlSyntaxError};
 use crate::error_or_notice::Severity;
 use crate::memory_manager::{MessageMemoryGuard, MessageMemoryManagerRef};
 use crate::net::AddressRef;
@@ -185,13 +185,15 @@ enum PgProtocolState {
 #[derive(Clone)]
 struct PreparedStatementData<S> {
     statement: S,
-    sql: Arc<str>,
+    /// Redacted and truncated SQL for logs and the running-SQL list.
+    redacted_sql: Arc<str>,
 }
 
 #[derive(Clone)]
 struct PortalData<P> {
     portal: P,
-    sql: Arc<str>,
+    /// See [`PreparedStatementData::redacted_sql`].
+    redacted_sql: Arc<str>,
 }
 
 /// Truncate 0 from C string in Bytes and stringify it (returns slice, no allocations).
@@ -215,9 +217,7 @@ fn get_redacted_and_truncated_sql(
     sql: &str,
     sql_option_redaction: Option<SqlOptionRedactionRef>,
 ) -> String {
-    let redacted_sql = if let Some(redaction) = sql_option_redaction
-        && !redaction.keywords.is_empty()
-    {
+    let redacted_sql = if let Some(redaction) = sql_option_redaction {
         redact_sql(sql, redaction)
     } else {
         sql.to_owned()
@@ -385,7 +385,7 @@ where
                 if let Ok(portal_name) = cstr_to_str(&execute_msg.portal_name)
                     && let Ok(sql) = self.get_portal_sql(portal_name)
                 {
-                    record_sql_in_span(&sql, self.sql_option_redaction.clone(), &mut span);
+                    span.record("sql", tracing::field::display(&sql));
                 }
             }
             _ => {
@@ -860,8 +860,8 @@ where
         session: Arc<SM::Session>,
     ) -> PsqlResult<()> {
         // Parse sql.
-        let stmts =
-            Parser::parse_sql(&sql).map_err(|err| PsqlError::SimpleQueryError(err.into()))?;
+        let stmts = Parser::parse_sql(&sql)
+            .map_err(|err| PsqlError::SimpleQueryError(SqlSyntaxError(err).into()))?;
         // The following inner_process_query_msg_one_stmt can be slow. Release potential large String early.
         drop(sql);
         if stmts.is_empty() {
@@ -972,10 +972,7 @@ where
                 .expect("compute node should return affected rows in output");
 
             assert!(matches!(res.row_cnt_format(), Some(Format::Text)));
-            let affected_rows_cnt = String::from_utf8(affected_rows_str.to_vec())
-                .unwrap()
-                .parse()
-                .unwrap_or_default();
+            let affected_rows_cnt = i32::from_ascii_bytes(affected_rows_str).unwrap_or_default();
 
             // Run the callback before sending the `CommandComplete` message.
             res.run_callback().await?;
@@ -1039,7 +1036,7 @@ where
 
         let stmt = {
             let stmts = Parser::parse_sql(&sql)
-                .map_err(|err| PsqlError::ExtendedPrepareError(err.into()))?;
+                .map_err(|err| PsqlError::ExtendedPrepareError(SqlSyntaxError(err).into()))?;
             if stmts.len() > 1 {
                 return Err(PsqlError::ExtendedPrepareError(
                     "Only one statement is allowed in extended query mode".into(),
@@ -1064,13 +1061,23 @@ where
             })
             .try_collect()?;
 
+        let redacted_sql = match self.sql_option_redaction.clone() {
+            Some(redaction) => stmt
+                .as_ref()
+                .map(|stmt| stmt.to_redacted_string(redaction))
+                .unwrap_or_default(),
+            None => sql.to_string(),
+        };
+        let redacted_sql =
+            truncated_fmt::TruncatedFmt(&redacted_sql, *RW_QUERY_LOG_TRUNCATE_LEN).to_string();
+
         let prepare_statement = session
             .parse(stmt, param_types)
             .await
             .map_err(|e| PsqlError::ExtendedPrepareError(e.into()))?;
         let prepare_statement = PreparedStatementData {
             statement: prepare_statement,
-            sql,
+            redacted_sql: redacted_sql.into(),
         };
 
         if statement_name.is_empty() {
@@ -1121,7 +1128,7 @@ where
             .map_err(|e| PsqlError::Uncategorized(e.into()))?;
         let portal = PortalData {
             portal,
-            sql: prepare_statement.sql,
+            redacted_sql: prepare_statement.redacted_sql,
         };
 
         if portal_name.is_empty() {
@@ -1163,14 +1170,10 @@ where
             }
             _ => {
                 let portal = self.get_portal_data(&portal_name)?.clone();
-                let sql = format!("{}", portal.portal);
-                let truncated_sql =
-                    get_redacted_and_truncated_sql(&sql, self.sql_option_redaction.clone());
-                drop(sql);
 
                 session.check_idle_in_transaction_timeout()?;
                 // Store only truncated SQL in context to prevent excessive memory usage from large SQL.
-                let _exec_context_guard = session.init_exec_context(truncated_sql.into());
+                let _exec_context_guard = session.init_exec_context(portal.redacted_sql);
                 let result = session.clone().execute(portal.portal).await;
 
                 let pg_response = result.map_err(|e| PsqlError::ExtendedExecuteError(e.into()))?;
@@ -1315,7 +1318,7 @@ where
     }
 
     fn get_portal_sql(&self, portal_name: &str) -> PsqlResult<Arc<str>> {
-        Ok(self.get_portal_data(portal_name)?.sql.clone())
+        Ok(self.get_portal_data(portal_name)?.redacted_sql.clone())
     }
 }
 
@@ -1968,6 +1971,26 @@ mod tests {
         );
         assert_eq!(
             redact_sql("CREATE USER foo WITH PASSWORD 'rw_password_2'", redaction),
+            "CREATE USER foo WITH PASSWORD [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn test_redact_credentials_without_option_keywords() {
+        let redaction = Arc::new(SqlOptionRedaction::default());
+
+        assert_eq!(
+            get_redacted_and_truncated_sql(
+                "CREATE SECRET s WITH (backend = 'meta') AS 'demo-secret'",
+                Some(redaction.clone()),
+            ),
+            "CREATE SECRET s WITH (backend = 'meta') AS [REDACTED]"
+        );
+        assert_eq!(
+            get_redacted_and_truncated_sql(
+                "CREATE USER foo WITH PASSWORD 'rw_password_2'",
+                Some(redaction),
+            ),
             "CREATE USER foo WITH PASSWORD [REDACTED]"
         );
     }
