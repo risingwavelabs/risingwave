@@ -21,7 +21,7 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use futures_async_stream::try_stream;
 use iceberg::expr::BoundPredicate;
-use iceberg::scan::{FileScanTask, FileScanTaskDeleteFile};
+use iceberg::scan::{FileScanTask, FileScanTaskDeleteFile, TableScanBuilder};
 use iceberg::spec::{DataContentType, DataFileFormat, SchemaRef};
 use iceberg::table::Table;
 use risingwave_common::bail;
@@ -338,7 +338,7 @@ impl IcebergScanPlanner {
             metrics.record_snapshot_discovered();
         }
 
-        let mut scan_builder = table.scan().to_snapshot_id(current_snapshot_id);
+        let mut scan_builder = scan_with_current_schema(&table).to_snapshot_id(current_snapshot_id);
         if let Some(last_snapshot) = last_snapshot {
             scan_builder = scan_builder.from_snapshot_id(last_snapshot);
         }
@@ -364,7 +364,7 @@ impl IcebergScanPlanner {
     ) -> ConnectorResult<IcebergScanPlan> {
         let scan = self
             .projection
-            .apply(table.scan().snapshot_id(snapshot_id))
+            .apply(scan_with_current_schema(table).snapshot_id(snapshot_id))
             .build()?;
         let tasks = self.instrument_scan_task_stream(scan.plan_files().await?);
 
@@ -377,6 +377,14 @@ impl IcebergScanPlanner {
     ) -> IcebergScanTaskStream {
         instrument_scan_task_stream(scan_tasks, self.metrics.clone())
     }
+}
+
+/// Starts a scan of the latest data. The current snapshot can have an older schema than the table,
+/// because a schema change does not create a snapshot.
+fn scan_with_current_schema(table: &Table) -> TableScanBuilder<'_> {
+    table
+        .scan()
+        .with_schema(table.metadata().current_schema().clone())
 }
 
 #[try_stream(boxed, ok = FileScanTask, error = crate::error::ConnectorError)]

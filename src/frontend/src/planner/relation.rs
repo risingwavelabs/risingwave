@@ -32,7 +32,7 @@ use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_connector::WithOptionsSecResolved;
 use risingwave_connector::source::ConnectorProperties;
 use risingwave_connector::source::cdc::CdcScanOptions;
-use risingwave_connector::source::iceberg::IcebergTimeTravelInfo;
+use risingwave_connector::source::iceberg::IcebergScanVersion;
 use risingwave_sqlparser::ast::AsOf;
 use thiserror_ext::AsReport;
 
@@ -817,15 +817,18 @@ source: {:?}",
         table_column_type_mapping: HashMap<String, DataType>,
         source_to_table_mapping: ColIndexMapping,
     ) -> Result<PlanRef> {
-        // If time travel is not specified, we use current timestamp to get the latest snapshot
         let timezone = self.ctx().get_session_timezone();
-        let mut time_travel_info = to_iceberg_time_travel_as_of(&source.core.as_of, &timezone)?;
-        if time_travel_info.is_none() {
-            time_travel_info = self
-                .fetch_current_snapshot_info(source)?
-                .map(|info| IcebergTimeTravelInfo::Version(info.snapshot_id));
-        }
-        let Some(time_travel_info) = time_travel_info else {
+        let version = match to_iceberg_time_travel_as_of(&source.core.as_of, &timezone)? {
+            Some(info) => Some(IcebergScanVersion::TimeTravel(info)),
+            None => {
+                self.fetch_current_snapshot_info(source)?
+                    .map(|info| IcebergScanVersion::Latest {
+                        snapshot_id: info.snapshot_id,
+                        schema_id: info.schema_id,
+                    })
+            }
+        };
+        let Some(version) = version else {
             let mut schema = source.schema().clone();
             for field in &mut schema.fields {
                 if let Some(target_type) = table_column_type_mapping.get(&field.name) {
@@ -836,7 +839,7 @@ source: {:?}",
         };
         let intermediate_scan = LogicalIcebergIntermediateScan::new(
             source,
-            time_travel_info,
+            version,
             table_column_type_mapping,
             source_to_table_mapping,
         );
@@ -882,6 +885,7 @@ source: {:?}",
                             .current_snapshot()
                             .map(|snapshot| IcebergSnapshotInfo {
                                 snapshot_id: snapshot.snapshot_id(),
+                                schema_id: metadata.current_schema_id(),
                                 commit_epoch: risingwave_iceberg_commit_epoch(
                                     metadata,
                                     snapshot.snapshot_id(),

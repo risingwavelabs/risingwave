@@ -138,6 +138,7 @@ pub struct MaterializedViewCandidate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct IcebergSnapshotInfo {
     pub(crate) snapshot_id: i64,
+    pub(crate) schema_id: i32,
     pub(crate) commit_epoch: Option<u64>,
 }
 

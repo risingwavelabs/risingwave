@@ -90,10 +90,10 @@ impl FallibleRule<Logical> for IcebergIntermediateScanRule {
             use risingwave_connector::source::iceberg::IcebergListResult;
 
             let list_result = tokio::task::block_in_place(|| {
-                FRONTEND_RUNTIME.block_on(enumerator.list_scan_tasks(
-                    Some(scan.time_travel_info.clone()),
-                    scan.iceberg_predicate.clone(),
-                ))
+                FRONTEND_RUNTIME.block_on(
+                    enumerator
+                        .list_scan_tasks(scan.version.clone(), scan.iceberg_predicate.clone()),
+                )
             })?;
             let Some(IcebergListResult {
                 mut data_files,

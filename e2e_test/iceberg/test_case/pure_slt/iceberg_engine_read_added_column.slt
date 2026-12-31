@@ -1,0 +1,148 @@
+# After ADD COLUMN, the current Iceberg snapshot keeps the old schema until the next commit. Until then,
+# reads from Iceberg must return NULL for the new column.
+
+statement ok
+CREATE SECRET my_secret WITH (
+  backend = 'meta'
+) AS 'hummockadmin';
+
+statement ok
+CREATE CONNECTION my_conn WITH (
+  type = 'iceberg',
+  warehouse.path = 's3://hummock001/iceberg_connection',
+  s3.access.key = SECRET my_secret,
+  s3.secret.key = SECRET my_secret,
+  s3.endpoint = 'http://127.0.0.1:9301',
+  s3.region = 'us-west-2',
+  catalog.type = 'storage'
+);
+
+statement ok
+SET iceberg_engine_connection = 'public.my_conn';
+
+# With this interval, only a schema change commits rows, and it does so with the old schema.
+statement ok
+CREATE TABLE t_added_pk (id INT PRIMARY KEY, v INT, dropped INT)
+WITH (commit_checkpoint_interval = 100000) ENGINE = ICEBERG;
+
+statement ok
+CREATE TABLE t_added_append_only (id INT, v INT) APPEND ONLY
+WITH (commit_checkpoint_interval = 100000) ENGINE = ICEBERG;
+
+statement ok
+INSERT INTO t_added_pk VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300);
+
+statement ok
+INSERT INTO t_added_append_only VALUES (1, 10), (2, 20);
+
+statement ok
+FLUSH;
+
+# A schema change is rejected while the coordinator of the sink starts, so retry it.
+statement ok retry 10 backoff 1s
+ALTER TABLE t_added_append_only ADD COLUMN c INT;
+
+statement ok retry 10 backoff 1s
+ALTER TABLE t_added_pk DROP COLUMN dropped;
+
+# The next schema change commits these changes, so the snapshot has delete files.
+statement ok
+DELETE FROM t_added_pk WHERE id = 2;
+
+statement ok
+UPDATE t_added_pk SET v = 31 WHERE id = 3;
+
+statement ok
+FLUSH;
+
+statement ok retry 10 backoff 1s
+ALTER TABLE t_added_pk ADD COLUMN c INT;
+
+# The name of a dropped column comes back as another column.
+statement ok retry 10 backoff 1s
+ALTER TABLE t_added_pk ADD COLUMN dropped VARCHAR;
+
+statement ok
+SET iceberg_query_storage_mode = 'iceberg';
+
+# Read the append-only table only from Iceberg, without the log store of the sink.
+statement ok
+SET batch_read_latest_committed = true;
+
+# The sink changes the schema of the Iceberg table after ALTER TABLE has returned.
+query II retry 10 backoff 1s
+SELECT count(*), count(dropped) FROM t_added_pk;
+----
+2 0
+
+query II retry 10 backoff 1s
+SELECT count(*), count(c) FROM t_added_append_only;
+----
+2 0
+
+statement ok
+SET enable_datafusion_engine = false;
+
+include ./iceberg_engine_read_added_column.slt.part
+
+statement ok
+SET enable_datafusion_engine = true;
+
+include ./iceberg_engine_read_added_column.slt.part
+
+# A streaming read and a refresh use the current schema of the table as well.
+statement ok
+CREATE SOURCE s_added WITH (
+  connector = 'iceberg',
+  connection = my_conn,
+  database.name = 'public',
+  table.name = 't_added_append_only'
+);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_added AS SELECT id, v, c FROM s_added;
+
+query III retry 10 backoff 1s
+SELECT * FROM mv_added ORDER BY id;
+----
+1 10 NULL
+2 20 NULL
+
+statement ok
+CREATE TABLE r_added (id INT PRIMARY KEY, v INT, c INT) WITH (
+  connector = 'iceberg',
+  connection = my_conn,
+  database.name = 'public',
+  table.name = 't_added_append_only',
+  refresh_mode = 'FULL_RELOAD'
+);
+
+statement ok
+REFRESH TABLE r_added;
+
+query III retry 20 backoff 1s
+SELECT * FROM r_added ORDER BY id;
+----
+1 10 NULL
+2 20 NULL
+
+statement ok
+DROP TABLE r_added;
+
+statement ok
+DROP MATERIALIZED VIEW mv_added;
+
+statement ok
+DROP SOURCE s_added;
+
+statement ok
+DROP TABLE t_added_pk;
+
+statement ok
+DROP TABLE t_added_append_only;
+
+statement ok
+DROP CONNECTION my_conn;
+
+statement ok
+DROP SECRET my_secret;

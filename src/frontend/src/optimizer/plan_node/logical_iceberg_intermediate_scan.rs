@@ -20,7 +20,7 @@ use itertools::Itertools;
 use pretty_xmlish::{Pretty, XmlNode};
 use risingwave_common::catalog::{ColumnCatalog, Field};
 use risingwave_common::types::DataType;
-use risingwave_connector::source::iceberg::IcebergTimeTravelInfo;
+use risingwave_connector::source::iceberg::IcebergScanVersion;
 
 use super::generic::GenericPlanRef;
 use super::utils::{Distill, childless_record};
@@ -108,7 +108,7 @@ pub struct LogicalIcebergIntermediateScan {
     pub core: generic::Source,
     #[educe(Hash(ignore))]
     pub iceberg_predicate: Predicate,
-    pub time_travel_info: IcebergTimeTravelInfo,
+    pub version: IcebergScanVersion,
     /// For Iceberg engine tables: maps source column name → target Hummock `DataType`.
     /// This remapping is applied to the output schema so that the intermediate scan's
     /// output types match the Hummock table types, avoiding unnecessary double casts
@@ -126,7 +126,7 @@ impl Eq for LogicalIcebergIntermediateScan {}
 impl LogicalIcebergIntermediateScan {
     pub fn new(
         logical_source: &LogicalSource,
-        time_travel_info: IcebergTimeTravelInfo,
+        version: IcebergScanVersion,
         table_column_type_mapping: HashMap<String, DataType>,
         // Maps source-column indices to Hummock table-column indices so that
         // `HummockRewriteInfo` tracks predicates and projections in table
@@ -151,7 +151,7 @@ impl LogicalIcebergIntermediateScan {
             base,
             core,
             iceberg_predicate: Predicate::AlwaysTrue,
-            time_travel_info,
+            version,
             table_column_type_mapping,
             hummock_rewrite,
         }
@@ -223,7 +223,7 @@ impl LogicalIcebergIntermediateScan {
             base,
             core,
             iceberg_predicate: self.iceberg_predicate.clone(),
-            time_travel_info: self.time_travel_info.clone(),
+            version: self.version.clone(),
             table_column_type_mapping: self.table_column_type_mapping.clone(),
             hummock_rewrite: self.hummock_rewrite.prune_columns(required_cols),
         }
@@ -250,7 +250,7 @@ impl Distill for LogicalIcebergIntermediateScan {
                 "output_column",
                 Pretty::debug(&self.output_columns().collect_vec()),
             ));
-            fields.push(("time_travel_info", Pretty::debug(&self.time_travel_info)));
+            fields.push(("version", Pretty::debug(&self.version)));
         }
 
         childless_record("LogicalIcebergIntermediateScan", fields)

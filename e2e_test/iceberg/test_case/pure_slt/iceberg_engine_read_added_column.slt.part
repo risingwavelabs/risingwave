@@ -1,0 +1,91 @@
+# Queries of iceberg_engine_read_added_column.slt, which runs them with both batch engines.
+
+query IIIT
+SELECT id, v, c, dropped FROM t_added_pk ORDER BY id;
+----
+1 10 NULL NULL
+3 31 NULL NULL
+
+query II
+SELECT count(*), count(c) FROM t_added_pk;
+----
+2 0
+
+query I
+SELECT id FROM t_added_pk WHERE c IS NULL ORDER BY id;
+----
+1
+3
+
+query I
+SELECT count(*) FROM t_added_pk WHERE c IS NULL;
+----
+2
+
+query I
+SELECT id FROM t_added_pk WHERE c IS NULL AND v = 31;
+----
+3
+
+query I
+SELECT id FROM t_added_pk WHERE c = 1 OR v = 10;
+----
+1
+
+query I
+SELECT id FROM t_added_pk WHERE c IS NOT NULL;
+----
+
+query I
+SELECT id FROM t_added_pk WHERE c = 1;
+----
+
+query I
+SELECT id FROM t_added_pk WHERE c <> 1;
+----
+
+query I
+SELECT id FROM t_added_pk WHERE c IN (1, 2);
+----
+
+query I
+SELECT id FROM t_added_pk WHERE c > 1;
+----
+
+query I
+SELECT id FROM t_added_pk WHERE c < 1;
+----
+
+query I
+SELECT id FROM t_added_pk WHERE c NOT IN (1, 2);
+----
+
+query I
+SELECT id FROM t_added_pk WHERE dropped IS NULL ORDER BY id;
+----
+1
+3
+
+query I
+SELECT id FROM t_added_pk WHERE dropped = 'x';
+----
+
+query III
+SELECT * FROM t_added_append_only ORDER BY id;
+----
+1 10 NULL
+2 20 NULL
+
+query II
+SELECT id, c FROM t_added_append_only WHERE c IS NULL AND v = 20;
+----
+2 NULL
+
+query I
+SELECT id FROM t_added_append_only WHERE c <> 1;
+----
+
+query I
+SELECT count(*) FROM t_added_append_only WHERE c IS NULL;
+----
+2
