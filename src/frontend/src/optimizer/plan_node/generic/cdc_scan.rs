@@ -12,21 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::str::FromStr;
 
 use anyhow::anyhow;
 use educe::Educe;
 use pretty_xmlish::Pretty;
-use risingwave_common::catalog::{CdcTableDesc, ColumnDesc, Field, Schema};
+use risingwave_common::catalog::{CdcTableDesc, ColumnDesc, Engine, Field, Schema};
 use risingwave_common::util::column_index_mapping::ColIndexMapping;
 use risingwave_common::util::sort_util::ColumnOrder;
 use risingwave_connector::dispatch_cdc_source_type;
+use risingwave_connector::sink::iceberg::is_iceberg_engine_option;
 use risingwave_connector::source::cdc::{
     CDC_BACKFILL_AS_EVEN_SPLITS, CDC_BACKFILL_ENABLE_KEY, CDC_BACKFILL_MAX_PARALLELISM,
     CDC_BACKFILL_NUM_ROWS_PER_SPLIT, CDC_BACKFILL_PARALLELISM,
     CDC_BACKFILL_SNAPSHOT_BATCH_SIZE_KEY, CDC_BACKFILL_SNAPSHOT_INTERVAL_KEY,
-    CDC_BACKFILL_SPLIT_PK_COLUMN_INDEX, CdcScanOptions, CdcSourceRuntimeFlags, CdcSourceType,
+    CDC_BACKFILL_SPLIT_PK_COLUMN_INDEX, CDC_BYPASS_PK_ORDER_VALIDATION, CDC_COLUMN_EXCLUDE_LIST,
+    CDC_TRANSACTIONAL_KEY, CdcScanOptions, CdcSourceRuntimeFlags, CdcSourceType,
 };
 
 use super::GenericPlanNode;
@@ -36,6 +39,8 @@ use crate::error::Result;
 use crate::expr::{ExprRewriter, ExprVisitor};
 use crate::optimizer::optimizer_context::OptimizerContextRef;
 use crate::optimizer::property::{FunctionalDependencySet, MonotonicityMap, WatermarkColumns};
+use crate::utils::OverwriteOptions;
+use crate::utils::options::RETENTION_SECONDS;
 
 /// [`CdcScan`] reads rows of a table from an external upstream database
 #[derive(Debug, Clone, Educe)]
@@ -53,12 +58,73 @@ pub struct CdcScan {
     pub options: CdcScanOptions,
 }
 
+fn supports_backfill_v2(cdc_source_type: CdcSourceType) -> bool {
+    dispatch_cdc_source_type!(cdc_source_type, T, T::CAN_BACKFILL_IN_PARALLEL, false)
+}
+
+/// Returns CDC table `WITH` options that are neither recognized table options nor consumed by the
+/// scan for this CDC connector.
+pub fn ignored_cdc_table_with_options(
+    with_options: &WithOptions,
+    cdc_source_type: CdcSourceType,
+    engine: Engine,
+) -> Vec<String> {
+    let support_backfill_v2 = supports_backfill_v2(cdc_source_type);
+    let is_ignored = |key: &str, plaintext: bool| {
+        if plaintext && engine == Engine::Iceberg && is_iceberg_engine_option(key) {
+            return false;
+        }
+        if matches!(
+            key,
+            CDC_BACKFILL_PARALLELISM
+                | CDC_BACKFILL_NUM_ROWS_PER_SPLIT
+                | CDC_BACKFILL_AS_EVEN_SPLITS
+                | CDC_BACKFILL_SPLIT_PK_COLUMN_INDEX
+        ) {
+            return !plaintext || !support_backfill_v2;
+        }
+        if matches!(
+            key,
+            CDC_BACKFILL_ENABLE_KEY
+                | CDC_BACKFILL_SNAPSHOT_INTERVAL_KEY
+                | CDC_BACKFILL_SNAPSHOT_BATCH_SIZE_KEY
+                | CDC_COLUMN_EXCLUDE_LIST
+                | CDC_BYPASS_PK_ORDER_VALIDATION
+                | RETENTION_SECONDS
+                | OverwriteOptions::BACKFILL_RATE_LIMIT_KEY
+                | OverwriteOptions::DML_RATE_LIMIT_KEY
+        ) {
+            return !plaintext;
+        }
+        !matches!(key, CDC_TRANSACTIONAL_KEY)
+    };
+
+    with_options
+        .keys()
+        .filter(|key| is_ignored(key.as_str(), true))
+        .chain(
+            with_options
+                .secret_ref()
+                .keys()
+                .filter(|key| is_ignored(key.as_str(), false)),
+        )
+        .chain(
+            with_options
+                .connection_ref()
+                .keys()
+                .filter(|key| is_ignored(key.as_str(), false)),
+        )
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 pub fn build_cdc_scan_options_with_options(
     with_options: &WithOptions,
     cdc_source_type: CdcSourceType,
 ) -> Result<CdcScanOptions> {
-    let support_backfill_v2 =
-        dispatch_cdc_source_type!(cdc_source_type, T, T::CAN_BACKFILL_IN_PARALLEL, false);
+    let support_backfill_v2 = supports_backfill_v2(cdc_source_type);
 
     // unspecified option will use default values
     let mut scan_options = CdcScanOptions::default();

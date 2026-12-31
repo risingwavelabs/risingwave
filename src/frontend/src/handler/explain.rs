@@ -92,9 +92,18 @@ pub async fn do_handle_explain(
                 include_column_options,
                 wildcard_idx,
                 webhook_info,
+                engine,
                 ..
             } => {
                 let format_encode = format_encode.map(|s| s.into_v2_with_warning());
+                let cdc_notice_engine = match engine {
+                    risingwave_sqlparser::ast::Engine::Hummock => {
+                        risingwave_common::catalog::Engine::Hummock
+                    }
+                    risingwave_sqlparser::ast::Engine::Iceberg => {
+                        risingwave_common::catalog::Engine::Iceberg
+                    }
+                };
 
                 let (plan, _source, table, _job_type, _) = Box::pin(handle_create_table_plan(
                     handler_args,
@@ -115,6 +124,7 @@ pub async fn do_handle_explain(
                     include_column_options,
                     webhook_info,
                     risingwave_common::catalog::Engine::Hummock,
+                    cdc_notice_engine,
                 ))
                 .await?;
                 let context = plan.ctx();
