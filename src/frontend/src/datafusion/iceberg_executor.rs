@@ -207,13 +207,13 @@ impl IcebergScan {
         );
         let statistics = tasks
             .iter()
-            .map(|tasks| Arc::new(calculate_statistics(tasks.iter(), limit, &arrow_schema)))
-            .collect();
+            .map(|tasks| calculate_statistics(tasks.iter(), limit, &arrow_schema).map(Arc::new))
+            .collect::<DFResult<_>>()?;
         let total_statistics = Arc::new(calculate_statistics(
             scan_tasks.iter(),
             limit,
             &arrow_schema,
-        ));
+        )?);
         let plan_properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(arrow_schema.clone()),
             Partitioning::UnknownPartitioning(tasks.len()),
@@ -395,7 +395,7 @@ fn calculate_statistics<'a>(
     tasks: impl Iterator<Item = &'a FileScanTask>,
     limit: Option<usize>,
     schema: &Schema,
-) -> Statistics {
+) -> DFResult<Statistics> {
     let mut num_rows = Precision::Exact(0);
     let mut total_bytes: usize = 0;
     for task in tasks {
@@ -412,16 +412,20 @@ fn calculate_statistics<'a>(
         num_rows = num_rows.add(&task_rows);
         total_bytes += task.file_size_in_bytes as usize;
     }
-    if let Some(limit) = limit {
-        num_rows = num_rows.min(&Precision::Exact(limit));
-    }
 
-    Statistics {
+    let statistics = Statistics {
         num_rows,
         // Files are compressed and contain columns and rows that the scan does not return.
         total_byte_size: Precision::Inexact(total_bytes),
         column_statistics: Statistics::unknown_column(schema),
+    };
+    if limit.is_none() {
+        return Ok(statistics);
     }
+    // The size must shrink together with the number of rows. The limit node above the scan does not
+    // scale it again if the scan already reports no more rows than the limit, and DataFusion picks
+    // the build side of a hash join by size.
+    statistics.with_fetch(limit, 0, 1)
 }
 
 fn pretty_write_vector(f: &mut std::fmt::Formatter<'_>, vec: &[String]) -> std::fmt::Result {
@@ -433,4 +437,36 @@ fn pretty_write_vector(f: &mut std::fmt::Formatter<'_>, vec: &[String]) -> std::
         write!(f, "{}", item)?;
     }
     write!(f, "]")
+}
+
+#[cfg(test)]
+mod tests {
+    use iceberg::spec::DataFileFormat;
+
+    use super::*;
+
+    #[test]
+    fn test_limit_scales_rows_and_bytes() {
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(1 << 20)
+            .with_start(0)
+            .with_length(1 << 20)
+            .with_record_count(Some(512))
+            .with_data_file_path("test.parquet".to_owned())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(Arc::new(iceberg::spec::Schema::builder().build().unwrap()))
+            .with_project_field_ids(vec![])
+            .with_case_sensitive(true)
+            .build();
+        let tasks = [task.clone(), task];
+        let schema = Schema::new(vec![Field::new("v", DataType::Utf8, true)]);
+
+        let statistics = calculate_statistics(tasks.iter(), None, &schema).unwrap();
+        assert_eq!(statistics.num_rows, Precision::Exact(1024));
+        assert_eq!(statistics.total_byte_size, Precision::Inexact(2 << 20));
+
+        let statistics = calculate_statistics(tasks.iter(), Some(16), &schema).unwrap();
+        assert_eq!(statistics.num_rows, Precision::Exact(16));
+        assert_eq!(statistics.total_byte_size, Precision::Inexact(32 << 10));
+    }
 }
