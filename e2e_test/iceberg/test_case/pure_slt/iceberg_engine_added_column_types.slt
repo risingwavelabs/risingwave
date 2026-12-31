@@ -1,0 +1,93 @@
+# Iceberg stores some types as another type, for example SMALLINT as INT. Reads from Iceberg must also
+# convert these types back for columns that were added with ALTER TABLE.
+
+statement ok
+CREATE SECRET my_secret WITH (
+  backend = 'meta'
+) AS 'hummockadmin';
+
+statement ok
+CREATE CONNECTION my_conn WITH (
+  type = 'iceberg',
+  warehouse.path = 's3://hummock001/iceberg_connection',
+  s3.access.key = SECRET my_secret,
+  s3.secret.key = SECRET my_secret,
+  s3.endpoint = 'http://127.0.0.1:9301',
+  s3.region = 'us-west-2',
+  catalog.type = 'storage'
+);
+
+statement ok
+SET iceberg_engine_connection = 'public.my_conn';
+
+statement ok
+CREATE TABLE t_added_types (id INT PRIMARY KEY)
+WITH (commit_checkpoint_interval = 1) ENGINE = ICEBERG;
+
+# A schema change is rejected while the coordinator of the sink starts, so retry it.
+statement ok retry 10 backoff 1s
+ALTER TABLE t_added_types ADD COLUMN c_smallint SMALLINT;
+
+statement ok retry 10 backoff 1s
+ALTER TABLE t_added_types ADD COLUMN c_jsonb JSONB;
+
+statement ok retry 10 backoff 1s
+ALTER TABLE t_added_types ADD COLUMN c_interval INTERVAL;
+
+statement ok retry 10 backoff 1s
+ALTER TABLE t_added_types ADD COLUMN c_list SMALLINT[];
+
+statement ok retry 10 backoff 1s
+ALTER TABLE t_added_types ADD COLUMN c_struct STRUCT<a SMALLINT, b JSONB>;
+
+# This type is stored as it is.
+statement ok retry 10 backoff 1s
+ALTER TABLE t_added_types ADD COLUMN c_varchar VARCHAR;
+
+statement ok
+INSERT INTO t_added_types VALUES
+  (1, 2, '{"k": 3}', '1 day 02:00:00', ARRAY[4, 5]::SMALLINT[], ROW(6, '{"k": 7}'), 'x'),
+  (2, NULL, NULL, NULL, NULL, NULL, NULL);
+
+statement ok
+FLUSH;
+
+statement ok
+SET iceberg_query_storage_mode = 'iceberg';
+
+statement ok
+SET enable_datafusion_engine = false;
+
+query IITTTTT retry 30 backoff 1s
+SELECT * FROM t_added_types ORDER BY id;
+----
+1 2 {"k": 3} 1 day 02:00:00 {4,5} (6,"{""k"": 7}") x
+2 NULL NULL NULL NULL NULL NULL
+
+query I
+SELECT id FROM t_added_types WHERE c_smallint = 2::SMALLINT AND c_jsonb ->> 'k' = '3';
+----
+1
+
+statement ok
+SET enable_datafusion_engine = true;
+
+query IITTTTT
+SELECT * FROM t_added_types ORDER BY id;
+----
+1 2 {"k": 3} 1 day 02:00:00 {4,5} (6,"{""k"": 7}") x
+2 NULL NULL NULL NULL NULL NULL
+
+query I
+SELECT id FROM t_added_types WHERE c_smallint = 2::SMALLINT AND c_jsonb ->> 'k' = '3';
+----
+1
+
+statement ok
+DROP TABLE t_added_types;
+
+statement ok
+DROP CONNECTION my_conn;
+
+statement ok
+DROP SECRET my_secret;

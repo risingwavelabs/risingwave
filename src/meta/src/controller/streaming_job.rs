@@ -18,6 +18,7 @@ use std::num::NonZeroUsize;
 use anyhow::anyhow;
 use indexmap::IndexMap;
 use itertools::Itertools;
+use risingwave_common::array::arrow::{IcebergArrowConvert, IcebergCreateTableArrowConvert};
 use risingwave_common::catalog::{
     ColumnCatalog, FragmentTypeFlag, FragmentTypeMask, ICEBERG_SINK_PREFIX, ICEBERG_SOURCE_PREFIX,
     RISINGWAVE_ICEBERG_ROW_ID, ROW_ID_COLUMN_NAME, max_column_id,
@@ -2135,7 +2136,7 @@ impl CatalogController {
         original_source_columns: &[ColumnCatalog],
         original_row_id_index: Option<usize>,
         new_table_columns: &[ColumnCatalog],
-    ) -> (Vec<ColumnCatalog>, Option<usize>) {
+    ) -> MetaResult<(Vec<ColumnCatalog>, Option<usize>)> {
         let row_id_column_name = original_row_id_index
             .and_then(|idx| original_source_columns.get(idx))
             .map(|col| col.name().to_owned());
@@ -2159,7 +2160,15 @@ impl CatalogController {
             if let Some(existing) = existing_columns.get(&source_col_name) {
                 new_columns.push(existing.clone());
             } else {
+                // Iceberg stores some types as another type, for example `smallint` as `int`. The source
+                // returns the stored type, and the planner casts it to the type of the table.
+                let stored_field = IcebergCreateTableArrowConvert::default()
+                    .to_arrow_field(&source_col_name, table_col.data_type())
+                    .map_err(|e| anyhow!(e))?;
                 let mut new_col = table_col.clone();
+                new_col.column_desc.data_type = IcebergArrowConvert
+                    .type_from_field(&stored_field)
+                    .map_err(|e| anyhow!(e))?;
                 new_col.column_desc.name = source_col_name;
                 new_col.column_desc.column_id = next_column_id;
                 next_column_id = next_column_id.next();
@@ -2184,7 +2193,7 @@ impl CatalogController {
             .as_ref()
             .and_then(|name| new_columns.iter().position(|col| col.name() == name));
 
-        (new_columns, new_row_id_index)
+        Ok((new_columns, new_row_id_index))
     }
 
     pub async fn finish_replace_streaming_job_inner(
@@ -2273,7 +2282,7 @@ impl CatalogController {
                             &source_columns,
                             source_row_id_index,
                             &table_columns,
-                        );
+                        )?;
                     let updated_columns: Vec<PbColumnCatalog> = updated_columns
                         .into_iter()
                         .map(|col| col.to_protobuf())
