@@ -206,9 +206,13 @@ impl IcebergScan {
         );
         let statistics = tasks
             .iter()
-            .map(|tasks| Arc::new(calculate_statistics(tasks.iter(), &arrow_schema)))
+            .map(|tasks| Arc::new(calculate_statistics(tasks.iter(), limit, &arrow_schema)))
             .collect();
-        let total_statistics = Arc::new(calculate_statistics(scan_tasks.iter(), &arrow_schema));
+        let total_statistics = Arc::new(calculate_statistics(
+            scan_tasks.iter(),
+            limit,
+            &arrow_schema,
+        ));
         let plan_properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(arrow_schema.clone()),
             Partitioning::UnknownPartitioning(tasks.len()),
@@ -384,26 +388,33 @@ fn cast_batch(
 
 fn calculate_statistics<'a>(
     tasks: impl Iterator<Item = &'a FileScanTask>,
+    limit: Option<usize>,
     schema: &Schema,
 ) -> Statistics {
-    let mut total_rows: Option<usize> = Some(0);
+    let mut num_rows = Precision::Exact(0);
     let mut total_bytes: usize = 0;
     for task in tasks {
-        match (task.record_count, &mut total_rows) {
-            (Some(count), Some(rows)) => *rows += count as usize,
-            (None, rows) => *rows = None,
-            _ => {}
-        }
+        let task_rows = match task.record_count {
+            // `record_count` is the number of rows in the file, but the reader drops rows for the
+            // predicate and the deletes. DataFusion answers `count` from an exact number of rows
+            // without scanning, so it must not be exact here.
+            Some(count) if task.predicate.is_some() || !task.deletes.is_empty() => {
+                Precision::Inexact(count as usize)
+            }
+            Some(count) => Precision::Exact(count as usize),
+            None => Precision::Absent,
+        };
+        num_rows = num_rows.add(&task_rows);
         total_bytes += task.file_size_in_bytes as usize;
     }
+    if let Some(limit) = limit {
+        num_rows = num_rows.min(&Precision::Exact(limit));
+    }
 
-    let num_rows = match total_rows {
-        Some(rows) => Precision::Exact(rows),
-        None => Precision::Absent,
-    };
     Statistics {
         num_rows,
-        total_byte_size: Precision::Exact(total_bytes),
+        // Files are compressed and contain columns and rows that the scan does not return.
+        total_byte_size: Precision::Inexact(total_bytes),
         column_statistics: Statistics::unknown_column(schema),
     }
 }
