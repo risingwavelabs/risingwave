@@ -34,6 +34,9 @@ use crate::slt::vnode_mode::*;
 use crate::utils::TimedExt;
 use crate::{evaluate_skip, wait_or_retry_background_ddl};
 
+pub mod cross_db;
+pub use cross_db::run_cross_db_slt_task;
+
 // retry a maximum times until it succeed
 const MAX_RETRY: usize = 10;
 
@@ -325,6 +328,21 @@ mod runner {
     use crate::slt::slt_env::Env;
     use crate::slt::{MAX_RETRY, SqlCmd};
     use crate::utils::TimedExt;
+
+    pub(super) fn is_recovery_error(error: &str) -> bool {
+        let error = error.to_ascii_lowercase();
+        [
+            "no reader for dml in table",
+            "error reading a body from connection: broken pipe",
+            "failed to inject barrier",
+            "get error from control stream",
+            "cluster is under recovering",
+            "streaming vnode mapping has not been initialized",
+            "streaming vnode mapping not found",
+        ]
+        .iter()
+        .any(|allowed_error| error.contains(allowed_error))
+    }
     #[macro_export]
     macro_rules! evaluate_skip {
         ($env:expr, $path:expr) => {
@@ -421,22 +439,9 @@ mod runner {
                 })
                 .await
             {
-                let err_string = err.to_string().to_ascii_lowercase();
                 // cluster could be still under recovering if killed before, retry if
                 // meets `no reader for dml in table with id {}`.
-                let allowed_errs = [
-                    "no reader for dml in table",
-                    "error reading a body from connection: broken pipe",
-                    "failed to inject barrier",
-                    "get error from control stream",
-                    "cluster is under recovering",
-                    "streaming vnode mapping has not been initialized",
-                    "streaming vnode mapping not found",
-                ];
-                let should_retry = i < MAX_RETRY
-                    && allowed_errs
-                        .iter()
-                        .any(|allowed_err| err_string.contains(&allowed_err.to_ascii_lowercase()));
+                let should_retry = i < MAX_RETRY && is_recovery_error(&err.to_string());
                 if !should_retry {
                     panic!("{}", err);
                 }

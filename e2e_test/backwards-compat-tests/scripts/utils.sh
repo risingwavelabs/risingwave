@@ -488,6 +488,14 @@ validate_cross_db_subscription_after_upgrade() {
   epoch_count_after_upgrade=$(query_cross_db_epoch_count "$min_epoch" "$max_epoch")
   assert_cross_db_epoch_count_matches "$expected_epoch_count" "$epoch_count_after_upgrade" "$min_epoch" "$max_epoch" "after upgrade"
 
+  # The old release required this explicit subscription. Drop it after migration so that the
+  # remaining checks can only succeed through the implicit subscription created by the upgrade.
+  echo "--- ${test_name}: Drop the legacy explicit subscription"
+  run_sql_db "db1" "DROP SUBSCRIPTION sub_t1;"
+
+  echo "--- ${test_name}: Validate row count growth without the legacy subscription"
+  assert_cross_db_counts_increasing
+
   restart_meta_node
 
   echo "--- ${test_name}: Validate row count growth meta restart"
@@ -497,6 +505,14 @@ validate_cross_db_subscription_after_upgrade() {
   local epoch_count_after_meta_restart
   epoch_count_after_meta_restart=$(query_cross_db_epoch_count "$min_epoch" "$max_epoch")
   assert_cross_db_epoch_count_matches "$expected_epoch_count" "$epoch_count_after_meta_restart" "$min_epoch" "$max_epoch" "after meta restart"
+
+  # A normal upstream drop proves that dropping the downstream job also removed the migrated
+  # implicit subscription. A leaked subscription would make the restricted table drop fail.
+  echo "--- ${test_name}: Validate migrated implicit subscription cleanup"
+  run_sql_db "db2" "DROP MATERIALIZED VIEW mv;"
+  run_sql_db "db1" "DROP TABLE t1;"
+  run_sql "DROP DATABASE db2;"
+  run_sql "DROP DATABASE db1;"
 }
 
 ################################### Entry Points
