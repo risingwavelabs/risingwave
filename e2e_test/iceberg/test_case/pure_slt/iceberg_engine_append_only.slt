@@ -273,6 +273,60 @@ DROP MATERIALIZED VIEW avg_dframes;
 statement ok
 DROP TABLE events;
 
+# An append-only iceberg engine table stores no rows in Hummock, so indexes and subscriptions, which
+# read them from there, are rejected instead of silently missing rows.
+statement ok
+CREATE TABLE t_no_hummock_rows (id INT PRIMARY KEY, v INT, embedding VECTOR(3))
+APPEND ONLY
+with(commit_checkpoint_interval = 1) ENGINE = iceberg;
+
+statement error CREATE INDEX on append-only table "t_no_hummock_rows" with the Iceberg engine
+CREATE INDEX idx_no_hummock_rows ON t_no_hummock_rows(v);
+
+statement error CREATE INDEX on append-only table "t_no_hummock_rows" with the Iceberg engine
+CREATE INDEX idx_no_hummock_rows ON t_no_hummock_rows USING flat (embedding) WITH (distance_type = 'l2');
+
+statement error CREATE SUBSCRIPTION on append-only table "t_no_hummock_rows" with the Iceberg engine
+CREATE SUBSCRIPTION sub_no_hummock_rows FROM t_no_hummock_rows WITH (retention = '1D');
+
+statement ok
+INSERT INTO t_no_hummock_rows VALUES (1, 10, '[1,0,0]'), (2, 20, '[0,1,0]');
+
+statement ok
+FLUSH;
+
+# A materialized view reads the rows from Iceberg, so it can be indexed and subscribed to.
+statement ok
+CREATE MATERIALIZED VIEW mv_no_hummock_rows AS SELECT id, v FROM t_no_hummock_rows;
+
+statement ok
+CREATE INDEX idx_mv_no_hummock_rows ON mv_no_hummock_rows(v);
+
+statement ok
+CREATE SUBSCRIPTION sub_mv_no_hummock_rows FROM mv_no_hummock_rows WITH (retention = '1D');
+
+statement ok
+INSERT INTO t_no_hummock_rows VALUES (3, 30, '[0,0,1]');
+
+statement ok
+FLUSH;
+
+query II rowsort retry 6 backoff 5s
+SELECT id, v FROM idx_mv_no_hummock_rows;
+----
+1 10
+2 20
+3 30
+
+statement ok
+DROP SUBSCRIPTION sub_mv_no_hummock_rows;
+
+statement ok
+DROP MATERIALIZED VIEW mv_no_hummock_rows CASCADE;
+
+statement ok
+DROP TABLE t_no_hummock_rows;
+
 # test predicate pushdown, fix https://github.com/risingwavelabs/risingwave/issues/20462
 statement ok
 CREATE TABLE price (

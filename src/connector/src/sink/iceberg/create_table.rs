@@ -395,7 +395,8 @@ fn field_is_compatible(
         return Ok(matches!(rw_type, RwDataType::Variant) && arrow_is_variant);
     }
 
-    let converted_arrow_data_type = IcebergArrowConvert
+    // Compare with the type that a created table has. For example, `rw_int256` is stored as string.
+    let converted_arrow_data_type = IcebergCreateTableArrowConvert::default()
         .to_arrow_field("", rw_type)
         .map_err(|e| anyhow!(e))?
         .data_type()
@@ -454,7 +455,7 @@ fn check_compatibility(
             .ok_or_else(|| anyhow!("Field {} not found in our schema", arrow_field.name()))?;
 
         if !field_is_compatible(our_field_type, arrow_field)? {
-            let converted_arrow_data_type = IcebergArrowConvert
+            let converted_arrow_data_type = IcebergCreateTableArrowConvert::default()
                 .to_arrow_field("", our_field_type)
                 .map_err(|e| anyhow!(e))?
                 .data_type()

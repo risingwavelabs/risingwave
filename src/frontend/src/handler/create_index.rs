@@ -45,7 +45,7 @@ use crate::handler::HandlerArgs;
 use crate::handler::create_mv::resolve_streaming_job_resource_type;
 use crate::handler::util::{
     LongRunningNotificationAction, execute_with_long_running_notification,
-    reject_internal_table_dependency,
+    reject_internal_table_dependency, reject_table_without_rows_in_hummock,
 };
 use crate::optimizer::plan_expr_rewriter::ConstEvalRewriter;
 use crate::optimizer::plan_node::utils::plan_can_use_background_ddl;
@@ -157,6 +157,7 @@ pub(crate) fn gen_create_index_plan(
             ErrorCode::InvalidInputSyntax(format!("\"{}\" is an index", table.name)).into(),
         );
     }
+    reject_table_without_rows_in_hummock(table.as_ref(), "CREATE INDEX")?;
 
     // A relation without primary key holds at most one row, e.g. a materialized view of a global
     // aggregation. The index is still created for compatibility, but the planner will never

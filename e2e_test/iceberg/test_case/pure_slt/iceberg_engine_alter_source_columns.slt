@@ -1,0 +1,133 @@
+# ALTER TABLE on an Iceberg engine table also updates the columns of its Iceberg source. The source must
+# keep its hidden columns, including the row ID that it generates itself.
+
+statement ok
+CREATE SECRET my_secret WITH (
+  backend = 'meta'
+) AS 'hummockadmin';
+
+statement ok
+CREATE CONNECTION my_conn WITH (
+  type = 'iceberg',
+  warehouse.path = 's3://hummock001/iceberg_connection',
+  s3.access.key = SECRET my_secret,
+  s3.secret.key = SECRET my_secret,
+  s3.endpoint = 'http://127.0.0.1:9301',
+  s3.region = 'us-west-2',
+  catalog.type = 'storage'
+);
+
+statement ok
+SET iceberg_engine_connection = 'public.my_conn';
+
+statement ok
+CREATE TABLE t_alter_source (id INT PRIMARY KEY, a INT)
+WITH (commit_checkpoint_interval = 1) ENGINE = ICEBERG;
+
+# Without a primary key, the row ID of the table is a column of the Iceberg table.
+statement ok
+CREATE TABLE t_alter_source_no_pk (a INT)
+WITH (commit_checkpoint_interval = 1) ENGINE = ICEBERG;
+
+# A schema change is rejected while the coordinator of the sink starts, so retry it.
+statement ok retry 10 backoff 1s
+ALTER TABLE t_alter_source ADD COLUMN b BIGINT;
+
+statement ok retry 10 backoff 1s
+ALTER TABLE t_alter_source_no_pk ADD COLUMN b BIGINT;
+
+query TTTT
+DESCRIBE __iceberg_source_t_alter_source;
+----
+id integer false NULL
+a integer false NULL
+b bigint false NULL
+_iceberg_sequence_number bigint true NULL
+_iceberg_file_path character varying true NULL
+_iceberg_file_pos bigint true NULL
+_row_id serial true NULL
+primary key _row_id NULL NULL
+table description __iceberg_source_t_alter_source NULL NULL
+
+query TTTT
+DESCRIBE __iceberg_source_t_alter_source_no_pk;
+----
+a integer false NULL
+b bigint false NULL
+_risingwave_iceberg_row_id bigint false NULL
+_iceberg_sequence_number bigint true NULL
+_iceberg_file_path character varying true NULL
+_iceberg_file_pos bigint true NULL
+_row_id serial true NULL
+primary key _row_id NULL NULL
+table description __iceberg_source_t_alter_source_no_pk NULL NULL
+
+statement ok
+INSERT INTO t_alter_source VALUES (1, 10, 100);
+
+statement ok
+INSERT INTO t_alter_source_no_pk VALUES (10, 100);
+
+statement ok
+FLUSH;
+
+# Streaming reads use the row ID of the source.
+statement ok
+CREATE MATERIALIZED VIEW mv_alter_source AS SELECT id, a, b FROM __iceberg_source_t_alter_source;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_alter_source_no_pk AS SELECT a, b FROM __iceberg_source_t_alter_source_no_pk;
+
+query III retry 30 backoff 1s
+SELECT * FROM mv_alter_source;
+----
+1 10 100
+
+query II retry 30 backoff 1s
+SELECT * FROM mv_alter_source_no_pk;
+----
+10 100
+
+statement ok
+DROP MATERIALIZED VIEW mv_alter_source;
+
+statement ok
+DROP MATERIALIZED VIEW mv_alter_source_no_pk;
+
+statement ok retry 10 backoff 1s
+ALTER TABLE t_alter_source DROP COLUMN a;
+
+query TTTT
+DESCRIBE __iceberg_source_t_alter_source;
+----
+id integer false NULL
+b bigint false NULL
+_iceberg_sequence_number bigint true NULL
+_iceberg_file_path character varying true NULL
+_iceberg_file_pos bigint true NULL
+_row_id serial true NULL
+primary key _row_id NULL NULL
+table description __iceberg_source_t_alter_source NULL NULL
+
+statement ok
+CREATE MATERIALIZED VIEW mv_alter_source AS SELECT id, b FROM __iceberg_source_t_alter_source;
+
+query II retry 30 backoff 1s
+SELECT * FROM mv_alter_source;
+----
+1 100
+
+statement ok
+DROP MATERIALIZED VIEW mv_alter_source;
+
+statement ok
+DROP TABLE t_alter_source;
+
+statement ok
+DROP TABLE t_alter_source_no_pk;
+
+statement ok
+DROP CONNECTION my_conn;
+
+statement ok
+DROP SECRET my_secret;

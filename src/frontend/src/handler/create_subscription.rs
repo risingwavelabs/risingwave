@@ -23,7 +23,10 @@ use crate::catalog::subscription_catalog::{
     SubscriptionCatalog, SubscriptionId, SubscriptionState,
 };
 use crate::error::{ErrorCode, Result};
-use crate::handler::util::{convert_interval_to_u64_seconds, reject_internal_table_dependency};
+use crate::handler::util::{
+    convert_interval_to_u64_seconds, reject_internal_table_dependency,
+    reject_table_without_rows_in_hummock,
+};
 use crate::scheduler::streaming_manager::CreatingStreamingJobInfo;
 use crate::session::SessionImpl;
 use crate::{Binder, OptimizerContext, OptimizerContextRef};
@@ -49,6 +52,7 @@ pub fn create_subscription_catalog(
         table_schema_id,
     )?;
     reject_internal_table_dependency(dependent_table.as_ref(), "CREATE SUBSCRIPTION")?;
+    reject_table_without_rows_in_hummock(dependent_table.as_ref(), "CREATE SUBSCRIPTION")?;
     let dependent_table_id = dependent_table.id;
     let retention = context.with_options().get("retention").ok_or_else(|| {
         ErrorCode::InternalError("Subscription retention time not set.".to_owned())
