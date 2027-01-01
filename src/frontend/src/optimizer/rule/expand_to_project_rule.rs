@@ -35,15 +35,8 @@ impl Rule<Logical> for ExpandToProjectRule {
         assert!(column_subsets.len() == 1);
         let column_subset = column_subsets.first().unwrap();
 
-        // if `column_subsets` len equals 1, convert it into a project
+        // Match Expand's schema: expanded columns, original columns, then the flag.
         let mut exprs = Vec::with_capacity(expand.base.schema().len());
-        // Add original input column first
-        for i in 0..input.schema().len() {
-            exprs.push(ExprImpl::InputRef(
-                InputRef::new(i, input.schema()[i].data_type()).into(),
-            ));
-        }
-        // Add column sets
         for i in 0..input.schema().len() {
             let expr = if column_subset.contains(&i) {
                 ExprImpl::InputRef(InputRef::new(i, input.schema()[i].data_type()).into())
@@ -52,7 +45,11 @@ impl Rule<Logical> for ExpandToProjectRule {
             };
             exprs.push(expr);
         }
-        // Add flag
+        for i in 0..input.schema().len() {
+            exprs.push(ExprImpl::InputRef(
+                InputRef::new(i, input.schema()[i].data_type()).into(),
+            ));
+        }
         exprs.push(ExprImpl::literal_bigint(0));
 
         Some(LogicalProject::create(input, exprs))

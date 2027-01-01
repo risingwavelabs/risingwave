@@ -5,78 +5,122 @@
     SELECT brand, size, sum(sales) FROM items_sold GROUP BY GROUPING SETS ((brand), (size), ());
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
-    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(items_sold.sales)] }
-      └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales)] }
+    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(items_sold.sales) filter(true:Boolean)] }
+      └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales) filter(true:Boolean)] }
         └─BatchExchange { order: [], dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
-          └─BatchExpand { column_subsets: [[items_sold.brand], [items_sold.size], []] }
-            └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+          └─BatchUnion { all: true }
+            ├─BatchExchange { order: [], dist: Single }
+            │ └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean] }
+            │   └─BatchExpand { column_subsets: [[items_sold.brand], [items_sold.size], []] }
+            │     └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+            └─BatchValues { rows: [[null:Varchar, null:Varchar, null:Int32, 2:Int64, false:Boolean]] }
   stream_plan: |-
     StreamMaterialize { columns: [brand, size, sum, flag(hidden)], stream_key: [brand, size, flag], pk_columns: [brand, size, flag], pk_conflict: NoCheck }
-    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(items_sold.sales) = 0:Int64), null:Int64, sum(items_sold.sales)) as $expr1, flag] }
-      └─StreamHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales), count(items_sold.sales), count] }
+    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(items_sold.sales) filter(true:Boolean) = 0:Int64), null:Int64, sum(items_sold.sales) filter(true:Boolean)) as $expr1, flag] }
+      └─StreamHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales) filter(true:Boolean), count(items_sold.sales) filter(true:Boolean), count] }
         └─StreamExchange { dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
-          └─StreamExpand { column_subsets: [[items_sold.brand], [items_sold.size], []] }
-            └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+          └─StreamUnion { all: true }
+            ├─StreamExchange { dist: HashShard(items_sold._row_id, flag, 0:Int32) }
+            │ └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean, items_sold._row_id, flag, 0:Int32] }
+            │   └─StreamExpand { column_subsets: [[items_sold.brand], [items_sold.size], []] }
+            │     └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+            └─StreamExchange { dist: HashShard(null:Serial, _row_id, 1:Int32) }
+              └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean, null:Serial, _row_id, 1:Int32] }
+                └─StreamValues { rows: [[null:Varchar, null:Varchar, null:Int32, 2:Int64, false:Boolean, 0:Int64]] }
 - name: with distinct
   sql: |
     create table items_sold (brand varchar, size varchar, sales int);
     SELECT brand, size, sum(distinct sales) FROM items_sold GROUP BY GROUPING SETS ((brand), (size), ());
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
-    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(items_sold.sales)] }
-      └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales)] }
+    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(items_sold.sales) filter((count filter(true:Boolean) > 0:Int64))] }
+      └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales) filter((count filter(true:Boolean) > 0:Int64))] }
         └─BatchExchange { order: [], dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
-          └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag], aggs: [] }
+          └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag], aggs: [count filter(true:Boolean)] }
             └─BatchExchange { order: [], dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag) }
-              └─BatchExpand { column_subsets: [[items_sold.brand], [items_sold.size], []] }
-                └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+              └─BatchUnion { all: true }
+                ├─BatchExchange { order: [], dist: Single }
+                │ └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean] }
+                │   └─BatchExpand { column_subsets: [[items_sold.brand], [items_sold.size], []] }
+                │     └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+                └─BatchValues { rows: [[null:Varchar, null:Varchar, null:Int32, 2:Int64, false:Boolean]] }
   stream_plan: |-
     StreamMaterialize { columns: [brand, size, sum, flag(hidden)], stream_key: [brand, size, flag], pk_columns: [brand, size, flag], pk_conflict: NoCheck }
-    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(items_sold.sales) = 0:Int64), null:Int64, sum(distinct items_sold.sales)) as $expr1, flag] }
-      └─StreamHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(distinct items_sold.sales), count(items_sold.sales), count] }
+    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(items_sold.sales) filter(true:Boolean) = 0:Int64), null:Int64, sum(distinct items_sold.sales) filter(true:Boolean)) as $expr1, flag] }
+      └─StreamHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(distinct items_sold.sales) filter(true:Boolean), count(items_sold.sales) filter(true:Boolean), count] }
         └─StreamExchange { dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
-          └─StreamExpand { column_subsets: [[items_sold.brand], [items_sold.size], []] }
-            └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+          └─StreamUnion { all: true }
+            ├─StreamExchange { dist: HashShard(items_sold._row_id, flag, 0:Int32) }
+            │ └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean, items_sold._row_id, flag, 0:Int32] }
+            │   └─StreamExpand { column_subsets: [[items_sold.brand], [items_sold.size], []] }
+            │     └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+            └─StreamExchange { dist: HashShard(null:Serial, _row_id, 1:Int32) }
+              └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean, null:Serial, _row_id, 1:Int32] }
+                └─StreamValues { rows: [[null:Varchar, null:Varchar, null:Int32, 2:Int64, false:Boolean, 0:Int64]] }
 - name: column pruning
   sql: |
     create table items_sold (c1 int, brand varchar, c2 int, size varchar, c3 int, sales int, c4 int,);
     SELECT brand, size, sum(sales) FROM items_sold GROUP BY GROUPING SETS ((size), (brand), ());
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
-    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(items_sold.sales)] }
-      └─BatchHashAgg { group_key: [items_sold.size_expanded, items_sold.brand_expanded, flag], aggs: [sum(items_sold.sales)] }
+    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(items_sold.sales) filter(true:Boolean)] }
+      └─BatchHashAgg { group_key: [items_sold.size_expanded, items_sold.brand_expanded, flag], aggs: [sum(items_sold.sales) filter(true:Boolean)] }
         └─BatchExchange { order: [], dist: HashShard(items_sold.size_expanded, items_sold.brand_expanded, flag) }
-          └─BatchExpand { column_subsets: [[items_sold.size], [items_sold.brand], []] }
-            └─BatchProject { exprs: [items_sold.size, items_sold.brand, items_sold.sales] }
-              └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+          └─BatchUnion { all: true }
+            ├─BatchExchange { order: [], dist: Single }
+            │ └─BatchProject { exprs: [items_sold.size_expanded, items_sold.brand_expanded, items_sold.sales, flag, true:Boolean] }
+            │   └─BatchExpand { column_subsets: [[items_sold.size], [items_sold.brand], []] }
+            │     └─BatchProject { exprs: [items_sold.size, items_sold.brand, items_sold.sales] }
+            │       └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+            └─BatchValues { rows: [[null:Varchar, null:Varchar, null:Int32, 2:Int64, false:Boolean]] }
   stream_plan: |-
     StreamMaterialize { columns: [brand, size, sum, flag(hidden)], stream_key: [size, brand, flag], pk_columns: [size, brand, flag], pk_conflict: NoCheck }
-    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(items_sold.sales) = 0:Int64), null:Int64, sum(items_sold.sales)) as $expr1, flag] }
-      └─StreamHashAgg { group_key: [items_sold.size_expanded, items_sold.brand_expanded, flag], aggs: [sum(items_sold.sales), count(items_sold.sales), count] }
+    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(items_sold.sales) filter(true:Boolean) = 0:Int64), null:Int64, sum(items_sold.sales) filter(true:Boolean)) as $expr1, flag] }
+      └─StreamHashAgg { group_key: [items_sold.size_expanded, items_sold.brand_expanded, flag], aggs: [sum(items_sold.sales) filter(true:Boolean), count(items_sold.sales) filter(true:Boolean), count] }
         └─StreamExchange { dist: HashShard(items_sold.size_expanded, items_sold.brand_expanded, flag) }
-          └─StreamExpand { column_subsets: [[items_sold.size], [items_sold.brand], []] }
-            └─StreamProject { exprs: [items_sold.size, items_sold.brand, items_sold.sales, items_sold._row_id] }
-              └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+          └─StreamUnion { all: true }
+            ├─StreamExchange { dist: HashShard(items_sold._row_id, flag, 0:Int32) }
+            │ └─StreamProject { exprs: [items_sold.size_expanded, items_sold.brand_expanded, items_sold.sales, flag, true:Boolean, items_sold._row_id, flag, 0:Int32] }
+            │   └─StreamExpand { column_subsets: [[items_sold.size], [items_sold.brand], []] }
+            │     └─StreamProject { exprs: [items_sold.size, items_sold.brand, items_sold.sales, items_sold._row_id] }
+            │       └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+            └─StreamExchange { dist: HashShard(null:Serial, _row_id, 1:Int32) }
+              └─StreamProject { exprs: [items_sold.size_expanded, items_sold.brand_expanded, items_sold.sales, flag, true:Boolean, null:Serial, _row_id, 1:Int32] }
+                └─StreamValues { rows: [[null:Varchar, null:Varchar, null:Int32, 2:Int64, false:Boolean, 0:Int64]] }
 - name: grouping agg calls
   sql: |
     create table items_sold (brand varchar, size varchar, sales int);
     SELECT brand, size, sum(sales), grouping(brand) g1, grouping(size) g2, grouping(brand,size) g3, count(distinct sales) FROM items_sold GROUP BY GROUPING SETS ((brand), (size), ());
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
-    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(sum(items_sold.sales)), Case((0:Int64 = flag), 0:Int32, (1:Int64 = flag), 1:Int32, (2:Int64 = flag), 1:Int32) as $expr1, Case((0:Int64 = flag), 1:Int32, (1:Int64 = flag), 0:Int32, (2:Int64 = flag), 1:Int32) as $expr2, Case((0:Int64 = flag), 1:Int32, (1:Int64 = flag), 2:Int32, (2:Int64 = flag), 3:Int32) as $expr3, count(items_sold.sales)] }
-      └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(sum(items_sold.sales)), count(items_sold.sales)] }
+    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(sum(items_sold.sales) filter(true:Boolean)), Case((0:Int64 = flag), 0:Int32, (1:Int64 = flag), 1:Int32, (2:Int64 = flag), 1:Int32) as $expr1, Case((0:Int64 = flag), 1:Int32, (1:Int64 = flag), 0:Int32, (2:Int64 = flag), 1:Int32) as $expr2, Case((0:Int64 = flag), 1:Int32, (1:Int64 = flag), 2:Int32, (2:Int64 = flag), 3:Int32) as $expr3, count(items_sold.sales) filter((count filter(true:Boolean) > 0:Int64))] }
+      └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(sum(items_sold.sales) filter(true:Boolean)), count(items_sold.sales) filter((count filter(true:Boolean) > 0:Int64))] }
         └─BatchExchange { order: [], dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
-          └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag], aggs: [sum(items_sold.sales)] }
+          └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag], aggs: [sum(items_sold.sales) filter(true:Boolean), count filter(true:Boolean)] }
             └─BatchExchange { order: [], dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag) }
-              └─BatchExpand { column_subsets: [[items_sold.brand], [items_sold.size], []] }
-                └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+              └─BatchUnion { all: true }
+                ├─BatchExchange { order: [], dist: Single }
+                │ └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean] }
+                │   └─BatchExpand { column_subsets: [[items_sold.brand], [items_sold.size], []] }
+                │     └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+                └─BatchValues { rows: [[null:Varchar, null:Varchar, null:Int32, 2:Int64, false:Boolean]] }
   stream_plan: |-
     StreamMaterialize { columns: [brand, size, sum, g1, g2, g3, count, flag(hidden)], stream_key: [brand, size, flag], pk_columns: [brand, size, flag], pk_conflict: NoCheck }
-    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(distinct items_sold.sales) = 0:Int64), null:Int64, sum(items_sold.sales)) as $expr1, Case((0:Int64 = flag), 0:Int32, (1:Int64 = flag), 1:Int32, (2:Int64 = flag), 1:Int32) as $expr2, Case((0:Int64 = flag), 1:Int32, (1:Int64 = flag), 0:Int32, (2:Int64 = flag), 1:Int32) as $expr3, Case((0:Int64 = flag), 1:Int32, (1:Int64 = flag), 2:Int32, (2:Int64 = flag), 3:Int32) as $expr4, count(distinct items_sold.sales), flag] }
-      └─StreamHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales), count(distinct items_sold.sales), count] }
+    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(distinct items_sold.sales) filter(true:Boolean) = 0:Int64), null:Int64, sum(items_sold.sales) filter(true:Boolean)) as $expr1, Case((0:Int64 = flag), 0:Int32, (1:Int64 = flag), 1:Int32, (2:Int64 = flag), 1:Int32) as $expr2, Case((0:Int64 = flag), 1:Int32, (1:Int64 = flag), 0:Int32, (2:Int64 = flag), 1:Int32) as $expr3, Case((0:Int64 = flag), 1:Int32, (1:Int64 = flag), 2:Int32, (2:Int64 = flag), 3:Int32) as $expr4, count(distinct items_sold.sales) filter(true:Boolean), flag] }
+      └─StreamHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales) filter(true:Boolean), count(distinct items_sold.sales) filter(true:Boolean), count] }
         └─StreamExchange { dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
-          └─StreamExpand { column_subsets: [[items_sold.brand], [items_sold.size], []] }
-            └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+          └─StreamUnion { all: true }
+            ├─StreamExchange { dist: HashShard(items_sold._row_id, flag, 0:Int32) }
+            │ └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean, items_sold._row_id, flag, 0:Int32] }
+            │   └─StreamExpand { column_subsets: [[items_sold.brand], [items_sold.size], []] }
+            │     └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+            └─StreamExchange { dist: HashShard(null:Serial, _row_id, 1:Int32) }
+              └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean, null:Serial, _row_id, 1:Int32] }
+                └─StreamValues { rows: [[null:Varchar, null:Varchar, null:Int32, 2:Int64, false:Boolean, 0:Int64]] }
+- name: grouping without arguments
+  sql: |
+    SELECT GROUPING();
+  planner_error: 'Invalid input syntax: GROUPING requires at least one argument'
 - name: too many arguments for grouping error
   sql: |
     create table items_sold (brand varchar, size varchar, sales int);
@@ -95,105 +139,240 @@
     SELECT brand, size, sum(sales) FROM items_sold GROUP BY ROLLUP(brand, size);
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
-    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(items_sold.sales)] }
-      └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales)] }
+    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(items_sold.sales) filter(true:Boolean)] }
+      └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales) filter(true:Boolean)] }
         └─BatchExchange { order: [], dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
-          └─BatchExpand { column_subsets: [[], [items_sold.brand], [items_sold.brand, items_sold.size]] }
-            └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+          └─BatchUnion { all: true }
+            ├─BatchExchange { order: [], dist: Single }
+            │ └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean] }
+            │   └─BatchExpand { column_subsets: [[], [items_sold.brand], [items_sold.brand, items_sold.size]] }
+            │     └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+            └─BatchValues { rows: [[null:Varchar, null:Varchar, null:Int32, 0:Int64, false:Boolean]] }
   stream_plan: |-
     StreamMaterialize { columns: [brand, size, sum, flag(hidden)], stream_key: [brand, size, flag], pk_columns: [brand, size, flag], pk_conflict: NoCheck }
-    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(items_sold.sales) = 0:Int64), null:Int64, sum(items_sold.sales)) as $expr1, flag] }
-      └─StreamHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales), count(items_sold.sales), count] }
+    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(items_sold.sales) filter(true:Boolean) = 0:Int64), null:Int64, sum(items_sold.sales) filter(true:Boolean)) as $expr1, flag] }
+      └─StreamHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales) filter(true:Boolean), count(items_sold.sales) filter(true:Boolean), count] }
         └─StreamExchange { dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
-          └─StreamExpand { column_subsets: [[], [items_sold.brand], [items_sold.brand, items_sold.size]] }
-            └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+          └─StreamUnion { all: true }
+            ├─StreamExchange { dist: HashShard(items_sold._row_id, flag, 0:Int32) }
+            │ └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean, items_sold._row_id, flag, 0:Int32] }
+            │   └─StreamExpand { column_subsets: [[], [items_sold.brand], [items_sold.brand, items_sold.size]] }
+            │     └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+            └─StreamExchange { dist: HashShard(null:Serial, _row_id, 1:Int32) }
+              └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean, null:Serial, _row_id, 1:Int32] }
+                └─StreamValues { rows: [[null:Varchar, null:Varchar, null:Int32, 0:Int64, false:Boolean, 0:Int64]] }
 - name: rollup2
   sql: |
     create table items_sold (brand varchar, size varchar, sales int);
     SELECT brand, size, sum(sales) FROM items_sold GROUP BY ROLLUP((brand, size));
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
-    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(items_sold.sales)] }
-      └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales)] }
+    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(items_sold.sales) filter(true:Boolean)] }
+      └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales) filter(true:Boolean)] }
         └─BatchExchange { order: [], dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
-          └─BatchExpand { column_subsets: [[], [items_sold.brand, items_sold.size]] }
-            └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+          └─BatchUnion { all: true }
+            ├─BatchExchange { order: [], dist: Single }
+            │ └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean] }
+            │   └─BatchExpand { column_subsets: [[], [items_sold.brand, items_sold.size]] }
+            │     └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+            └─BatchValues { rows: [[null:Varchar, null:Varchar, null:Int32, 0:Int64, false:Boolean]] }
   stream_plan: |-
     StreamMaterialize { columns: [brand, size, sum, flag(hidden)], stream_key: [brand, size, flag], pk_columns: [brand, size, flag], pk_conflict: NoCheck }
-    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(items_sold.sales) = 0:Int64), null:Int64, sum(items_sold.sales)) as $expr1, flag] }
-      └─StreamHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales), count(items_sold.sales), count] }
+    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(items_sold.sales) filter(true:Boolean) = 0:Int64), null:Int64, sum(items_sold.sales) filter(true:Boolean)) as $expr1, flag] }
+      └─StreamHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales) filter(true:Boolean), count(items_sold.sales) filter(true:Boolean), count] }
         └─StreamExchange { dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
-          └─StreamExpand { column_subsets: [[], [items_sold.brand, items_sold.size]] }
-            └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+          └─StreamUnion { all: true }
+            ├─StreamExchange { dist: HashShard(items_sold._row_id, flag, 0:Int32) }
+            │ └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean, items_sold._row_id, flag, 0:Int32] }
+            │   └─StreamExpand { column_subsets: [[], [items_sold.brand, items_sold.size]] }
+            │     └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+            └─StreamExchange { dist: HashShard(null:Serial, _row_id, 1:Int32) }
+              └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean, null:Serial, _row_id, 1:Int32] }
+                └─StreamValues { rows: [[null:Varchar, null:Varchar, null:Int32, 0:Int64, false:Boolean, 0:Int64]] }
 - name: cube1
   sql: |
     create table items_sold (brand varchar, size varchar, sales int);
     SELECT brand, size, sum(sales) FROM items_sold GROUP BY CUBE(brand, size);
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
-    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(items_sold.sales)] }
-      └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales)] }
+    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(items_sold.sales) filter(true:Boolean)] }
+      └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales) filter(true:Boolean)] }
         └─BatchExchange { order: [], dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
-          └─BatchExpand { column_subsets: [[], [items_sold.brand], [items_sold.size], [items_sold.brand, items_sold.size]] }
-            └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+          └─BatchUnion { all: true }
+            ├─BatchExchange { order: [], dist: Single }
+            │ └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean] }
+            │   └─BatchExpand { column_subsets: [[], [items_sold.brand], [items_sold.size], [items_sold.brand, items_sold.size]] }
+            │     └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+            └─BatchValues { rows: [[null:Varchar, null:Varchar, null:Int32, 0:Int64, false:Boolean]] }
   stream_plan: |-
     StreamMaterialize { columns: [brand, size, sum, flag(hidden)], stream_key: [brand, size, flag], pk_columns: [brand, size, flag], pk_conflict: NoCheck }
-    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(items_sold.sales) = 0:Int64), null:Int64, sum(items_sold.sales)) as $expr1, flag] }
-      └─StreamHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales), count(items_sold.sales), count] }
+    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(items_sold.sales) filter(true:Boolean) = 0:Int64), null:Int64, sum(items_sold.sales) filter(true:Boolean)) as $expr1, flag] }
+      └─StreamHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales) filter(true:Boolean), count(items_sold.sales) filter(true:Boolean), count] }
         └─StreamExchange { dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
-          └─StreamExpand { column_subsets: [[], [items_sold.brand], [items_sold.size], [items_sold.brand, items_sold.size]] }
-            └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+          └─StreamUnion { all: true }
+            ├─StreamExchange { dist: HashShard(items_sold._row_id, flag, 0:Int32) }
+            │ └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean, items_sold._row_id, flag, 0:Int32] }
+            │   └─StreamExpand { column_subsets: [[], [items_sold.brand], [items_sold.size], [items_sold.brand, items_sold.size]] }
+            │     └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+            └─StreamExchange { dist: HashShard(null:Serial, _row_id, 1:Int32) }
+              └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean, null:Serial, _row_id, 1:Int32] }
+                └─StreamValues { rows: [[null:Varchar, null:Varchar, null:Int32, 0:Int64, false:Boolean, 0:Int64]] }
 - name: cube2
   sql: |
     create table items_sold (brand varchar, size varchar, sales int);
     SELECT brand, size, sum(sales) FROM items_sold GROUP BY CUBE(brand, size, size);
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
-    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(items_sold.sales)] }
-      └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales)] }
+    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(items_sold.sales) filter(true:Boolean)] }
+      └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales) filter(true:Boolean)] }
         └─BatchExchange { order: [], dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
-          └─BatchExpand { column_subsets: [[], [items_sold.brand], [items_sold.size], [items_sold.size], [items_sold.brand, items_sold.size], [items_sold.brand, items_sold.size], [items_sold.size], [items_sold.brand, items_sold.size]] }
-            └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+          └─BatchUnion { all: true }
+            ├─BatchExchange { order: [], dist: Single }
+            │ └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean] }
+            │   └─BatchExpand { column_subsets: [[], [items_sold.brand], [items_sold.size], [items_sold.size], [items_sold.brand, items_sold.size], [items_sold.brand, items_sold.size], [items_sold.size], [items_sold.brand, items_sold.size]] }
+            │     └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+            └─BatchValues { rows: [[null:Varchar, null:Varchar, null:Int32, 0:Int64, false:Boolean]] }
   stream_plan: |-
     StreamMaterialize { columns: [brand, size, sum, flag(hidden)], stream_key: [brand, size, flag], pk_columns: [brand, size, flag], pk_conflict: NoCheck }
-    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(items_sold.sales) = 0:Int64), null:Int64, sum(items_sold.sales)) as $expr1, flag] }
-      └─StreamHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales), count(items_sold.sales), count] }
+    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(items_sold.sales) filter(true:Boolean) = 0:Int64), null:Int64, sum(items_sold.sales) filter(true:Boolean)) as $expr1, flag] }
+      └─StreamHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales) filter(true:Boolean), count(items_sold.sales) filter(true:Boolean), count] }
         └─StreamExchange { dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
-          └─StreamExpand { column_subsets: [[], [items_sold.brand], [items_sold.size], [items_sold.size], [items_sold.brand, items_sold.size], [items_sold.brand, items_sold.size], [items_sold.size], [items_sold.brand, items_sold.size]] }
-            └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+          └─StreamUnion { all: true }
+            ├─StreamExchange { dist: HashShard(items_sold._row_id, flag, 0:Int32) }
+            │ └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean, items_sold._row_id, flag, 0:Int32] }
+            │   └─StreamExpand { column_subsets: [[], [items_sold.brand], [items_sold.size], [items_sold.size], [items_sold.brand, items_sold.size], [items_sold.brand, items_sold.size], [items_sold.size], [items_sold.brand, items_sold.size]] }
+            │     └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+            └─StreamExchange { dist: HashShard(null:Serial, _row_id, 1:Int32) }
+              └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean, null:Serial, _row_id, 1:Int32] }
+                └─StreamValues { rows: [[null:Varchar, null:Varchar, null:Int32, 0:Int64, false:Boolean, 0:Int64]] }
 - name: cube3
   sql: |
     create table items_sold (brand varchar, size varchar, sales int);
     SELECT brand, size, sum(sales) FROM items_sold GROUP BY CUBE((brand, size), size);
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
-    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(items_sold.sales)] }
-      └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales)] }
+    └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, sum(items_sold.sales) filter(true:Boolean)] }
+      └─BatchHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales) filter(true:Boolean)] }
         └─BatchExchange { order: [], dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
-          └─BatchExpand { column_subsets: [[], [items_sold.brand, items_sold.size], [items_sold.size], [items_sold.brand, items_sold.size]] }
-            └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+          └─BatchUnion { all: true }
+            ├─BatchExchange { order: [], dist: Single }
+            │ └─BatchProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean] }
+            │   └─BatchExpand { column_subsets: [[], [items_sold.brand, items_sold.size], [items_sold.size], [items_sold.brand, items_sold.size]] }
+            │     └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales], distribution: SomeShard }
+            └─BatchValues { rows: [[null:Varchar, null:Varchar, null:Int32, 0:Int64, false:Boolean]] }
   stream_plan: |-
     StreamMaterialize { columns: [brand, size, sum, flag(hidden)], stream_key: [brand, size, flag], pk_columns: [brand, size, flag], pk_conflict: NoCheck }
-    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(items_sold.sales) = 0:Int64), null:Int64, sum(items_sold.sales)) as $expr1, flag] }
-      └─StreamHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales), count(items_sold.sales), count] }
+    └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, Case((count(items_sold.sales) filter(true:Boolean) = 0:Int64), null:Int64, sum(items_sold.sales) filter(true:Boolean)) as $expr1, flag] }
+      └─StreamHashAgg { group_key: [items_sold.brand_expanded, items_sold.size_expanded, flag], aggs: [sum(items_sold.sales) filter(true:Boolean), count(items_sold.sales) filter(true:Boolean), count] }
         └─StreamExchange { dist: HashShard(items_sold.brand_expanded, items_sold.size_expanded, flag) }
-          └─StreamExpand { column_subsets: [[], [items_sold.brand, items_sold.size], [items_sold.size], [items_sold.brand, items_sold.size]] }
-            └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+          └─StreamUnion { all: true }
+            ├─StreamExchange { dist: HashShard(items_sold._row_id, flag, 0:Int32) }
+            │ └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean, items_sold._row_id, flag, 0:Int32] }
+            │   └─StreamExpand { column_subsets: [[], [items_sold.brand, items_sold.size], [items_sold.size], [items_sold.brand, items_sold.size]] }
+            │     └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.size, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+            └─StreamExchange { dist: HashShard(null:Serial, _row_id, 1:Int32) }
+              └─StreamProject { exprs: [items_sold.brand_expanded, items_sold.size_expanded, items_sold.sales, flag, true:Boolean, null:Serial, _row_id, 1:Int32] }
+                └─StreamValues { rows: [[null:Varchar, null:Varchar, null:Int32, 0:Int64, false:Boolean, 0:Int64]] }
 - name: only one set in grouping sets
   sql: |
     create table items_sold (brand varchar, size varchar, sales int);
     SELECT brand, sum(sales) FROM items_sold GROUP BY GROUPING SETS(brand);
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
-    └─BatchProject { exprs: [items_sold.brand, sum(null:Int32)] }
-      └─BatchHashAgg { group_key: [items_sold.brand, 0:Int64], aggs: [sum(null:Int32)] }
+    └─BatchProject { exprs: [items_sold.brand, sum(items_sold.sales)] }
+      └─BatchHashAgg { group_key: [items_sold.brand, 0:Int64], aggs: [sum(items_sold.sales)] }
         └─BatchExchange { order: [], dist: HashShard(items_sold.brand, 0:Int64) }
-          └─BatchProject { exprs: [items_sold.brand, null:Int32, 0:Int64] }
-            └─BatchScan { table: items_sold, columns: [items_sold.brand], distribution: SomeShard }
+          └─BatchProject { exprs: [items_sold.brand, items_sold.sales, 0:Int64] }
+            └─BatchScan { table: items_sold, columns: [items_sold.brand, items_sold.sales], distribution: SomeShard }
   stream_plan: |-
     StreamMaterialize { columns: [brand, sum, 0:Int64(hidden)], stream_key: [brand, 0:Int64], pk_columns: [brand, 0:Int64], pk_conflict: NoCheck }
-    └─StreamProject { exprs: [items_sold.brand, Case((count(null:Int32) = 0:Int64), null:Int64, sum(null:Int32)) as $expr1, 0:Int64] }
-      └─StreamHashAgg { group_key: [items_sold.brand, 0:Int64], aggs: [sum(null:Int32), count(null:Int32), count] }
+    └─StreamProject { exprs: [items_sold.brand, Case((count(items_sold.sales) = 0:Int64), null:Int64, sum(items_sold.sales)) as $expr1, 0:Int64] }
+      └─StreamHashAgg { group_key: [items_sold.brand, 0:Int64], aggs: [sum(items_sold.sales), count(items_sold.sales), count] }
         └─StreamExchange { dist: HashShard(items_sold.brand, 0:Int64) }
-          └─StreamProject { exprs: [items_sold.brand, null:Int32, 0:Int64, items_sold._row_id] }
-            └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+          └─StreamProject { exprs: [items_sold.brand, items_sold.sales, 0:Int64, items_sold._row_id] }
+            └─StreamTableScan { table: items_sold, columns: [items_sold.brand, items_sold.sales, items_sold._row_id], stream_scan_type: SnapshotBackfill, stream_key: [items_sold._row_id], pk: [_row_id], dist: UpstreamHashShard(items_sold._row_id) }
+- name: single empty grouping set on filtered input
+  sql: |
+    create table t(v int);
+    SELECT count(*), sum(v) FROM t WHERE v < 0 GROUP BY GROUPING SETS (());
+  batch_plan: |-
+    BatchSimpleAgg { aggs: [sum0(count), sum(sum(t.v))] }
+    └─BatchExchange { order: [], dist: Single }
+      └─BatchSimpleAgg { aggs: [count, sum(t.v)] }
+        └─BatchFilter { predicate: (t.v < 0:Int32) }
+          └─BatchScan { table: t, columns: [t.v], distribution: SomeShard }
+  stream_plan: |-
+    StreamMaterialize { columns: [count, sum], stream_key: [], pk_columns: [], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [sum0(count), Case((sum0(count(t.v)) = 0:Int64), null:Int64, sum(sum(t.v))) as $expr1] }
+      └─StreamSimpleAgg [append_only] { aggs: [sum0(count), sum(sum(t.v)), sum0(count(t.v)), count] }
+        └─StreamExchange { dist: Single }
+          └─StreamStatelessSimpleAgg { aggs: [count, sum(t.v), count(t.v)] }
+            └─StreamFilter { predicate: (t.v < 0:Int32) }
+              └─StreamTableScan { table: t, columns: [t.v, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: duplicate empty grouping sets on filtered input
+  sql: |
+    create table t(v int);
+    SELECT count(*) FROM t WHERE v < 0 GROUP BY GROUPING SETS ((), ());
+  batch_plan: |-
+    BatchProject { exprs: [sum0(count)] }
+    └─BatchExpand { column_subsets: [[], []] }
+      └─BatchSimpleAgg { aggs: [sum0(count)] }
+        └─BatchExchange { order: [], dist: Single }
+          └─BatchSimpleAgg { aggs: [count] }
+            └─BatchProject { exprs: [] }
+              └─BatchFilter { predicate: (t.v < 0:Int32) }
+                └─BatchScan { table: t, columns: [t.v], distribution: SomeShard }
+  stream_plan: |-
+    StreamMaterialize { columns: [count, flag(hidden)], stream_key: [flag], pk_columns: [flag], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [sum0(count), flag] }
+      └─StreamExpand { column_subsets: [[], []] }
+        └─StreamProject { exprs: [sum0(count)] }
+          └─StreamSimpleAgg [append_only] { aggs: [sum0(count), count] }
+            └─StreamExchange { dist: Single }
+              └─StreamStatelessSimpleAgg { aggs: [count] }
+                └─StreamProject { exprs: [t._row_id] }
+                  └─StreamFilter { predicate: (t.v < 0:Int32) }
+                    └─StreamTableScan { table: t, columns: [t._row_id, t.v], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+- name: duplicate empty grouping sets without aggregate calls
+  sql: |
+    create table t(v int);
+    SELECT 7 AS c FROM t GROUP BY GROUPING SETS ((), ());
+  batch_plan: 'BatchValues { rows: [[7:Int32], [7:Int32]] }'
+  stream_plan: |-
+    StreamMaterialize { columns: [c, _row_id(hidden)], stream_key: [_row_id], pk_columns: [_row_id], pk_conflict: NoCheck }
+    └─StreamValues { rows: [[7:Int32, 0:Int64], [7:Int32, 1:Int64]] }
+- name: mixed grouping sets keep the original flags and evaluate the input once
+  sql: |
+    create table t(k int, v int);
+    SELECT k, grouping(k), count(*), sum(v) FILTER (WHERE k IS NULL)
+    FROM t WHERE random() < 0.5 GROUP BY GROUPING SETS ((), (k), ());
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchProject { exprs: [t.k_expanded, Case((0:Int64 = flag), 1:Int32, (1:Int64 = flag), 0:Int32, (2:Int64 = flag), 1:Int32) as $expr1, count filter(true:Boolean), sum(t.v) filter(Case(true:Boolean, IsNull(t.k), false:Boolean))] }
+      └─BatchHashAgg { group_key: [t.k_expanded, flag], aggs: [count filter(true:Boolean), sum(t.v) filter(Case(true:Boolean, IsNull(t.k), false:Boolean))] }
+        └─BatchExchange { order: [], dist: HashShard(t.k_expanded, flag) }
+          └─BatchUnion { all: true }
+            ├─BatchExchange { order: [], dist: Single }
+            │ └─BatchProject { exprs: [t.k_expanded, t.k, t.v, flag, true:Boolean] }
+            │   └─BatchExpand { column_subsets: [[], [t.k], []] }
+            │     └─BatchFilter { predicate: (Random < 0.5:Float64) }
+            │       └─BatchScan { table: t, columns: [t.k, t.v], distribution: SomeShard }
+            └─BatchValues { rows: [[null:Int32, null:Int32, null:Int32, 0:Int64, false:Boolean], [null:Int32, null:Int32, null:Int32, 2:Int64, false:Boolean]] }
+- name: mixed grouping sets keep duplicate totals after retractions
+  sql: |
+    create table t(k int, v int);
+    SELECT k, grouping(k), count(*), sum(v) FILTER (WHERE k IS NULL)
+    FROM t GROUP BY GROUPING SETS ((), (k), ());
+  stream_plan: |-
+    StreamMaterialize { columns: [k, grouping, count, sum, flag(hidden)], stream_key: [k, flag], pk_columns: [k, flag], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [t.k_expanded, Case((0:Int64 = flag), 1:Int32, (1:Int64 = flag), 0:Int32, (2:Int64 = flag), 1:Int32) as $expr1, count filter(true:Boolean), Case((count(t.v) filter(Case(true:Boolean, IsNull(t.k), false:Boolean)) = 0:Int64), null:Int64, sum(t.v) filter(Case(true:Boolean, IsNull(t.k), false:Boolean))) as $expr2, flag] }
+      └─StreamHashAgg { group_key: [t.k_expanded, flag], aggs: [count filter(true:Boolean), sum(t.v) filter(Case(true:Boolean, IsNull(t.k), false:Boolean)), count(t.v) filter(Case(true:Boolean, IsNull(t.k), false:Boolean)), count] }
+        └─StreamExchange { dist: HashShard(t.k_expanded, flag) }
+          └─StreamUnion { all: true }
+            ├─StreamExchange { dist: HashShard(t._row_id, flag, 0:Int32) }
+            │ └─StreamProject { exprs: [t.k_expanded, t.k, t.v, flag, true:Boolean, t._row_id, flag, 0:Int32] }
+            │   └─StreamExpand { column_subsets: [[], [t.k], []] }
+            │     └─StreamTableScan { table: t, columns: [t.k, t.v, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }
+            └─StreamExchange { dist: HashShard(null:Serial, _row_id, 1:Int32) }
+              └─StreamProject { exprs: [t.k_expanded, t.k, t.v, flag, true:Boolean, null:Serial, _row_id, 1:Int32] }
+                └─StreamValues { rows: [[null:Int32, null:Int32, null:Int32, 0:Int64, false:Boolean, 0:Int64], [null:Int32, null:Int32, null:Int32, 2:Int64, false:Boolean, 1:Int64]] }

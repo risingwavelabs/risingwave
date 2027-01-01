@@ -4,6 +4,30 @@ SET RW_IMPLICIT_FLUSH TO true;
 statement ok
 create table items_sold (brand varchar, size varchar, sales int);
 
+query III
+SELECT count(*), sum(sales), count(DISTINCT sales)
+FROM items_sold GROUP BY GROUPING SETS (());
+----
+0 NULL 0
+
+query I
+SELECT 7 FROM items_sold GROUP BY GROUPING SETS ((), ());
+----
+7
+7
+
+query TIIII
+SELECT brand, grouping(brand), count(*), sum(sales), count(DISTINCT sales)
+FROM items_sold GROUP BY GROUPING SETS ((), (brand), ()) HAVING count(*) = 0;
+----
+NULL 1 0 NULL 0
+NULL 1 0 NULL 0
+
+query TTI
+SELECT brand, size, grouping(brand, size) FROM items_sold GROUP BY CUBE(brand, size);
+----
+NULL NULL 3
+
 statement ok
 insert into items_sold values ('Foo', 'L', 10),('Foo', 'M', 20),('Bar', 'M', 15),('Bar', 'L', '5');
 
@@ -21,6 +45,51 @@ SELECT count(*) FROM items_sold GROUP BY GROUPING SETS ((), ());
 ----
 4
 4
+
+statement error GROUPING requires at least one argument
+SELECT GROUPING() FROM items_sold GROUP BY GROUPING SETS ((), ());
+
+query III
+SELECT count(*), sum(sales), count(DISTINCT sales)
+FROM items_sold WHERE sales < 0 GROUP BY GROUPING SETS ((), ());
+----
+0 NULL 0
+0 NULL 0
+
+query I
+SELECT count(*) FROM items_sold WHERE sales < 0
+GROUP BY GROUPING SETS ((), ()) HAVING count(*) > 0;
+----
+
+query TII rowsort
+SELECT brand, sum(sales), sum(sales) FILTER (WHERE size = 'L')
+FROM items_sold GROUP BY GROUPING SETS ((brand));
+----
+Bar 20 5
+Foo 30 10
+
+# Evaluating the aggregate filter on a synthetic row would divide by zero.
+query TTIIII
+SELECT brand, size, grouping(brand, size), count(*), sum(sales),
+       count(*) FILTER (WHERE 100 / coalesce(sales, 0) > 0)
+FROM items_sold WHERE sales < 0 GROUP BY ROLLUP(brand, size);
+----
+NULL NULL 3 0 NULL 0
+
+statement ok
+insert into items_sold values (NULL, 'L', 30);
+
+# A real NULL key must stay separate from both grand totals.
+query TIIIT rowsort
+SELECT brand, grouping(brand), count(*), count(*) FILTER (WHERE brand IS NULL),
+       array_agg(sales ORDER BY sales)
+FROM items_sold GROUP BY GROUPING SETS ((), (brand), ());
+----
+Bar 0 2 0 {5,15}
+Foo 0 2 0 {10,20}
+NULL 0 1 1 {30}
+NULL 1 5 1 {5,10,15,20,30}
+NULL 1 5 1 {5,10,15,20,30}
 
 statement ok
 drop table items_sold;

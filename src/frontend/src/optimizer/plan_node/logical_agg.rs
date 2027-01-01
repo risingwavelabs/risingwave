@@ -954,6 +954,12 @@ impl LogicalAggBuilder {
         }
 
         if matches!(agg_call.agg_type, AggType::Builtin(PbAggKind::Grouping)) {
+            if agg_call.args.is_empty() {
+                return Err(ErrorCode::InvalidInputSyntax(
+                    "GROUPING requires at least one argument".into(),
+                )
+                .into());
+            }
             if self.grouping_sets.is_empty() {
                 return Err(ErrorCode::NotSupported(
                     "GROUPING must be used in a query with grouping sets".into(),
