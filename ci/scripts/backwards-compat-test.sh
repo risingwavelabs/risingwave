@@ -108,7 +108,9 @@ download_release_connector_artifact() {
   local url="https://github.com/risingwavelabs/risingwave/releases/download/v${version}/${tarball}"
   echo "--- Try downloading pre-built Java connector for $version"
   rm -f "$tarball"
-  if ! wget --no-verbose "$url" -O "$tarball"; then
+  if [[ "${RW_ENTERPRISE_PR:-}" == 1 ]]; then
+    cp "/seed/releases/$tarball" "$tarball" || exit 1
+  elif ! wget --no-verbose "$url" -O "$tarball"; then
     rm -f "$tarball"
     return 1
   fi
@@ -137,7 +139,10 @@ setup_release_cluster() {
   local url="https://github.com/risingwavelabs/risingwave/releases/download/v${version}/${archive}"
   local enable_build_rust="false"
   rm -f "$archive"
-  if ! wget --no-verbose "$url" -O "$archive"; then
+  if [[ "${RW_ENTERPRISE_PR:-}" == 1 ]]; then
+    cp "/seed/releases/$archive" "$archive"
+  fi
+  if [[ "${RW_ENTERPRISE_PR:-}" != 1 ]] && ! wget --no-verbose "$url" -O "$archive"; then
     rm -f "$archive"
     echo "Failed to download ${version} from github releases, build from source later during \`risedev d\`"
     enable_build_rust="true"
@@ -201,7 +206,15 @@ setup_new_cluster() {
 main() {
   set -euo pipefail
   # Make sure we have all the branches
-  git fetch --all
+  if [[ "${RW_ENTERPRISE_PR:-}" == 1 ]]; then
+    while read -r tag commit; do
+      git index-pack --stdin < "/seed/releases/$tag.pack" >/dev/null
+      echo "$commit" >> .git/shallow
+      git tag "$tag" "$commit"
+    done < /seed/releases/refs
+  else
+    git fetch --all
+  fi
   get_rw_versions
 
   install_sqlserver_client

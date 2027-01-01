@@ -9,13 +9,22 @@ export RUST_BACKTRACE=1
 export ENABLE_TELEMETRY=false
 export RUSTC_WRAPPER=sccache
 export RUSTC_WORKSPACE_WRAPPER="${REPO_ROOT}/ci/scripts/rustc-workspace-wrapper.sh"
-export SCCACHE_BUCKET=rw-ci-sccache-bucket
-export SCCACHE_REGION=us-east-2
+if [[ "${RW_ENTERPRISE_PR:-}" == 1 ]]; then
+  unset SCCACHE_BUCKET SCCACHE_REGION
+  export SCCACHE_DIR="${REPO_ROOT}/.enterprise-sccache"
+else
+  export SCCACHE_BUCKET=rw-ci-sccache-bucket
+  export SCCACHE_REGION=us-east-2
+fi
 export SCCACHE_IDLE_TIMEOUT=0
 export CARGO_INCREMENTAL=0
 export CARGO_MAKE_PRINT_TIME_SUMMARY=true
 export MINIO_DOWNLOAD_BIN=https://rw-ci-deps-dist.s3.amazonaws.com/minio
 export MCLI_DOWNLOAD_BIN=https://rw-ci-deps-dist.s3.amazonaws.com/mc
+if [[ "${RW_ENTERPRISE_PR:-}" == 1 ]]; then
+  export MINIO_DOWNLOAD_BIN=file:///seed/bin/minio
+  export MCLI_DOWNLOAD_BIN=file:///seed/bin/mc
+fi
 export NEXTEST_HIDE_PROGRESS_BAR=true
 export RW_TELEMETRY_TYPE=test
 export RW_SECRET_STORE_PRIVATE_KEY_HEX="0123456789abcdef0123456789abcdef"
@@ -68,7 +77,9 @@ function exit_hook() {
 
   # Generate and upload coverage report on successful completion
   if [ $ret -eq 0 ]; then
-    generate_and_upload_coverage_report
+    if [[ "${RW_ENTERPRISE_PR:-}" != 1 ]]; then
+      generate_and_upload_coverage_report
+    fi
     exit 0
   fi
 
@@ -173,8 +184,10 @@ install_e2e_test_requirements() {
 
 install_sqlserver_client() {
   echo "--- Install sqlserver client"
-  curl https://packages.microsoft.com/keys/microsoft.asc | sudo apt-key add -
-  curl https://packages.microsoft.com/config/ubuntu/20.04/prod.list | sudo tee /etc/apt/sources.list.d/msprod.list
+  if [[ "${RW_ENTERPRISE_PR:-}" != 1 ]]; then
+    curl https://packages.microsoft.com/keys/microsoft.asc | sudo apt-key add -
+    curl https://packages.microsoft.com/config/ubuntu/20.04/prod.list | sudo tee /etc/apt/sources.list.d/msprod.list
+  fi
   apt-get update -y
   ACCEPT_EULA=Y DEBIAN_FRONTEND=noninteractive apt-get install -y mssql-tools unixodbc-dev
   export PATH="/opt/mssql-tools/bin/:$PATH"

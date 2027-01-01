@@ -24,8 +24,13 @@ shift $((OPTIND -1))
 sink_test_env_setup "$profile"
 
 
-echo "--- download clickhouse client"
-curl https://clickhouse.com/ | sh
+if [[ "${RW_ENTERPRISE_PR:-}" == 1 ]]; then
+    test -x /seed/bin/clickhouse-client
+    export PATH="/seed/bin:$PATH"
+else
+    echo "--- download clickhouse client"
+    curl https://clickhouse.com/ | sh
+fi
 sleep 2
 
 export CLICKHOUSE_HOST="clickhouse-server"

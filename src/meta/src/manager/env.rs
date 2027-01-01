@@ -462,6 +462,7 @@ impl MetaSrvEnv {
             );
         }
 
+        tracing::info!("Starting meta store migrations");
         let cluster_first_launch = meta_store_impl.up().await.context(
             "Failed to initialize the meta store, \
             this may happen if there's existing metadata incompatible with the current version of RisingWave, \
@@ -469,6 +470,8 @@ impl MetaSrvEnv {
             For a single-node deployment, you may want to reset all data by deleting the data directory, \
             typically located at `~/.risingwave`.",
         )?;
+
+        tracing::info!("Completed meta store migrations");
 
         let notification_manager =
             Arc::new(NotificationManager::new(meta_store_impl.clone()).await);

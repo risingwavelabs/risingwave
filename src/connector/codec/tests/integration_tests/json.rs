@@ -25,7 +25,7 @@ async fn test_json_schema_parse() {
         .unwrap()
         .to_string_lossy()
         .to_string();
-    let test_id_type_http_url = "https://gist.githubusercontent.com/yuhao-su/a1b23e4073b4f1ca4e614c89a785575d/raw/ec8ccd6b3bcf6fafe5c57173a4fdf4129c63625d/idType.txt";
+    let test_id_type_http_url = std::env::var("RW_SCHEMA_FIXTURE_URL").unwrap_or_else(|_| "https://gist.githubusercontent.com/yuhao-su/a1b23e4073b4f1ca4e614c89a785575d/raw/ec8ccd6b3bcf6fafe5c57173a4fdf4129c63625d/idType.txt".to_owned());
 
     let schema = format!(
         r##" {{

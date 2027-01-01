@@ -5,15 +5,23 @@ set -euo pipefail
 
 source ci/scripts/common.sh
 
+if [[ "${RW_ENTERPRISE_PR:-}" == 1 ]]; then
+    buildkite-agent artifact upload /seed/bin/nexmark-server
+    exit 0
+fi
+
 ############# INSTALL NEXMARK BENCH
 
 echo "--- Installing nexmark-bench"
 echo "CUR_DIR: $PWD"
 pushd ..
-git clone https://"$GITHUB_TOKEN"@github.com/risingwavelabs/nexmark-bench.git
+git clone https://github.com/risingwavelabs/nexmark-bench.git
 pushd nexmark-bench
-make install
-cp /risingwave/.cargo/bin/nexmark-server ./nexmark-server
+# Nexmark pins its own compiler. Do not feed it RisingWave's nightly
+# rustflags, wrappers or dependency resolution.
+env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER CARGO_HOME="$PWD/.cargo" \
+    cargo install --locked --path . --root "$PWD/install"
+cp ./install/bin/nexmark-server ./nexmark-server
 buildkite-agent artifact upload ./nexmark-server
 popd
 popd

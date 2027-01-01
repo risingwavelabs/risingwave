@@ -135,7 +135,9 @@ pub async fn rpc_serve(
     session_init: SessionInitConfig,
     shutdown: CancellationToken,
 ) -> MetaResult<()> {
+    tracing::info!("Connecting to meta store");
     let meta_store_impl = SqlMetaStore::connect(meta_store_backend.clone()).await?;
+    tracing::info!("Connected to meta store");
 
     let election_client = match meta_store_backend {
         MetaStoreBackend::Mem => {

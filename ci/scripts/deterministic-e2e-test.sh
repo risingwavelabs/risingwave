@@ -19,7 +19,12 @@ popd
 
 echo "--- Extract data for SqlSmith"
 pushd ./src/tests/sqlsmith/tests
-git clone https://"$GITHUB_TOKEN"@github.com/risingwavelabs/sqlsmith-query-snapshots.git
+if [[ "${RW_ENTERPRISE_PR:-}" == 1 ]]; then
+  # The trusted worker stages the private fixture without forwarding credentials.
+  tar -xf /inputs/sqlsmith-query-snapshots.tar
+else
+  git clone https://"$GITHUB_TOKEN"@github.com/risingwavelabs/sqlsmith-query-snapshots.git
+fi
 # FIXME(kwannoel): Uncomment this to stage changes. Should have a better approach.
 # pushd sqlsmith-query-snapshots
 # git checkout stage
