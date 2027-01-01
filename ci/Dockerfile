@@ -3,6 +3,7 @@
 # If you want to bump CI Docker image, please update BUILD_ENV_VERSION in .env #
 ################################################################################
 
+# Test only, do not merge: this line makes the "ci build images" step run on a PR against main.
 FROM ubuntu:24.04 AS risingwave-build-env
 
 ENV LANG=en_US.utf8
