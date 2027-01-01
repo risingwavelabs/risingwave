@@ -632,6 +632,49 @@ statement ok
 drop table t2;
 
 
+# asof left join: computed columns of the right side are NULL for the rows without a match
+
+statement ok
+create table t1 (v1 int, v2 int, v3 int primary key);
+
+statement ok
+create table t2 (v1 int, v2 int, v3 int primary key);
+
+statement ok
+create materialized view mv1 as SELECT t1.v3 t1_v3, t2.v3 t2_v3, t2.found, t2.v2_or_zero FROM t1 ASOF LEFT JOIN (SELECT *, true AS found, coalesce(v2, 0) AS v2_or_zero FROM t2) AS t2 ON t1.v1 = t2.v1 and t1.v2 > t2.v2;
+
+statement ok
+insert into t1 values (1, 2, 3), (2, 2, 4);
+
+statement ok
+insert into t2 values (1, 1, 5);
+
+query IIBI rowsort
+select * from mv1;
+----
+3 5 t 1
+4 NULL NULL NULL
+
+# The matched row loses its match
+statement ok
+delete from t2 where v3 = 5;
+
+query IIBI rowsort
+select * from mv1;
+----
+3 NULL NULL NULL
+4 NULL NULL NULL
+
+statement ok
+drop materialized view mv1;
+
+statement ok
+drop table t1;
+
+statement ok
+drop table t2;
+
+
 # eq_join_left PK tie with > (upper_bound path)
 # When multiple right rows share the same inequality key, eq_join_left picks the
 # row with the smallest PK. eq_join_right must agree on this tie-breaking rule.

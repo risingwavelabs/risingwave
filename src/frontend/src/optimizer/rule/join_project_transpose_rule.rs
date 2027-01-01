@@ -97,6 +97,7 @@ impl Rule<Logical> for JoinProjectTransposeRule {
             && join_type != JoinType::LeftAnti
             && join_type != JoinType::LeftSemi
             && join_type != JoinType::LeftOuter
+            && join_type != JoinType::AsofLeftOuter
             && join_type != JoinType::FullOuter
         {
             let (exprs, child) = project.clone().decompose();

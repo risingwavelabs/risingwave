@@ -63,6 +63,15 @@
   - stream_error
   - batch_error
 
+- name: asof left join should keep the projection of the right side below the join
+  sql:
+    CREATE TABLE t1(v1 varchar, v2 int, v3 int);
+    CREATE TABLE t2(v1 varchar, v2 int, v3 int);
+    SELECT t1.v1, t2.v2, t2.found FROM t1 ASOF LEFT JOIN (SELECT *, true AS found FROM t2) AS t2 ON t1.v1 = t2.v1 and t1.v2 < t2.v2;
+  expected_outputs:
+    - stream_plan
+    - batch_plan
+
 # asof lookup join
 - sql: |
     create table t (a int, b int);

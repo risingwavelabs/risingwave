@@ -117,6 +117,18 @@ ORDER BY e.id;
 2 1 50 60 600
 3 2 80 85 850
 
+# Computed columns of the right side are NULL for the rows without a match.
+query IIIBI
+SELECT e.id, r.ts, r.double_rate, r.found, r.rate_or_zero
+FROM events e ASOF LEFT JOIN
+  (SELECT *, rate * 2 AS double_rate, true AS found, coalesce(rate, 0) AS rate_or_zero FROM rates) r
+  ON e.asset_id = r.asset_id AND e.ts >= r.ts
+ORDER BY e.id;
+----
+1 90 1800 t 900
+2 30 600 t 300
+3 NULL NULL NULL NULL
+
 statement ok
 drop table events;
 
