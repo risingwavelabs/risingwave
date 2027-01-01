@@ -88,9 +88,10 @@ impl fmt::Display for AlterRateLimit {
 pub enum AlterTableOperation {
     /// `ADD <table_constraint>`
     AddConstraint(TableConstraint),
-    /// `ADD [ COLUMN ] <column_def>`
+    /// `ADD [ COLUMN ] [ IF NOT EXISTS ] <column_def>`
     AddColumn {
         column_def: ColumnDef,
+        if_not_exists: bool,
     },
     /// TODO: implement `DROP CONSTRAINT <name>`
     DropConstraint {
@@ -319,8 +320,10 @@ pub enum AlterSourceOperation {
     RenameSource {
         source_name: ObjectName,
     },
+    /// `ADD [ COLUMN ] [ IF NOT EXISTS ] <column_def>`
     AddColumn {
         column_def: ColumnDef,
+        if_not_exists: bool,
     },
     ChangeOwner {
         new_owner_name: Ident,
@@ -444,9 +447,15 @@ impl fmt::Display for AlterTableOperation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AlterTableOperation::AddConstraint(c) => write!(f, "ADD {}", c),
-            AlterTableOperation::AddColumn { column_def } => {
-                write!(f, "ADD COLUMN {}", column_def)
-            }
+            AlterTableOperation::AddColumn {
+                column_def,
+                if_not_exists,
+            } => write!(
+                f,
+                "ADD COLUMN {}{}",
+                if *if_not_exists { "IF NOT EXISTS " } else { "" },
+                column_def
+            ),
             AlterTableOperation::AlterColumn { column_name, op } => {
                 write!(f, "ALTER COLUMN {} {}", column_name, op)
             }
@@ -773,9 +782,15 @@ impl fmt::Display for AlterSourceOperation {
             AlterSourceOperation::RenameSource { source_name } => {
                 write!(f, "RENAME TO {source_name}")
             }
-            AlterSourceOperation::AddColumn { column_def } => {
-                write!(f, "ADD COLUMN {column_def}")
-            }
+            AlterSourceOperation::AddColumn {
+                column_def,
+                if_not_exists,
+            } => write!(
+                f,
+                "ADD COLUMN {}{}",
+                if *if_not_exists { "IF NOT EXISTS " } else { "" },
+                column_def
+            ),
             AlterSourceOperation::ChangeOwner { new_owner_name } => {
                 write!(f, "OWNER TO {}", new_owner_name)
             }
