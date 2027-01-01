@@ -314,6 +314,41 @@ Bypassing validation does not make incompatible orders equivalent: snapshot/CDC 
 can produce incorrect results if the upstream key order differs. It also does not make
 previously persisted snapshot positions compatible with a changed ordering contract.
 
+### MySQL CDC TLS compatibility
+
+For `mysql-cdc`, `ssl.mode = 'preferred'` negotiates TLS when MySQL advertises
+support, including for sources created before the upgrade. A failed TLS handshake
+does not trigger a plaintext retry. Omitting `ssl.mode` keeps TLS disabled.
+
+New sources store the internal `rw.mysql.ssl.mode.version` property. Their Rust
+monitoring, schema discovery, and snapshot connections validate the server
+certificate for `verify_ca` and also check the hostname for `verify_identity`.
+For a private CA, make the `ssl.root.cert` file available on the relevant nodes
+and configure JVM trust separately for JDBC and Debezium.
+
+Sources created before this property was introduced retain encrypted connections
+without certificate or hostname checks in Rust for both verification modes.
+Changing unrelated options preserves that policy. An explicit change to
+`ssl.mode` opts an existing source into the current policy, even when setting
+the same value again. For example, to enable opportunistic TLS, run
+
+```sql
+ALTER SOURCE my_mysql_source CONNECTOR WITH (ssl.mode = 'preferred');
+```
+
+ALTER accepts the MySQL modes `disabled`, `preferred`, `required`, `verify_ca`,
+and `verify_identity` (case insensitive). Choose `required` or a verification
+mode when plaintext is unacceptable.
+
+As with changes to `hostname`, `port`, or `password`, the monitor and streaming
+reader reconnect automatically. New snapshots inherit the updated mode.
+An unfinished snapshot keeps the connection settings stored in its plan,
+even if it resumes after recovery.
+
+RisingWave rejects unknown modes before saving them. If MySQL rejects the
+connection for a valid mode, the catalog can still contain the new value.
+Run `ALTER SOURCE` again with a working mode to restore connectivity.
+
 ### PostgreSQL CDC from a physical standby
 
 A `postgres-cdc` source can read both the initial snapshot and the logical change

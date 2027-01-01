@@ -28,6 +28,7 @@ use risingwave_common::metrics::{LabelGuardedIntGauge, LabelGuardedIntGaugeVec};
 use risingwave_jni_core::call_static_method;
 use risingwave_jni_core::jvm_runtime::execute_with_jni_env;
 use risingwave_pb::connector_service::{SourceType, ValidateSourceRequest, ValidateSourceResponse};
+use sqlx::{ConnectOptions, Connection, Executor, Row as _};
 use tiberius::Config;
 use tokio_postgres::types::PgLsn;
 
@@ -35,10 +36,9 @@ use crate::connector_common::sql_server::MssqlTimeouts;
 use crate::connector_common::{SslMode, create_pg_client, pg_connection_config_from_properties};
 use crate::error::ConnectorResult;
 use crate::sink::sqlserver::SqlServerClient;
-use crate::source::cdc::external::mysql::{
-    build_mariadb_connection_pool, build_mysql_connection_pool,
-};
+use crate::source::cdc::external::mysql::{build_mariadb_connection_pool, mysql_connect_options};
 use crate::source::cdc::external::sql_server::SqlServerCdcTimeouts;
+use crate::source::cdc::mysql::mysql_ssl_mode;
 use crate::source::cdc::postgres::CURRENT_LSN;
 use crate::source::cdc::split::{extract_binlog_file_seq, parse_sql_server_lsn_str};
 use crate::source::cdc::{
@@ -511,50 +511,39 @@ impl DebeziumSplitEnumerator<Mysql> {
             .properties
             .get("password")
             .ok_or_else(|| anyhow::anyhow!("missing `password` in CDC properties"))?;
-        // Get SSL mode configuration (default to Disabled if not specified)
-        let ssl_mode = self
-            .properties
-            .get("ssl.mode")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(SslMode::Preferred);
+        let ssl_mode = mysql_ssl_mode(&self.properties)?;
 
         // SHOW BINARY LOGS is server-wide. Do not select a default database: database.name
         // can be a comma-separated list for a shared source.
-        let pool = build_mysql_connection_pool(hostname, port, username, password, None, ssl_mode);
-        let mut conn = pool
-            .get_conn()
-            .await
-            .context("failed to connect to MySQL")?;
+        let mut conn = mysql_connect_options(
+            hostname,
+            port,
+            username,
+            password,
+            &ssl_mode,
+            self.properties
+                .get("ssl.root.cert")
+                .or_else(|| self.properties.get("debezium.database.sslrootcert"))
+                .map(String::as_str),
+        )
+        .connect()
+        .await
+        .context("failed to connect to MySQL")?;
 
-        // Query binlog files using SHOW BINARY LOGS.
-        // MySQL 8.0+ may return 3 columns (Log_name, File_size, Encrypted), while some variants
-        // only return the first 2. Decode the row manually so we don't panic on column-count
-        // differences.
-        let rows: Vec<Row> = conn
-            .query("SHOW BINARY LOGS")
+        // Some MySQL versions also return an Encrypted column.
+        let rows = conn
+            .fetch_all("SHOW BINARY LOGS")
             .await
             .context("failed to execute `SHOW BINARY LOGS`")?;
-        let query_result = rows
-            .into_iter()
-            .map(|mut row| -> ConnectorResult<(String, u64)> {
-                let log_name = row
-                    .take_opt::<String, _>(0)
-                    .transpose()
-                    .context("`SHOW BINARY LOGS`: failed to decode `Log_name`")?
-                    .ok_or_else(|| anyhow!("`SHOW BINARY LOGS`: missing `Log_name` column"))?;
-                let file_size = row
-                    .take_opt::<u64, _>(1)
-                    .transpose()
-                    .context("`SHOW BINARY LOGS`: failed to decode `File_size`")?
-                    .ok_or_else(|| anyhow!("`SHOW BINARY LOGS`: missing `File_size` column"))?;
-                Ok((log_name, file_size))
+        conn.close().await.ok();
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<String, _>(0)?,
+                    row.try_get_unchecked::<u64, _>(1)?,
+                ))
             })
-            .collect::<ConnectorResult<Vec<_>>>()?;
-
-        drop(conn);
-        pool.disconnect().await.ok();
-
-        Ok(query_result)
+            .collect()
     }
 }
 

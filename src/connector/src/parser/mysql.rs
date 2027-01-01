@@ -19,6 +19,8 @@ use mysql_async::consts::ColumnFlags;
 use risingwave_common::catalog::Schema;
 use risingwave_common::log::LogSuppressor;
 use risingwave_common::row::OwnedRow;
+use sqlx::mysql::types::MySqlTime;
+use sqlx::{MySql, Row as _, Type, TypeInfo, ValueRef};
 use thiserror_ext::AsReport;
 
 use crate::parser::utils::log_error;
@@ -281,6 +283,95 @@ pub fn mysql_row_to_owned_row_with_strict_pk(
     )
 }
 
+fn mysql_snapshot_bool_key(value: i64) -> anyhow::Result<bool> {
+    // The next page binds the cursor as 0 or 1. Coercing any other value to true
+    // would move the cursor past unread keys or cause it to repeat a page.
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => bail!("MySQL Boolean primary key must be 0 or 1, got {value}"),
+    }
+}
+
+fn mysql_snapshot_time(time: MySqlTime) -> anyhow::Result<Time> {
+    // SQLx's NaiveTime conversion discards the sign of negative MySQL durations.
+    // Reject them before they can advance the snapshot cursor to a different key.
+    if !time.is_valid_time_of_day() {
+        bail!("MySQL TIME value {time} is outside the time-of-day range");
+    }
+    Ok(Time(time.try_into().map_err(anyhow::Error::from_boxed)?))
+}
+
+/// Decode `SQLx` snapshot rows using the same strict primary-key policy as other CDC readers.
+pub(crate) fn mysql_snapshot_row_to_owned_row(
+    row: &sqlx::mysql::MySqlRow,
+    schema: &Schema,
+    pk_indices: &[usize],
+) -> anyhow::Result<OwnedRow> {
+    super::decode_row_with_strict_pk(
+        "MySQL",
+        schema,
+        pk_indices,
+        |index, field| {
+            let value = row.try_get_raw(index)?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            // SQLx requires the wire signedness even when RisingWave widens the integer.
+            let unsigned = <u64 as Type<MySql>>::compatible(&value.type_info());
+            let scalar = match &field.data_type {
+                DataType::Boolean if pk_indices.contains(&index) => {
+                    let key = if unsigned {
+                        i64::try_from(row.try_get::<u64, _>(index)?)?
+                    } else {
+                        row.try_get::<i64, _>(index)?
+                    };
+                    mysql_snapshot_bool_key(key)?.into()
+                }
+                DataType::Boolean => row.try_get::<bool, _>(index)?.into(),
+                DataType::Int16 if unsigned => i16::try_from(row.try_get::<u64, _>(index)?)?.into(),
+                DataType::Int16 => row.try_get::<i16, _>(index)?.into(),
+                DataType::Int32 if unsigned => i32::try_from(row.try_get::<u64, _>(index)?)?.into(),
+                DataType::Int32 => row.try_get::<i32, _>(index)?.into(),
+                // Legacy BIGINT UNSIGNED keys use the signed bit representation.
+                DataType::Int64 if unsigned => (row.try_get::<u64, _>(index)? as i64).into(),
+                DataType::Int64 => row.try_get::<i64, _>(index)?.into(),
+                DataType::Float32 => row.try_get::<f32, _>(index)?.into(),
+                DataType::Float64 => row.try_get::<f64, _>(index)?.into(),
+                DataType::Decimal if unsigned => {
+                    Decimal::from(row.try_get::<u64, _>(index)?).into()
+                }
+                DataType::Decimal if <i64 as Type<MySql>>::compatible(&value.type_info()) => {
+                    Decimal::from(row.try_get::<i64, _>(index)?).into()
+                }
+                DataType::Decimal => Decimal::from(row.try_get::<RustDecimal, _>(index)?).into(),
+                // A binary collation can set the BINARY flag even for UTF-8 text.
+                DataType::Varchar => std::str::from_utf8(row.try_get::<&[u8], _>(index)?)?.into(),
+                // SQLx excludes BIT from Vec<u8> compatibility, but its wire bytes
+                // already have the required width and byte order, including leading zeros.
+                DataType::Bytea if value.type_info().name() == "BIT" => {
+                    row.try_get_unchecked::<Vec<u8>, _>(index)?.into()
+                }
+                DataType::Bytea => row.try_get::<Vec<u8>, _>(index)?.into(),
+                DataType::Date => Date(row.try_get(index)?).into(),
+                DataType::Time => mysql_snapshot_time(row.try_get(index)?)?.into(),
+                DataType::Timestamp => Timestamp(row.try_get(index)?).into(),
+                DataType::Timestamptz => Timestamptz::from_micros_uncheck(
+                    row.try_get::<chrono::DateTime<chrono::Utc>, _>(index)?
+                        .timestamp_micros(),
+                )
+                .into(),
+                DataType::Jsonb => {
+                    JsonbVal::from(row.try_get::<serde_json::Value, _>(index)?).into()
+                }
+                ty => bail!("unsupported MySQL snapshot type: {ty}"),
+            };
+            Ok(Some(scalar))
+        },
+        |name, err| log_error!(name, err, "parse column failed"),
+    )
+}
+
 /// `mysql_async` neither re-exports `mysql_common::row::new_row` nor its row
 /// deserializers, and a `mysql_common` of a different version than the one
 /// `mysql_async` pins produces a distinct `Row` type. `BinlogRow`, behind the
@@ -311,12 +402,12 @@ mod tests {
     use mysql_async::{Column, Row as MySqlRow, Value};
     use risingwave_common::catalog::{Field, Schema};
     use risingwave_common::row::Row;
-    use risingwave_common::types::DataType;
+    use risingwave_common::types::{DataType, Time};
+    use sqlx::mysql::types::{MySqlTime, MySqlTimeSign};
     use tokio_stream::StreamExt;
 
-    use crate::parser::{
-        mysql_new_row, mysql_row_to_owned_row, mysql_row_to_owned_row_with_strict_pk,
-    };
+    use super::{mysql_new_row, mysql_snapshot_bool_key, mysql_snapshot_time};
+    use crate::parser::{mysql_row_to_owned_row, mysql_row_to_owned_row_with_strict_pk};
 
     fn mysql_row(values: Vec<Value>, names: &[&str]) -> MySqlRow {
         let columns = names
@@ -324,6 +415,34 @@ mod tests {
             .map(|name| Column::new(ColumnType::MYSQL_TYPE_VAR_STRING).with_name(name.as_bytes()))
             .collect::<Vec<_>>();
         mysql_new_row(values, Arc::from(columns))
+    }
+
+    #[test]
+    fn snapshot_boolean_key_must_round_trip_through_cursor() {
+        assert!(!mysql_snapshot_bool_key(0).unwrap());
+        assert!(mysql_snapshot_bool_key(1).unwrap());
+        assert!(mysql_snapshot_bool_key(-1).is_err());
+        assert!(mysql_snapshot_bool_key(2).is_err());
+    }
+
+    #[test]
+    fn snapshot_time_rejects_durations_outside_a_day() {
+        use MySqlTimeSign::{Negative, Positive};
+
+        let negative = MySqlTime::new(Negative, 0, 0, 0, 1).unwrap();
+        let next_day = MySqlTime::new(Positive, 24, 0, 0, 0).unwrap();
+        assert!(mysql_snapshot_time(negative).is_err());
+        assert!(mysql_snapshot_time(next_day).is_err());
+
+        assert_eq!(
+            mysql_snapshot_time(MySqlTime::ZERO).unwrap(),
+            Time::from_hms_uncheck(0, 0, 0)
+        );
+        let last = MySqlTime::new(Positive, 23, 59, 59, 999_999).unwrap();
+        assert_eq!(
+            mysql_snapshot_time(last).unwrap(),
+            Time::from_hms_micro_uncheck(23, 59, 59, 999_999)
+        );
     }
 
     #[test]
